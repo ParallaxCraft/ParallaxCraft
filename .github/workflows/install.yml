@@ -57,9 +57,3 @@ jobs:
       - uses: cachix/install-nix-action@v31
       - run: nix build -L .#parallaxcraft
       - run: nix run .#cli -- --version
-      - name: The lock file in use (for the repository, when it has none yet)
-        if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
-        with:
-          name: flake-lock
-          path: flake.lock

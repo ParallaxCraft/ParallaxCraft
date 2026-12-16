@@ -769,7 +769,8 @@ fn a_layer_made_over_its_windows_is_the_layer_of_the_whole_raster() -> Result<()
         let truth = whole_raster_layer(levels.to_vec());
         let (made, filled) = layer(levels.to_vec(), 0, true, Cut::Whole);
         assert_eq!(filled, truth.filled.iter().filter(|f| **f).count() as u64, "case {n}");
-        let got = (&made.depth, &made.weight, &made.normal, &made.filled, &made.facing, &made.seen);
+        let weights: Vec<f32> = (0..made.pixels()).map(|i| made.weight(i)).collect();
+        let got = (&made.depth, &weights, &made.normal, &made.filled, &made.facing, &made.seen);
         let want = (&truth.depth, &truth.weight, &truth.normal, &truth.filled, &truth.facing, &truth.seen);
         assert!(got == want, "case {n}: a part differs");
         let (w, h) = (made.width(), made.height());
@@ -786,9 +787,9 @@ fn a_layer_made_over_its_windows_is_the_layer_of_the_whole_raster() -> Result<()
             let boxed = areas.of(&levels);
             assert_eq!(probe(boxed.clone()), whole_probe, "case {n} {areas:?}");
             let (c, f) = layer(boxed.clone(), 0, true, Cut::Whole);
-            let got = (&c.depth, &c.weight, &c.normal, &c.filled, &c.facing, &c.seen, f);
+            let got = (&c.depth, &c.code, &c.normal, &c.filled, &c.facing, &c.seen, f);
             let want =
-                (&made.depth, &made.weight, &made.normal, &made.filled, &made.facing, &made.seen, filled);
+                (&made.depth, &made.code, &made.normal, &made.filled, &made.facing, &made.seen, filled);
             assert!(got == want, "case {n} {areas:?}: a part differs");
             // A part of the window that cuts its columns and rows (pxc-j87w).
             let part = Cut::Part(Window { x0: 13, y0: 7, width: 21, height: 30 });
@@ -806,7 +807,7 @@ fn a_layer_made_over_its_windows_is_the_layer_of_the_whole_raster() -> Result<()
                 let win = Window { x0, y0, width, height };
                 let at = format!("case {n} {areas:?} {kind:?}");
                 assert_eq!(c.depth, cut(whole(&made.depth), &win), "{at}");
-                assert_eq!(c.weight, cut(whole(&made.weight), &win), "{at}");
+                assert_eq!(c.code, cut(Boxed::whole(&made.code, w, h), &win), "{at}");
                 assert_eq!(c.facing, cut(Boxed::whole(&made.facing, w, h), &win), "{at}");
                 if kind == Cut::Own {
                     assert_eq!(c.filled, cut(Boxed::whole(&made.filled, w, h), &win), "{at}");
@@ -1016,7 +1017,7 @@ fn whole_raster_weight(depth: &[f32], w: usize, h: usize) -> Vec<f32> {
 /// none, in a raster wide enough that a weight reaches 1 several pixels from a hole.
 #[test]
 fn hole_weights_made_over_the_window_are_those_of_the_whole_raster() {
-    use super::{Window, depth_extent, hole_weight};
+    use super::{Window, depth_extent, hole_weight, weight_table};
     let (w, h) = (400usize, 70usize);
     // Each case: its name, and whether pixel (x, y) is a hole.
     type Holes = fn(usize, usize) -> bool;
@@ -1037,7 +1038,11 @@ fn hole_weights_made_over_the_window_are_those_of_the_whole_raster() {
             .collect();
         let near = depth_extent(w as u32, h as u32, &depth);
         let whole = Window { x0: 0, y0: 0, width: w as u32, height: h as u32 };
-        let got = hole_weight(super::Boxed::whole(&depth, w, h), w, h, near, &whole);
+        let table = weight_table(w);
+        let got: Vec<f32> = hole_weight(super::Boxed::whole(&depth, w, h), w, h, near, &whole)
+            .iter()
+            .map(|c| table[*c as usize])
+            .collect();
         let want = whole_raster_weight(&depth, w, h);
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&got), bits(&want), "{name}");

@@ -17,7 +17,8 @@
 //!   then the list), the surface found and the pixel decided as on the CPU.
 //!
 //! **Batches.** The layers that a set of reference maps reads (each with its neighbours) go to
-//! the device once, as three tables (depth, weight, a byte of flags); the references whose layers
+//! the device once, as three tables (depth, weight code, a byte of flags: 7 bytes a pixel,
+//! [`table_bytes_per_pixel`]) and the weights of the codes; the references whose layers
 //! fit `budget` with the drawing buffers of one reference form a batch, in order. A reference
 //! with more than [`MAX_NEIGHBOURS`] neighbours, or one whose layers alone do not fit, is
 //! [`GpuError::TooLarge`]: the caller runs the CPU kernel.
@@ -40,10 +41,21 @@ use super::{Depths, Layer, RefilterCounts, Rel, Unit, per_depth};
 pub const KERNEL: &str = "fusion.refilter";
 /// The most neighbours of a reference map on the device (`MAX_SAMPLES` of the shader less one).
 pub const MAX_NEIGHBOURS: usize = 127;
-/// The device bytes of a layer pixel in the tables (depth, weight, flags), and of a reference
-/// pixel for each neighbour drawn into it (depth, triangle).
-pub const TABLE_BYTES_PER_PIXEL: u64 = 9;
+/// The device bytes of a reference pixel for each neighbour drawn into it (depth, triangle).
 pub const DRAWN_BYTES_PER_PIXEL: u64 = 8;
+
+/// The device bytes of a layer pixel in the tables of a batch whose widest map is `widest`
+/// pixels wide: its depth (4), its weight code (2, or 4 where the codes of that width pass 2
+/// bytes: [`super::largest_code`]) and its flags (1). The weights of the codes are a table of
+/// each width beside them (pxc-hwr5: 9 bytes a pixel with the weights themselves).
+pub fn table_bytes_per_pixel(widest: u32) -> u64 {
+    4 + code_bytes(super::largest_code(widest)) + 1
+}
+
+/// The bytes of a weight code on the device where the largest is `largest`.
+fn code_bytes(largest: u64) -> u64 {
+    if largest <= u64::from(u16::MAX) { 2 } else { 4 }
+}
 
 /// The device bytes of `budget` that the layers of a batch and its outputs may take: what the
 /// drawings of one reference (a quarter, in bands of its rows) leave.
@@ -84,6 +96,7 @@ pub(super) fn refilter(
     let limits = runner.limits();
     let binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
     let pixels = |l: usize| layers[l].pixels() as u64;
+    let widest = |set: &[usize]| set.iter().map(|l| layers[*l].whole.width).max().unwrap_or(0);
     // The layers of the units `r` (each with its neighbours), and the device bytes of a batch of
     // them ([`batch_bytes`]).
     let set_of = |r: std::ops::Range<usize>| -> Vec<usize> {
@@ -99,7 +112,8 @@ pub(super) fn refilter(
     let layout_of = |r: std::ops::Range<usize>| -> Option<Packed> {
         let slots: Vec<(u32, u32)> = set_of(r.clone()).iter().map(|l| slot_of(layers[*l])).collect();
         let refs = || units[r.clone()].iter().map(|(k, _)| pixels(*k));
-        layout(&slots, (refs().sum(), refs().max().unwrap_or(0)), budget, limits)
+        let per_pixel = table_bytes_per_pixel(widest(&set_of(r.clone())));
+        layout(&slots, (refs().sum(), refs().max().unwrap_or(0)), (budget, per_pixel), limits)
     };
     let mut out: Vec<Vec<f32>> = Vec::with_capacity(units.len());
     let mut counts = RefilterCounts::default();
@@ -184,6 +198,33 @@ pub(super) fn refilter(
     Ok((out, counts))
 }
 
+/// The weight tables of the layers `tables` of a batch ([`super::weight_table`], one for each
+/// width), each once, one after the other, and the place of the table of each layer: a whole
+/// number below 2^24, which an `f32` of the camera ([`Cam::origin`]) holds exactly.
+fn weight_tables<'a>(
+    tables: impl Iterator<Item = &'a std::sync::Arc<[f32]>>,
+) -> Result<(Vec<f32>, Vec<f32>), GpuError> {
+    let mut all: Vec<f32> = Vec::new();
+    let mut seen: Vec<(&std::sync::Arc<[f32]>, f32)> = Vec::new();
+    let mut at = Vec::new();
+    for t in tables {
+        let place = match seen.iter().find(|(s, _)| std::sync::Arc::ptr_eq(s, t)) {
+            Some((_, p)) => *p,
+            None => {
+                if all.len() >= 1 << 24 {
+                    return Err(GpuError::TooLarge(format!("{KERNEL}: weight tables past 2^24 entries")));
+                }
+                let p = all.len() as f32;
+                all.extend_from_slice(t);
+                seen.push((t, p));
+                p
+            }
+        };
+        at.push(place);
+    }
+    Ok((all, at))
+}
+
 /// The flags texel of pixel `i` of a layer: its facing marks and its fill mark.
 fn flag(layer: &Layer, i: usize) -> u8 {
     (layer.facing[i] & 15) | u8::from(layer.filled.get(i).copied().unwrap_or(false)) << 4
@@ -200,31 +241,38 @@ fn slot_of(layer: &Layer) -> (u32, u32) {
 }
 
 /// The tables of a batch within `budget` device bytes on a device of `limits`: the layout of its
-/// layers (`slots`, the size of each) in what the drawings and the new depths of its references
-/// leave (`outputs` pixels, the most of one `largest`, each in a buffer of at most a binding;
-/// [`table_room`]); None where they do not fit.
+/// layers (`slots`, the size of each; `per_pixel` bytes a pixel, [`table_bytes_per_pixel`]) in
+/// what the drawings and the new depths of its references leave (`outputs` pixels, the most of
+/// one `largest`, each in a buffer of at most a binding; [`table_room`]); None where they do not
+/// fit.
 fn layout(
     slots: &[(u32, u32)],
     (outputs, largest): (u64, u64),
-    budget: u64,
+    (budget, per_pixel): (u64, u64),
     limits: &wgpu::Limits,
 ) -> Option<Packed> {
     let binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
     if largest * 4 > binding {
         return None;
     }
-    let room = table_room(budget).checked_sub(outputs * 4)? / TABLE_BYTES_PER_PIXEL;
+    let room = table_room(budget).checked_sub(outputs * 4)? / per_pixel;
     pack(slots, (limits.max_texture_dimension_2d, limits.max_texture_array_layers), room)
 }
 
 /// Whether one batch of the kernel holds a round within `budget` device bytes on a device of the
 /// baseline profile (as every device is opened): its layers (`slots`, each a layer's slot: a
-/// filtered layer's [`super::Probe::own`], another the part of it the round holds) and the new
-/// depths of its references, `outputs` pixels and the most of one `largest`. The plan cuts the
-/// second depth filter into rounds that each fit, so none falls to the CPU kernel, whose depths
-/// differ within the check's tolerance (pxc-j87w).
-pub fn round_fits(slots: &[(u32, u32)], (outputs, largest): (u64, u64), budget: u64) -> bool {
-    layout(slots, (outputs, largest), budget, &parallaxcraft_gpu::baseline::BASELINE.limits()).is_some()
+/// filtered layer's [`super::Probe::own`], another the part of it the round holds; the widest
+/// of their maps at most `widest` pixels wide) and the new depths of its references, `outputs`
+/// pixels and the most of one `largest`. The plan cuts the second depth filter into rounds that
+/// each fit, so none falls to the CPU kernel, whose depths differ within the check's tolerance
+/// (pxc-j87w).
+pub fn round_fits(
+    slots: &[(u32, u32)],
+    (outputs, largest): (u64, u64),
+    (budget, widest): (u64, u32),
+) -> bool {
+    let limits = parallaxcraft_gpu::baseline::BASELINE.limits();
+    layout(slots, (outputs, largest), (budget, table_bytes_per_pixel(widest)), &limits).is_some()
 }
 
 /// The rows a unit decides: those of its rows from its layer's first with a depth to its last.
@@ -302,55 +350,82 @@ fn batch(
     cancel: &AtomicBool,
 ) -> Result<Depths, GpuError> {
     let storage = wgpu::BufferUsages::STORAGE;
-    // The tables: each layer of the set a rectangle of the pages of two textures (its depth and
-    // weight bits, its flags), written a layer at a time.
+    // The tables: each layer of the set a rectangle of the pages of three textures (its depths,
+    // its weight codes, its flags), written a layer at a time, and the weights of the codes of
+    // each width of its maps in one buffer.
     // Each in its slot ([`layout`]), which holds its arrays.
     let atlas_span = tracing::info_span!("refilter.atlas", maps = set.len()).entered();
     for (rect, l) in rects.iter_mut().zip(set) {
         (rect[3], rect[4]) = size_of(layers[*l]);
     }
+    let (weights, table_at) = weight_tables(set.iter().map(|l| &layers[*l].weights))?;
+    let wide = code_bytes(set.iter().map(|l| layers[*l].weights.len() as u64 - 1).max().unwrap_or(0)) > 2;
     let spare = Spare::default();
-    let ((_tables_texture, tables), (_flags_texture, flags)) = (
-        atlas_beside(
-            runner,
-            ("fusion.refilter.tables", wgpu::TextureFormat::Rg32Uint),
-            (extent, &rects),
-            &|k, i| {
-                let layer = layers[set[k]];
-                layer.depth[i].to_bits() == 0 && layer.weight[i].to_bits() == 0
-            },
-            &|k, (rows, cols), out| {
-                let layer = layers[set[k]];
-                let w = layer.width();
-                out.par_chunks_mut(8 * cols.len()).zip(rows.clone()).for_each(|(out, r)| {
-                    let at = r * w + cols.start..r * w + cols.end;
-                    let (depth, weight) = (&layer.depth[at.clone()], &layer.weight[at]);
-                    for ((o, d), w) in out.as_chunks_mut::<8>().0.iter_mut().zip(depth).zip(weight) {
-                        o[..4].copy_from_slice(&d.to_bits().to_le_bytes());
-                        o[4..].copy_from_slice(&w.to_bits().to_le_bytes());
+    // A pixel without a depth has code 0, and zero flags but where only the fill gave it a mark.
+    let no_depth = |k: usize, i: usize| layers[set[k]].depth[i].to_bits() == 0;
+    let (_depths_texture, depths) = atlas_beside(
+        runner,
+        ("fusion.refilter.depths", wgpu::TextureFormat::R32Uint),
+        (extent, &rects),
+        &no_depth,
+        &|k, (rows, cols), out| {
+            let layer = layers[set[k]];
+            let w = layer.width();
+            out.par_chunks_mut(4 * cols.len()).zip(rows.clone()).for_each(|(out, r)| {
+                let depth = &layer.depth[r * w + cols.start..r * w + cols.end];
+                for (o, d) in out.as_chunks_mut::<4>().0.iter_mut().zip(depth) {
+                    *o = d.to_bits().to_le_bytes();
+                }
+            });
+        },
+        &spare,
+    )?;
+    let (_codes_texture, codes) = atlas_beside(
+        runner,
+        (
+            "fusion.refilter.codes",
+            if wide { wgpu::TextureFormat::R32Uint } else { wgpu::TextureFormat::R16Uint },
+        ),
+        (extent, &rects),
+        &|k, i| layers[set[k]].code[i] == 0,
+        &|k, (rows, cols), out| {
+            let layer = layers[set[k]];
+            let w = layer.width();
+            let texel = if wide { 4 } else { 2 };
+            out.par_chunks_mut(texel * cols.len()).zip(rows.clone()).for_each(|(out, r)| {
+                let code = &layer.code[r * w + cols.start..r * w + cols.end];
+                if wide {
+                    for (o, c) in out.as_chunks_mut::<4>().0.iter_mut().zip(code) {
+                        *o = c.to_le_bytes();
                     }
-                });
-            },
-            &spare,
-        )?,
-        // A layer only drawn into others has no fill marks: none is read.
-        atlas_beside(
-            runner,
-            ("fusion.refilter.flags", wgpu::TextureFormat::R8Uint),
-            (extent, &rects),
-            &|k, i| flag(layers[set[k]], i) == 0,
-            &|k, (rows, cols), out| {
-                let layer = layers[set[k]];
-                let w = layer.width();
-                out.par_chunks_mut(cols.len()).zip(rows.clone()).for_each(|(out, r)| {
-                    for (o, c) in out.iter_mut().zip(cols.clone()) {
-                        *o = flag(layer, r * w + c);
+                } else {
+                    // Each code fits: the batch's largest does.
+                    for (o, c) in out.as_chunks_mut::<2>().0.iter_mut().zip(code) {
+                        *o = (*c as u16).to_le_bytes();
                     }
-                });
-            },
-            &spare,
-        )?,
-    );
+                }
+            });
+        },
+        &spare,
+    )?;
+    // A layer only drawn into others has no fill marks: none is read.
+    let (_flags_texture, flags) = atlas_beside(
+        runner,
+        ("fusion.refilter.flags", wgpu::TextureFormat::R8Uint),
+        (extent, &rects),
+        &|k, i| flag(layers[set[k]], i) == 0,
+        &|k, (rows, cols), out| {
+            let layer = layers[set[k]];
+            let w = layer.width();
+            out.par_chunks_mut(cols.len()).zip(rows.clone()).for_each(|(out, r)| {
+                for (o, c) in out.iter_mut().zip(cols.clone()) {
+                    *o = flag(layer, r * w + c);
+                }
+            });
+        },
+        &spare,
+    )?;
+    let weights = runner.upload("fusion.refilter.weights", bytemuck::cast_slice(&weights), storage)?;
     drop(atlas_span);
     let rounds_span = tracing::info_span!("refilter.rounds", refs = units.len()).entered();
     let slot = |l: usize| -> [u32; 2] {
@@ -408,7 +483,7 @@ fn batch(
                     to_ref: rows(&Rel::between(v, rv)),
                     from_ref: rows(&Rel::between(rv, v)),
                     slot: [slot(j)[0], w, h, slot(j)[1]],
-                    origin: [x0 as f32, y0 as f32, 0.0, 0.0],
+                    origin: [x0 as f32, y0 as f32, table_at[set.partition_point(|s| *s < j)], 0.0],
                 }
             })
             .collect();
@@ -488,7 +563,7 @@ fn batch(
         let mut entries = vec![
             (0, uniform.binding()),
             (1, cams.binding()),
-            (2, wgpu::BindingResource::TextureView(&tables)),
+            (2, wgpu::BindingResource::TextureView(&depths)),
             (3, wgpu::BindingResource::TextureView(&flags)),
         ];
         let pipeline = match step {
@@ -503,6 +578,8 @@ fn batch(
                     (b, tri.binding()),
                     (7, out.binding()),
                     (8, counts.binding()),
+                    (12, wgpu::BindingResource::TextureView(&codes)),
+                    (13, weights.binding()),
                 ]);
                 decide
             }

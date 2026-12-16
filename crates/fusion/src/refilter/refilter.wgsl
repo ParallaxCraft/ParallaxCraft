@@ -20,6 +20,7 @@ struct Cam {
     // it only draws to its depths, one it filters a pixel wider. Rays and projections are made in
     // the whole view, and the cut's pixels move by these integers, so that no f32 rounding
     // depends on the cut (a principal point moved by it rounds by it), nor the maps on the batch.
+    // z: the first entry of the weight table of the map's width in `weights` (a whole number).
     origin: vec4<f32>,
 }
 
@@ -55,8 +56,8 @@ struct Round {
 
 @group(0) @binding(0) var<uniform> rd: Round;
 @group(0) @binding(1) var<storage, read> cams: array<Cam>;
-// A layer per map: the bits of its depth and of its weight at each pixel.
-@group(0) @binding(2) var tables: texture_2d_array<u32>;
+// A layer per map: the bits of its depth at each pixel.
+@group(0) @binding(2) var depths: texture_2d_array<u32>;
 // A layer per map: the facing triangles of the quad of each pixel (bits 0-3), filled (bit 4).
 @group(0) @binding(3) var flags: texture_2d_array<u32>;
 // Bindings 4, 5 (and 10, 11): the drawing buffers, per neighbour and reference pixel of the band
@@ -68,6 +69,10 @@ struct Round {
 // Per neighbour and row of its quads, the reference rows its triangles cover: the complement of
 // the first, the last + 1 (0, 0: none). Made by `reach` before the bands of a reference.
 @group(0) @binding(9) var<storage, read_write> reach: array<atomic<u32>>;
+// A layer per map: the code of its hole weight at each pixel, its place in the map's table of
+// `weights` (0 no depth; refilter.rs `WeightCode`).
+@group(0) @binding(12) var codes: texture_2d_array<u32>;
+@group(0) @binding(13) var<storage, read> weights: array<f32>;
 
 const SUPPORT: f32 = 2.0;
 const KEEP: f32 = 10.0;
@@ -92,11 +97,11 @@ fn texel(c: Cam, i: u32) -> vec2<i32> {
 
 // The depth (0: none), the hole weight and the flags of pixel `i` of the map of camera `c`.
 fn dep(c: Cam, i: u32) -> f32 {
-    return bitcast<f32>(textureLoad(tables, texel(c, i), i32(c.slot.x), 0).x);
+    return bitcast<f32>(textureLoad(depths, texel(c, i), i32(c.slot.x), 0).x);
 }
 
 fn wgt(c: Cam, i: u32) -> f32 {
-    return bitcast<f32>(textureLoad(tables, texel(c, i), i32(c.slot.x), 0).y);
+    return weights[u32(c.origin.z) + textureLoad(codes, texel(c, i), i32(c.slot.x), 0).x];
 }
 
 fn flg(c: Cam, i: u32) -> u32 {
@@ -186,7 +191,7 @@ fn make_tile(j: u32, wg: vec3<u32>, li: u32) {
         let y = wg.y * TH + v / VW;
         var d = 0.0;
         if (x < c.slot.y && y < c.slot.z) {
-            d = bitcast<f32>(textureLoad(tables, at_xy(c, x, y), i32(c.slot.x), 0).x);
+            d = bitcast<f32>(textureLoad(depths, at_xy(c, x, y), i32(c.slot.x), 0).x);
         }
         tile_z[v] = d;
         tile_at[v] = corner(c, r, x, y, d);

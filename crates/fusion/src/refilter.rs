@@ -138,8 +138,8 @@
 //! Each reference map is computed alone from the input maps (never from another's result), so
 //! the result does not depend on the order or the thread count.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nalgebra::{Matrix3, Vector3};
@@ -269,8 +269,10 @@ struct Layer {
     image: usize,
     /// Camera z of each pixel, 0 where none.
     depth: Vec<f32>,
-    /// The hole weight of each pixel (step 2).
-    weight: Vec<f32>,
+    /// The hole weight of each pixel (step 2), coded ([`WeightCode`]), and the weights of the
+    /// codes ([`weight_table`] of its view's width).
+    code: Vec<WeightCode>,
+    weights: Arc<[f32]>,
     /// The stored normal codes.
     normal: Vec<[i16; 2]>,
     /// Whether the fill gave the pixel its depth.
@@ -294,6 +296,11 @@ impl Layer {
 
     fn pixels(&self) -> usize {
         self.width() * self.height()
+    }
+
+    /// The hole weight of pixel `i` of its arrays (step 2).
+    fn weight(&self, i: usize) -> f32 {
+        self.weights[self.code[i] as usize]
     }
 
     /// The ray of pixel `(x, y)` of its arrays, in its view frame (z = 1).
@@ -1152,7 +1159,7 @@ fn bands_outside(new: &Window, old: &Window, (w, h): (u32, u32)) -> Option<Vec<W
 /// layer is the one made over `region`.
 fn stitched(from: &[&Layer], region: Window) -> Layer {
     let n = region.pixels() as usize;
-    let (mut depth, mut weight, mut facing) = (vec![0f32; n], vec![0f32; n], vec![0u8; n]);
+    let (mut depth, mut code, mut facing) = (vec![0f32; n], vec![0; n], vec![0u8; n]);
     let mut done: Vec<Window> = Vec::with_capacity(from.len());
     for src in from {
         let sw = region_window(src);
@@ -1161,7 +1168,7 @@ fn stitched(from: &[&Layer], region: Window) -> Layer {
             continue;
         }
         done.push(m);
-        copy_rows(src, &mut (&mut depth, &mut weight, &mut facing), region);
+        copy_rows(src, &mut (&mut depth, &mut code, &mut facing), region);
     }
     let first = from[0];
     Layer {
@@ -1170,7 +1177,8 @@ fn stitched(from: &[&Layer], region: Window) -> Layer {
         slot: [region.width, region.height],
         image: first.image,
         depth,
-        weight,
+        code,
+        weights: Arc::clone(&first.weights),
         normal: Vec::new(),
         filled: Vec::new(),
         facing,
@@ -1178,11 +1186,11 @@ fn stitched(from: &[&Layer], region: Window) -> Layer {
     }
 }
 
-/// The arrays a part keeps of a layer: depth, weight, facing marks.
-type PartArrays<'a> = (&'a mut Vec<f32>, &'a mut Vec<f32>, &'a mut Vec<u8>);
+/// The arrays a part keeps of a layer: depth, weight code, facing marks.
+type PartArrays<'a> = (&'a mut Vec<f32>, &'a mut Vec<WeightCode>, &'a mut Vec<u8>);
 
 /// The pixels of `src` within `region` copied into the arrays over `region`.
-fn copy_rows(src: &Layer, (depth, weight, facing): &mut PartArrays<'_>, region: Window) {
+fn copy_rows(src: &Layer, (depth, code, facing): &mut PartArrays<'_>, region: Window) {
     let sw = region_window(src);
     let Some(m) = sw.meet(&region) else { return };
     let (len, sx, dx) = (m.width as usize, (m.x0 - sw.x0) as usize, (m.x0 - region.x0) as usize);
@@ -1190,7 +1198,7 @@ fn copy_rows(src: &Layer, (depth, weight, facing): &mut PartArrays<'_>, region: 
         let s = (y - sw.y0) as usize * sw.width as usize + sx;
         let d = (y - region.y0) as usize * region.width as usize + dx;
         depth[d..d + len].copy_from_slice(&src.depth[s..s + len]);
-        weight[d..d + len].copy_from_slice(&src.weight[s..s + len]);
+        code[d..d + len].copy_from_slice(&src.code[s..s + len]);
         facing[d..d + len].copy_from_slice(&src.facing[s..s + len]);
     }
 }
@@ -1246,10 +1254,10 @@ fn restitched(mut before: Layer, bands: &[Layer], region: Window) -> Layer {
         return stitched(&std::iter::once(&before).chain(bands).collect::<Vec<_>>(), region);
     };
     reframe(&mut before.depth, (&from, &region), &order);
-    reframe(&mut before.weight, (&from, &region), &order);
+    reframe(&mut before.code, (&from, &region), &order);
     reframe(&mut before.facing, (&from, &region), &order);
     for band in bands {
-        copy_rows(band, &mut (&mut before.depth, &mut before.weight, &mut before.facing), region);
+        copy_rows(band, &mut (&mut before.depth, &mut before.code, &mut before.facing), region);
     }
     before.region = [region.x0, region.y0, region.width, region.height];
     before.slot = [region.width, region.height];
@@ -1871,7 +1879,8 @@ fn layer(levels: Vec<LevelGrid>, image: usize, see: bool, cut_to: Cut) -> (Layer
         region: [win.x0, win.y0, win.width, win.height],
         slot: [slot.width, slot.height],
         image,
-        weight: hole_weight(depth, w, h, near, &win),
+        code: hole_weight(depth, w, h, near, &win),
+        weights: weight_table(w),
         facing: facing(&view, depth, near, &win),
         depth: cut(depth, &win),
         normal,
@@ -2448,7 +2457,7 @@ impl Plane {
 /// Step 2: the weight of each pixel with a depth, from its exact Euclidean distance `e` in
 /// pixels to the nearest pixel without one: `clamp(e / (RAMP × width), MIN_WEIGHT, 1)`; 1
 /// everywhere when the map has no hole. Over the pixels of `win` of the `w` × `h` raster, whose
-/// depths lie in `near` (0 outside it).
+/// depths lie in `near` (0 outside it), as codes ([`WeightCode`]).
 ///
 /// The distances are those of the box of `near` and a pixel around it (inside the raster): a
 /// hole outside the box is no nearer to a pixel of `near` than the pixel of the box's rim
@@ -2457,8 +2466,14 @@ impl Plane {
 /// ([`nearest_hole`]) that ends at the distance from which the weight is 1, or, where its holes
 /// are so far apart that the scans would read more, from the transform of the row
 /// ([`Envelope`]); both give the exact distance below that one.
-fn hole_weight(depth: Boxed<'_, f32>, w: usize, h: usize, near: Option<[u32; 4]>, win: &Window) -> Vec<f32> {
-    let mut out = vec![0f32; win.pixels() as usize];
+fn hole_weight(
+    depth: Boxed<'_, f32>,
+    w: usize,
+    h: usize,
+    near: Option<[u32; 4]>,
+    win: &Window,
+) -> Vec<WeightCode> {
+    let mut out: Vec<WeightCode> = vec![0; win.pixels() as usize];
     let Some([x0, y0, x1, y1]) = near.map(|b| b.map(|v| v as usize)) else { return out };
     let (bx0, by0) = (x0.saturating_sub(1), y0.saturating_sub(1));
     let (bw, bh) = ((x1 + 1).min(w - 1) + 1 - bx0, (y1 + 1).min(h - 1) + 1 - by0);
@@ -2483,11 +2498,11 @@ fn hole_weight(depth: Boxed<'_, f32>, w: usize, h: usize, near: Option<[u32; 4]>
         }
         any |= row.contains(&0);
     }
+    let far = weight_reach(w);
+    let one = full_code(far);
     if !any {
-        // No hole in the box, so none in the raster.
-        let mut out = cut(depth, win);
-        out.iter_mut().for_each(|z| *z = if *z > 0.0 { 1.0 } else { 0.0 });
-        return out;
+        // No hole in the box, so none in the raster (the codes in the depths' allocation).
+        return cut(depth, win).into_iter().map(|z| if z > 0.0 { one } else { 0 }).collect();
     }
     for r in (0..bh - 1).rev() {
         let (upper, lower) = d.split_at_mut((r + 1) * bw);
@@ -2495,8 +2510,6 @@ fn hole_weight(depth: Boxed<'_, f32>, w: usize, h: usize, near: Option<[u32; 4]>
             *v = (*v).min(b.saturating_add(1));
         }
     }
-    let weight = weight_of_distance(w);
-    let far = weight_reach(w);
     let ww = win.width.max(1) as usize;
     // Distances of `far` or more give a weight of 1 whatever they are.
     let capped = u32::try_from(far).unwrap_or(u32::MAX);
@@ -2521,7 +2534,7 @@ fn hole_weight(depth: Boxed<'_, f32>, w: usize, h: usize, near: Option<[u32; 4]>
         }) {
             for c in xs.clone().filter_map(at) {
                 let e2 = nearest_hole(col, c, far);
-                row[c + bx0 - win.x0 as usize] = if e2 >= far * far { 1.0 } else { weight(e2 as f64) };
+                row[c + bx0 - win.x0 as usize] = if e2 >= far * far { one } else { e2 as WeightCode + 1 };
             }
         } else {
             ROW_TRANSFORM.with_borrow_mut(|envelope| {
@@ -2529,7 +2542,7 @@ fn hole_weight(depth: Boxed<'_, f32>, w: usize, h: usize, near: Option<[u32; 4]>
                 let mut from = 0;
                 for c in xs.clone().filter_map(at) {
                     let e2 = envelope.at(c, &mut from);
-                    row[c + bx0 - win.x0 as usize] = if e2 >= far * far { 1.0 } else { weight(e2 as f64) };
+                    row[c + bx0 - win.x0 as usize] = if e2 >= far * far { one } else { e2 as WeightCode + 1 };
                 }
             });
         }
@@ -2542,6 +2555,43 @@ fn hole_weight(depth: Boxed<'_, f32>, w: usize, h: usize, near: Option<[u32; 4]>
 fn weight_of_distance(w: usize) -> impl Fn(f64) -> f32 {
     let scale = 1.0 / (RAMP * w as f64);
     move |e2: f64| (e2.sqrt() * scale).clamp(MIN_WEIGHT, 1.0) as f32
+}
+
+/// A hole weight ([`hole_weight`]) as its place in the table of the map's width
+/// ([`weight_table`]): 0 a pixel without a depth (weight 0), `1 + e2` one at the integer squared
+/// distance `e2 < far²` from its nearest hole ([`weight_reach`]), `far² + 1` ([`full_code`]) one
+/// whose weight is 1. The weights of the CPU kernel and of the device are those of the table, and
+/// the device gets 2 bytes a pixel of codes where a map's table holds at most 65 536 weights (a map
+/// up to about 12 800 pixels wide), not 4 of weights (pxc-hwr5).
+pub(crate) type WeightCode = u32;
+
+/// The code of a weight of 1 in a map whose [`weight_reach`] is `far`.
+fn full_code(far: u64) -> WeightCode {
+    WeightCode::try_from(far * far + 1).unwrap_or(WeightCode::MAX)
+}
+
+/// The weights of the codes ([`WeightCode`]) of a map `w` pixels wide: `weight_of_distance(w)`
+/// of each squared distance below its reach, as the CPU computed each weight before. One table
+/// for each width, shared by its layers (a few for a job).
+fn weight_table(w: usize) -> Arc<[f32]> {
+    static TABLES: Mutex<Vec<(usize, Arc<[f32]>)>> = Mutex::new(Vec::new());
+    let mut tables = TABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, t)) = tables.iter().find(|(tw, _)| *tw == w) {
+        return Arc::clone(t);
+    }
+    let (weight, far) = (weight_of_distance(w), weight_reach(w));
+    let table: Arc<[f32]> = std::iter::once(0.0)
+        .chain((0..far * far).map(|e2| weight(e2 as f64)))
+        .chain(std::iter::once(1.0))
+        .collect();
+    debug_assert_eq!(table.len() as u64, u64::from(full_code(far)) + 1);
+    tables.push((w, Arc::clone(&table)));
+    table
+}
+
+/// The largest weight code ([`WeightCode`]) of a map `w` pixels wide.
+pub fn largest_code(w: u32) -> u64 {
+    u64::from(full_code(weight_reach(w as usize)))
 }
 
 /// The least distance from a hole at which the weight of a map `w` pixels wide is 1, as it is at
@@ -2807,7 +2857,7 @@ fn draw(src: &Layer, dst: &Layer, rows: std::ops::Range<usize>) -> Drawn {
             let drawn = cut & src.facing[i];
             for (_, t) in quad(i, w).into_iter().enumerate().filter(|(k, _)| drawn >> k & 1 == 1) {
                 let v = t.map(|i| at[i].map(f64::from));
-                let wt = t.map(|i| f64::from(src.weight[i]));
+                let wt = t.map(|i| f64::from(src.weight(i)));
                 raster(&v, &wt, (dw, rows.clone()), span, &mut depth, &mut weight);
             }
         }
@@ -3062,7 +3112,7 @@ fn pixel_outcome(
     // One set of rays for the reference map and every layer drawn into its raster.
     let around = Around::of(reference, x, y);
     let Some(own_n) = around.normal(&reference.depth, 0) else { return Outcome::Edge };
-    let own = Sample { d: f64::from(reference.depth[i]), w: f64::from(reference.weight[i]), n: own_n };
+    let own = Sample { d: f64::from(reference.depth[i]), w: f64::from(reference.weight(i)), n: own_n };
     samples.clear();
     samples.push(own);
     for layer in drawn {
@@ -3149,7 +3199,7 @@ fn conflict(
             if s <= 0.0 {
                 continue;
             }
-            (q.z, f64::from(s), f64::from(layer.weight[p]), Some(p), per_depth(&layer.whole))
+            (q.z, f64::from(s), f64::from(layer.weight(p)), Some(p), per_depth(&layer.whole))
         };
         if z > s {
             continue;

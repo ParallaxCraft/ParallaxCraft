@@ -16,14 +16,13 @@
         inherit system;
         overlays = [ rust-overlay.overlays.default ];
       }));
-      # The toolchain the project is developed and checked with.
-      toolchainDate = "2026-11-25";
     in
     {
       packages = forAll (pkgs:
         let
           lib = pkgs.lib;
-          toolchain = pkgs.rust-bin.nightly.${toolchainDate}.minimal;
+          # The toolchain the project is developed and checked with: rust-toolchain.toml only.
+          toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
           rustPlatform = pkgs.makeRustPlatform { cargo = toolchain; rustc = toolchain; };
           cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
           # Runtime libraries the GPU and window code open at run time on Linux.

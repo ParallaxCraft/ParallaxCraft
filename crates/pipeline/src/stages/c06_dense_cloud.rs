@@ -956,6 +956,9 @@ fn plan_batches(
         .map(|v| u64::from(v.width) * u64::from(v.height))
         .max()
         .unwrap_or(0);
+    // The widest map: the device's tables hold 2 bytes of weight code a pixel up to about 12 800
+    // pixels, 4 past it ([`parallaxcraft_fusion::refilter::gpu::table_bytes_per_pixel`]).
+    let widest = plan.items.iter().flat_map(|i| &i.views).map(|v| v.width).max().unwrap_or(0);
     let budget = tiles::task_budget(&node).saturating_sub(TASK_MEMORY_BASE);
     let on_gpu = node.gpu_memory > 0;
     let gpu_memory = node.gpu_memory - node.gpu_memory / 8;
@@ -1012,7 +1015,7 @@ fn plan_batches(
                     .collect();
                 let refs = || decided.iter().map(|k| own_pixels.get(*k).copied().unwrap_or(0));
                 let refs = (refs().sum(), refs().max().unwrap_or(0));
-                parallaxcraft_fusion::refilter::gpu::round_fits(&slots, refs, gpu_memory)
+                parallaxcraft_fusion::refilter::gpu::round_fits(&slots, refs, (gpu_memory, widest))
             };
             let device = on_gpu.then_some(&device as tiles::Device<'_>);
             tiles::batches(&layers, lists, &own_pixels, costs, (room, device))
