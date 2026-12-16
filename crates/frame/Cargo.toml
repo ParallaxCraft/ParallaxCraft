@@ -1,0 +1,18 @@
+[package]
+name = "parallaxcraft-frame"
+description = "Layer 2: the automatic work volume of an oriented component and the model frame from it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nalgebra.workspace = true
+parallaxcraft-geometry = { path = "../geometry" }
+parallaxcraft-types.workspace = true
+serde.workspace = true
+thiserror.workspace = true

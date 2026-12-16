@@ -1,0 +1,17 @@
+[package]
+name = "parallaxcraft-meshproc"
+description = "Layer 2: surface processing on plain arrays; first method: quadric decimation to a face budget"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nalgebra.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

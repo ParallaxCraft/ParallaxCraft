@@ -1,0 +1,85 @@
+# Fixture manifest (plans/plan.md §8.7 rule 1; plans/fv/evaluation.md §8.3 "Manifest fields"),
+# read by parallaxcraft-eval. The pipeline gets only [input]; truth and comparison go to the
+# evaluator only. Thresholds are committed here before the run they judge: the depth and dense limits
+# of M4-09; the other measures have no bar yet (D23), so their values are reported.
+
+schema = 1
+name = "synthetic-object"
+root = "fixtures/synthetic-object"
+licence = "MIT OR Apache-2.0 (our own synthetic renders; ATTRIBUTION.md)"
+origin = "The reference repository (../parallaxcraftrev, D10), frozen fixtures at commit 2c360ac; rendered there by examples/make_scene.py object (generator.txt). Licence and attribution: ATTRIBUTION.md (pxc-sge)."
+used_for_tuning = false
+
+[checksums]
+file = "SHA256SUMS"
+algorithm = "sha256"
+
+[input]
+photos = "photos"
+variant = "1600 x 1200 JPEG as committed (Git LFS), ideal pinhole, f = 1400 px"
+masks = "masks"
+mask_pattern = "{filename}_mask.png"
+
+[start]
+focal_px_from_metadata = 1479.2
+note = "AV-004: the Exif focal length (3150 mm) is wrong on purpose; its 35 mm value gives a start of 1479.2 px against the true 1400 px. A comparison states the start each tool used."
+
+[truth]
+provenance = "rendered"
+uncertainty = "rendered geometry: exact cameras and scene description in f64; marker pixels rounded to 0.001 px"
+file = "truth.json"
+format = "local_axes"
+marker_projections = "marker_projections.csv"
+scale_bars = "scale_bars.csv"
+
+[alignment]
+datum = "free"
+fit = "similarity"
+anchors = ["scan_000", "scan_006", "scan_012"]
+conditioning_limit = 1e-3
+min_cameras = 3
+
+# The dense and surface measure (plans/fv/evaluation.md §8.4 "Dense and surface"; pxc-58n). The
+# truth is the analytic scene of truth.json (its boxes). Proposal: the distance is about one
+# pixel footprint at depth size 1/8 (0.63 mm at full size, cameras at 0.885 m); the sample
+# spacing is a quarter of it (density = 1 / spacing²); a truth sample is known when two truth
+# cameras see it.
+[geometry]
+volume_min = [-0.25, -0.25, -0.01]
+volume_max = [0.25, 0.25, 0.35]
+distance = 0.005
+density = 640000.0
+seed = 1
+min_views = 2
+# The dense cloud measure (MVP-C6) reduces the cloud on this grid (corner: volume_min). Proposal:
+# a quarter of the distance.
+cloud_cell = 0.00125
+
+# The depth measure (plans/fv/evaluation.md §8.4 "Depth maps"; MVP-C5): the truth cameras at 1/8
+# of their photos, in the evaluation volume of [geometry]. Proposal: two samples more than 5 % apart
+# in depth are not joined; a correct depth is within 0.5 % (about the distance of [geometry] at
+# the cameras' 0.885 m); known empty space ends the distance of [geometry] in front of the surface.
+[depth]
+level = 3
+jump = 0.05
+error_limit = 0.005
+margin = 0.005
+
+# The depth and dense limits of plans/fv/evaluation.md §8.4 Proposed targets (M4-09, pxc-wk92): set by
+# the M4 development study of the object family on separate scenes (dev-object), frozen before any
+# acceptance run; its F-score floor replaces the interim 0.8.
+[thresholds]
+"depth.valid_share" = { min = 0.94, source = "the M4 development study of the object family (tests/fixtures/synth/thresholds.toml, dev-object: boxes on the ground seen from rings, the nearest family; pxc-wk92 2026-12-11)" }
+"depth.correct_share" = { min = 0.91, source = "the M4 development study of the object family (tests/fixtures/synth/thresholds.toml, dev-object: boxes on the ground seen from rings, the nearest family; pxc-wk92 2026-12-11)" }
+"depth.relative_error_median" = { max = 0.00096, source = "the M4 development study of the object family (tests/fixtures/synth/thresholds.toml, dev-object: boxes on the ground seen from rings, the nearest family; pxc-wk92 2026-12-11)" }
+"depth.relative_error_p90" = { max = 0.0023, source = "the M4 development study of the object family (tests/fixtures/synth/thresholds.toml, dev-object: boxes on the ground seen from rings, the nearest family; pxc-wk92 2026-12-11)" }
+"depth.false_share" = { max = 0.013, source = "the M4 development study of the object family (tests/fixtures/synth/thresholds.toml, dev-object: boxes on the ground seen from rings, the nearest family; pxc-wk92 2026-12-11)" }
+"dense_cloud.f_score" = { min = 0.97, source = "the M4 development study of the object family (tests/fixtures/synth/thresholds.toml, dev-object: boxes on the ground seen from rings, the nearest family; pxc-wk92 2026-12-11)" }
+# The C4 known-rotation case at tier 1 (plan §8.10 row C4; `cargo xtask accuracy c4-frame`). Its up bar
+# waits until C3 orients this scene (pxc-j21q): on the first run (pxc-dt93, 2026-12-12) C3 found no
+# valid start; with masks for key points on, 4 of 18 photos, whose 169 points put up 32.5° from Z.
+"model_frame.known_rotation_deg" = { max = 0.05, source = "Proposal (pxc-dt93): the box comes back within the orientation case's rotation bar at full size (0.05°); the turn is that of the frame component's cameras against the truth" }
+
+[budget]
+machine = "any"
+hours = 0.5

@@ -1,0 +1,22 @@
+[package]
+name = "parallaxcraft-visibility"
+description = "Layer 2: the visibility operation of the colour products: a surface index with ray, visibility and occlusion-only queries on the CPU, and the same queries on the GPU with CPU confirmation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nalgebra.workspace = true
+parallaxcraft-gpu = { workspace = true, features = ["device"] }
+rayon.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+# wgpu's noop device: the WGSL compiles and dispatches in the tier-0 tests.
+parallaxcraft-gpu = { workspace = true, features = ["noop"] }

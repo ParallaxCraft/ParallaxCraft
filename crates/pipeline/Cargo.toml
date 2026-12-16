@@ -1,0 +1,87 @@
+[package]
+name = "parallaxcraft-pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The execution adapters: task kinds and stage packages, with their layer 2 dependencies.
+adapters = [
+    "dep:cap-std",
+    "dep:nalgebra",
+    "dep:parallaxcraft-frame",
+    "dep:parallaxcraft-formats",
+    "dep:parallaxcraft-fusion", "parallaxcraft-fusion/gpu", "dep:parallaxcraft-pointcloud",
+    "dep:parallaxcraft-artifact",
+    "dep:parallaxcraft-camera",
+    "dep:parallaxcraft-features",
+    "dep:parallaxcraft-georef",
+    "parallaxcraft-gpu/device",
+    "dep:parallaxcraft-sfm", "parallaxcraft-sfm/gpu",
+    "dep:parallaxcraft-image", "parallaxcraft-image/gpu",
+    "dep:parallaxcraft-match",
+    "dep:parallaxcraft-meshproc",
+    "dep:parallaxcraft-meta",
+    "dep:parallaxcraft-mvs",
+    "parallaxcraft-mvs/gpu",
+    "dep:parallaxcraft-project",
+    "dep:parallaxcraft-raster",
+    "dep:parallaxcraft-store",
+    "dep:parallaxcraft-visibility",
+    "dep:parallaxcraft-surface", "parallaxcraft-surface/gpu", "dep:parallaxcraft-texture",
+    "dep:rayon",
+]
+# The test stages of the job system (`stages::test_stages`): for tests only, never in a product
+# build (the engine turns it on for its tests).
+test-stages = ["adapters"]
+
+[dependencies]
+parallaxcraft-types.workspace = true
+# The generated JSON Schema of the workflow model (D21). Not in the root manifest, which stays as
+# it is (crates.io, MIT).
+schemars = "1.2"
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+cap-std = { workspace = true, optional = true }
+nalgebra = { workspace = true, optional = true }
+parallaxcraft-artifact = { workspace = true, optional = true }
+parallaxcraft-camera = { workspace = true, optional = true }
+parallaxcraft-features = { path = "../features", optional = true }
+parallaxcraft-formats = { path = "../formats", optional = true }
+parallaxcraft-frame = { path = "../frame", optional = true }
+# A path dependency (it joins the workspace through it): the root manifest stays as it is.
+parallaxcraft-georef = { path = "../georef", optional = true }
+# The gpu setting of the workflow file; the device with the feature `adapters`.
+parallaxcraft-gpu.workspace = true
+# A path dependency (it joins the workspace through it): the root manifest stays as it is.
+parallaxcraft-fusion = { path = "../fusion", optional = true }
+parallaxcraft-pointcloud = { path = "../pointcloud", optional = true }
+parallaxcraft-sfm = { path = "../sfm", optional = true }
+parallaxcraft-image = { workspace = true, optional = true }
+parallaxcraft-match = { path = "../match", optional = true }
+parallaxcraft-meshproc = { path = "../meshproc", optional = true }
+parallaxcraft-meta = { workspace = true, optional = true }
+# A path dependency (it joins the workspace through it): the root manifest stays as it is.
+parallaxcraft-mvs = { path = "../mvs", optional = true }
+parallaxcraft-project = { workspace = true, optional = true }
+parallaxcraft-raster = { path = "../raster", optional = true }
+parallaxcraft-store = { workspace = true, optional = true }
+parallaxcraft-visibility = { path = "../visibility", optional = true }
+# Path dependencies (they join the workspace through them): the root manifest stays as it is.
+parallaxcraft-surface = { path = "../surface", optional = true }
+parallaxcraft-texture = { path = "../texture", optional = true }
+rayon = { workspace = true, optional = true }
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# wgpu's noop device: the tier-0 part of `gpu_kernels_match_cpu_reference` (dispatch, interface).
+parallaxcraft-gpu = { workspace = true, features = ["noop"] }
+# The store of the unit tests of a stage's own containers.
+tempfile.workspace = true

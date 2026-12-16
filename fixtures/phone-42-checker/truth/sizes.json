@@ -1,0 +1,11 @@
+{
+  "globe": {
+    "measured": "circumference",
+    "circumference_mm": 950,
+    "tool": "tape, +-5 mm, beside the raised equator ring",
+    "date": "2026-12-08",
+    "radius_mm": 151.2,
+    "radius_min_mm": 149.6,
+    "radius_max_mm": 151.5
+  }
+}

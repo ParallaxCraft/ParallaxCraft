@@ -1,0 +1,33 @@
+[package]
+name = "parallaxcraft-synth"
+description = "Dev: synthetic scenes with exact truth, rendered on the CPU, with a pinned-output manifest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+craft-jpeg.workspace = true
+craft-png = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+nalgebra.workspace = true
+parallaxcraft-camera.workspace = true
+parallaxcraft-eval.workspace = true
+parallaxcraft-gpu = { workspace = true, features = ["device"] }
+parallaxcraft-types.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+parallaxcraft-gpu = { workspace = true, features = ["noop"] }
+parallaxcraft-image.workspace = true
+parallaxcraft-meta.workspace = true
+tempfile.workspace = true

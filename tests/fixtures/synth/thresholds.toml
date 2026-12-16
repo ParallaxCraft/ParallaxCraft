@@ -1,0 +1,1283 @@
+# The per-family thresholds of the M1 gate (plans/fv/evaluation.md M1-11) and of the M4 depth and
+# cloud gate (M4-09; crates/synth/src/gate.rs). Written by `cargo xtask accuracy m1-dev-study` and
+# `m4-dev-study`, not by hand; to change them, run a development study again on the dev-* scenes,
+# never on the acceptance scenes.
+schema = 1
+frozen = "2026-12-09 (pxc-uwuu), before the acceptance run of this code: the proposal of `cargo xtask accuracy m1-dev-study --gpu off` on the 26 dev-* scenes (main at 53c1252 with this bead), the CPU path at the shipped settings, lens cases at full detection size; C1 to C3 give the same values run after run. The tolerances reflect the C3 of that day: study them again after the M1 orientation work, before the M1 exit run. M4 depth and cloud limits: proposed by the M4 development study, frozen when committed. pxc-fugr (2026-12-16): the M1 thresholds of fisheye-ring, fisheye-rotation, fisheye-full-field and lens-wide-fisheye proposed again by `cargo xtask accuracy m1-dev-study --only fisheye --gpu off` on their dev-* scenes, now run with the fisheye model (the fixtures' sensor setup); lens-wide-fisheye also with the frame model, profile full-frame."
+notes = ["aerial: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-aerial: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (2), no_verified_pairs (21)); orientation@dev-aerial: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (2), no_verified_pairs (21)))", "corridor: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-corridor: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (28)); orientation@dev-corridor: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (28)))", "fisheye-full-field: unset camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-fisheye-full-field: not run: the fixture's true lens: the true model at pixel [119.75, 47.86666666666667]: PastField)", "hard-critical-link: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-critical-link: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (18)); orientation@dev-hard-critical-link: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (18)))", "hard-distortion: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-distortion: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (4), no_verified_pairs (10)); orientation@dev-hard-distortion: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (4), no_verified_pairs (10)))", "hard-end-split: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-end-split: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (7), no_verified_pairs (10)); orientation@dev-hard-end-split: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (7), no_verified_pairs (10)))", "hard-line: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-line: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (10), no_verified_pairs (2)); orientation@dev-hard-line: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (10), no_verified_pairs (2)))", "hard-plane-nadir: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg (orientation@dev-hard-plane-nadir: rule:orientation.unobservable_estimated = 3 breaks the rule (E §8.4 Hard cases: a case claims no calibration term that its observations cannot fix))", "hard-plane-oblique: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-plane-oblique: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (12)); orientation@dev-hard-plane-oblique: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (12)))", "hard-repeated: M4 limits unset: the development result is not a reconstruction of the scene (depth correct share below 0.5)", "hard-repeated: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-repeated: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (2), no_verified_pairs (10)); orientation@dev-hard-repeated: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (2), no_verified_pairs (10)))", "hard-weak-link: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-weak-link: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (18)); orientation@dev-hard-weak-link: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (18)))", "lens-no-metadata: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-lens-no-metadata: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (14)); orientation@dev-lens-no-metadata: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (14)))", "lens-wide-fisheye@full-frame: unset camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-lens-wide-fisheye: rule:camera_model.failed_rays = 124 breaks the rule (E §8.4 Calibration: a fixed ray that the estimated calibration cannot project fails))", "lens-wide-frame: M4 unset depth.valid_share, depth.correct_share, dense_cloud.f_score, depth.relative_error_median, depth.relative_error_p90, depth.false_share"]
+
+[family.aerial."camera_model.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.aerial."orientation.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.aerial."orientation.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.aerial."orientation.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.aerial."orientation.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.corridor."camera_model.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.corridor."orientation.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.corridor."orientation.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.corridor."orientation.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.corridor."orientation.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.fisheye-full-field."camera_model@2x.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.fisheye-full-field."orientation@2x.centre_median"]
+max = 0.00099
+source = "M1 development study: twice dev-fisheye-full-field 4.946e-4, at least 1e-6"
+
+[family.fisheye-full-field."orientation@2x.centre_p95"]
+max = 0.0019
+source = "M1 development study: twice dev-fisheye-full-field 9.292e-4, at least 1e-6"
+
+[family.fisheye-full-field."orientation@2x.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.fisheye-full-field."orientation@2x.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.fisheye-full-field."orientation@2x.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.fisheye-full-field."orientation@2x.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.fisheye-full-field."orientation@2x.rotation_median_deg"]
+max = 0.041
+source = "M1 development study: twice dev-fisheye-full-field 2.046e-2, at least 1e-4"
+
+[family.fisheye-full-field."orientation@2x.rotation_p95_deg"]
+max = 0.056
+source = "M1 development study: twice dev-fisheye-full-field 2.753e-2, at least 1e-4"
+
+[family.fisheye-ring."camera_model@2x.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.fisheye-ring."camera_model@2x.projection_p95_px"]
+max = 0.29
+source = "M1 development study: twice dev-fisheye-ring 1.449e-1, at least 1e-2"
+
+[family.fisheye-ring."camera_model@2x.projection_rms_px"]
+max = 0.14
+source = "M1 development study: twice dev-fisheye-ring 6.956e-2, at least 1e-2"
+
+[family.fisheye-ring."orientation@2x.centre_median"]
+max = 0.00094
+source = "M1 development study: twice dev-fisheye-ring 4.652e-4, at least 1e-6"
+
+[family.fisheye-ring."orientation@2x.centre_p95"]
+max = 0.002
+source = "M1 development study: twice dev-fisheye-ring 9.921e-4, at least 1e-6"
+
+[family.fisheye-ring."orientation@2x.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.fisheye-ring."orientation@2x.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.fisheye-ring."orientation@2x.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.fisheye-ring."orientation@2x.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.fisheye-ring."orientation@2x.rotation_median_deg"]
+max = 0.06
+source = "M1 development study: twice dev-fisheye-ring 2.964e-2, at least 1e-4"
+
+[family.fisheye-ring."orientation@2x.rotation_p95_deg"]
+max = 0.12
+source = "M1 development study: twice dev-fisheye-ring 5.693e-2, at least 1e-4"
+
+[family.fisheye-rotation."orientation@full.reconstructions_with_translation"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Hard cases: the pure-rotation set gives no reconstruction with translation"
+
+[family.hard-critical-link."camera_model.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.hard-critical-link."orientation.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.hard-critical-link."orientation.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.hard-critical-link."orientation.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.hard-critical-link."orientation.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.hard-distortion."camera_model.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.hard-distortion."dense_cloud@full.f_score"]
+min = 0.96
+source = "M4 development study: dev-hard-distortion 0.9802, less two points"
+
+[family.hard-distortion."depth@full.correct_share"]
+min = 0.78
+source = "M4 development study: dev-hard-distortion 0.8046, less two points"
+
+[family.hard-distortion."depth@full.false_share"]
+max = 0.0096
+source = "M4 development study: twice dev-hard-distortion 4.792e-3, at least 1e-3"
+
+[family.hard-distortion."depth@full.relative_error_median"]
+max = 0.00058
+source = "M4 development study: twice dev-hard-distortion 2.891e-4, at least 1e-5"
+
+[family.hard-distortion."depth@full.relative_error_p90"]
+max = 0.0029
+source = "M4 development study: twice dev-hard-distortion 1.445e-3, at least 1e-5"
+
+[family.hard-distortion."depth@full.valid_share"]
+min = 0.8
+source = "M4 development study: dev-hard-distortion 0.8278, less two points"
+
+[family.hard-distortion."orientation.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.hard-distortion."orientation.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.hard-distortion."orientation.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.hard-distortion."orientation.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.hard-end-split."camera_model.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.hard-end-split."orientation.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.hard-end-split."orientation.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.hard-end-split."orientation.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.hard-end-split."orientation.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.hard-line."camera_model.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.hard-line."orientation.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.hard-line."orientation.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.hard-line."orientation.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.hard-line."orientation.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.hard-plane-nadir."dense_cloud@full.f_score"]
+min = 0.98
+source = "M4 development study: dev-hard-plane-nadir 1.0000, less two points"
+
+[family.hard-plane-nadir."depth@full.correct_share"]
+min = 0.94
+source = "M4 development study: dev-hard-plane-nadir 0.9631, less two points"
+
+[family.hard-plane-nadir."depth@full.false_share"]
+max = 0.001
+source = "M4 development study: twice dev-hard-plane-nadir 0.000e0, at least 1e-3"
+
+[family.hard-plane-nadir."depth@full.relative_error_median"]
+max = 0.00083
+source = "M4 development study: twice dev-hard-plane-nadir 4.149e-4, at least 1e-5"
+
+[family.hard-plane-nadir."depth@full.relative_error_p90"]
+max = 0.0016
+source = "M4 development study: twice dev-hard-plane-nadir 7.891e-4, at least 1e-5"
+
+[family.hard-plane-nadir."depth@full.valid_share"]
+min = 0.94
+source = "M4 development study: dev-hard-plane-nadir 0.9631, less two points"
+
+[family.hard-plane-nadir."orientation.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.hard-plane-nadir."orientation.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.hard-plane-nadir."orientation.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.hard-plane-oblique."camera_model.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.hard-plane-oblique."dense_cloud@full.f_score"]
+min = 0.45
+source = "M4 development study: dev-hard-plane-oblique 0.4708, less two points"
+
+[family.hard-plane-oblique."depth@full.correct_share"]
+min = 0.79
+source = "M4 development study: dev-hard-plane-oblique 0.8150, less two points"
+
+[family.hard-plane-oblique."depth@full.false_share"]
+max = 0.001
+source = "M4 development study: twice dev-hard-plane-oblique 2.279e-4, at least 1e-3"
+
+[family.hard-plane-oblique."depth@full.relative_error_median"]
+max = 0.00028
+source = "M4 development study: twice dev-hard-plane-oblique 1.389e-4, at least 1e-5"
+
+[family.hard-plane-oblique."depth@full.relative_error_p90"]
+max = 0.0011
+source = "M4 development study: twice dev-hard-plane-oblique 5.478e-4, at least 1e-5"
+
+[family.hard-plane-oblique."depth@full.valid_share"]
+min = 0.79
+source = "M4 development study: dev-hard-plane-oblique 0.8183, less two points"
+
+[family.hard-plane-oblique."orientation.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.hard-plane-oblique."orientation.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.hard-plane-oblique."orientation.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.hard-plane-oblique."orientation.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.hard-pure-rotation."orientation.reconstructions_with_translation"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Hard cases: the pure-rotation set gives no reconstruction with translation"
+
+[family.hard-repeated."camera_model.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.hard-repeated."orientation.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.hard-repeated."orientation.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.hard-repeated."orientation.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.hard-repeated."orientation.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.hard-weak-link."camera_model.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.hard-weak-link."orientation.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.hard-weak-link."orientation.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.hard-weak-link."orientation.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.hard-weak-link."orientation.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.lens-f-minus15."camera_model@full.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.lens-f-minus15."camera_model@full.f_error"]
+max = 0.001
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: f within 0.1 %"
+
+[family.lens-f-minus15."camera_model@full.field_rms_px"]
+max = 0.3
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: distortion field within 0.3 px RMS"
+
+[family.lens-f-minus15."camera_model@full.principal_point_error_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: principal point within 1 px"
+
+[family.lens-f-minus15."camera_model@full.projection_p95_px"]
+max = 5.7
+source = "M1 development study: twice dev-lens-f-minus15 2.823e0, at least 1e-2"
+
+[family.lens-f-minus15."camera_model@full.projection_rms_px"]
+max = 4.0
+source = "M1 development study: twice dev-lens-f-minus15 1.999e0, at least 1e-2"
+
+[family.lens-f-minus15."dense_cloud@full.f_score"]
+min = 0.95
+source = "M4 development study: dev-lens-f-minus15 0.9754, less two points"
+
+[family.lens-f-minus15."depth@full.correct_share"]
+min = 0.87
+source = "M4 development study: dev-lens-f-minus15 0.8973, less two points"
+
+[family.lens-f-minus15."depth@full.false_share"]
+max = 0.0099
+source = "M4 development study: twice dev-lens-f-minus15 4.924e-3, at least 1e-3"
+
+[family.lens-f-minus15."depth@full.relative_error_median"]
+max = 0.00079
+source = "M4 development study: twice dev-lens-f-minus15 3.914e-4, at least 1e-5"
+
+[family.lens-f-minus15."depth@full.relative_error_p90"]
+max = 0.0023
+source = "M4 development study: twice dev-lens-f-minus15 1.104e-3, at least 1e-5"
+
+[family.lens-f-minus15."depth@full.valid_share"]
+min = 0.89
+source = "M4 development study: dev-lens-f-minus15 0.9184, less two points"
+
+[family.lens-f-minus15."orientation@full.centre_median"]
+max = 0.0044
+source = "M1 development study: twice dev-lens-f-minus15 2.157e-3, at least 1e-6"
+
+[family.lens-f-minus15."orientation@full.centre_p95"]
+max = 0.0076
+source = "M1 development study: twice dev-lens-f-minus15 3.754e-3, at least 1e-6"
+
+[family.lens-f-minus15."orientation@full.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.lens-f-minus15."orientation@full.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.lens-f-minus15."orientation@full.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.lens-f-minus15."orientation@full.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.lens-f-minus15."orientation@full.rotation_median_deg"]
+max = 0.45
+source = "M1 development study: twice dev-lens-f-minus15 2.224e-1, at least 1e-4"
+
+[family.lens-f-minus15."orientation@full.rotation_p95_deg"]
+max = 0.57
+source = "M1 development study: twice dev-lens-f-minus15 2.840e-1, at least 1e-4"
+
+[family.lens-f-plus13."camera_model@full.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.lens-f-plus13."camera_model@full.f_error"]
+max = 0.001
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: f within 0.1 %"
+
+[family.lens-f-plus13."camera_model@full.field_rms_px"]
+max = 0.3
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: distortion field within 0.3 px RMS"
+
+[family.lens-f-plus13."camera_model@full.principal_point_error_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: principal point within 1 px"
+
+[family.lens-f-plus13."camera_model@full.projection_p95_px"]
+max = 3.2
+source = "M1 development study: twice dev-lens-f-plus13 1.569e0, at least 1e-2"
+
+[family.lens-f-plus13."camera_model@full.projection_rms_px"]
+max = 2.0
+source = "M1 development study: twice dev-lens-f-plus13 9.574e-1, at least 1e-2"
+
+[family.lens-f-plus13."dense_cloud@full.f_score"]
+min = 0.95
+source = "M4 development study: dev-lens-f-plus13 0.9769, less two points"
+
+[family.lens-f-plus13."depth@full.correct_share"]
+min = 0.87
+source = "M4 development study: dev-lens-f-plus13 0.8991, less two points"
+
+[family.lens-f-plus13."depth@full.false_share"]
+max = 0.011
+source = "M4 development study: twice dev-lens-f-plus13 5.011e-3, at least 1e-3"
+
+[family.lens-f-plus13."depth@full.relative_error_median"]
+max = 0.00049
+source = "M4 development study: twice dev-lens-f-plus13 2.441e-4, at least 1e-5"
+
+[family.lens-f-plus13."depth@full.relative_error_p90"]
+max = 0.002
+source = "M4 development study: twice dev-lens-f-plus13 9.536e-4, at least 1e-5"
+
+[family.lens-f-plus13."depth@full.valid_share"]
+min = 0.9
+source = "M4 development study: dev-lens-f-plus13 0.9202, less two points"
+
+[family.lens-f-plus13."orientation@full.centre_median"]
+max = 0.0033
+source = "M1 development study: twice dev-lens-f-plus13 1.648e-3, at least 1e-6"
+
+[family.lens-f-plus13."orientation@full.centre_p95"]
+max = 0.0066
+source = "M1 development study: twice dev-lens-f-plus13 3.265e-3, at least 1e-6"
+
+[family.lens-f-plus13."orientation@full.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.lens-f-plus13."orientation@full.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.lens-f-plus13."orientation@full.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.lens-f-plus13."orientation@full.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.lens-f-plus13."orientation@full.rotation_median_deg"]
+max = 0.26
+source = "M1 development study: twice dev-lens-f-plus13 1.272e-1, at least 1e-4"
+
+[family.lens-f-plus13."orientation@full.rotation_p95_deg"]
+max = 0.48
+source = "M1 development study: twice dev-lens-f-plus13 2.388e-1, at least 1e-4"
+
+[family.lens-f-plus30."camera_model@full.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.lens-f-plus30."camera_model@full.f_error"]
+max = 0.001
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: f within 0.1 %"
+
+[family.lens-f-plus30."camera_model@full.field_rms_px"]
+max = 0.3
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: distortion field within 0.3 px RMS"
+
+[family.lens-f-plus30."camera_model@full.principal_point_error_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: principal point within 1 px"
+
+[family.lens-f-plus30."camera_model@full.projection_p95_px"]
+max = 2.4
+source = "M1 development study: twice dev-lens-f-plus30 1.185e0, at least 1e-2"
+
+[family.lens-f-plus30."camera_model@full.projection_rms_px"]
+max = 1.5
+source = "M1 development study: twice dev-lens-f-plus30 7.320e-1, at least 1e-2"
+
+[family.lens-f-plus30."dense_cloud@full.f_score"]
+min = 0.95
+source = "M4 development study: dev-lens-f-plus30 0.9761, less two points"
+
+[family.lens-f-plus30."depth@full.correct_share"]
+min = 0.88
+source = "M4 development study: dev-lens-f-plus30 0.9000, less two points"
+
+[family.lens-f-plus30."depth@full.false_share"]
+max = 0.011
+source = "M4 development study: twice dev-lens-f-plus30 5.025e-3, at least 1e-3"
+
+[family.lens-f-plus30."depth@full.relative_error_median"]
+max = 0.00047
+source = "M4 development study: twice dev-lens-f-plus30 2.324e-4, at least 1e-5"
+
+[family.lens-f-plus30."depth@full.relative_error_p90"]
+max = 0.002
+source = "M4 development study: twice dev-lens-f-plus30 9.729e-4, at least 1e-5"
+
+[family.lens-f-plus30."depth@full.valid_share"]
+min = 0.9
+source = "M4 development study: dev-lens-f-plus30 0.9208, less two points"
+
+[family.lens-f-plus30."orientation@full.centre_median"]
+max = 0.0022
+source = "M1 development study: twice dev-lens-f-plus30 1.074e-3, at least 1e-6"
+
+[family.lens-f-plus30."orientation@full.centre_p95"]
+max = 0.0055
+source = "M1 development study: twice dev-lens-f-plus30 2.740e-3, at least 1e-6"
+
+[family.lens-f-plus30."orientation@full.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.lens-f-plus30."orientation@full.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.lens-f-plus30."orientation@full.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.lens-f-plus30."orientation@full.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.lens-f-plus30."orientation@full.rotation_median_deg"]
+max = 0.19
+source = "M1 development study: twice dev-lens-f-plus30 9.035e-2, at least 1e-4"
+
+[family.lens-f-plus30."orientation@full.rotation_p95_deg"]
+max = 0.33
+source = "M1 development study: twice dev-lens-f-plus30 1.623e-1, at least 1e-4"
+
+[family.lens-k2."camera_model@full.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.lens-k2."camera_model@full.f_error"]
+max = 0.001
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: f within 0.1 %"
+
+[family.lens-k2."camera_model@full.field_rms_px"]
+max = 0.3
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: distortion field within 0.3 px RMS"
+
+[family.lens-k2."camera_model@full.principal_point_error_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: principal point within 1 px"
+
+[family.lens-k2."camera_model@full.projection_p95_px"]
+max = 6.1
+source = "M1 development study: twice dev-lens-k2 3.008e0, at least 1e-2"
+
+[family.lens-k2."camera_model@full.projection_rms_px"]
+max = 4.5
+source = "M1 development study: twice dev-lens-k2 2.226e0, at least 1e-2"
+
+[family.lens-k2."dense_cloud@full.f_score"]
+min = 0.91
+source = "M4 development study: dev-lens-k2 0.9357, less two points"
+
+[family.lens-k2."depth@full.correct_share"]
+min = 0.87
+source = "M4 development study: dev-lens-k2 0.8959, less two points"
+
+[family.lens-k2."depth@full.false_share"]
+max = 0.0095
+source = "M4 development study: twice dev-lens-k2 4.737e-3, at least 1e-3"
+
+[family.lens-k2."depth@full.relative_error_median"]
+max = 0.0012
+source = "M4 development study: twice dev-lens-k2 5.592e-4, at least 1e-5"
+
+[family.lens-k2."depth@full.relative_error_p90"]
+max = 0.0027
+source = "M4 development study: twice dev-lens-k2 1.320e-3, at least 1e-5"
+
+[family.lens-k2."depth@full.valid_share"]
+min = 0.89
+source = "M4 development study: dev-lens-k2 0.9173, less two points"
+
+[family.lens-k2."orientation@full.centre_median"]
+max = 0.0047
+source = "M1 development study: twice dev-lens-k2 2.332e-3, at least 1e-6"
+
+[family.lens-k2."orientation@full.centre_p95"]
+max = 0.0075
+source = "M1 development study: twice dev-lens-k2 3.734e-3, at least 1e-6"
+
+[family.lens-k2."orientation@full.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.lens-k2."orientation@full.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.lens-k2."orientation@full.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.lens-k2."orientation@full.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.lens-k2."orientation@full.rotation_median_deg"]
+max = 0.44
+source = "M1 development study: twice dev-lens-k2 2.194e-1, at least 1e-4"
+
+[family.lens-k2."orientation@full.rotation_p95_deg"]
+max = 0.92
+source = "M1 development study: twice dev-lens-k2 4.594e-1, at least 1e-4"
+
+[family.lens-no-metadata."camera_model@full.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.lens-no-metadata."camera_model@full.f_error"]
+max = 0.001
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: f within 0.1 %"
+
+[family.lens-no-metadata."camera_model@full.field_rms_px"]
+max = 0.3
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: distortion field within 0.3 px RMS"
+
+[family.lens-no-metadata."camera_model@full.principal_point_error_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: principal point within 1 px"
+
+[family.lens-no-metadata."dense_cloud@full.f_score"]
+min = 0.94
+source = "M4 development study: dev-lens-no-metadata 0.9627, less two points"
+
+[family.lens-no-metadata."depth@full.correct_share"]
+min = 0.87
+source = "M4 development study: dev-lens-no-metadata 0.8940, less two points"
+
+[family.lens-no-metadata."depth@full.false_share"]
+max = 0.012
+source = "M4 development study: twice dev-lens-no-metadata 5.820e-3, at least 1e-3"
+
+[family.lens-no-metadata."depth@full.relative_error_median"]
+max = 0.0016
+source = "M4 development study: twice dev-lens-no-metadata 7.764e-4, at least 1e-5"
+
+[family.lens-no-metadata."depth@full.relative_error_p90"]
+max = 0.0033
+source = "M4 development study: twice dev-lens-no-metadata 1.622e-3, at least 1e-5"
+
+[family.lens-no-metadata."depth@full.valid_share"]
+min = 0.89
+source = "M4 development study: dev-lens-no-metadata 0.9163, less two points"
+
+[family.lens-no-metadata."orientation@full.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.lens-no-metadata."orientation@full.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.lens-no-metadata."orientation@full.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.lens-no-metadata."orientation@full.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.lens-none."camera_model@full.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.lens-none."camera_model@full.f_error"]
+max = 0.001
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: f within 0.1 %"
+
+[family.lens-none."camera_model@full.field_rms_px"]
+max = 0.3
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: distortion field within 0.3 px RMS"
+
+[family.lens-none."camera_model@full.principal_point_error_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: principal point within 1 px"
+
+[family.lens-none."camera_model@full.projection_p95_px"]
+max = 11.0
+source = "M1 development study: twice dev-lens-none 5.193e0, at least 1e-2"
+
+[family.lens-none."camera_model@full.projection_rms_px"]
+max = 9.0
+source = "M1 development study: twice dev-lens-none 4.481e0, at least 1e-2"
+
+[family.lens-none."dense_cloud@full.f_score"]
+min = 0.92
+source = "M4 development study: dev-lens-none 0.9481, less two points"
+
+[family.lens-none."depth@full.correct_share"]
+min = 0.88
+source = "M4 development study: dev-lens-none 0.9028, less two points"
+
+[family.lens-none."depth@full.false_share"]
+max = 0.0089
+source = "M4 development study: twice dev-lens-none 4.443e-3, at least 1e-3"
+
+[family.lens-none."depth@full.relative_error_median"]
+max = 0.00048
+source = "M4 development study: twice dev-lens-none 2.394e-4, at least 1e-5"
+
+[family.lens-none."depth@full.relative_error_p90"]
+max = 0.002
+source = "M4 development study: twice dev-lens-none 9.795e-4, at least 1e-5"
+
+[family.lens-none."depth@full.valid_share"]
+min = 0.9
+source = "M4 development study: dev-lens-none 0.9233, less two points"
+
+[family.lens-none."orientation@full.centre_median"]
+max = 0.0046
+source = "M1 development study: twice dev-lens-none 2.300e-3, at least 1e-6"
+
+[family.lens-none."orientation@full.centre_p95"]
+max = 0.0074
+source = "M1 development study: twice dev-lens-none 3.668e-3, at least 1e-6"
+
+[family.lens-none."orientation@full.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.lens-none."orientation@full.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.lens-none."orientation@full.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.lens-none."orientation@full.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.lens-none."orientation@full.rotation_median_deg"]
+max = 1.1
+source = "M1 development study: twice dev-lens-none 5.487e-1, at least 1e-4"
+
+[family.lens-none."orientation@full.rotation_p95_deg"]
+max = 1.5
+source = "M1 development study: twice dev-lens-none 7.060e-1, at least 1e-4"
+
+[family.lens-pp."camera_model@full.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.lens-pp."camera_model@full.f_error"]
+max = 0.001
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: f within 0.1 %"
+
+[family.lens-pp."camera_model@full.field_rms_px"]
+max = 0.3
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: distortion field within 0.3 px RMS"
+
+[family.lens-pp."camera_model@full.principal_point_error_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: principal point within 1 px"
+
+[family.lens-pp."camera_model@full.projection_p95_px"]
+max = 5.1
+source = "M1 development study: twice dev-lens-pp 2.549e0, at least 1e-2"
+
+[family.lens-pp."camera_model@full.projection_rms_px"]
+max = 4.2
+source = "M1 development study: twice dev-lens-pp 2.066e0, at least 1e-2"
+
+[family.lens-pp."dense_cloud@full.f_score"]
+min = 0.96
+source = "M4 development study: dev-lens-pp 0.9858, less two points"
+
+[family.lens-pp."depth@full.correct_share"]
+min = 0.86
+source = "M4 development study: dev-lens-pp 0.8872, less two points"
+
+[family.lens-pp."depth@full.false_share"]
+max = 0.011
+source = "M4 development study: twice dev-lens-pp 5.009e-3, at least 1e-3"
+
+[family.lens-pp."depth@full.relative_error_median"]
+max = 0.0019
+source = "M4 development study: twice dev-lens-pp 9.251e-4, at least 1e-5"
+
+[family.lens-pp."depth@full.relative_error_p90"]
+max = 0.0039
+source = "M4 development study: twice dev-lens-pp 1.927e-3, at least 1e-5"
+
+[family.lens-pp."depth@full.valid_share"]
+min = 0.88
+source = "M4 development study: dev-lens-pp 0.9077, less two points"
+
+[family.lens-pp."orientation@full.centre_median"]
+max = 0.0037
+source = "M1 development study: twice dev-lens-pp 1.831e-3, at least 1e-6"
+
+[family.lens-pp."orientation@full.centre_p95"]
+max = 0.0079
+source = "M1 development study: twice dev-lens-pp 3.934e-3, at least 1e-6"
+
+[family.lens-pp."orientation@full.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.lens-pp."orientation@full.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.lens-pp."orientation@full.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.lens-pp."orientation@full.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.lens-pp."orientation@full.rotation_median_deg"]
+max = 0.51
+source = "M1 development study: twice dev-lens-pp 2.509e-1, at least 1e-4"
+
+[family.lens-pp."orientation@full.rotation_p95_deg"]
+max = 0.8
+source = "M1 development study: twice dev-lens-pp 3.987e-1, at least 1e-4"
+
+[family.lens-swapped-cropped."camera_model@full.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.lens-swapped-cropped."camera_model@full.f_error"]
+max = 0.001
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: f within 0.1 %"
+
+[family.lens-swapped-cropped."camera_model@full.field_rms_px"]
+max = 0.3
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: distortion field within 0.3 px RMS"
+
+[family.lens-swapped-cropped."camera_model@full.principal_point_error_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: principal point within 1 px"
+
+[family.lens-swapped-cropped."camera_model@full.projection_p95_px"]
+max = 11.0
+source = "M1 development study: twice dev-lens-swapped-cropped 5.044e0, at least 1e-2"
+
+[family.lens-swapped-cropped."camera_model@full.projection_rms_px"]
+max = 6.1
+source = "M1 development study: twice dev-lens-swapped-cropped 3.004e0, at least 1e-2"
+
+[family.lens-swapped-cropped."dense_cloud@full.f_score"]
+min = 0.95
+source = "M4 development study: dev-lens-swapped-cropped 0.9782, less two points"
+
+[family.lens-swapped-cropped."depth@full.correct_share"]
+min = 0.87
+source = "M4 development study: dev-lens-swapped-cropped 0.8940, less two points"
+
+[family.lens-swapped-cropped."depth@full.false_share"]
+max = 0.011
+source = "M4 development study: twice dev-lens-swapped-cropped 5.015e-3, at least 1e-3"
+
+[family.lens-swapped-cropped."depth@full.relative_error_median"]
+max = 0.00064
+source = "M4 development study: twice dev-lens-swapped-cropped 3.171e-4, at least 1e-5"
+
+[family.lens-swapped-cropped."depth@full.relative_error_p90"]
+max = 0.0023
+source = "M4 development study: twice dev-lens-swapped-cropped 1.123e-3, at least 1e-5"
+
+[family.lens-swapped-cropped."depth@full.valid_share"]
+min = 0.89
+source = "M4 development study: dev-lens-swapped-cropped 0.9157, less two points"
+
+[family.lens-swapped-cropped."orientation@full.centre_median"]
+max = 0.0096
+source = "M1 development study: twice dev-lens-swapped-cropped 4.757e-3, at least 1e-6"
+
+[family.lens-swapped-cropped."orientation@full.centre_p95"]
+max = 0.014
+source = "M1 development study: twice dev-lens-swapped-cropped 6.644e-3, at least 1e-6"
+
+[family.lens-swapped-cropped."orientation@full.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.lens-swapped-cropped."orientation@full.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.lens-swapped-cropped."orientation@full.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.lens-swapped-cropped."orientation@full.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.lens-swapped-cropped."orientation@full.rotation_median_deg"]
+max = 0.63
+source = "M1 development study: twice dev-lens-swapped-cropped 3.143e-1, at least 1e-4"
+
+[family.lens-swapped-cropped."orientation@full.rotation_p95_deg"]
+max = 1.1
+source = "M1 development study: twice dev-lens-swapped-cropped 5.025e-1, at least 1e-4"
+
+[family.lens-wide-fisheye."camera_model@full-frame.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.lens-wide-fisheye."camera_model@full-frame.principal_point_error_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: principal point within 1 px"
+
+[family.lens-wide-fisheye."camera_model@full.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.lens-wide-fisheye."camera_model@full.f_error"]
+max = 0.001
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: f within 0.1 %"
+
+[family.lens-wide-fisheye."camera_model@full.field_rms_px"]
+max = 0.3
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: distortion field within 0.3 px RMS"
+
+[family.lens-wide-fisheye."camera_model@full.principal_point_error_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: principal point within 1 px"
+
+[family.lens-wide-fisheye."camera_model@full.projection_p95_px"]
+max = 2.8
+source = "M1 development study: twice dev-lens-wide-fisheye 1.388e0, at least 1e-2"
+
+[family.lens-wide-fisheye."camera_model@full.projection_rms_px"]
+max = 2.7
+source = "M1 development study: twice dev-lens-wide-fisheye 1.321e0, at least 1e-2"
+
+[family.lens-wide-fisheye."dense_cloud@full.f_score"]
+min = 0.97
+source = "M4 development study: dev-lens-wide-fisheye 0.9926, less two points"
+
+[family.lens-wide-fisheye."depth@full.correct_share"]
+min = 0.8
+source = "M4 development study: dev-lens-wide-fisheye 0.8279, less two points"
+
+[family.lens-wide-fisheye."depth@full.false_share"]
+max = 0.0063
+source = "M4 development study: twice dev-lens-wide-fisheye 3.122e-3, at least 1e-3"
+
+[family.lens-wide-fisheye."depth@full.relative_error_median"]
+max = 0.0026
+source = "M4 development study: twice dev-lens-wide-fisheye 1.269e-3, at least 1e-5"
+
+[family.lens-wide-fisheye."depth@full.relative_error_p90"]
+max = 0.0058
+source = "M4 development study: twice dev-lens-wide-fisheye 2.864e-3, at least 1e-5"
+
+[family.lens-wide-fisheye."depth@full.valid_share"]
+min = 0.83
+source = "M4 development study: dev-lens-wide-fisheye 0.8524, less two points"
+
+[family.lens-wide-fisheye."orientation@full-frame.centre_median"]
+max = 0.0033
+source = "M1 development study: twice dev-lens-wide-fisheye 1.616e-3, at least 1e-6"
+
+[family.lens-wide-fisheye."orientation@full-frame.centre_p95"]
+max = 0.0043
+source = "M1 development study: twice dev-lens-wide-fisheye 2.122e-3, at least 1e-6"
+
+[family.lens-wide-fisheye."orientation@full-frame.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.lens-wide-fisheye."orientation@full-frame.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.lens-wide-fisheye."orientation@full-frame.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.lens-wide-fisheye."orientation@full-frame.rotation_median_deg"]
+max = 0.82
+source = "M1 development study: twice dev-lens-wide-fisheye 4.075e-1, at least 1e-4"
+
+[family.lens-wide-fisheye."orientation@full-frame.rotation_p95_deg"]
+max = 1.1
+source = "M1 development study: twice dev-lens-wide-fisheye 5.239e-1, at least 1e-4"
+
+[family.lens-wide-fisheye."orientation@full.centre_median"]
+max = 0.003
+source = "M1 development study: twice dev-lens-wide-fisheye 1.474e-3, at least 1e-6"
+
+[family.lens-wide-fisheye."orientation@full.centre_p95"]
+max = 0.0046
+source = "M1 development study: twice dev-lens-wide-fisheye 2.296e-3, at least 1e-6"
+
+[family.lens-wide-fisheye."orientation@full.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.lens-wide-fisheye."orientation@full.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.lens-wide-fisheye."orientation@full.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.lens-wide-fisheye."orientation@full.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.lens-wide-fisheye."orientation@full.rotation_median_deg"]
+max = 0.65
+source = "M1 development study: twice dev-lens-wide-fisheye 3.208e-1, at least 1e-4"
+
+[family.lens-wide-fisheye."orientation@full.rotation_p95_deg"]
+max = 0.84
+source = "M1 development study: twice dev-lens-wide-fisheye 4.182e-1, at least 1e-4"
+
+[family.lens-wide-frame."camera_model@full.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.lens-wide-frame."camera_model@full.f_error"]
+max = 0.001
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: f within 0.1 %"
+
+[family.lens-wide-frame."camera_model@full.field_rms_px"]
+max = 0.3
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: distortion field within 0.3 px RMS"
+
+[family.lens-wide-frame."camera_model@full.principal_point_error_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: principal point within 1 px"
+
+[family.lens-wide-frame."camera_model@full.projection_p95_px"]
+max = 8.8
+source = "M1 development study: twice dev-lens-wide-frame 4.350e0, at least 1e-2"
+
+[family.lens-wide-frame."camera_model@full.projection_rms_px"]
+max = 8.7
+source = "M1 development study: twice dev-lens-wide-frame 4.306e0, at least 1e-2"
+
+[family.lens-wide-frame."orientation@full.centre_median"]
+max = 0.005
+source = "M1 development study: twice dev-lens-wide-frame 2.455e-3, at least 1e-6"
+
+[family.lens-wide-frame."orientation@full.centre_p95"]
+max = 0.0071
+source = "M1 development study: twice dev-lens-wide-frame 3.527e-3, at least 1e-6"
+
+[family.lens-wide-frame."orientation@full.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.lens-wide-frame."orientation@full.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.lens-wide-frame."orientation@full.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.lens-wide-frame."orientation@full.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.lens-wide-frame."orientation@full.rotation_median_deg"]
+max = 1.2
+source = "M1 development study: twice dev-lens-wide-frame 5.866e-1, at least 1e-4"
+
+[family.lens-wide-frame."orientation@full.rotation_p95_deg"]
+max = 1.5
+source = "M1 development study: twice dev-lens-wide-frame 7.471e-1, at least 1e-4"
+
+[family.object."camera_model.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.object."camera_model.projection_p95_px"]
+max = 99.0
+source = "M1 development study: twice dev-object 4.913e1, at least 1e-2"
+
+[family.object."camera_model.projection_rms_px"]
+max = 85.0
+source = "M1 development study: twice dev-object 4.216e1, at least 1e-2"
+
+[family.object."dense_cloud@full.f_score"]
+min = 0.97
+source = "M4 development study: dev-object 0.9941, less two points"
+
+[family.object."depth@full.correct_share"]
+min = 0.91
+source = "M4 development study: dev-object 0.9388, less two points"
+
+[family.object."depth@full.false_share"]
+max = 0.013
+source = "M4 development study: twice dev-object 6.237e-3, at least 1e-3"
+
+[family.object."depth@full.relative_error_median"]
+max = 0.00096
+source = "M4 development study: twice dev-object 4.764e-4, at least 1e-5"
+
+[family.object."depth@full.relative_error_p90"]
+max = 0.0023
+source = "M4 development study: twice dev-object 1.144e-3, at least 1e-5"
+
+[family.object."depth@full.valid_share"]
+min = 0.94
+source = "M4 development study: dev-object 0.9647, less two points"
+
+[family.object."orientation.centre_median"]
+max = 0.045
+source = "M1 development study: twice dev-object 2.235e-2, at least 1e-6"
+
+[family.object."orientation.centre_p95"]
+max = 0.067
+source = "M1 development study: twice dev-object 3.323e-2, at least 1e-6"
+
+[family.object."orientation.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.object."orientation.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.object."orientation.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.object."orientation.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.object."orientation.rotation_median_deg"]
+max = 2.5
+source = "M1 development study: twice dev-object 1.218e0, at least 1e-4"
+
+[family.object."orientation.rotation_p95_deg"]
+max = 4.2
+source = "M1 development study: twice dev-object 2.093e0, at least 1e-4"
+
+[family.plane."camera_model.coverage_failures"]
+max = 0.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
+
+[family.plane."camera_model.projection_p95_px"]
+max = 12.0
+source = "M1 development study: twice dev-plane 5.557e0, at least 1e-2"
+
+[family.plane."camera_model.projection_rms_px"]
+max = 7.1
+source = "M1 development study: twice dev-plane 3.516e0, at least 1e-2"
+
+[family.plane."dense_cloud@full.f_score"]
+min = 0.96
+source = "M4 development study: dev-plane 0.9898, less two points"
+
+[family.plane."depth@full.correct_share"]
+min = 0.91
+source = "M4 development study: dev-plane 0.9395, less two points"
+
+[family.plane."depth@full.false_share"]
+max = 0.001
+source = "M4 development study: twice dev-plane 0.000e0, at least 1e-3"
+
+[family.plane."depth@full.relative_error_median"]
+max = 0.0021
+source = "M4 development study: twice dev-plane 1.049e-3, at least 1e-5"
+
+[family.plane."depth@full.relative_error_p90"]
+max = 0.0023
+source = "M4 development study: twice dev-plane 1.146e-3, at least 1e-5"
+
+[family.plane."depth@full.valid_share"]
+min = 0.91
+source = "M4 development study: dev-plane 0.9395, less two points"
+
+[family.plane."orientation.centre_median"]
+max = 0.0033
+source = "M1 development study: twice dev-plane 1.623e-3, at least 1e-6"
+
+[family.plane."orientation.centre_p95"]
+max = 0.0045
+source = "M1 development study: twice dev-plane 2.242e-3, at least 1e-6"
+
+[family.plane."orientation.focal_error"]
+max = 0.002
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: focal length within 0.2 % where observable"
+
+[family.plane."orientation.heldout_coverage"]
+min = 0.95
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: with the observation coverage of the manifest"
+
+[family.plane."orientation.heldout_median_px"]
+max = 1.0
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: held-out median below 1 px at the stated noise"
+
+[family.plane."orientation.oriented_share_min"]
+min = 0.98
+source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
+
+[family.plane."orientation.rotation_median_deg"]
+max = 0.48
+source = "M1 development study: twice dev-plane 2.360e-1, at least 1e-4"
+
+[family.plane."orientation.rotation_p95_deg"]
+max = 0.59
+source = "M1 development study: twice dev-plane 2.906e-1, at least 1e-4"

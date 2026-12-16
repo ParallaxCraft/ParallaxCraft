@@ -1,0 +1,24 @@
+[package]
+name = "parallaxcraft-view3d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+parallaxcraft-commands.workspace = true
+wgpu.workspace = true
+
+# The offscreen device of a view with no window (the CLI and MCP; never the web build): the GPU,
+# else a software adapter; and the PNG file of its image.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft-gpu-device = { workspace = true, features = ["native-dx12", "native-metal", "native-vulkan"] }
+craft-png = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+
+# The memory the system could give, outside Linux (crate::memory).
+[target.'cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))'.dependencies]
+sysinfo.workspace = true

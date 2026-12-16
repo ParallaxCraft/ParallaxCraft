@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 2.25L21.75 7.875 21.75 16.125 12 21.75 2.25 16.125 2.25 7.875z"/>
+  <path class="accent" d="M12 12.75L12 6"/>
+  <path class="accent" d="M10.394 7.784L12 6 13.606 7.784"/>
+  <path class="accent" d="M12 12.75L6.2 16.1"/>
+  <path class="accent" d="M8.548 16.599L6.2 16.1 6.941 13.817"/>
+  <path class="accent" d="M12 12.75L17.8 16.1"/>
+  <path class="accent" d="M17.059 13.817L17.8 16.1 15.452 16.599"/>
+</svg>

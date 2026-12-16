@@ -1,0 +1,28 @@
+[package]
+name = "parallaxcraft-sfm"
+description = "Layer 2: incremental reconstruction, components, adjustment groups, the end sequence"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# The adjustment's dense products on the GPU (parallaxcraft-ba's `gpu`, pxc-8qf8).
+gpu = ["parallaxcraft-ba/gpu"]
+
+[dependencies]
+nalgebra.workspace = true
+parallaxcraft-ba = { path = "../ba" }
+parallaxcraft-camera.workspace = true
+parallaxcraft-geometry = { path = "../geometry" }
+parallaxcraft-types.workspace = true
+rayon.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

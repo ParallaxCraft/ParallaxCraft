@@ -1,0 +1,39 @@
+[package]
+name = "parallaxcraft-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cap-std.workspace = true
+craft-atomic-publish.workspace = true
+parallaxcraft-artifact.workspace = true
+parallaxcraft-gpu = { workspace = true, features = ["device"] }
+parallaxcraft-jobs.workspace = true
+parallaxcraft-pipeline = { workspace = true, features = ["adapters"] }
+parallaxcraft-proto.workspace = true
+parallaxcraft-store.workspace = true
+parallaxcraft-types.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+# The machine sampler of a traced run on every platform (pxc-srrt); the start time of a process
+# where there is no /proc (pxc-oy6p).
+sysinfo.workspace = true
+
+tracing.workspace = true
+
+# The process CPU clock of a runner (the speed record, plans/speed.md §S7); `kill` with no signal;
+# the free space of a storage root (the preflight estimate)
+# (the liveness of a reservation holder, pxc-oy6p).
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["time", "process", "fs"] }
+
+[dev-dependencies]
+tempfile.workspace = true

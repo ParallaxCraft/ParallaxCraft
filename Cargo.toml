@@ -1,0 +1,201 @@
+# ParallaxCraft workspace.
+#
+# Crate layers (plans/plan.md §3.3), from the bottom. A crate depends only on crates of lower
+# layers, and on crates of its own layer when this makes no cycle. `cargo xtask layering` will
+# check this (MVP-00f); until it lands, keep it by hand with docs/crates.md.
+#
+#   Dev      (no layer)  -synth  -eval  xtask: test data and evaluation; no production crate
+#                        depends on them (plans/fv/platform.md §3.3, column "dev")
+#   Layer 7  apps        parallaxcraft-cli  parallaxcraft (the desktop app)  parallaxcraft-web
+#   Layer 6  front end   -ui  -view3d
+#   Layer 5  engine      -engine  -commands  -client
+#   Layer 4  cluster     -jobs  -proto  -coord  -worker
+#   Layer 3  pipeline    -pipeline
+#   Layer 2  algorithms  (made by the stage packages, MVP-C1 to MVP-C13)
+#   Layer 1  data        -artifact  -store  -project  -image  -meta  -gpu
+#   Layer 0  base        -types  -camera
+#
+# crates/shared/ holds new shared code for craft-libs before its merged rev (platform §3.3): no
+# app dependency, bytes in and out; it moves to craft-libs with its own PR, then is removed here.
+#
+# Lists below keep one entry per line, in name order, so that parallel packages merge cleanly.
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/app",
+    "crates/artifact",
+    "crates/camera",
+    "crates/cli",
+    "crates/client",
+    "crates/commands",
+    "crates/coord",
+    "crates/engine",
+    "crates/eval",
+    "crates/gpu",
+    "crates/image",
+    "crates/jobs",
+    "crates/meta",
+    "crates/pipeline",
+    "crates/project",
+    "crates/proto",
+    "crates/shared/atomic-publish",
+    "crates/shared/psx",
+    "crates/shared/trace-event",
+    "crates/store",
+    "crates/synth",
+    "crates/types",
+    "crates/ui",
+    "crates/view3d",
+    "crates/web",
+    "crates/worker",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+publish = false
+
+[workspace.dependencies]
+# Our crates.
+parallaxcraft-artifact = { path = "crates/artifact" }
+parallaxcraft-camera = { path = "crates/camera" }
+parallaxcraft-client = { path = "crates/client" }
+parallaxcraft-commands = { path = "crates/commands" }
+parallaxcraft-coord = { path = "crates/coord" }
+parallaxcraft-engine = { path = "crates/engine" }
+parallaxcraft-eval = { path = "crates/eval" }
+# The registry and the gpu setting only; a native user turns on the feature `device`.
+parallaxcraft-gpu = { path = "crates/gpu", default-features = false }
+parallaxcraft-image = { path = "crates/image" }
+parallaxcraft-jobs = { path = "crates/jobs" }
+parallaxcraft-meta = { path = "crates/meta" }
+parallaxcraft-pipeline = { path = "crates/pipeline" }
+parallaxcraft-project = { path = "crates/project" }
+parallaxcraft-proto = { path = "crates/proto" }
+parallaxcraft-store = { path = "crates/store" }
+parallaxcraft-synth = { path = "crates/synth" }
+parallaxcraft-types = { path = "crates/types" }
+parallaxcraft-ui = { path = "crates/ui" }
+parallaxcraft-view3d = { path = "crates/view3d" }
+parallaxcraft-worker = { path = "crates/worker" }
+# Shared code on its way to craft-libs (crates/shared/).
+craft-atomic-publish = { path = "crates/shared/atomic-publish" }
+craft-trace-event = { path = "crates/shared/trace-event" }
+# craft-libs: every crate at one rev that is merged on its main (here past the banded reduced JPEG
+# decode, pull request 7717, pxc-aykl). Moving the rev is its own change, with the egui and winit
+# patches below.
+craft-jpeg = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-metadata = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+# The mask files of ingest (PNG, TIFF, JPEG; M1-01). Without its default codecs but TIFF.
+craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed", default-features = false, features = ["tiff"] }
+craft-behavior = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+# The GPU device of parallaxcraft-gpu: the adapter list and choice, opening, capabilities, health.
+craft-gpu-device = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed", default-features = false }
+craft-i18n = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+# The light/dark mode the UI tokens resolve in, which egui's own theme follows (parallaxcraft-ui).
+craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+# The suite's shared theme selection and, with feature `ui`, its Preferences appearance page.
+craft-theme-store = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-dialogs = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-host = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-menu = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+# Third-party crates (crates.io only; licences on the allowlist of craft.md).
+blake3 = { version = "1.8", default-features = false, features = ["std", "pure", "rayon"] }
+cap-std = "4.0"
+clap = { version = "4.6", features = ["derive"] }
+io-lifetimes = { version = "3.0", default-features = false }
+# The chunk codec of the artifact container (pxc-0j5a; plans/fv/platform.md §3.3: lz4_flex
+# allowed): safe Rust only, the version craft-libs uses.
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
+# Blocks on wgpu's futures (parallaxcraft-gpu); the version craft-gpu-device uses.
+pollster = "0.4"
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+# Safe SIMD with run-time feature selection (plans/fv/platform.md §3.10 rule 3; trial T-SIMD-0 in
+# pxc-0fy): the AVX2 kernel of the exact descriptor search.
+pulp = { version = "0.22", default-features = false, features = ["std", "x86-v3"] }
+# The thread pool inside a task (plans/fv/platform.md §3.10 rule 4): the worker bounds it to the
+# CPU slots of the task.
+rayon = "1.12"
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+serde = { version = "1", features = ["derive"] }
+# The start time of a process where there is no /proc (macOS, Windows, FreeBSD): the liveness of
+# a reservation holder on the workstation record (pxc-oy6p).
+sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+# Spans of a task's phases (plans/fv/platform.md §3.10 rule 7); a trace is written by
+# craft-trace-event on request only.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-core = { version = "0.1", default-features = false, features = ["std"] }
+toml = "1.2"
+winsafe = { version = "0.0.29", default-features = false, features = ["kernel"] }
+winx = "0.36"
+# The GUI (crates/ui, crates/view3d, crates/app, crates/web): egui and eframe are the storytold
+# fork that craft-ui is built on, through the [patch.crates-io] below (as in craft-libs).
+egui = { version = "0.37", default-features = false }
+eframe = { version = "0.37", default-features = false }
+egui-wgpu = { version = "0.37", default-features = false }
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+wildcard_imports = "deny"
+
+# Release builds (plans/fv/platform.md M0-16; plans/speed.md §S5): link-time optimisation across
+# crates and one code-generation unit. Release only: the gate's debug and test builds are as before.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+# Trial and replay binaries of a bead (a kit's CLI, the "before" and "after" of a comparison): same
+# optimisation level as release, without fat LTO and with parallel codegen, so it builds in a
+# fraction of the time. Release stays for timing runs and anything whose seconds are reported.
+# Both sides of a comparison use the same profile. `cargo build --profile trial -p parallaxcraft-cli`.
+[profile.trial]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.test.package."*"]
+opt-level = 2
+
+# The renderer of parallaxcraft-synth (one camera ray per sample) is unusably slow unoptimised:
+# `cargo xtask synth` and the generator's tier-0 tests build it, and the camera model, at -O2.
+[profile.dev.package.parallaxcraft-camera]
+opt-level = 2
+
+[profile.dev.package.parallaxcraft-synth]
+opt-level = 2
+
+# The storytold forks of egui and winit that craft-ui is built on, at the revs that craft-libs
+# patches in (its root Cargo.toml at the rev above). Moving them is a change of the craft-libs rev.
+[patch.crates-io]
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "c81dc5608eb54a4c3ab3894ac1bc4401a1c1befe" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "229c560b19c161fbb3799fe77c727a6c658b94e2" }

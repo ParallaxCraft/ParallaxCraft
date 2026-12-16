@@ -1,0 +1,57 @@
+[package]
+name = "parallaxcraft-eval"
+description = "Dev: the one evaluator: fixture manifests and checksums, truth readers, the alignment, result records, the report"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+# The COLMAP text reader of the camera export check (our own shared crate).
+craft-colmap = { path = "../shared/colmap" }
+craft-psx = { path = "../shared/psx" }
+nalgebra.workspace = true
+parallaxcraft-artifact.workspace = true
+parallaxcraft-camera.workspace = true
+parallaxcraft-client.workspace = true
+parallaxcraft-engine.workspace = true
+# The point side file and layout, the PNG header: our own readers of the export checks.
+parallaxcraft-formats = { path = "../formats" }
+# The work-volume rule, for the box of the C4 case in the truth frame.
+parallaxcraft-frame = { path = "../frame" }
+parallaxcraft-gpu.workspace = true
+parallaxcraft-jobs.workspace = true
+# Our verification and orientation method, for C3 on the reference's tie points (pxc-2dhy).
+parallaxcraft-match = { path = "../match" }
+parallaxcraft-mvs = { path = "../mvs" }
+# The readers of the stage products, for the phone-28 product checks.
+parallaxcraft-pipeline = { workspace = true, features = ["adapters"] }
+parallaxcraft-pointcloud = { path = "../pointcloud" }
+parallaxcraft-project.workspace = true
+parallaxcraft-sfm = { path = "../sfm" }
+parallaxcraft-store.workspace = true
+parallaxcraft-types.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+# Independent readers of the exports (C11 to C13), never the writers' code.
+gltf = { version = "1", default-features = false, features = ["utils"] }
+jpeg-decoder = "0.3"
+ply-rs = "0.1"
+png = "0.18"
+tiff = { version = "0.11", default-features = false, features = ["lzw", "deflate", "jpeg"] }
+tobj = "4"
+
+[dev-dependencies]
+cap-std.workspace = true
+parallaxcraft-meshproc = { path = "../meshproc" }
+parallaxcraft-surface = { path = "../surface" }
+tempfile.workspace = true

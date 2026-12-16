@@ -1,0 +1,48 @@
+[package]
+name = "parallaxcraft-formats"
+description = "Layer 2: the export formats and the export frame (PLY points, raster images, surfaces); bytes in and out"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+craft-colmap = { path = "../shared/colmap" }
+# The camera XML of the reference app: written with craft-xml, read back by craft-psx (the reader of
+# that app's own files, not ours).
+craft-psx = { path = "../shared/psx" }
+craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+nalgebra.workspace = true
+parallaxcraft-camera.workspace = true
+parallaxcraft-types.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+# craft-libs codecs, at the one rev of the workspace (platform §3.3).
+craft-jpeg.workspace = true
+craft-png = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+# The TIFF compressions of the raster export (craft-tiff stores chunks that the caller compressed):
+# LZW with the TIFF code-size switch, and zlib deflate. Both are already in the lock (png, tiff).
+weezl = { version = "0.1.12", default-features = false, features = ["alloc"] }
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
+# The row-streamed PNG of a large raster (pxc-xbq1): the fast deflate coder and the chunk CRC of
+# the PNG encoder that craft-png uses, at the versions already in the lock, so its bytes are the same.
+fdeflate = "0.3.7"
+crc32fast = "1.5.0"
+
+# Independent readers: the tests read every written file with code that we did not write (PLY:
+# the spec-only reader of tests/common/ply_read.rs; third-party readers only outside the repository).
+[dev-dependencies]
+tempfile.workspace = true
+png = "0.18"
+tiff = { version = "0.11", default-features = false, features = ["lzw", "deflate", "jpeg"] }
+jpeg-decoder = "0.3"
+# OBJ, glTF and GLB read back by craft-mesh (its writers are not ours either: formats §7.5).
+craft-mesh = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed", default-features = false, features = ["obj", "gltf"] }

@@ -1,0 +1,6 @@
+# Test code may unwrap, expect, and panic: a failed test is the report. Production code denies
+# these at each crate root (Craft rule "never crash").
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true

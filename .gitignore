@@ -1,0 +1,29 @@
+# Swarm organization: rules, scripts, gate, state and logs. Local only, never on main.
+# The top-level AGENTS.md and CLAUDE.md are links into Swarm/ and stay local too.
+/Swarm/
+/AGENTS.md
+/CLAUDE.md
+# One git worktree per bead (Swarm/worktree.sh)
+/.worktrees/
+# The bead database. Its export lives on the branch beads-state (Swarm/beads-export.sh), never on main.
+/.beads/
+# Build output
+/target/
+
+# Clean-room observation captures (Craft clean-room rules: never commit)
+plan/
+
+# apr: keep config, workflow, and round outputs; ignore run ledgers and caches
+.apr/runs/
+.apr/.locks/
+!.apr/rounds/plan/
+.apr/analytics/
+.apr/rounds/*/.*
+.apr/rounds/*/*.meta.json*
+
+# apr: generated review bundle (rebuilt by .apr/make-workflows.py)
+.apr/build/
+*.bak
+
+# Open-access copies of the papers of docs/papers/ (cargo xtask papers). Local reading only.
+/docs/papers/pdf/

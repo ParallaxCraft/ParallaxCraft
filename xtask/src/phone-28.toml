@@ -1,0 +1,98 @@
+# The workflow of `cargo xtask speed phone-28` (plans/speed.md §S7): C1 to C13 on the 28 photos of
+# fixtures/phone-28 with the default settings, except the depth map size, which the task sets
+# (`--depth-size`, 1/8 until the depth maps are fast: plans/speed.md §S1), and the face budget of
+# the decimation, which has no default (100,000, as in examples/stub-run.toml: a real reduction). The task fills the
+# @...@ fields and writes this file into its run folder.
+
+version = 1
+on_failure = "stop"
+
+[project]
+path = "@PROJECT@"
+mode = "create"
+
+[[step]]
+id = "photos"
+kind = "add_images"
+folder = "@PHOTOS@"
+
+# 2: the split of the reference run, which drops the points that one view alone gave (pxc-xr53).
+[[step]]
+id = "threshold"
+kind = "confidence_threshold"
+value = 2
+
+[[step]]
+id = "ingest"
+kind = "ingest"
+
+[[step]]
+id = "match"
+kind = "match"
+inputs = ["ingest"]
+
+[[step]]
+id = "orient"
+kind = "orient"
+inputs = ["ingest", "match"]
+
+[[step]]
+id = "frame"
+kind = "model_frame"
+inputs = ["orient"]
+
+[[step]]
+id = "depth"
+kind = "depth"
+inputs = ["ingest", "orient", "frame"]
+params = { size = "@DEPTH_SIZE@" }
+
+[[step]]
+id = "dense"
+kind = "dense_cloud"
+inputs = ["depth"]
+
+[[step]]
+id = "mesh"
+kind = "mesh"
+inputs = ["depth"]
+
+[[step]]
+id = "decimate"
+kind = "decimate"
+inputs = ["mesh"]
+params = { budget = 100000 }
+
+[[step]]
+id = "ortho"
+kind = "orthomosaic"
+inputs = ["ingest", "frame", "decimate"]
+params = { pixel_size = "auto" }
+
+[[step]]
+id = "points"
+kind = "export_points"
+inputs = ["dense", "frame"]
+path = "exports/{project}-{step}.ply"
+params = { format = "ply", ply_encoding = "binary" }
+
+[[step]]
+id = "cameras"
+kind = "export_cameras"
+inputs = ["ingest", "orient", "frame"]
+path = "exports/{project}-{step}"
+params = { mode = "original_photos", image_root = "@PHOTOS@" }
+
+[[step]]
+id = "raster"
+kind = "export_raster"
+inputs = ["ortho", "frame"]
+path = "exports/{project}-{step}"
+params = { format = "png", background = "black" }
+
+[[step]]
+id = "surface"
+kind = "export_surface"
+inputs = ["decimate", "frame"]
+path = "exports/{project}-{step}"
+params = { format = "ply" }

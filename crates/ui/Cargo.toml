@@ -1,0 +1,43 @@
+[package]
+name = "parallaxcraft-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Layer 6: panels, docking, dialogs. It reaches the engine only through `EngineClient`, so it
+# never depends on `parallaxcraft-engine` (the web build compiles it for wasm32).
+[dependencies]
+craft-behavior.workspace = true
+craft-host.workspace = true
+craft-i18n.workspace = true
+# Decodes the thumbnails of the inventory (pure Rust; compiles for wasm32).
+craft-jpeg.workspace = true
+craft-keymap.workspace = true
+craft-menu.workspace = true
+craft-theme.workspace = true
+craft-theme-store = { workspace = true, features = ["ui"] }
+craft-ui.workspace = true
+egui.workspace = true
+parallaxcraft-client.workspace = true
+parallaxcraft-commands.workspace = true
+# The gpu setting only: no feature `device`, so no wgpu device code (compiles for wasm32).
+parallaxcraft-gpu.workspace = true
+# The stage parameter schemas only: no feature `adapters`, so no layer 2 crate.
+parallaxcraft-pipeline.workspace = true
+parallaxcraft-types.workspace = true
+parallaxcraft-view3d.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# The paint callback of the 3D view (desktop only).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+egui-wgpu.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+craft-ui = { workspace = true, features = ["testing"] }

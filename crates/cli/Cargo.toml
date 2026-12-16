@@ -1,0 +1,57 @@
+[package]
+name = "parallaxcraft-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+# The MCP server machinery and the roots of `mcp` (craft-libs, at the rev of the workspace).
+craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+# The trace file of `--trace` (plans/fv/platform.md §3.10 rule 7).
+craft-trace-event.workspace = true
+parallaxcraft-client.workspace = true
+parallaxcraft-commands.workspace = true
+parallaxcraft-engine.workspace = true
+# The `--gpu` setting.
+parallaxcraft-gpu.workspace = true
+parallaxcraft-pipeline.workspace = true
+parallaxcraft-project.workspace = true
+parallaxcraft-view3d.workspace = true
+parallaxcraft-worker.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# The binary COLMAP model of the camera export, read back (C12, tier 1).
+craft-colmap = { path = "../shared/colmap" }
+craft-jpeg.workspace = true
+nalgebra.workspace = true
+parallaxcraft-artifact.workspace = true
+parallaxcraft-eval.workspace = true
+# The GUI shell, for the MVP exit from the GUI (tier 1).
+parallaxcraft-ui.workspace = true
+parallaxcraft-camera.workspace = true
+parallaxcraft-formats = { path = "../formats" }
+parallaxcraft-frame = { path = "../frame" }
+parallaxcraft-jobs.workspace = true
+# The exact search on the GPU against the stored CPU candidates (tier 1).
+parallaxcraft-match = { path = "../match" }
+parallaxcraft-pipeline = { workspace = true, features = ["adapters", "test-stages"] }
+parallaxcraft-pointcloud = { path = "../pointcloud" }
+parallaxcraft-project.workspace = true
+parallaxcraft-raster = { path = "../raster", features = ["testkit"] }
+parallaxcraft-store.workspace = true
+parallaxcraft-synth.workspace = true
+parallaxcraft-types.workspace = true
+# An independent reader of the exported PNG files (C13).
+png = "0.18"
+serde_json.workspace = true
+tempfile.workspace = true
+toml.workspace = true

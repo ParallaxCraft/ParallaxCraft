@@ -1,0 +1,82 @@
+# Fixture manifest (plans/plan.md §8.7 rule 1; plans/fv/evaluation.md §8.3 "Manifest fields"),
+# read by parallaxcraft-eval. The pipeline gets only [input]; truth and comparison go to the
+# evaluator only. Thresholds are committed here before the run they judge: the orientation bars of
+# M1 (M1-11); the other measures have no bar yet (D23), so their values are reported.
+
+schema = 1
+name = "synthetic-aerial"
+root = "fixtures/synthetic-aerial"
+licence = "MIT OR Apache-2.0 (our own synthetic renders; ATTRIBUTION.md)"
+origin = "The reference repository (../parallaxcraftrev, D10), frozen fixtures at commit 2c360ac; rendered there by examples/make_scene.py aerial (generator.txt). Licence and attribution: ATTRIBUTION.md (pxc-sge)."
+used_for_tuning = false
+
+[checksums]
+file = "SHA256SUMS"
+algorithm = "sha256"
+
+[input]
+photos = "photos"
+variant = "1600 x 1200 JPEG as committed (Git LFS), ideal pinhole, f = 1400 px"
+
+[start]
+focal_px_from_metadata = 1479.2
+note = "AV-004: the Exif focal length (3150 mm) is wrong on purpose; its 35 mm value gives a start of 1479.2 px against the true 1400 px. A comparison states the start each tool used."
+
+[truth]
+provenance = "rendered"
+uncertainty = "rendered geometry: exact cameras and scene description in f64; marker pixels rounded to 0.001 px"
+file = "truth.json"
+format = "local_axes"
+marker_projections = "marker_projections.csv"
+
+[alignment]
+datum = "free"
+fit = "similarity"
+anchors = ["DJI_0001", "DJI_0012", "DJI_0024"]
+conditioning_limit = 1e-3
+min_cameras = 3
+
+# The plan-view orthomosaic measure (plans/fv/evaluation.md §8.4 "Plan-view orthomosaic"): the
+# fixed evaluation grid in the truth world frame (projection straight down; columns along +x,
+# rows along -y), the ideal image of the known scene in it, and the rules of the tile shift.
+# The run gets only the mapped frame and pixel size (crates/eval/src/ortho_bench.rs). The rules
+# are fixed from the truth alone (the texture of the ideal tiles), before any run they judge.
+[orthomosaic]
+corner = [-32.0, 26.0]
+pixel = 0.05
+width = 1280
+height = 1040
+supersample = 4
+min_views = 2
+signal = "luma601"
+resampling = "bilinear"
+tile = 40
+window = 5
+min_share = 0.5
+min_texture = 0.01
+ambiguity = 0.02
+tolerance = 1.0
+angular_tolerance_deg = 0.5
+
+# The processing profile of the tier 2R orientation row (tests/compare/reference-2c360ac.toml):
+# matching at full size, as the reference runs of AV-011.
+[[profile]]
+name = "full"
+note = "C2 detection at full image size: the condition of the full-resolution reference runs (AV-011)"
+steps = { match = { size = "full" } }
+
+# The orientation bars (plans/fv/evaluation.md §8.4 Proposed targets): rotation and focal length as
+# for the ring at full size; the centre bar of this fixture is a tier 2R value only (the table's
+# row). The default profile (detection at 1/2) is held to the quarter rotation bar of the ring
+# (DECIDED, pxc-uwuu, 2026-12-08, as in synthetic-ring24.toml).
+[thresholds]
+"orientation@full.oriented_share" = { min = 0.98, source = "E §8.4 Synthetic sets: at least 98 % of the eligible images in the expected component" }
+"orientation@full.rotation_mean_deg" = { max = 0.05, source = "E §8.4 Frozen fixtures: the ring's rotation bar at full size (reference axis within 0.035 deg, AV-011)" }
+"orientation@full.focal_error" = { max = 0.002, source = "E §8.4 Frozen fixtures: the ring's focal length bar (reference +0.08 %, AV-011)" }
+"orientation.oriented_share" = { min = 0.98, source = "E §8.4 Synthetic sets: at least 98 % of the eligible images in the expected component" }
+"orientation.rotation_mean_deg" = { max = 0.2, source = "the ring's quarter bar for the default profile (detection at 1/2; DECIDED pxc-uwuu 2026-12-08)" }
+"orientation.focal_error" = { max = 0.002, source = "E §8.4 Synthetic sets: focal length within 0.2 % where observable" }
+
+[budget]
+machine = "any"
+hours = 0.5

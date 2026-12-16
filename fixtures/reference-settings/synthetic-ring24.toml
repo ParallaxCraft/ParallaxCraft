@@ -1,0 +1,9 @@
+# The pinned settings of the ring's C2+C3 truth measure (bead pxc-kq0w). The ring has no reference
+# run: it is judged against its exact truth. It matches at the reference workflow's limits
+# (40,000 key points, 4,000 tie points) at full size, as `xtask measure c23` runs it (its photos
+# are small).
+
+[c02]
+size = "full"
+feature_limit = "40000"
+tie_point_limit = "4000"

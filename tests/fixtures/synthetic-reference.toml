@@ -1,0 +1,134 @@
+# Fixture manifest (plans/plan.md §8.7 rule 1; plans/fv/evaluation.md §8.3 "Manifest fields"),
+# read by parallaxcraft-eval. The pipeline gets only [input]; truth and comparison go to the
+# evaluator only. Thresholds are committed here before the run they judge; none yet: the MVP
+# measures have no bar (D23), so their values are reported.
+
+schema = 1
+name = "synthetic-reference"
+root = "fixtures/synthetic-reference"
+licence = "MIT OR Apache-2.0 (our own synthetic renders; ATTRIBUTION.md)"
+origin = "The reference repository (../parallaxcraftrev, D10), frozen fixtures at commit 2c360ac; rendered there by examples/make_scene.py reference (generator.txt). Licence and attribution: ATTRIBUTION.md (pxc-sge)."
+used_for_tuning = false
+
+[checksums]
+file = "SHA256SUMS"
+algorithm = "sha256"
+
+[input]
+photos = "photos"
+variant = "1600 x 1200 JPEG as committed (Git LFS), ideal pinhole, f = 1400 px"
+
+# Files that ingest must skip, and one image with no truth camera.
+[[input.not_eligible]]
+path = ".hidden/skip_me.jpg"
+reason = "in a hidden folder: ingest skips it"
+
+[[input.not_eligible]]
+path = "nadir/._N_0001.jpg"
+reason = "an AppleDouble file (hidden name): ingest skips it"
+
+[[input.not_eligible]]
+path = "nadir/thumbs.db"
+reason = "not an image"
+
+[[input.not_eligible]]
+path = "loose_in_root.jpg"
+reason = "a valid 64 x 48 JPEG with no truth camera; its expected ingest outcome is not defined (pxc-mua decides)"
+
+[start]
+focal_px_from_metadata = 1479.2
+note = "AV-004: the Exif focal length (3150 mm) is wrong on purpose; its 35 mm value gives a start of 1479.2 px against the true 1400 px. A comparison states the start each tool used."
+
+[truth]
+provenance = "rendered"
+uncertainty = "rendered geometry: exact cameras and scene description in f64; marker pixels rounded to 0.001 px"
+file = "truth.json"
+format = "local_axes"
+
+[alignment]
+datum = "free"
+fit = "similarity"
+anchors = ["N_0001", "N_0012", "O_0003"]
+conditioning_limit = 1e-3
+min_cameras = 3
+
+# The volume of the depth measure (plans/fv/evaluation.md §8.4 "Depth maps"): the boxes and the
+# ground around them (the analytic scene of truth.json; cameras 37 m to 49 m from the pole). The
+# cloud fields are required by the format; no cloud measure runs on this fixture. Proposal: the
+# distance is about one pixel footprint at depth size 1/2 (40 m / 700 px).
+[geometry]
+volume_min = [-35.0, -35.0, -0.5]
+volume_max = [35.0, 35.0, 7.0]
+distance = 0.06
+density = 4444.0
+seed = 1
+min_views = 2
+
+# The depth measure at depth size 1/2 (level 1: one evaluation pixel per stored sample). Proposal,
+# as synthetic-ring24: no join past a 5 % jump, a correct depth within 0.5 %, known empty space
+# ending 5 cm in front of the surface. The thin parts of the scene (pxc-diy0,
+# `keep_detail_filter_keeps_thin_part`, plans/fv/dense.md §5.10 "on the thin-wall synthetic scene"):
+# the pixels whose known surface point is on one of them, from 0.3 m above the ground.
+# - `pole`: the 0.1 m × 0.1 m × 5 m pole (x -1.0 to -0.9, y 2.0 to 2.1), about 2 samples wide in a
+#   map at 1/2. Its first run (2026-12-12) failed the completeness stated before it (a quarter of
+#   its pixels with a correct depth): 0.4 % with the default filter and 0.4 % with the filter off
+#   (89 % of its pixels without a depth, the rest at the ground behind it, 11 % off). The pole is
+#   under what the estimation resolves at 1/2, filter or not; it is reported, with no threshold.
+# - `wall_south` (0.08 m × 12 m × 3 m) and `wall_east` (0.08 m × 10 m × 2 m): walls about 1.4 samples
+#   thick at 1/2 seen from above, their faces seen from the oblique cameras. Stated before their
+#   first run: with the default "keep detail" filter at least half of each wall's pixels get a
+#   correct depth, and at least 0.9 times the correct share the same run gets with the filter off
+#   (the filter removes no connected thin part, DP-022).
+#   First run (2026-12-12, main 2ba88ae9, GPU): `wall_south` passes (correct 51.8 % with the
+#   default filter, 52.4 % with it off). `wall_east` fails both: 1.2 % against 1.7 % (89 % of its
+#   pixels without a depth, the valid ones 4 % off). Each of its faces is seen within 60 degrees of
+#   its normal by at most three cameras, and box 2 hides one or two of them, so most of its
+#   pixels have no second view; the filter then takes a quarter of its few correct samples
+#   (islands of up to 6). Left failing: pxc-vdui finds out why.
+[depth]
+level = 1
+jump = 0.05
+error_limit = 0.005
+margin = 0.05
+
+[[depth.region]]
+name = "pole"
+bounds = [[-1.02, 1.98, 0.3], [-0.88, 2.12, 5.02]]
+
+[[depth.region]]
+name = "wall_south"
+bounds = [[-4.02, -14.02, 0.3], [8.02, -13.9, 3.02]]
+
+[[depth.region]]
+name = "wall_east"
+bounds = [[14.98, -0.02, 0.3], [15.1, 10.02, 2.02]]
+
+# The plan-view orthomosaic measure (plans/fv/evaluation.md §8.4 "Plan-view orthomosaic"): the
+# fixed evaluation grid in the truth world frame (projection straight down; columns along +x,
+# rows along -y), the ideal image of the known scene in it, and the rules of the tile shift.
+# The run gets only the mapped frame and pixel size (crates/eval/src/ortho_bench.rs). The rules
+# are fixed from the truth alone (the texture of the ideal tiles), before any run they judge.
+[orthomosaic]
+corner = [-32.0, 26.0]
+pixel = 0.05
+width = 1280
+height = 1040
+supersample = 4
+min_views = 2
+signal = "luma601"
+resampling = "bilinear"
+tile = 40
+window = 5
+min_share = 0.5
+min_texture = 0.01
+ambiguity = 0.02
+tolerance = 1.0
+angular_tolerance_deg = 0.5
+
+[thresholds]
+"depth.wall_south.correct_share" = { min = 0.5, source = "plans/fv/dense.md §5.10 ('keep detail' keeps the thin part within a stated completeness): half of the wall's pixels with a correct depth at 1/2 (pxc-diy0, stated before the first run)" }
+"depth.wall_east.correct_share" = { min = 0.5, source = "plans/fv/dense.md §5.10 ('keep detail' keeps the thin part within a stated completeness): half of the wall's pixels with a correct depth at 1/2 (pxc-diy0, stated before the first run)" }
+
+[budget]
+machine = "any"
+hours = 0.5

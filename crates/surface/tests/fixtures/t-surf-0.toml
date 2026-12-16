@@ -1,0 +1,87 @@
+# The fixture manifest of trial T-SURF-0 (plans/fv/dense.md §5.11; plans/plan.md §8.7).
+# Phase 1 (M4-08): option A, the CPU volume and surface of MVP-C8, on exact analytic depth.
+# Phase 2 (M5-06) repeats the cases with filtered depth from our dense stage and adds its own
+# section here.
+#
+# The tests that read it: crates/surface/src/trial.rs (tier 0 in the gate; the grid
+# `t_surf_0_grid` is ignored and runs in Swarm/jobs.py with --release).
+
+[fixture]
+name = "t-surf-0-analytic"
+source = "generated in the test: quads of the mvs test kit (crates/mvs/src/testkit.rs) and pinhole cameras; no file is read"
+licence = "our own, generated; no third-party data"
+truth = "analytic: the quads. Each depth map holds the true camera z and normal of every pixel whose surface point lies in the work volume, confidence 3"
+uncertainty = "depth stored as f32, normals quantised to the i16 octahedral encoding"
+used_for_tuning = true   # phase 1 sets the factors on these scenes: its results are acceptance checks, not held-out checks
+budget = "tier 0: seconds in the gate; the grid: one CPU job of at most 30 minutes"
+
+# The scenes (trial.rs). Lengths are in voxels unless stated.
+# - oblique: the plane z = 4 turned about y by the tilt, three cameras at z = 0 looking along +z.
+# - wall: two quads back to back, `thickness` apart, normal turned by yaw and pitch, three
+#   cameras 3 units from each side.
+# - ledge: a floor and a ledge `gap` above it over half the floor (two close surfaces with
+#   similar normals), six cameras above.
+# - box: a box 0.7 x 0.7 x 0.5 units on a floor (convex and concave edges), ten cameras.
+# Each scene is run at several positions relative to the lattice (offset: the work volume moved
+# by that fraction of a voxel along each axis).
+
+# The measures.
+# - Off-plane: the largest distance of a surface vertex from the oblique plane.
+# - Completeness: the share of truth samples (every half voxel on the quads, inside the work
+#   volume less 2 voxels at its faces, seen by at least two cameras; for the oblique case at
+#   incidences inside the grazing limit) within the tolerance of the surface.
+# - Accuracy: the share of surface vertices within the tolerance of the truth.
+# - Wall sides: 9 segments along the wall normal on a 3 x 3 grid of fixed places (±0.25 units),
+#   from 3 voxels behind the back side to 3 voxels in front of the front side, intersected with
+#   the triangles; hits within 1e-9 voxel count as one (a shared edge or vertex). A segment has
+#   both sides when it has exactly two hits, one within side_band_voxels of each side, in order,
+#   each face facing out. Any other hit, or a second hit at one side, is a failure (a false
+#   sheet). The wall is kept when all 9 segments of every orientation and offset have both sides.
+# - Ledge bridge: the area of the triangles clipped to the box between the ledge and the floor
+#   less side_band_voxels beside each, over the work volume less 2 voxels; any area is a false
+#   bridge. The gap is kept when there is no bridge and the floor beside the ledge and the ledge
+#   are present (a segment along z hits each within side_band_voxels, at 3 places each).
+
+[required]   # committed before the first trial run that judges them (plans/plan.md §8.7 rule 2)
+oblique_offset_voxels = 0.02      # the zero crossing on the plane, at tilts 0, 35 and 55 degrees
+oblique_completeness = 0.98       # within 0.5 voxel, inside the grazing limit
+wall_kept_voxels = 6.0            # a wall this thick keeps both sides at every orientation and offset
+gap_kept_voxels = 4.0             # a ledge this far above the floor: no bridge, both present
+false_bridge_area = 0.0           # at and above the stated limits, always
+side_band_voxels = 0.5            # the position tolerance of a required side
+accuracy_tolerance_voxels = 2.0   # plans/fv/evaluation.md §8.4 Surface row, Proposal
+accuracy_share = 0.90             # box on floor
+completeness_share = 0.90         # box on floor
+
+[result]   # the stated limits phase 1 measured (the grid t_surf_0_grid; records below)
+wall_kept_voxels = 5.0            # every orientation and offset of the grid; thinner: no surface, never a false sheet
+gap_kept_voxels = 4.0             # the ledge, every offset; no bridge at and above it (3 before the robust value of pxc-qojm: a bridge of 3.8 voxel² at 3)
+oblique_offset_voxels = 0.0001    # at most, every factor, tilt and offset (printed 0.0000)
+oblique_completeness = 1.0        # inside the grazing limit, every factor and truncation
+box_accuracy = 1.0                # within 2 voxels, defaults, offsets 0 and 0.25
+box_completeness = 0.900          # the lower of 0.918 and 0.900
+surface_cells_per_area = 1.43     # at most on the oblique planes (1.00 on an axis plane); the estimate uses √3
+join_bytes_per_cell = 879         # peak resident memory of the join, a plane of 393 216 cells
+select_bytes_per_cell = 1228      # peak of the selection (candidates, mesh, topology maps)
+integration_bytes_per_voxel = 72  # a tile of 128 cells: at most 4913 bricks, 172 MB
+
+# Records (2026-12-07/08, pxc-my5h). The grid ran with the tolerance from the footprint; the edge
+# rule kept (EDGE_RATIO 3 in parallaxcraft-fusion::volume) gave the same walls, ledges (compat 2)
+# and box:
+# - Truncation with its grazing limit, 2.5/46, 3/54, 3.5/60, 5/69: thinnest wall kept 4, 5, 5, 7
+#   voxels; box completeness at the voxel factor 1.5: 0.55-0.64, 0.88-0.92, 0.90-0.92, 0.61-0.68.
+#   Oblique planes beyond the limit lose what only grazing views see (65 degrees at the limit 60:
+#   about 0.50 of what two cameras see).
+# - Voxel factor 1, 1.5, 2: the oblique planes are exact at each; box completeness at 2 voxels
+#   0.93-0.94, 0.90-0.92, 1.00 (the tolerance is in voxels).
+# - Compatibility tolerance 1, 2, 3 footprints: the ledge is bridged at no gap from 1 voxel; up
+#   to 2.5 voxels, none from 3; up to 4 voxels, none at 6. The box is the same at all three.
+#   Before the change (the tolerance from the sample radius, up to sqrt(10) footprints at a depth
+#   edge) the ledge was bridged up to 4 voxels at every tolerance.
+# - Tolerance scale at compat 2 (ledge bridged below; phone-28 C8 faces at depth 1/8, propagation):
+#   sample radius (before) up to 4 voxels, 187,534; footprint below 3, 148,058; second-largest
+#   spacing below 3, 168,128; edge rule ratio 2 below 3, 182,726; ratio 3 below 3, 186,994 (kept);
+#   min(radius, 2 x second) up to 4. Sweep method at 1/8: radius 43,598, footprint 34,408,
+#   second-largest 36,733.
+# - Support: 2 and 3 images gave the same box surfaces.
+# - The optional Poisson comparison was not run.

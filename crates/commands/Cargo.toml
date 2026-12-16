@@ -1,0 +1,17 @@
+[package]
+name = "parallaxcraft-commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+# The JSON schemas of the commands (app subplan §3.5). Not in the root manifest, which stays as
+# it is (crates.io, MIT).
+schemars = "1.2"
+serde_json.workspace = true

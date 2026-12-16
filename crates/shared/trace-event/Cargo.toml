@@ -1,0 +1,19 @@
+[package]
+name = "craft-trace-event"
+description = "A tracing subscriber that writes the spans of a run as a trace-event JSON file (the format Perfetto and Chrome's trace viewer open), one file for a process and the processes it starts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
+tracing-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tracing.workspace = true

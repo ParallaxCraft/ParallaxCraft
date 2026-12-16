@@ -1,0 +1,26 @@
+[package]
+name = "parallaxcraft-texture"
+description = "Layer 2: the vertex colours of a surface (MVP-C8), on the shared visibility operation with border fins; the texture atlas follows"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nalgebra.workspace = true
+parallaxcraft-camera.workspace = true
+# Path dependencies (they join the workspace through them): the root manifest stays as it is.
+parallaxcraft-fusion = { path = "../fusion" }
+parallaxcraft-gpu = { workspace = true, features = ["device"] }
+parallaxcraft-visibility = { path = "../visibility" }
+parallaxcraft-types.workspace = true
+rayon.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+# wgpu's noop device: the WGSL compiles and dispatches in the tier-0 tests.
+parallaxcraft-gpu = { workspace = true, features = ["noop"] }

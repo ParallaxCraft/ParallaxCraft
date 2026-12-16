@@ -1,0 +1,10 @@
+fixture: synthetic-reference
+command: python -I examples/make_scene.py reference {out} --lines 3 --per-line 4 --oblique 6
+  ({out} is this folder; run from the repository root)
+run with: uv run --no-project --python 3.13 --with numpy==2.5.5 --with pillow==13.0.0 \
+  python -I tools/check_fixtures.py --regenerate reference
+python: 3.13.16
+numpy: 2.5.5
+pillow: 13.0.0
+platform: x86_64 Linux
+generator: examples/make_scene.py git-blob cf5b9b2ce4b2405e7fd1d481de6b7d5a865ecc43   (find it: git log --find-object=<blob>)

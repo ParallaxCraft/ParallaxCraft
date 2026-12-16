@@ -1,0 +1,42 @@
+[package]
+name = "parallaxcraft-store"
+description = "Layer 1: the ArtifactStore trait with LocalFolder, checked whole and ranged reads, bounded source reads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["native"]
+# The native folder backend (LocalFolder) and the source reader. Without it the crate is the
+# ArtifactStore trait and its types, which build for wasm32 (plans/fv/platform.md §3.3).
+native = ["dep:cap-std", "dep:craft-atomic-publish", "dep:rustix", "dep:sysinfo"]
+
+[dependencies]
+cap-std = { workspace = true, optional = true }
+craft-atomic-publish = { workspace = true, optional = true }
+parallaxcraft-artifact.workspace = true
+parallaxcraft-types.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true }
+
+# The physical memory where there is no /proc (the read budget, memory.rs).
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+sysinfo = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix.workspace = true
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+required-features = ["native"]

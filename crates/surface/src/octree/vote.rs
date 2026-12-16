@@ -1,0 +1,537 @@
+//! The sample cubes and the signed-distance histograms of method D.
+//!
+//! **Cubes.** Every valid sample of every map whose point lies in the work volume makes a cube at
+//! the level whose edge is at most `cube_factor` × its sample radius (the 3D spacing to its
+//! neighbours), `plane_factor` times more when its 3 × 3 block lies on a plane, at the place of
+//! the point. A cube that the samples of fewer than `min_cameras` physical images made is dropped.
+//!
+//! **Votes.** Every map votes in every cell it sees: the cell centre is projected into the map
+//! and read in its depth pyramid, and the distance along the ray from the cell to the measured
+//! depth is divided by the band. A cell between the camera and the band votes free space (the
+//! last bin, +1); in the band the vote is split between the two nearest of [`BINS`] bin centres
+//! over [−1, +1]; behind the band it votes inside (the first bin) down to `inside` cell edges
+//! and 1.5 bands, or not at all (`inside` 0). Weights: `front_weight` down to `front_until`
+//! bands behind the surface, `behind_weight` deeper. Counts saturate. The maps vote in their
+//! stable order, so the sums do not depend on threads. Two rules (`vote_rule`):
+//!
+//! - **0**: the pyramid holds the nearest depth of the valid pixels below (a coarse cell is never
+//!   called empty in front of a near surface), read at the nearest pixel at the level whose pixel
+//!   is at most the cell's edge; the band is `sigma` × the sample radius at level 0 and the pixel
+//!   footprint above; the vote fades out from 0.71 pixel at `fade[0]` to `fade[1]` × the cell's
+//!   circumradius.
+//! - **1**, after the reference's description (clean spec c08-surface-differences §1.2-1.3): the
+//!   pyramid holds the weight-averaged depth of the valid pixels below, with twice their mean
+//!   radius; a cell's vote radius R is `vote_radius` half edges; the level is the first whose
+//!   pixel half-diagonal s reaches R / 4, read bilinear over the valid pixels; the band is
+//!   `sigma` fine sample radii at every level; the vote fades from s = `fade[0]` R to `fade[1]`
+//!   R; the front weight grows with the level (× min(4, 2^l): a coarse pixel stands for more).
+
+use nalgebra::Vector3;
+use parallaxcraft_artifact::depth::DepthView;
+use parallaxcraft_fusion::lattice::Lattice;
+use parallaxcraft_mvs::filter::{DepthRadius, SampleMap};
+use rayon::prelude::*;
+
+use super::tree::{Grid, corner, key, level_of};
+use super::{BINS, OctreeParams};
+use crate::Cancelled;
+
+/// What method D reads of one filtered map: its view, the depth of each pixel (0: no sample)
+/// and the sample radius (the 3D spacing to the adjacent samples, [`SampleMap::radius`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DepthImage {
+    pub view: DepthView,
+    pub depth: Vec<f32>,
+    pub radius: Vec<f32>,
+}
+
+impl DepthImage {
+    /// The layers of a sample map over its whole view (pixels outside its window have none).
+    pub fn of_samples(map: &SampleMap) -> Self {
+        let (w, h) = (map.view.width as usize, map.view.height as usize);
+        let mut depth = vec![0f32; w * h];
+        let mut radius = vec![0f32; w * h];
+        let [x0, y0, ww, _] = map.window.map(|v| v as usize);
+        for (i, ok) in map.valid.iter().enumerate() {
+            if *ok {
+                let at = (y0 + i / ww) * w + x0 + i % ww;
+                depth[at] = map.points[i].z as f32;
+                radius[at] = map.radius[i] as f32;
+            }
+        }
+        Self { view: map.view, depth, radius }
+    }
+
+    /// The layers of the window `[x0, y0, width, height]` of this image, as a view of the
+    /// window's size ([`DepthImage::of_window`]).
+    pub fn cropped(&self, window: [u32; 4]) -> Self {
+        let [x0, y0, w, h] = window;
+        let full = self.view.width as usize;
+        let view = DepthView {
+            width: w,
+            height: h,
+            cx: self.view.cx - f64::from(x0),
+            cy: self.view.cy - f64::from(y0),
+            ..self.view
+        };
+        let rows = |layer: &[f32]| -> Vec<f32> {
+            (y0 as usize..(y0 + h) as usize)
+                .flat_map(|y| layer[y * full + x0 as usize..][..w as usize].iter().copied())
+                .collect()
+        };
+        Self { view, depth: rows(&self.depth), radius: rows(&self.radius) }
+    }
+
+    /// The layers of a sample map over its window only, as a view of the window's size (its
+    /// principal point moved by the window's corner): a block reads the part of a map that sees
+    /// it ([`super::block`]).
+    pub fn of_window(map: &SampleMap) -> Self {
+        let depth =
+            map.points.iter().zip(&map.valid).map(|(p, ok)| if *ok { p.z as f32 } else { 0.0 }).collect();
+        let radius =
+            map.radius.iter().zip(&map.valid).map(|(r, ok)| if *ok { *r as f32 } else { 0.0 }).collect();
+        Self::of_layers(&map.view, DepthRadius { window: map.window, depth, radius })
+    }
+
+    /// The depth and radius of a window of `view` ([`SampleMap::depth_radius`]), as a view of the
+    /// window's size: [`DepthImage::of_window`] of that sample map, without making it.
+    pub fn of_layers(view: &DepthView, layers: DepthRadius) -> Self {
+        let [x0, y0, w, h] = layers.window;
+        let view = DepthView {
+            width: w,
+            height: h,
+            cx: view.cx - f64::from(x0),
+            cy: view.cy - f64::from(y0),
+            ..*view
+        };
+        Self { view, depth: layers.depth, radius: layers.radius }
+    }
+
+    /// Whether the 3 × 3 block of pixel `i` lies on a plane: all nine have a depth and the
+    /// second-largest distance of the eight around it to the plane through it (its normal from
+    /// the four next to it) is below half their mean distance to it.
+    fn planar(&self, i: usize) -> bool {
+        let w = self.view.width as usize;
+        let h = self.depth.len() / w.max(1);
+        let (x, y) = (i % w, i / w);
+        if x == 0 || y == 0 || x + 1 >= w || y + 1 >= h {
+            return false;
+        }
+        let mut around = [Vector3::zeros(); 8];
+        let mut k = 0;
+        for dy in 0..3 {
+            for dx in 0..3 {
+                if dx == 1 && dy == 1 {
+                    continue;
+                }
+                let j = (y + dy - 1) * w + x + dx - 1;
+                if self.depth[j] <= 0.0 {
+                    return false;
+                }
+                around[k] = self.point(j);
+                k += 1;
+            }
+        }
+        let c = self.point(i);
+        // around: 0 1 2 / 3 _ 4 / 5 6 7.
+        let n = (around[4] - around[3]).cross(&(around[6] - around[1]));
+        let norm = n.norm();
+        if norm.is_nan() || norm <= 0.0 {
+            return false;
+        }
+        let n = n / norm;
+        let mut dist = around.map(|p| n.dot(&(p - c)).abs());
+        dist.sort_unstable_by(f64::total_cmp);
+        let mean = around.iter().map(|p| (p - c).norm()).sum::<f64>() / 8.0;
+        dist[6] < 0.5 * mean
+    }
+
+    /// The cube edge of pixel `i`: `cube_factor` × its sample radius, × `plane_factor` when its
+    /// block is planar.
+    fn cube_edge(&self, i: usize, params: &OctreeParams) -> f64 {
+        let edge = params.cube_factor * f64::from(self.radius[i]);
+        if params.plane_factor != 1.0 && self.planar(i) { edge * params.plane_factor } else { edge }
+    }
+
+    /// The point of pixel `i` in the internal frame.
+    fn point(&self, i: usize) -> Vector3<f64> {
+        let w = self.view.width as usize;
+        let p = self.view.point((i % w) as f64, (i / w) as f64, f64::from(self.depth[i]));
+        self.view.pose.camera_to_scene(&p)
+    }
+}
+
+/// The cube key of every in-volume sample of one map: `(key, image)` pairs.
+pub fn cubes(
+    map: &DepthImage,
+    image: u32,
+    lattice: &Lattice,
+    depth: u32,
+    root: f64,
+    extent: [u32; 3],
+    params: &OctreeParams,
+) -> Vec<(u64, u32)> {
+    cubes_where(map, image, lattice, depth, root, extent, params, &|_| true).0
+}
+
+/// [`cubes`] of the samples whose finest cell (coordinates at `depth`) passes `keep`, and the
+/// deepest level of those cubes (0: none).
+#[allow(clippy::too_many_arguments)]
+pub fn cubes_where(
+    map: &DepthImage,
+    image: u32,
+    lattice: &Lattice,
+    depth: u32,
+    root: f64,
+    extent: [u32; 3],
+    params: &OctreeParams,
+    keep: &(dyn Fn([u32; 3]) -> bool + Sync),
+) -> (Vec<(u64, u32)>, u32) {
+    let mut out = Vec::new();
+    let mut deepest = 0;
+    let scale = f64::from(1u32 << depth);
+    for i in (0..map.depth.len()).filter(|i| map.depth[*i] > 0.0) {
+        let g = lattice.to_lattice(&map.point(i));
+        if (0..3).any(|a| !(g[a] >= 0.0 && g[a] < f64::from(extent[a]))) {
+            continue;
+        }
+        let fine = [0, 1, 2].map(|a| (g[a] as u32).min((scale as u32).saturating_sub(1)));
+        if !keep(fine) {
+            continue;
+        }
+        let l = cube_level(map.cube_edge(i, params), root, depth);
+        deepest = deepest.max(l);
+        let s = depth - l;
+        out.push((key(l, fine.map(|v| v >> s)), image));
+    }
+    (out, deepest)
+}
+
+/// The level of a cube whose edge is at most `edge` (model units) under a root of `root`.
+pub fn cube_level(edge: f64, root: f64, depth: u32) -> u32 {
+    if !(edge.is_finite() && edge > 0.0) {
+        return depth;
+    }
+    let l = (root / edge).log2().ceil();
+    if l.is_finite() { (l.max(0.0) as u32).min(depth) } else { depth }
+}
+
+/// The deepest level the samples of a map ask for.
+pub fn deepest(map: &DepthImage, lattice: &Lattice, root: f64, cap: u32, params: &OctreeParams) -> u32 {
+    let mut deepest = 0;
+    for i in (0..map.depth.len()).filter(|i| map.depth[*i] > 0.0) {
+        if lattice.inside(&map.point(i)) {
+            deepest = deepest.max(cube_level(map.cube_edge(i, params), root, cap));
+        }
+    }
+    deepest
+}
+
+/// The depth pyramid of one map. Level 0 is the map itself (its layers are not copied). With the
+/// reference rule ([`OctreeParams::vote_rule`] 1) a pixel above holds the weight-averaged mean of
+/// the valid depths of its 2 × 2 pixels, its radius twice their mean radius and its weight their
+/// sum; else the nearest valid depth (so a coarse cell is never called empty in front of a near
+/// surface) and no radius. 0: no depth.
+#[derive(Clone, Debug)]
+pub struct Pyramid {
+    pub levels: Vec<PyramidLevel>,
+}
+
+/// One level of a [`Pyramid`].
+#[derive(Clone, Debug, Default)]
+pub struct PyramidLevel {
+    pub width: u32,
+    pub height: u32,
+    pub depth: Vec<f32>,
+    pub radius: Vec<f32>,
+}
+
+impl Pyramid {
+    pub fn new(map: &DepthImage, mean: bool) -> Self {
+        let (w, h) = (map.view.width, map.view.height);
+        let mut levels = vec![PyramidLevel { width: w, height: h, ..PyramidLevel::default() }];
+        let mut weight: Vec<f32> =
+            if mean { map.depth.iter().map(|d| f32::from(*d > 0.0)).collect() } else { vec![] };
+        while let Some(top) = levels.last()
+            && (top.width > 1 || top.height > 1)
+        {
+            let (pw, ph) = (top.width, top.height);
+            let (depth, radius): (&[f32], &[f32]) =
+                if levels.len() == 1 { (&map.depth, &map.radius) } else { (&top.depth, &top.radius) };
+            let (nw, nh) = (pw.div_ceil(2), ph.div_ceil(2));
+            let n = (nw * nh) as usize;
+            let mut next = PyramidLevel {
+                width: nw,
+                height: nh,
+                depth: vec![0f32; n],
+                radius: if mean { vec![0f32; n] } else { vec![] },
+            };
+            let mut next_weight = if mean { vec![0f32; n] } else { vec![] };
+            for y in 0..nh {
+                for x in 0..nw {
+                    let at = (y * nw + x) as usize;
+                    let (mut best, mut sw, mut sd, mut sr) = (0f32, 0f32, 0f32, 0f32);
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let (sx, sy) = (2 * x + dx, 2 * y + dy);
+                        if sx < pw && sy < ph {
+                            let i = (sy * pw + sx) as usize;
+                            let v = depth[i];
+                            if v > 0.0 {
+                                if best == 0.0 || v < best {
+                                    best = v;
+                                }
+                                if mean {
+                                    sw += weight[i];
+                                    sd += weight[i] * v;
+                                    sr += weight[i] * radius[i];
+                                }
+                            }
+                        }
+                    }
+                    if mean {
+                        if sw > 0.0 {
+                            next.depth[at] = sd / sw;
+                            next.radius[at] = 2.0 * sr / sw;
+                            next_weight[at] = sw.min(255.0);
+                        }
+                    } else {
+                        next.depth[at] = best;
+                    }
+                }
+            }
+            weight = next_weight;
+            levels.push(next);
+        }
+        Self { levels }
+    }
+
+    /// The depth and radius at level `l` (`map`: the map of level 0), bilinear over the valid
+    /// pixels among the four around `(x, y)` (pixel centres on whole numbers); none valid: `None`.
+    fn bilinear(&self, map: &DepthImage, l: usize, x: f64, y: f64) -> Option<(f64, f64)> {
+        let lv = &self.levels[l];
+        let (depth, radius): (&[f32], &[f32]) =
+            if l == 0 { (&map.depth, &map.radius) } else { (&lv.depth, &lv.radius) };
+        let (w, h) = (i64::from(lv.width), i64::from(lv.height));
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let (mut sw, mut sd, mut sr) = (0.0, 0.0, 0.0);
+        for (dx, dy, wt) in [
+            (0, 0, (1.0 - fx) * (1.0 - fy)),
+            (1, 0, fx * (1.0 - fy)),
+            (0, 1, (1.0 - fx) * fy),
+            (1, 1, fx * fy),
+        ] {
+            let (px, py) = (x0 + dx, y0 + dy);
+            if px < 0 || py < 0 || px >= w || py >= h || wt <= 0.0 {
+                continue;
+            }
+            let i = (py * w + px) as usize;
+            let d = f64::from(depth[i]);
+            if d > 0.0 {
+                sw += wt;
+                sd += wt * d;
+                sr += wt * f64::from(radius[i]);
+            }
+        }
+        (sw > 0.0).then_some((sd / sw, sr / sw))
+    }
+}
+
+/// The votes of every cell of the finest grid.
+#[derive(Clone, Debug, Default)]
+pub struct Votes {
+    pub hist: Vec<[f32; BINS]>,
+    /// The maps that voted in the band (not free space), saturating.
+    pub band: Vec<u8>,
+}
+
+/// The bin centres, evenly over [−1, +1] with both ends.
+pub fn centres() -> [f32; BINS] {
+    std::array::from_fn(|i| -1.0 + 2.0 * i as f32 / (BINS - 1) as f32)
+}
+
+/// The votes of all maps in every cell of `grid`.
+pub fn vote(
+    grid: &Grid,
+    lattice: &Lattice,
+    maps: &[DepthImage],
+    pyramids: &[Pyramid],
+    params: &OctreeParams,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<Votes, Cancelled> {
+    vote_keys(&grid.keys, grid.depth, lattice, maps, pyramids, params, cancel)
+}
+
+/// The votes of all maps in each cell of `keys` (of a tree of `depth` levels).
+pub fn vote_keys(
+    keys: &[u64],
+    depth: u32,
+    lattice: &Lattice,
+    maps: &[DepthImage],
+    pyramids: &[Pyramid],
+    params: &OctreeParams,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<Votes, Cancelled> {
+    const CHUNK: usize = 1 << 14;
+    let n = keys.len();
+    let mut hist = vec![[0f32; BINS]; n];
+    let mut band = vec![0u8; n];
+    hist.par_chunks_mut(CHUNK).zip(band.par_chunks_mut(CHUNK)).enumerate().try_for_each(|(ci, (h, b))| {
+        if cancel() {
+            return Err(Cancelled);
+        }
+        for (k, (hc, bc)) in h.iter_mut().zip(b.iter_mut()).enumerate() {
+            let key = keys[ci * CHUNK + k];
+            let size = 1u32 << (depth - level_of(key));
+            let half = f64::from(size) / 2.0;
+            let g = corner(key, depth).map(|v| f64::from(v) + half);
+            let x = lattice.to_internal(&Vector3::from(g));
+            let edge = lattice.cell * f64::from(size);
+            for (map, pyr) in maps.iter().zip(pyramids) {
+                if params.vote_rule == 1 {
+                    vote_reference(map, pyr, &x, edge, params, hc, bc);
+                } else {
+                    vote_one(map, pyr, &x, edge, edge * 3f64.sqrt() / 2.0, params, hc, bc);
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(Votes { hist, band })
+}
+
+/// Adds a vote at `t` (the distance in bands, + in front) of `weight`: the last bin in front of
+/// the band, split between the two nearest bins in it, the first behind it.
+fn add_vote(hist: &mut [f32; BINS], t: f64, weight: f32, sat: f32) {
+    let pos = ((t.clamp(-1.0, 1.0) + 1.0) / 2.0 * (BINS - 1) as f64) as f32;
+    let lo = (pos.floor() as usize).min(BINS - 1);
+    let hi = (lo + 1).min(BINS - 1);
+    let frac = pos - lo as f32;
+    hist[lo] = (hist[lo] + weight * (1.0 - frac)).min(sat);
+    if hi != lo {
+        hist[hi] = (hist[hi] + weight * frac).min(sat);
+    }
+}
+
+/// One map's vote in one cell by the reference rule ([`OctreeParams::vote_rule`] 1): the cell's
+/// vote radius R is `vote_radius` half edges; the map is read at the first pyramid level whose
+/// pixel half-diagonal s reaches a quarter of R, bilinear over the valid pixels; the band is
+/// `sigma` fine sample radii at every level; no vote when s passes `fade[1]` × R, a full vote up
+/// to `fade[0]` × R; the front weight holds down to `front_until` bands behind the surface and
+/// grows with the level (× min(4, 2^l)); behind the band the cell votes inside down to `inside`
+/// cell edges and 1.5 bands.
+fn vote_reference(
+    map: &DepthImage,
+    pyr: &Pyramid,
+    x: &Vector3<f64>,
+    edge: f64,
+    params: &OctreeParams,
+    hist: &mut [f32; BINS],
+    band_count: &mut u8,
+) {
+    let view = &map.view;
+    let xc = view.pose.scene_to_camera(x);
+    let Some((u, v)) = view.project(&xc) else { return };
+    if !view.in_raster(u, v) || xc.z <= 0.0 {
+        return;
+    }
+    let focal = (view.fx * view.fy).sqrt();
+    let r = params.vote_radius * edge / 2.0;
+    let top = pyr.levels.len() - 1;
+    let mut level = 0usize;
+    let mut s = std::f64::consts::FRAC_1_SQRT_2 * xc.z / focal;
+    while level < top && 4.0 * s < r {
+        level += 1;
+        s *= 2.0;
+    }
+    let ratio = s / r;
+    let fade = ((params.fade[1] - ratio) / (params.fade[1] - params.fade[0])).clamp(0.0, 1.0);
+    if fade <= 0.0 {
+        return;
+    }
+    let scale = f64::from(1u32 << level);
+    let Some((d, rho)) = pyr.bilinear(map, level, (u + 0.5) / scale - 0.5, (v + 0.5) / scale - 0.5) else {
+        return;
+    };
+    let band = params.sigma * rho / scale;
+    if band.is_nan() || band <= 0.0 {
+        return;
+    }
+    let ray = view.ray(u, v).norm();
+    let t = (d - xc.z) * ray / band;
+    if t < -1.0 && (params.inside <= 0.0 || (t + 1.5) * band < -params.inside * edge) {
+        return;
+    }
+    let fade = fade as f32;
+    let weight = if t > -params.front_until {
+        params.front_weight * (1u32 << level.min(2)) as f32
+    } else {
+        params.behind_weight
+    } * fade;
+    add_vote(hist, t, weight, params.saturation);
+    if t.abs() <= 1.0 {
+        *band_count = band_count.saturating_add(1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vote_one(
+    map: &DepthImage,
+    pyr: &Pyramid,
+    x: &Vector3<f64>,
+    edge: f64,
+    rv: f64,
+    params: &OctreeParams,
+    hist: &mut [f32; BINS],
+    band_count: &mut u8,
+) {
+    let view = &map.view;
+    let xc = view.pose.scene_to_camera(x);
+    let Some((u, v)) = view.project(&xc) else { return };
+    if !view.in_raster(u, v) {
+        return;
+    }
+    let focal = (view.fx * view.fy).sqrt();
+    let f0 = xc.z / focal;
+    let top = pyr.levels.len() - 1;
+    let level = if edge > f0 { ((edge / f0).log2().floor() as usize).min(top) } else { 0 };
+    let s = f64::from(1u32 << level);
+    let lv = &pyr.levels[level];
+    let (w, h) = (lv.width, lv.height);
+    let depth: &[f32] = if level == 0 { &map.depth } else { &lv.depth };
+    let px = (((u + 0.5) / s - 0.5).round().max(0.0) as u32).min(w - 1);
+    let py = (((v + 0.5) / s - 0.5).round().max(0.0) as u32).min(h - 1);
+    let d = f64::from(depth[(py * w + px) as usize]);
+    if d <= 0.0 {
+        return;
+    }
+    let pixel = d / focal * s;
+    let ratio = 0.71 * pixel / rv;
+    let fade = ((params.fade[1] - ratio) / (params.fade[1] - params.fade[0])).clamp(0.0, 1.0);
+    if fade <= 0.0 {
+        return;
+    }
+    let radius = if level == 0 { f64::from(map.radius[(py * w + px) as usize]).max(pixel) } else { pixel };
+    let ray = view.ray(u, v).norm();
+    let t = (d - xc.z) * ray / (params.sigma * radius);
+    let fade = fade as f32;
+    let sat = params.saturation;
+    if t > 1.0 {
+        let last = &mut hist[BINS - 1];
+        *last = (*last + params.front_weight * fade).min(sat);
+        return;
+    }
+    if t < -1.0 {
+        // Behind the band: inside, down to `inside` cell edges and 1.5 bands (none when 0).
+        if params.inside <= 0.0 || (t + 1.5) * params.sigma * radius < -params.inside * edge {
+            return;
+        }
+    }
+    let weight = if t >= -params.front_until { params.front_weight } else { params.behind_weight } * fade;
+    let in_band = t >= -1.0;
+    add_vote(hist, t, weight, sat);
+    if in_band {
+        *band_count = band_count.saturating_add(1);
+    }
+}

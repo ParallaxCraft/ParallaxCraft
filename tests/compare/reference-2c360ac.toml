@@ -1,0 +1,917 @@
+# The tier 2R table (plans/plan.md §8.6 "Tier 2R protocol"; plans/fv/evaluation.md §8.4 "Tier 2R";
+# M0-17, M1-11; read by parallaxcraft-eval, crates/eval/src/tier2r.rs).
+#
+# Each mandatory row names the stored reference artifacts that its measure needs, with their
+# SHA-256, format, read path, units, conventions, source run and conditions, and the data that is
+# missing. The paths are below the reference repository (PXC_REFERENCE_ROOT; default: the folder
+# `folder` beside this repository or beside a folder that holds it), never copied here. A row whose stage has its
+# evaluator also carries, per measure, the reference value (the median of the eligible repeats,
+# each measured by our own code against the fixture's truth after the rule 4 fit of plan §8.7),
+# the margin (the adverse spread of the repeats: largest minus median when lower is better,
+# median minus smallest when higher is better; zero with one repeat), each repeat's value, the
+# unit and the better direction, frozen before our comparison runs. `cargo xtask accuracy
+# tier2r-reference` computes them again; `cargo xtask accuracy tier2r-orientation` refuses a row
+# whose frozen numbers differ from them (stale: a changed evaluator, truth or artifact).
+#
+# Our three cold runs of a row and the truth thresholds of its profile (the fixture manifest)
+# are judged together: at least two of the three runs meet every bar of both sets.
+
+schema = 1
+commit = "2c360ac"
+root = "the reference repository at the commit of its frozen fixtures (D10), in PXC_REFERENCE_ROOT"
+folder = "ParallaxCraftRev"
+notes = [
+    "Conventions of every chunk document (chunk.zip, doc.xml) read here: a camera's transform is 4 x 4, rows, camera frame to the chunk's internal frame; the rotation's columns are the camera axes (x right, y down, z forward), the last column the centre. The frame calibration has the 13 terms of our frame model with the same equations and pixel origin (crates/eval/src/same_input/mod.rs). The internal frame is a similarity of the truth frame; the rule 4 fit removes it.",
+    "Every repeat of a row is a whole run from the photos by the reference app 2.3.2 with the row's matching and alignment settings, read from the run's own tie point document (MatchPhotos/*) and chunk document (AlignCameras/*). Copies of one alignment into later projects are not repeats; only the run that made it is listed.",
+    "Device: recorded per artifact from the run's log (the first 'Found N GPUs' and 'Using device' lines). The GPU runs of the ring gave one calibration to 9 digits three times (a deterministic GPU path); the device is a recorded condition and is not a filter, resolution or input alignment, so CPU and GPU runs with the same settings are repeats of one another (plans/fv/evaluation.md §8.4 Tier 2R).",
+]
+
+# ---------------------------------------------------------------------------------------------
+# Orientation, synthetic-ring24, matching at full size (AV-009; plans/plan.md §10, M1).
+[[row]]
+id = "orientation-ring24-full"
+fixture = "synthetic-ring24"
+stage = "c03"
+case = "orientation"
+profile = "full"
+exit = "M1"
+mandatory = true
+state = "frozen"
+frozen = "2026-12-08"
+evaluator = "parallaxcraft-eval/1"
+conditions = [
+    "matching at full image size (MatchPhotos/downscale 1), generic and reference preselection on, 40,000 key points and 4,000 tie points per image, stationary points filtered, no guided matching, no masks",
+    "alignment: adaptive camera model fitting off, no reset; the default calibration terms (f, cx, cy, k1, k2, k3, p1, p2)",
+    "start focal length from the Exif 35 mm value: 1479.2 px against the true 1400 px (AV-004)",
+    "13 runs: 3 on the GPU, 8 on the CPU, 2 with no device line in their logs",
+]
+our_conditions = [
+    "the profile 'full' of the manifest: C2 detection at full size, our other defaults; C1 to C3 through the pipeline file and the release CLI with --gpu auto, from the photos, three cold runs (each a new project, app data folder and scratch cache)",
+]
+notes = [
+    "The ring7 run saved its alignment twice (cpu/ and gpu/ projects, one original save time): one repeat, the gpu/ copy.",
+]
+
+[[row.artifact]]
+id = "ring7"
+path = "out/remote/pcr-4gx.11.17-ring7/gpu/project.files/0/chunk.zip"
+sha256 = "df2d4de110db1d0c68a4ce445625216a89d3a3a8abe1c32f09d1b8a599cb98bd"
+bytes = 9279
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration of the one sensor (f 1399.72036)"
+units = "internal frame of the chunk (a similarity of the truth's metres)"
+conventions = "see the table notes"
+source = "tools/spec_orthomosaic_ring.py, whole run from the photos (2026-12-05)"
+conditions = "the row's settings; GPU"
+repeat = true
+
+[[row.artifact]]
+id = "edges-r1"
+path = "out/remote/pcr-4gx.25.9-point-cloud-edges-r1/base.files/0/chunk.zip"
+sha256 = "855ef62bd3592fb2786e648421bae115f09b0702e6a18ad6fd1dfc6344a92261"
+bytes = 9208
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration (f 1399.72036)"
+units = "internal frame of the chunk"
+conventions = "see the table notes"
+source = "tools/spec_point_cloud_edges.py, whole run from the photos (2026-12-04)"
+conditions = "the row's settings; GPU"
+repeat = true
+
+[[row.artifact]]
+id = "mesh-edges-r1"
+path = "out/remote/pcr-4gx.27.10-mesh-build_edges-r1/base.files/0/chunk.zip"
+sha256 = "78e11f4fe8d849f58ed21f95e32b527102efdee4d94a713186c1a845dbee5af3"
+bytes = 9144
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration (f 1399.72036)"
+units = "internal frame of the chunk"
+conventions = "see the table notes"
+source = "tools/spec_mesh_build_edges.py, whole run from the photos (2026-12-04)"
+conditions = "the row's settings; GPU"
+repeat = true
+
+[[row.artifact]]
+id = "explore"
+path = "out/remote/pcr-4gx.22.3-explore/ring24.files/0/chunk.zip"
+sha256 = "8220a1209a448cc10a9b2821250096dd5e18afe68a29df93ea7ef962fe99742c"
+bytes = 9185
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration (f 1399.93781)"
+units = "internal frame of the chunk"
+conventions = "see the table notes"
+source = "tools/spec_depth_maps_params.py, base project, whole run from the photos (2026-12-04)"
+conditions = "the row's settings; CPU"
+repeat = true
+
+[[row.artifact]]
+id = "tiled-12.1"
+path = "out/remote/pcr-4gx.12.1-tiled-model-plan_sources-r1/work.files/0/chunk.zip"
+sha256 = "054ae5aa8296233ff6bdaa7cd9b87702ff8cea21b4849464145367552d557687"
+bytes = 9276
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration (f 1399.98090)"
+units = "internal frame of the chunk"
+conventions = "see the table notes"
+source = "tiled-model base run, whole run from the photos (2026-12-05)"
+conditions = "the row's settings; CPU"
+repeat = true
+
+[[row.artifact]]
+id = "tiled-12.8"
+path = "out/remote/pcr-4gx.12.8-a/work.files/0/chunk.zip"
+sha256 = "8405f0046cd17b190cb63e28f0df66fbcafde80dce2581b69fd1bdefd5abd9ef"
+bytes = 9246
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration (f 1400.00170)"
+units = "internal frame of the chunk"
+conventions = "see the table notes"
+source = "tiled-model run, whole run from the photos (2026-12-05)"
+conditions = "the row's settings; CPU"
+repeat = true
+
+[[row.artifact]]
+id = "tiled-27.16"
+path = "out/remote/pcr-4gx.27.16-tiled/work.files/0/chunk.zip"
+sha256 = "02c628cfee18455baca6a82af134e9d158df88c04ec9d31f2c7746413ceede1a"
+bytes = 9237
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration (f 1400.08603)"
+units = "internal frame of the chunk"
+conventions = "see the table notes"
+source = "tiled-model run, whole run from the photos (2026-12-04)"
+conditions = "the row's settings; CPU"
+repeat = true
+
+[[row.artifact]]
+id = "gradual-r1"
+path = "out/remote/pcr-4gx.26.7-alignment-gradual-r1/ring24.files/0/chunk.zip"
+sha256 = "9acc0164047d04462a412513565eaaf59a45d94803fc2ca9b7e7a28458acffe0"
+bytes = 9191
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration (f 1400.09886)"
+units = "internal frame of the chunk"
+conventions = "see the table notes"
+source = "tools/spec_alignment_gradual.py, base alignment, whole run from the photos (2026-12-04)"
+conditions = "the row's settings; CPU"
+repeat = true
+
+[[row.artifact]]
+id = "gradual-r2"
+path = "out/remote/pcr-4gx.26.7-alignment-gradual-r2/ring24.files/0/chunk.zip"
+sha256 = "6c4bab42c8196107d5bfcae6e359d0083e3c05f99e5129ae9dd293a291389906"
+bytes = 9182
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration (f 1399.99432)"
+units = "internal frame of the chunk"
+conventions = "see the table notes"
+source = "tools/spec_alignment_gradual.py, base alignment, whole run from the photos (2026-12-04)"
+conditions = "the row's settings; CPU"
+repeat = true
+
+[[row.artifact]]
+id = "gradual"
+path = "out/remote/pcr-4gx.26.7-gradual/ring24.files/0/chunk.zip"
+sha256 = "491f2a16bb4d78e81ecee0697eadc504f7a8eee15b85d8cf56c478e3b5bd23d6"
+bytes = 9191
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration (f 1399.90958)"
+units = "internal frame of the chunk"
+conventions = "see the table notes"
+source = "tools/spec_alignment_gradual.py, base alignment, whole run from the photos (2026-12-04)"
+conditions = "the row's settings; CPU"
+repeat = true
+
+[[row.artifact]]
+id = "ring4"
+path = "out/remote/pcr-4gx.22.3-ring4/ring24.files/0/chunk.zip"
+sha256 = "f80bb3c4228c47416801ed04561ba1837b5687b6a96dc7728f051b2e5e4a4158"
+bytes = 9201
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration (f 1399.98307)"
+units = "internal frame of the chunk"
+conventions = "see the table notes"
+source = "depth-map parameter study, base alignment, whole run from the photos (2026-12-04)"
+conditions = "the row's settings; CPU"
+repeat = true
+
+[[row.artifact]]
+id = "probe1"
+path = "out/remote/pcr-4gx.26.8-probe1/probe.files/0/chunk.zip"
+sha256 = "bf9eeef61d8784194724354b79d752518b625db3c83b037e7642f53ea58d12ae"
+bytes = 9223
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration (f 1399.93007)"
+units = "internal frame of the chunk"
+conventions = "see the table notes"
+source = "alignment probe, whole run from the photos (2026-12-04); key points kept (no effect on the alignment)"
+conditions = "the row's settings; no device line in the log"
+repeat = true
+
+[[row.artifact]]
+id = "probe8"
+path = "out/remote/pcr-4gx.26.15-probe8/probe.files/0/chunk.zip"
+sha256 = "4aac76e3eae6c98d9568a423a40a5ed8b40652842a981bfd4ff898ca8a13dafa"
+bytes = 9176
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration (f 1400.02361)"
+units = "internal frame of the chunk"
+conventions = "see the table notes"
+source = "alignment probe, whole run from the photos (2026-12-05); key points kept (no effect on the alignment)"
+conditions = "the row's settings; no device line in the log"
+repeat = true
+
+# Frozen 2026-12-08 by `cargo xtask accuracy tier2r-reference` (evaluator parallaxcraft-eval/1).
+[[row.measure]]
+value = "oriented_share"
+unit = "share"
+better = "higher"
+group = "orientation"
+reference = 1.0
+margin = 0.0
+
+[row.measure.repeats]
+edges-r1 = 1.0
+explore = 1.0
+gradual = 1.0
+gradual-r1 = 1.0
+gradual-r2 = 1.0
+mesh-edges-r1 = 1.0
+probe1 = 1.0
+probe8 = 1.0
+ring4 = 1.0
+ring7 = 1.0
+"tiled-12.1" = 1.0
+"tiled-12.8" = 1.0
+"tiled-27.16" = 1.0
+
+[[row.measure]]
+value = "centre_rms"
+unit = "m"
+better = "lower"
+group = "orientation"
+reference = 0.0017992476886598693
+margin = 0.0005257999376062398
+
+[row.measure.repeats]
+edges-r1 = 0.0019835713755400127
+explore = 0.002325047626266109
+gradual = 0.0017992476886598693
+gradual-r1 = 0.0016253966833110387
+gradual-r2 = 0.001613268241857414
+mesh-edges-r1 = 0.0019835705949576544
+probe1 = 0.0020657429791247875
+probe8 = 0.0013512527728228446
+ring4 = 0.001589895048396212
+ring7 = 0.001983571375535503
+"tiled-12.1" = 0.0014907625630427416
+"tiled-12.8" = 0.0014608625323059875
+"tiled-27.16" = 0.0022090065287717446
+
+[[row.measure]]
+value = "rotation_mean_deg"
+unit = "deg"
+better = "lower"
+group = "orientation"
+reference = 0.012434411861940784
+margin = 0.007476627681742726
+
+[row.measure.repeats]
+edges-r1 = 0.00911844143761136
+explore = 0.012434411861940784
+gradual = 0.00909240395445795
+gradual-r1 = 0.01843641040034719
+gradual-r2 = 0.010328456498680288
+mesh-edges-r1 = 0.009118436491844463
+probe1 = 0.010179789295955831
+probe8 = 0.01278631578006785
+ring4 = 0.014267342422321971
+ring7 = 0.009118441437754317
+"tiled-12.1" = 0.014503992811597114
+"tiled-12.8" = 0.014299802478964542
+"tiled-27.16" = 0.01991103954368351
+
+[[row.measure]]
+value = "focal_error"
+unit = "relative"
+better = "lower"
+group = "orientation"
+reference = 0.00004995223564687227
+margin = 0.00014979292534349044
+note = "|f_est - f_true| / f_true; the signed bias is reported apart"
+
+[row.measure.repeats]
+edges-r1 = 0.00019974516098825135
+explore = 0.00004442214552390007
+gradual = 0.00006458854303982013
+gradual-r1 = 0.00007061578680674886
+gradual-r2 = 0.000004053643686704942
+mesh-edges-r1 = 0.00019974511036707554
+probe1 = 0.00004995223564687227
+probe8 = 0.000016865341741874676
+ring4 = 0.000012091003046472386
+ring7 = 0.0001997451609903627
+"tiled-12.1" = 0.000013641230282571217
+"tiled-12.8" = 0.000001214846857919838
+"tiled-27.16" = 0.00006144797442353982
+
+# ---------------------------------------------------------------------------------------------
+# Orientation, synthetic-ring24, matching at quarter size (AV-008; plans/plan.md §10, M1).
+[[row]]
+id = "orientation-ring24-quarter"
+fixture = "synthetic-ring24"
+stage = "c03"
+case = "orientation"
+profile = "quarter"
+exit = "M1"
+mandatory = true
+state = "missing"
+conditions = [
+    "matching at quarter size (MatchPhotos/downscale 4), the other settings of the full row (AV-008: centre RMS 0.37 % of the radius, rotation 0.15 deg, a summary only)",
+]
+our_conditions = ["the profile 'quarter' of the manifest: C2 detection at 1/4, our other defaults; as the full row"]
+missing = [
+    "No 24-photo alignment of synthetic-ring24 matched at downscale 4 is stored: the runs behind AV-008 (ring_* of docs/data/accuracy) kept their summary JSON only; their cameras and calibration are not on disk.",
+    "The only stored downscale-4 alignments hold 8 of the 24 photos (out/remote/pcr-4gx.30.4-network-lock-r1/root/proj/L*.files and pcr-4gx.30.4-t1): another input, not a repeat.",
+    "A whole run from the photos at downscale 4 on the owner's host (D10.3) adds it; until then the row blocks the M1 exit (plans/fv/evaluation.md §8.4 Tier 2R: a mandatory row with no reference input).",
+]
+
+[[row.measure]]
+value = "oriented_share"
+unit = "share"
+better = "higher"
+group = "orientation"
+
+[[row.measure]]
+value = "centre_rms"
+unit = "m"
+better = "lower"
+group = "orientation"
+
+[[row.measure]]
+value = "rotation_mean_deg"
+unit = "deg"
+better = "lower"
+group = "orientation"
+
+[[row.measure]]
+value = "focal_error"
+unit = "relative"
+better = "lower"
+group = "orientation"
+
+# ---------------------------------------------------------------------------------------------
+# Orientation, synthetic-aerial, matching at full size (AV-011; plans/plan.md §10, M1). The
+# centre bar of this fixture is a tier 2R value only (plans/fv/evaluation.md §8.4).
+[[row]]
+id = "orientation-aerial-full"
+fixture = "synthetic-aerial"
+stage = "c03"
+case = "orientation"
+profile = "full"
+exit = "M1"
+mandatory = true
+state = "frozen"
+frozen = "2026-12-08"
+evaluator = "parallaxcraft-eval/1"
+conditions = [
+    "matching at full image size (MatchPhotos/downscale 1), generic preselection on, reference preselection off, 40,000 key points and 4,000 tie points per image, stationary points filtered, no guided matching, no masks",
+    "alignment: adaptive camera model fitting off, no reset; the default calibration terms; the photos' GPS positions as camera references (the chunk is georeferenced, camera accuracy 10 m)",
+    "start focal length from the Exif 35 mm value: 1479.2 px against the true 1400 px (AV-004)",
+    "3 runs, all on the CPU (no GPU run of this fixture at full size is stored)",
+]
+our_conditions = [
+    "the profile 'full' of the manifest: C2 detection at full size, our other defaults; C1 to C3 through the pipeline file and the release CLI with --gpu auto, from the photos, three cold runs",
+]
+notes = [
+    "The report survey vectors (docs/spec/vectors/reports/survey.json) hold another full-size alignment of this fixture in a JSON form of their own; their four cases are copies of one alignment. Not read here: the three chunk documents below are the same kind of run, read by one reader.",
+    "The 29 runs matched at downscale 2 with GPS reference preselection (GUI test runs, out/remote/pcr-4gx.13.3-m*, 34.*) are another resolution: not repeats of this row.",
+]
+
+[[row.artifact]]
+id = "reports-surface-r1"
+path = "out/remote/pcr-4gx.15.7-reports-surface-r1/project.files/0/chunk.zip"
+sha256 = "608ce252d849562c224bc2616108ce09b5cfb0591d6af97c658c5ddffaf2e933"
+bytes = 10100
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration (f 1400.82012), the chunk's georeference"
+units = "internal frame of the chunk (a similarity of the truth's metres)"
+conventions = "see the table notes"
+source = "tools/spec_reports_surface.py, whole run from the photos"
+conditions = "the row's settings; CPU"
+repeat = true
+
+[[row.artifact]]
+id = "cloudbox"
+path = "out/remote/pcr-4gx.15.12-cloudbox/cloudbox/project.files/0/chunk.zip"
+sha256 = "8458731bacb47d72ec884b5ee90ceefe9f9d8fad093e7bf722a9fd1c22071487"
+bytes = 10089
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration (f 1400.87060), the chunk's georeference"
+units = "internal frame of the chunk"
+conventions = "see the table notes"
+source = "tools/reports_numbers_probe3.py, whole run from the photos"
+conditions = "the row's settings; CPU"
+repeat = true
+
+[[row.artifact]]
+id = "cs6"
+path = "out/remote/pcr-4gx.15.16-cs6/cloudsmall/project.files/0/chunk.zip"
+sha256 = "cdc3f0755ecacca997931155d8cc68a7d74e840786679d252776c5ca065d99af"
+bytes = 10064
+format = "chunk document (zip with doc.xml)"
+read = "craft-psx chunk::chunk; parallaxcraft-eval tier2r::chunk_components"
+content = "24 aligned cameras, the adjusted calibration (f 1400.93425), the chunk's georeference"
+units = "internal frame of the chunk"
+conventions = "see the table notes"
+source = "tools/reports_numbers_probe3.py, whole run from the photos"
+conditions = "the row's settings; CPU (no device line past the GPU count)"
+repeat = true
+
+# Frozen 2026-12-08 by `cargo xtask accuracy tier2r-reference` (evaluator parallaxcraft-eval/1).
+[[row.measure]]
+value = "oriented_share"
+unit = "share"
+better = "higher"
+group = "orientation"
+reference = 1.0
+margin = 0.0
+
+[row.measure.repeats]
+cloudbox = 1.0
+cs6 = 1.0
+reports-surface-r1 = 1.0
+
+[[row.measure]]
+value = "centre_rms"
+unit = "m"
+better = "lower"
+group = "orientation"
+reference = 0.004494416782938434
+margin = 0.00019377078929012134
+
+[row.measure.repeats]
+cloudbox = 0.00448014788330526
+cs6 = 0.004688187572228555
+reports-surface-r1 = 0.004494416782938434
+
+[[row.measure]]
+value = "rotation_mean_deg"
+unit = "deg"
+better = "lower"
+group = "orientation"
+reference = 0.01718136162321941
+margin = 0.0000940713941986332
+
+[row.measure.repeats]
+cloudbox = 0.017275433017418042
+cs6 = 0.017143094163958723
+reports-surface-r1 = 0.01718136162321941
+
+[[row.measure]]
+value = "focal_error"
+unit = "relative"
+better = "lower"
+group = "orientation"
+reference = 0.0006218598306085304
+margin = 0.000045460228225075654
+note = "|f_est - f_true| / f_true; the signed bias is reported apart"
+
+[row.measure.repeats]
+cloudbox = 0.0006218598306085304
+cs6 = 0.0006673200588336061
+reports-surface-r1 = 0.0005858017290574935
+
+# ---------------------------------------------------------------------------------------------
+# Depth maps, synthetic-ring24 (M4-09 computes and freezes the values; plans/plan.md §10, M4).
+[[row]]
+id = "depth-ring24"
+fixture = "synthetic-ring24"
+stage = "c05"
+case = "depth"
+profile = "depth-quarter"
+exit = "M4"
+mandatory = true
+state = "frozen"
+frozen = "2026-12-11"
+evaluator = "parallaxcraft-eval/1"
+conditions = [
+    "the reference's depth-map numbers follow an alignment at full size (spec/notes/depth-maps-vectors.md §1): depth maps at downscale 4, filter Mild (filter_mode 0 in the depth document), on the run's own alignment",
+]
+our_conditions = [
+    "the profile 'depth-quarter' of the manifest: C2 detection at full size and C5 at 1/4 (the reference's downscale 4 on a full-size alignment), our other defaults (the default depth filter, no masks, --gpu auto); C1 to C5 through the pipeline file and the release CLI from the photos, three cold runs",
+]
+missing = [
+    "No depth maps were built on an alignment at downscale 4.",
+    "No exported rasters: the maps exist only as OpenEXR inside the depth containers. Checked by M4-09 (pxc-wk92) on every repeat: levels 0, 1, 2 of each camera are pyramid levels, level 0 the finest at 400 x 300 (the photo at 1/4); the measure reads level 0 on the pinhole of the run's adjusted calibration (crates/eval/src/dense_reference.rs).",
+    "The 3 repeats of out/remote/pcr-4gx.22.1-ring2/ring24_d0..d2 share one alignment (AV-026): not whole-chain repeats, so no margin from them.",
+]
+
+[[row.artifact]]
+id = "explore-depth"
+path = "out/remote/pcr-4gx.22.3-explore/ring24.files/0/0/depth_maps/data0.zip"
+sha256 = "7ac4ae16a25793f78d2e740aefee835db21c0b1432a9f0c81e6cd9fad0d1dde0"
+bytes = 5281502
+format = "depth container (zip: doc.xml and 72 OpenEXR maps, 0/d<i>.exr to 2/d<i>.exr)"
+read = "craft-psx depth::index, depth::read_block"
+content = "ds4 Mild depth maps of the 24 cameras; their poses and calibration: the 'explore' chunk of the full orientation row"
+units = "z along the camera axis, internal-frame units; no value where the map has none"
+conventions = "camera frame of the chunk (x right, y down, z forward); the map grid is the pinhole of the adjusted calibration (crates/eval/src/same_input/mod.rs)"
+source = "tools/spec_depth_maps_params.py, whole run from the photos (2026-12-04)"
+conditions = "depth downscale 4, filter Mild; CPU"
+repeat = true
+cameras = "explore"
+
+[[row.artifact]]
+id = "tiled-12.1-depth"
+path = "out/remote/pcr-4gx.12.1-tiled-model-plan_sources-r1/work.files/0/0/depth_maps/data0.zip"
+sha256 = "fa54b2a5040576ce7ec92f5739bb6088feb7f80b9f0a271e22bb6dd20fa450d4"
+bytes = 5284996
+format = "depth container (zip: doc.xml and OpenEXR maps)"
+read = "craft-psx depth::index, depth::read_block"
+content = "ds4 Mild depth maps; poses and calibration: the 'tiled-12.1' chunk of the full orientation row"
+units = "z along the camera axis, internal-frame units"
+conventions = "as explore-depth"
+source = "tiled-model base run, whole run from the photos (2026-12-05)"
+conditions = "depth downscale 4, filter Mild; CPU (Intel device line)"
+repeat = true
+cameras = "tiled-12.1"
+
+[[row.artifact]]
+id = "tiled-12.8-depth"
+path = "out/remote/pcr-4gx.12.8-a/work.files/0/0/depth_maps/data0.zip"
+sha256 = "ffc788d3f4446e155bd0673d91ab8903b416a25a9b7a6e7db20f73837eec08e2"
+bytes = 5280613
+format = "depth container (zip: doc.xml and OpenEXR maps)"
+read = "craft-psx depth::index, depth::read_block"
+content = "ds4 Mild depth maps; poses and calibration: the 'tiled-12.8' chunk of the full orientation row"
+units = "z along the camera axis, internal-frame units"
+conventions = "as explore-depth"
+source = "tiled-model run, whole run from the photos (2026-12-05)"
+conditions = "depth downscale 4, filter Mild; CPU (Intel device line)"
+repeat = true
+cameras = "tiled-12.8"
+
+[[row.artifact]]
+id = "tiled-27.16-depth"
+path = "out/remote/pcr-4gx.27.16-tiled/work.files/0/0/depth_maps/data0.zip"
+sha256 = "c56d8454d15de5cd29183fa681356f8f07aeb9a502b95783efb69c780fee4d98"
+bytes = 5281150
+format = "depth container (zip: doc.xml and OpenEXR maps)"
+read = "craft-psx depth::index, depth::read_block"
+content = "ds4 Mild depth maps; poses and calibration: the 'tiled-27.16' chunk of the full orientation row"
+units = "z along the camera axis, internal-frame units"
+conventions = "as explore-depth"
+source = "tiled-model run, whole run from the photos (2026-12-04)"
+conditions = "depth downscale 4, filter Mild; CPU (Intel device line)"
+repeat = true
+cameras = "tiled-27.16"
+
+[[row.artifact]]
+id = "ring2-d0"
+path = "out/remote/pcr-4gx.22.1-ring2/ring24_d0/data0.zip"
+sha256 = "3b689036c602eb853bfc308e5e99c668fc20404fa04ba1af4b51998b98590b5c"
+bytes = 5262047
+format = "depth container (zip with OpenEXR maps; no doc.xml in the variant folder)"
+read = "craft-psx depth (the container's maps), with the explore chunk's cameras"
+content = "ds4 Mild maps on the explore alignment, one of 3 repeats (d0, d1, d2) on that one alignment"
+units = "z along the camera axis, internal-frame units"
+conventions = "as explore-depth"
+source = "tools/spec_depth_maps_params.py, GPU, the explore alignment reused"
+conditions = "depth downscale 4, filter Mild; GPU; input alignment shared (AV-026)"
+repeat = false
+cameras = "explore"
+
+# Frozen 2026-12-11 by `cargo xtask accuracy tier2r-reference` (evaluator parallaxcraft-eval/1).
+[[row.measure]]
+value = "valid_share"
+unit = "share"
+better = "higher"
+group = "depth"
+reference = 0.9851923676555525
+margin = 0.000364434843128536
+
+[row.measure.repeats]
+explore-depth = 0.9855357521106303
+"tiled-12.1-depth" = 0.984827932812424
+"tiled-12.8-depth" = 0.9849700229317665
+"tiled-27.16-depth" = 0.9854147123793385
+
+[[row.measure]]
+value = "correct_share"
+unit = "share"
+better = "higher"
+group = "depth"
+reference = 0.9745323195817288
+margin = 0.0003256231901600515
+
+[row.measure.repeats]
+explore-depth = 0.9749789825031806
+"tiled-12.1-depth" = 0.9742066963915688
+"tiled-12.8-depth" = 0.9743316830706201
+"tiled-27.16-depth" = 0.9747329560928375
+
+[[row.measure]]
+value = "relative_error_median"
+unit = "relative"
+better = "lower"
+group = "depth"
+reference = 0.0005021600373740143
+margin = 0.000003576156722564865
+
+[row.measure.repeats]
+explore-depth = 0.0004993562183100602
+"tiled-12.1-depth" = 0.0005057361940965792
+"tiled-12.8-depth" = 0.0005017516817806383
+"tiled-27.16-depth" = 0.0005025683929673904
+
+[[row.measure]]
+value = "relative_error_p90"
+unit = "relative"
+better = "lower"
+group = "depth"
+reference = 0.0011865952889675167
+margin = 0.000005413188193689701
+
+[row.measure.repeats]
+explore-depth = 0.001181997062316107
+"tiled-12.1-depth" = 0.0011920084771612064
+"tiled-12.8-depth" = 0.0011879963572134094
+"tiled-27.16-depth" = 0.001185194220721624
+
+[[row.measure]]
+value = "false_share"
+unit = "share"
+better = "lower"
+group = "depth"
+reference = 0.007021601887364412
+margin = 0.00006553348651328148
+
+[row.measure.repeats]
+explore-depth = 0.006959729489483157
+"tiled-12.1-depth" = 0.007087135373877693
+"tiled-12.8-depth" = 0.00695606840085113
+"tiled-27.16-depth" = 0.007083474285245667
+
+# ---------------------------------------------------------------------------------------------
+# Dense cloud, synthetic-ring24 (M4-09; plans/plan.md §10, M4).
+[[row]]
+id = "cloud-ring24"
+fixture = "synthetic-ring24"
+stage = "c06"
+case = "dense_cloud"
+profile = "depth-quarter"
+exit = "M4"
+mandatory = true
+state = "frozen"
+frozen = "2026-12-11"
+evaluator = "parallaxcraft-eval/1"
+conditions = [
+    "the reference's cloud numbers (cloud RMS, 95th percentile, share beyond 5 cm, completeness at 5 cm; AV-024, AV-027) follow an alignment at quarter size with depth maps at half size (spec/notes/depth-maps-vectors.md §1, accuracy.md §1)",
+]
+our_conditions = [
+    "the profile 'depth-quarter' of the manifest, as the depth row: C2 at full size, C5 at 1/4, our C6 defaults; C1 to C6 through the pipeline file and the release CLI from the photos, three cold runs",
+]
+missing = [
+    "The clouds behind AV-024/AV-027 (truth_ring24, ring_ref_R, ring_ref_RT, ring_filter_*) were not kept; no stored cloud comes from a quarter alignment or from half-size depth maps.",
+    "Stored clouds come from depth maps at downscale 4 (Mild) on full-size alignments: three whole-chain runs below.",
+]
+notes = [
+    "DECIDED (M4-09, pxc-wk92, 2026-12-11): the row is frozen under the stored conditions (full-size alignment, depth at 1/4), which our profile depth-quarter matches; the AV-024/AV-027 numbers (quarter alignment, depth at 1/2) stay context, never a bar, until a reference run on the owner's host (D10.3) adds those conditions as a row of their own.",
+    "The leaf points of each stored octree are measured in the chunk's internal frame through the alignment of that run's own cameras (cameras = its chunk artifact).",
+]
+
+[[row.artifact]]
+id = "tiled-12.1-cloud"
+path = "out/remote/pcr-4gx.12.1-tiled-model-plan_sources-r1/work.files/0/0/dense_cloud/dense_cloud.oc3"
+sha256 = "333ad87384ce66620c9f3db8586ba801082849f8c35e1a39a0cf509872bd12ab"
+bytes = 6578114
+format = "the reference app's octree cloud (oc3)"
+read = "craft-psx cloud::index, cloud::read_points"
+content = "the dense cloud of the tiled-12.1 run; poses and calibration: the 'tiled-12.1' chunk; depth maps: tiled-12.1-depth"
+units = "internal frame of the chunk"
+conventions = "points in the internal frame; the leaf confidence as the support"
+source = "tiled-model base run, whole run from the photos (2026-12-05)"
+conditions = "full-size alignment, depth downscale 4 Mild; CPU"
+repeat = true
+cameras = "tiled-12.1"
+
+[[row.artifact]]
+id = "tiled-12.8-cloud"
+path = "out/remote/pcr-4gx.12.8-a/work.files/0/0/dense_cloud/dense_cloud.oc3"
+sha256 = "8e6ed93bad92e6b46579897a64f38a4c7209d7b8b7ebcd5d08defc9788844fc8"
+bytes = 6312651
+format = "the reference app's octree cloud (oc3)"
+read = "craft-psx cloud::index, cloud::read_points"
+content = "the dense cloud of the tiled-12.8 run; poses: the 'tiled-12.8' chunk"
+units = "internal frame of the chunk"
+conventions = "as tiled-12.1-cloud"
+source = "tiled-model run, whole run from the photos (2026-12-05)"
+conditions = "full-size alignment, depth downscale 4 Mild; CPU"
+repeat = true
+cameras = "tiled-12.8"
+
+[[row.artifact]]
+id = "tiled-27.16-cloud"
+path = "out/remote/pcr-4gx.27.16-tiled/work.files/0/0/dense_cloud/dense_cloud.oc3"
+sha256 = "e8cfba61fdcad056b975c97fb30c7ae3ae3c0e0befbd614ae2c144ba8b60306b"
+bytes = 6480240
+format = "the reference app's octree cloud (oc3)"
+read = "craft-psx cloud::index, cloud::read_points"
+content = "the dense cloud of the tiled-27.16 run; poses: the 'tiled-27.16' chunk"
+units = "internal frame of the chunk"
+conventions = "as tiled-12.1-cloud"
+source = "tiled-model run, whole run from the photos (2026-12-04)"
+conditions = "full-size alignment, depth downscale 4 Mild; CPU"
+repeat = true
+cameras = "tiled-27.16"
+
+[[row.artifact]]
+id = "r10-base-cloud"
+path = "out/remote/pcr-4gx.25.1-r10/base/final/dense_cloud/dense_cloud.oc3"
+sha256 = "036d4832d55d6024d6749600cc2513fd7520498b4d1ce7b28ff4c0babdb7d7c9"
+bytes = 7255305
+format = "the reference app's octree cloud (oc3)"
+read = "craft-psx cloud::index, cloud::read_points"
+content = "a cloud on the explore alignment's GPU depth maps (with base2, the only same-settings pair: one alignment)"
+units = "internal frame of the explore chunk"
+conventions = "as tiled-12.1-cloud"
+source = "the 25.1 point-cloud build study, GPU depth maps, the explore alignment reused"
+conditions = "full-size alignment, depth downscale 4 Mild; GPU; input alignment shared"
+repeat = false
+cameras = "explore"
+
+# Frozen 2026-12-11 by `cargo xtask accuracy tier2r-reference` (evaluator parallaxcraft-eval/1).
+[[row.measure]]
+value = "rms"
+unit = "m"
+better = "lower"
+group = "cloud"
+reference = 0.004373396455382341
+margin = 0.00009777161061719393
+
+[row.measure.repeats]
+"tiled-12.1-cloud" = 0.004314818008526437
+"tiled-12.8-cloud" = 0.004471168065999535
+"tiled-27.16-cloud" = 0.004373396455382341
+
+[[row.measure]]
+value = "p95"
+unit = "m"
+better = "lower"
+group = "cloud"
+reference = 0.006719419917100566
+margin = 0.00003796483601803402
+
+[row.measure.repeats]
+"tiled-12.1-cloud" = 0.006719419917100566
+"tiled-12.8-cloud" = 0.006576945551971747
+"tiled-27.16-cloud" = 0.0067573847531186
+
+[[row.measure]]
+value = "accuracy"
+unit = "share"
+better = "higher"
+group = "cloud"
+reference = 0.9994136160740997
+margin = 0.000036227869541272106
+
+[row.measure.repeats]
+"tiled-12.1-cloud" = 0.999581084744092
+"tiled-12.8-cloud" = 0.9994136160740997
+"tiled-27.16-cloud" = 0.9993773882045585
+
+[[row.measure]]
+value = "completeness"
+unit = "share"
+better = "higher"
+group = "cloud"
+reference = 0.9934915475205003
+margin = 0.00021055485530840912
+
+[row.measure.repeats]
+"tiled-12.1-cloud" = 0.9934915475205003
+"tiled-12.8-cloud" = 0.9932809926651919
+"tiled-27.16-cloud" = 0.9945890286498819
+
+# ---------------------------------------------------------------------------------------------
+# Surface, synthetic-ring24 (mesh RMS and completeness, AV-028; M5-06 freezes; plans/plan.md §10, M5).
+[[row]]
+id = "surface-ring24"
+fixture = "synthetic-ring24"
+stage = "c08"
+case = "surface"
+profile = "surface"
+exit = "M5"
+mandatory = true
+state = "inventory"
+conditions = ["AV-028 (97.3 % of the depth-map mesh vertices within 5 cm) follows the kit run's conditions; the source (depth maps) and preset decide the result"]
+our_conditions = ["to be fixed by M5-06"]
+missing = [
+    "The kit-run meshes behind AV-028 and the ring_ref model were not kept.",
+    "No two stored meshes share their conditions and alignment: no whole-chain repeat, so no margin yet.",
+]
+
+[[row.artifact]]
+id = "ring7-mesh"
+path = "out/remote/pcr-4gx.11.17-ring7/cpu/project.files/0/0/model/model.zip"
+sha256 = "7c2297f7ad6c1d67f619b4159d654cb07a79b1121da8eb5c85614965a7a45013"
+bytes = 479837
+format = "model container (zip: doc.xml and mesh.ply)"
+read = "craft-psx model::read"
+content = "18,997 vertices and 37,605 faces with colours and confidence; poses: the 'ring7' chunk (the gpu/ copy has the same alignment)"
+units = "internal frame of the chunk"
+conventions = "vertices in the internal frame"
+source = "tools/spec_orthomosaic_ring.py, whole run from the photos (2026-12-05)"
+conditions = "full-size alignment (GPU), depth maps at downscale 2 Mild, quality High, vertex colours"
+repeat = false
+
+[[row.artifact]]
+id = "tiled-12.1-mesh"
+path = "out/remote/pcr-4gx.12.1-tiled-model-plan_sources-r1/work.files/0/0/model/model.zip"
+sha256 = "c39c4299e44e4234607d29a91d85cd9e2eac7ef46a46a1df760d7972b30386ec"
+bytes = 3194262
+format = "model container (zip: doc.xml, mesh.ply, texture)"
+read = "craft-psx model::read"
+content = "3,151 vertices and 6,157 faces; poses: the 'tiled-12.1' chunk"
+units = "internal frame of the chunk"
+conventions = "vertices in the internal frame"
+source = "tiled-model base run, whole run from the photos (2026-12-05)"
+conditions = "full-size alignment, depth maps at downscale 4 Mild; CPU"
+repeat = false
+
+[[row.artifact]]
+id = "tiled-12.8-mesh"
+path = "out/remote/pcr-4gx.12.8-a/work.files/0/0/model/model.zip"
+sha256 = "8f33846ae28be5c2d6c61aa51159512ee9d607d345abf03aaaa1f64797ccdcf5"
+bytes = 3063424
+format = "model container (zip: doc.xml, mesh.ply, texture)"
+read = "craft-psx model::read"
+content = "the mesh of the tiled-12.8 run; poses: the 'tiled-12.8' chunk (another alignment than tiled-12.1-mesh)"
+units = "internal frame of the chunk"
+conventions = "vertices in the internal frame"
+source = "tiled-model run, whole run from the photos (2026-12-05)"
+conditions = "full-size alignment, depth maps at downscale 4 Mild; CPU"
+repeat = false
+
+# ---------------------------------------------------------------------------------------------
+# Plan-view orthomosaic tile shift, synthetic-ring24, against the ideal render (accuracy.md §5;
+# FV-01 freezes; plans/plan.md §10, FV).
+[[row]]
+id = "ortho-ring24"
+fixture = "synthetic-ring24"
+stage = "c10"
+case = "orthomosaic"
+profile = "ortho"
+exit = "FV"
+mandatory = true
+state = "inventory"
+conditions = ["the orthomosaic with its pixel transform, from textured photos, on the run's own surface and alignment"]
+our_conditions = ["to be fixed by FV-01"]
+missing = [
+    "The textured ring24 orthomosaic of the accuracy job (tools/acc_job_ring_ortho.json, kept output /out/res) and the ring_ref ortho rasters were not stored.",
+    "The only stored ring24 orthomosaic (below) was built with the cameras pointed at flat-colour photos: it shows which camera fills each pixel, not texture, so no tile shift can be measured on it.",
+]
+
+[[row.artifact]]
+id = "ring7-ortho-tile"
+path = "out/remote/pcr-4gx.11.17-ring7/cpu/project.files/0/0/orthomosaic/tile-0-0.tif"
+sha256 = "1657bc5555ebd79fb7f622def8ec788f2762e7a34d1d6bca3ec808d8a351f22b"
+bytes = 1434607
+format = "TIFF tile (JPEG chunks), with its mask tile-0-0-p.tif"
+read = "craft-psx ortho::index"
+content = "4051 x 2254 px at 0.0024225 per pixel, flat-colour sources (camera identity per pixel)"
+units = "internal frame of the ring7 chunk (LOCAL_CS)"
+conventions = "the pixel transform of orthomosaic.zip: extent left -5.2194, top 2.5181, right 4.5942, bottom -2.9422"
+source = "tools/spec_orthomosaic_ring.py, on the ring7 mesh, blending disabled, no hole filling"
+conditions = "full-size alignment (GPU), ring7 mesh"
+repeat = false
+
+[[row.artifact]]
+id = "ring7-ortho-doc"
+path = "out/remote/pcr-4gx.11.17-ring7/cpu/project.files/0/0/orthomosaic/orthomosaic.zip"
+sha256 = "46063ab8d5cc412468c5f3cd8ec6e4cf3eeca2d56ea4749d10aaa4f0050f2e98"
+bytes = 3275
+format = "orthomosaic document (zip with doc.xml)"
+read = "craft-psx ortho::index"
+content = "the pixel transform and tiling of ring7-ortho-tile"
+units = "internal frame of the ring7 chunk"
+conventions = "as ring7-ortho-tile"
+source = "as ring7-ortho-tile"
+conditions = "as ring7-ortho-tile"
+repeat = false

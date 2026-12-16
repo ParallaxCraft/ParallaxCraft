@@ -1,0 +1,37 @@
+[package]
+name = "parallaxcraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Layer 7: the desktop app. It builds the in-process engine clients and gives them to the
+# shell of `parallaxcraft-ui`, which reaches them only through `EngineClient`.
+[dependencies]
+craft-dialogs.workspace = true
+craft-host.workspace = true
+craft-menu.workspace = true
+craft-settings.workspace = true
+craft-theme.workspace = true
+craft-theme-store.workspace = true
+craft-ui = { workspace = true, features = ["app"] }
+eframe = { workspace = true, features = ["accesskit", "clipboard", "default_fonts", "wayland", "wgpu", "x11"] }
+egui.workspace = true
+parallaxcraft-client.workspace = true
+parallaxcraft-engine.workspace = true
+# The gpu setting and the device list of the Preferences GPU page.
+parallaxcraft-gpu = { workspace = true, features = ["device"] }
+parallaxcraft-ui.workspace = true
+# The memory budget of the 3D view (the GPU part from the device it draws on).
+parallaxcraft-view3d.workspace = true
+parallaxcraft-worker.workspace = true
+serde.workspace = true
+web-time = "1.1"
+
+# The measurement of the dense cloud view (pxc-9i48): the composition it draws.
+[dev-dependencies]
+parallaxcraft-commands.workspace = true

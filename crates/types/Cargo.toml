@@ -1,0 +1,19 @@
+[package]
+name = "parallaxcraft-types"
+description = "Layer 0: ids, hashes, poses, similarity transforms, statuses, and the sensor schema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nalgebra.workspace = true
+serde.workspace = true
+# float_roundtrip: canonical JSON is read back exactly (a float parsed one ULP off prints in
+# another form, and the canonical check of a stored header fails).
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true

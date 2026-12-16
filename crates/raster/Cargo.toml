@@ -1,0 +1,29 @@
+[package]
+name = "parallaxcraft-raster"
+description = "Layer 2: the plan-view orthomosaic: grid, automatic pixel size, top surface, best image per pixel, gap fill, reduced levels, and the raster schema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Tiny synthetic scenes with rendered photos, for the stage tests of other crates. The module
+# is always built now (the check row of raster.colour runs its scenes); the feature stays for
+# the crates that ask for it.
+testkit = []
+
+[dependencies]
+nalgebra.workspace = true
+rayon.workspace = true
+parallaxcraft-artifact.workspace = true
+parallaxcraft-camera.workspace = true
+parallaxcraft-types.workspace = true
+parallaxcraft-gpu = { workspace = true, features = ["device"] }
+parallaxcraft-visibility = { path = "../visibility" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

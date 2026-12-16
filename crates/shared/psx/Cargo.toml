@@ -1,0 +1,23 @@
+[package]
+name = "craft-psx"
+description = "Read-only reader of the .psx project container of commercial photogrammetry software: the chunk, frame and product documents and the product payloads (tie points, depth maps, surface, orthomosaic tiles, dense cloud); bytes in, no file access, no app dependency"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+# craft-libs, at the one rev of the workspace (platform §3.3): the zip container, the XML
+# documents, the depth maps (OpenEXR), the orthomosaic tiles (TIFF with JPEG and LZW chunks).
+craft-exr = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed", features = ["decode"] }
+craft-jpeg.workspace = true
+craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+# LZW of the TIFF mask and source pages (already in the lock: parallaxcraft-formats).
+weezl = { version = "0.1.12", default-features = false, features = ["alloc"] }

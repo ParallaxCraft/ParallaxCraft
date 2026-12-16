@@ -1,0 +1,120 @@
+# Fixture manifest (plans/plan.md §8.7 rule 1; plans/fv/evaluation.md §8.3 "Manifest fields"),
+# read by parallaxcraft-eval. The pipeline gets only [input]; truth and comparison go to the
+# evaluator only. Thresholds are committed here before the run they judge: the orientation bars of
+# M1 (M1-11), the depth and dense bars of M4-09; the other measures have no bar yet (D23), so their
+# values are reported.
+
+schema = 1
+name = "synthetic-ring24"
+root = "fixtures/synthetic-ring24"
+licence = "MIT OR Apache-2.0 (our own synthetic renders; ATTRIBUTION.md)"
+origin = "The reference repository (../parallaxcraftrev, D10), frozen fixtures at commit 2c360ac; rendered there by tools/render_scene.py (generator.txt). Licence and attribution: ATTRIBUTION.md (pxc-sge)."
+used_for_tuning = false
+
+[checksums]
+file = "SHA256SUMS"
+algorithm = "sha256"
+
+[input]
+photos = "photos"
+variant = "1600 x 1200 JPEG as committed (Git LFS), ideal pinhole, f = 1400 px"
+
+[start]
+focal_px_from_metadata = 1479.2
+note = "AV-004: the Exif focal length (3150 mm) is wrong on purpose; its 35 mm value gives a start of 1479.2 px against the true 1400 px. A comparison states the start each tool used."
+
+[truth]
+provenance = "rendered"
+uncertainty = "rendered geometry: exact cameras and scene description in f64; marker pixels rounded to 0.001 px"
+file = "truth.json"
+format = "ring24"
+
+[alignment]
+datum = "free"
+fit = "similarity"
+anchors = ["img_000", "img_008", "img_016"]
+conditioning_limit = 1e-3
+min_cameras = 3
+
+# The dense and surface measure (plans/fv/evaluation.md §8.4 "Dense and surface"; pxc-58n). The
+# truth is the analytic scene of truth.json (its boxes and the ground z = 0). Proposal: the
+# distance is about one pixel footprint at depth size 1/8 (8.5 mm at full size, cameras at
+# 11.9 m to 13.3 m); the sample spacing is a quarter of it (density = 1 / spacing²); a truth
+# sample is known when two truth cameras see it.
+[geometry]
+volume_min = [-4.0, -4.0, -0.1]
+volume_max = [4.0, 4.0, 3.5]
+distance = 0.05
+density = 6400.0
+seed = 1
+min_views = 2
+# The dense cloud measure (MVP-C6) reduces the cloud on this grid (corner: volume_min). Proposal:
+# a quarter of the 7 mm tier 2R cloud RMS of plans/fv/evaluation.md §8.4.
+cloud_cell = 0.00175
+
+# The depth measure (plans/fv/evaluation.md §8.4 "Depth maps"; MVP-C5): the truth cameras at 1/4
+# of their photos (the size of the reference's stored maps of the tier 2R row, one evaluation pixel
+# per stored sample), in the evaluation volume of [geometry]. Proposal: two samples more than 5 %
+# apart in depth are not joined; a correct depth is within 0.5 % (about the distance of [geometry]
+# at the cameras' 11.9 m to 13.3 m); known empty space ends the distance of [geometry] in front of
+# the surface.
+[depth]
+level = 2
+jump = 0.05
+error_limit = 0.005
+margin = 0.05
+
+# The processing profiles of the tier 2R orientation rows (tests/compare/reference-2c360ac.toml):
+# matching at full and at quarter size, as the reference runs of AV-009 and AV-008.
+[[profile]]
+name = "full"
+note = "C2 detection at full image size: the condition of the full-resolution reference runs (AV-009)"
+steps = { match = { size = "full" } }
+
+[[profile]]
+name = "quarter"
+note = "C2 detection at 1/4: the condition of the quarter-resolution reference runs (AV-008)"
+steps = { match = { size = "1/4" } }
+
+[[profile]]
+name = "depth-quarter"
+note = "C2 detection at full size, C5 at 1/4: the condition of the reference's stored depth maps and clouds (downscale 4 on a full-size alignment), the tier 2R rows depth-ring24 and cloud-ring24"
+steps = { match = { size = "full" }, depth = { size = "1/4" } }
+
+# The orientation bars (plans/fv/evaluation.md §8.4 Proposed targets, "Frozen fixtures of the
+# reference" and "Synthetic sets"; ring radius 11 m): tier 2 truth thresholds, judged with the tier
+# 2R bars of the same three runs. The shipped default profile (detection at 1/2) is held to the
+# quarter bars: the plan states bars for full and quarter size only, and a run with our defaults
+# must pass truth thresholds too (DECIDED, pxc-uwuu, 2026-12-08: never a bar looser than the
+# coarser stated size).
+[thresholds]
+"orientation@full.oriented_share" = { min = 0.98, source = "E §8.4 Synthetic sets: at least 98 % of the eligible images in the expected component" }
+"orientation@full.centre_rms" = { max = 0.0055, source = "E §8.4 Frozen fixtures: camera centre RMS at most 0.05 % of the 11 m ring radius at full matching size (reference 0.01 %, AV-009)" }
+"orientation@full.rotation_mean_deg" = { max = 0.05, source = "E §8.4 Frozen fixtures: rotation mean at most 0.05 deg at full matching size (reference 0.012 deg, AV-009)" }
+"orientation@full.focal_error" = { max = 0.002, source = "E §8.4 Frozen fixtures: focal length within 0.2 % (reference -0.02 %, AV-009)" }
+"orientation@quarter.oriented_share" = { min = 0.98, source = "E §8.4 Synthetic sets: at least 98 % of the eligible images in the expected component" }
+"orientation@quarter.centre_rms" = { max = 0.055, source = "E §8.4 Frozen fixtures: camera centre RMS at most 0.5 % of the 11 m ring radius at quarter matching size (reference 0.37 %, AV-008)" }
+"orientation@quarter.rotation_mean_deg" = { max = 0.2, source = "E §8.4 Frozen fixtures: rotation mean at most 0.2 deg at quarter matching size (reference 0.15 deg, AV-008)" }
+"orientation@quarter.focal_error" = { max = 0.002, source = "E §8.4 Synthetic sets: focal length within 0.2 % where observable" }
+"orientation.oriented_share" = { min = 0.98, source = "E §8.4 Synthetic sets: at least 98 % of the eligible images in the expected component" }
+"orientation.centre_rms" = { max = 0.055, source = "the quarter bar for the default profile (detection at 1/2; DECIDED pxc-uwuu 2026-12-08)" }
+"orientation.rotation_mean_deg" = { max = 0.2, source = "the quarter bar for the default profile (detection at 1/2; DECIDED pxc-uwuu 2026-12-08)" }
+"orientation.focal_error" = { max = 0.002, source = "E §8.4 Synthetic sets: focal length within 0.2 % where observable" }
+# The depth and dense bars of plans/fv/evaluation.md §8.4 Proposed targets (M4-09, pxc-wk92), for the
+# shipped default profile (C5 at 1/2, the plan's "half resolution"). They hold together with the
+# tier 2R rows depth-ring24 and cloud-ring24 (profile depth-quarter). The correct-depth-share and
+# false-prediction limits come from the M4 development study on separate scenes (the object family).
+"depth.valid_share" = { min = 0.9, source = "E §8.4 Proposed targets, Depth maps: on synthetic-ring24 at half resolution, valid share at least 90 %" }
+"depth.relative_error_median" = { max = 0.001, source = "E §8.4 Proposed targets, Depth maps: relative depth error median at most 0.1 %" }
+"depth.relative_error_p90" = { max = 0.005, source = "E §8.4 Proposed targets, Depth maps: relative depth error 90th percentile at most 0.5 %" }
+"depth.correct_share" = { min = 0.91, source = "E §8.4 Proposed targets, Depth maps: the correct-depth-share minimum of the M4 development study of the object family (tests/fixtures/synth/thresholds.toml, dev-object: boxes on the ground seen from rings, the nearest family; pxc-wk92 2026-12-11)" }
+"depth.false_share" = { max = 0.013, source = "E §8.4 Proposed targets, Depth maps: the false-prediction limit of the M4 development study of the object family (tests/fixtures/synth/thresholds.toml, dev-object: boxes on the ground seen from rings, the nearest family; pxc-wk92 2026-12-11)" }
+"dense_cloud.f_score" = { min = 0.95, source = "E §8.4 Proposed targets, Dense: F-score at least 0.95 on synthetic-ring24, at the manifest's distance (5 cm: between 2 reference GSD at depth 1/2, 3.4 cm, and at 1/4, 6.8 cm; DECIDED pxc-wk92)" }
+# The C4 known-rotation case at tier 1 (plan §8.10 row C4; `cargo xtask accuracy c4-frame`), frozen by
+# pxc-dt93 (2026-12-12) on its first run: known rotation 0.0053°, up 0.39° from Z.
+"model_frame.known_rotation_deg" = { max = 0.05, source = "Proposal (pxc-dt93): the box comes back within the orientation case's rotation bar at full size (0.05°); the turn is that of the frame component's cameras against the truth" }
+"model_frame.up_deg" = { max = 1.0, source = "Proposal (pxc-dt93): the boxes tilt the scatter's up 0.39° from the ground's normal on the first run; 1° holds that and refuses a wrong up" }
+
+[budget]
+machine = "any"
+hours = 0.5

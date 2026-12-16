@@ -1,0 +1,3 @@
+[alias]
+# Repository tasks (one binary, crate `xtask`): `cargo xtask synth`, `cargo xtask accuracy`.
+xtask = "run --quiet --package xtask --"

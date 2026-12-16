@@ -1,0 +1,20 @@
+[package]
+name = "parallaxcraft-proto"
+description = "Layer 4: the Transport trait, protocol envelopes, worker and runner messages, versions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+parallaxcraft-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# The host-only write roots of `confine`: not on the web (plans/fv/platform.md §3.3, pxc-u10).
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+cap-std.workspace = true

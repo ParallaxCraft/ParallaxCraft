@@ -1,0 +1,23 @@
+# The settings of the reference run of phone-28, as our step parameters (bead pxc-kq0w, the rule
+# "No drift between settings when measuring"). From fixtures/phone-28/reference-run/run.log:
+# alignment at downscale 4 (1/4 of the photo side), at most 40,000 key points and 1,000 per
+# megapixel (our `feature_limit = "auto"`), 4,000 tie points, guided matching and the stationary
+# filter on; depth maps at downscale 2 (1/2) with the mildest filter; the surface decimated to
+# 10,000,000 faces (its log: "within 10000000; skipping decimation"). `xtask measure` refuses a
+# run judged against the reference whose resolved settings differ from these unless `--why` says
+# why.
+
+[c02]
+size = "1/4"
+feature_limit = "auto"
+feature_limit_per_mpx = "1000"
+tie_point_limit = "4000"
+guided_matching = "on"
+stationary_filter = "on"
+
+[c05]
+size = "1/2"
+filter = "keep_detail"
+
+[c09]
+budget = "10000000"

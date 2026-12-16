@@ -1,0 +1,60 @@
+# Public set SubSurfaceGeoRobo, the 20 m tunnel of the Freiberg silver mine: the underground
+# candidate (plans/fv/evaluation.md §8.4; M4-09). Not committed:
+# `python3 xtask/datasets.py fetch subsurfacegeorobo-20m`. The images are inside a ROS bag;
+# no frames are extracted yet, so no measure is qualified and no gate reads this set as truth.
+# The 80 m loop is not selected: the source gives control points for the 20 m area only.
+
+schema = 1
+name = "subsurfacegeorobo-20m"
+root = "subsurfacegeorobo-20m"
+licence = "CC-BY-4.0 (checked 2026-12-07 on https://doi.org/10.1594/PANGAEA.975532)"
+origin = "Li, Benndorf, Koehler, Loskot (2025): SubSurfaceGeoRobo, PANGAEA, https://doi.org/10.1594/PANGAEA.975532"
+used_for_tuning = false
+
+[download]
+version = "published 2025-03-26"
+page = "https://doi.pangaea.de/10.1594/PANGAEA.975532"
+base = "https://download.pangaea.de/dataset/975532/files/"
+bytes = 13443224252
+
+[checksums]
+file = "subsurfacegeorobo-20m.sha256"
+algorithm = "sha256"
+
+[input]
+photos = "frames"
+variant = "frames of the ZED 2 left camera (1280 x 720) of 02_20m_zed2.bag; not extracted yet"
+
+[truth]
+provenance = "physical"
+uncertainty = "as the source states: scan point cloud with a standard deviation of 1.3 mm in the 20 m area (Riegl VZ-400i); the uncertainty of the 18 total station control points (Trimble S8) is not stated"
+file = "3D_point_cloud_GT.las"
+format = "survey_scan"
+units = "metres"
+frame = "Gauss-Krueger easting, northing, elevation (control_point_coordinate.txt); that the LAS cloud is in the same frame is not checked"
+coverage = "scanned August 2023, updated August 2024; images September 2024; standing water and reflective surfaces"
+
+[[qualification]]
+measure = "dense cloud and surface"
+state = "open"
+truth = "3D_point_cloud_GT.las; domain: the 20 m area, without water and changed surfaces, by rules fixed before the run"
+max_uncertainty = "M4-09 fixes it before a run"
+note = "needs the frames and survey anchors observed in them: the source publishes no image observations of any point"
+
+[[qualification]]
+measure = "check length"
+state = "open"
+truth = "distances between points of control_point_coordinate.txt"
+max_uncertainty = "unknown: the source states no control point uncertainty"
+note = "needs the targets to be identified in the frames"
+
+[[qualification]]
+measure = "station error"
+state = "not_qualified"
+truth = "none"
+max_uncertainty = "not applicable"
+note = "no surveyed camera stations or trajectory"
+
+[budget]
+machine = "one GPU workstation (tier 1)"
+hours = 2.0

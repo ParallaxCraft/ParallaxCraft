@@ -1,0 +1,19 @@
+# The settings of the reference run of phone-42-checker, as our step parameters (bead pxc-kq0w, the rule
+# "No drift between settings when measuring"). From its run log (local only, the bench folder reference-phone-42-checker):
+# alignment at downscale 4 (1/4 of the photo side), at most 40,000 key points and 1,000 per
+# megapixel (our `feature_limit = "auto"`), 4,000 tie points, guided matching and the stationary
+# filter on; depth maps at downscale 2 (1/2) with the mildest filter. `xtask measure` refuses a
+# run judged against the reference whose resolved settings differ from these unless `--why` says
+# why.
+
+[c02]
+size = "1/4"
+feature_limit = "auto"
+feature_limit_per_mpx = "1000"
+tie_point_limit = "4000"
+guided_matching = "on"
+stationary_filter = "on"
+
+[c05]
+size = "1/2"
+filter = "keep_detail"

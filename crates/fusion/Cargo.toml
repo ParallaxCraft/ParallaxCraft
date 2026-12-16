@@ -1,0 +1,43 @@
+[package]
+name = "parallaxcraft-fusion"
+description = "Layer 2: fusion of filtered depth maps: the dense cloud (MVP-C6), later the volume and surface (MVP-C8)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Analytic inputs of tiny synthetic scenes (module `testkit`).
+testkit = ["parallaxcraft-mvs/testkit"]
+# The point fusion on the GPU (module `gpu`): the kernel `fusion.points`, its registry entry, its
+# check row (whose cases are testkit scenes: the self-test of a node runs them).
+gpu = ["dep:parallaxcraft-gpu", "parallaxcraft-gpu/device", "dep:wgpu", "dep:bytemuck", "parallaxcraft-mvs/gpu", "testkit"]
+
+[dependencies]
+# Tables of plain numbers as bytes and back, for the device (wgpu already brings it).
+bytemuck = { version = "1.25", optional = true }
+nalgebra.workspace = true
+parallaxcraft-artifact.workspace = true
+parallaxcraft-camera.workspace = true
+parallaxcraft-gpu = { workspace = true, optional = true }
+parallaxcraft-image.workspace = true
+# A path dependency (it joins the workspace through it): the root manifest stays as it is.
+parallaxcraft-mvs = { path = "../mvs" }
+# A path dependency, as above.
+parallaxcraft-pointcloud = { path = "../pointcloud" }
+parallaxcraft-types.workspace = true
+# The vector form of the re-filter's facing marks (AVX2, chosen at run time).
+pulp.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wgpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+# wgpu's noop device for the tier-0 tests of the kernel (WGSL compiles, bindings validate).
+parallaxcraft-gpu = { workspace = true, features = ["noop"] }
+parallaxcraft-mvs = { path = "../mvs", features = ["testkit"] }

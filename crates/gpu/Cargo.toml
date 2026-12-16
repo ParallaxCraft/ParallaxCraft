@@ -1,0 +1,41 @@
+[package]
+name = "parallaxcraft-gpu"
+description = "Layer 1: the kernel registry, the GPU device and its choice, the compute runner, the check of a kernel against its CPU path, the first kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["device"]
+# The GPU backend: the device (Vulkan, Metal, DirectX 12 through wgpu), the runner, the check
+# of the kernels. Without it (the wasm build) the crate has the registry, the setting and the
+# CPU references only.
+device = [
+    "dep:craft-gpu-device",
+    "dep:pollster",
+    "dep:wgpu",
+    "craft-gpu-device/native-dx12",
+    "craft-gpu-device/native-metal",
+    "craft-gpu-device/native-vulkan",
+]
+# wgpu's noop backend and `runner::noop`: a device with no GPU, for the tier-0 tests of the
+# crates that hold kernels (WGSL compiles, bindings validate, dispatch).
+noop = ["device", "wgpu/noop"]
+
+[dependencies]
+parallaxcraft-types.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+craft-gpu-device = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+
+[dev-dependencies]
+# wgpu's noop backend: a device with no GPU, for the tier-0 tests (WGSL compiles, dispatch).
+wgpu = { workspace = true, features = ["noop"] }
+toml.workspace = true

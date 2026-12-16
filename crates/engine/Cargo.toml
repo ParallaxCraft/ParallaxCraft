@@ -1,0 +1,62 @@
+[package]
+name = "parallaxcraft-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The platform cache folder of the scratch cache (paths::cache_dir).
+craft-settings.workspace = true
+parallaxcraft-artifact.workspace = true
+# The distortion plot of the orientation review evaluates the published camera model.
+parallaxcraft-camera = { path = "../camera" }
+parallaxcraft-client.workspace = true
+parallaxcraft-commands.workspace = true
+parallaxcraft-coord.workspace = true
+parallaxcraft-frame = { path = "../frame" }
+parallaxcraft-gpu = { workspace = true, features = ["device"] }
+parallaxcraft-jobs.workspace = true
+# The start notes and reasons of a sensor, in words (images.sensors).
+parallaxcraft-meta.workspace = true
+parallaxcraft-pipeline = { workspace = true, features = ["adapters"] }
+parallaxcraft-pointcloud = { path = "../pointcloud" }
+parallaxcraft-project.workspace = true
+# The region rectangle of the orthomosaic reader (orthomosaic.region).
+parallaxcraft-raster = { path = "../raster" }
+parallaxcraft-store.workspace = true
+parallaxcraft-types.workspace = true
+parallaxcraft-worker.workspace = true
+nalgebra.workspace = true
+# The blocks of a cloud page are read and checked in parallel (pxc-9i48).
+rayon.workspace = true
+serde.workspace = true
+# The GPU part of the doctor report and its diagnostic bundle (doctor.json).
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+craft-jpeg.workspace = true
+parallaxcraft-synth.workspace = true
+craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }  # the craft-libs rev of the workspace
+nalgebra.workspace = true
+parallaxcraft-image.workspace = true
+parallaxcraft-pipeline = { workspace = true, features = ["adapters", "test-stages"] }
+# An independent reader of the exported PNG files (C13).
+png = "0.18"
+# Path dependencies: the root manifest stays as it is.
+parallaxcraft-fusion = { path = "../fusion" }
+# The C5 ruler (depth_ruler.rs): the frame camera of the reference's reprojection error, and the
+# inflate of its stored maps (PXR24).
+parallaxcraft-camera = { path = "../camera" }
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
+parallaxcraft-mvs = { path = "../mvs", features = ["testkit"] }
+parallaxcraft-raster = { path = "../raster", features = ["testkit"] }
+serde_json.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "parallaxcraft-pointcloud"
+description = "Layer 2: dense cloud blocks, the support-count histogram, the confidence filter, and the octree with levels of detail"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+parallaxcraft-artifact.workspace = true
+parallaxcraft-types.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

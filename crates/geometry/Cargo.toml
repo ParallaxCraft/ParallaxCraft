@@ -1,0 +1,19 @@
+[package]
+name = "parallaxcraft-geometry"
+description = "Layer 0: minimal solvers, robust estimation, triangulation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nalgebra.workspace = true
+parallaxcraft-types.workspace = true
+pulp.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

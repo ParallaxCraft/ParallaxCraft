@@ -1,0 +1,10 @@
+fixture: synthetic-ring24
+command: python -I tools/render_scene.py {out}/photos {out}/truth.json
+  ({out} is this folder; run from the repository root)
+run with: uv run --no-project --python 3.13 --with numpy==2.5.5 --with pillow==13.0.0 \
+  python -I tools/check_fixtures.py --regenerate ring24
+python: 3.13.16
+numpy: 2.5.5
+pillow: 13.0.0
+platform: x86_64 Linux
+generator: tools/render_scene.py git-blob 11ace1592eaeae6e054e065ff85ba3314d9164c9   (find it: git log --find-object=<blob>)

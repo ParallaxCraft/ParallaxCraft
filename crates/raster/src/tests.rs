@@ -1,0 +1,1021 @@
+//! `plan_view_orthomosaic_matches_known_pattern`: the tier-0 cases of MVP-C10 (plans/fv/dense.md
+//! §5.14a, test table; the grid, projection, visibility, pixel-state, and gap-fill cases). Each
+//! case is a tiny analytic scene made by [`crate::testkit`] with photos rendered in the test and
+//! a rotation `Q` that is not trivial; each guards a way the raster can look right and be wrong.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+use crate::blend::{Second, blend, reach};
+use crate::colour::{Image, Sources, colour_layers, colour_rect};
+use crate::fill::{FillMode, FillReport, fill_in_bands};
+use crate::grid::{Grid, Pixels, PlanRect, Reason, Rect, State, plan_extent};
+use crate::pixel_size::{PixelSize, automatic};
+use crate::product::{CheckError, TileEntry, TileOutcome, check_domain};
+use crate::surface::{Scene, TopSurface};
+use crate::testkit::{Kit, Material, ROOF, pattern, rotation_q};
+
+/// Four cameras at height 12 over a 10 × 8 floor, looking at points near below them.
+fn above(kit: &mut Kit) {
+    for (x, y) in [(2.5, 2.0), (7.5, 2.0), (2.5, 6.0), (7.5, 6.0)] {
+        kit.camera([x, y, 12.0], [x + 0.3, y - 0.2, 0.0]);
+    }
+}
+
+/// Colours the whole raster in one rectangle, then fills.
+struct Run {
+    grid: Grid,
+    px: Pixels,
+    layered: u64,
+    fill: FillReport,
+}
+
+fn run(kit: &Kit, pixel: f64) -> Run {
+    run_tiled(kit, pixel, u32::MAX)
+}
+
+fn run_tiled(kit: &Kit, pixel: f64, tile: u32) -> Run {
+    run_as(kit, pixel, tile, TopSurface::FrontFacing)
+}
+
+/// The cases of the fill's checks run with [`FillMode::Gaps`] (its plane and camera rules);
+/// [`run_holes`] runs the default.
+fn run_as(kit: &Kit, pixel: f64, tile: u32, top_surface: TopSurface) -> Run {
+    run_banded(kit, pixel, tile, top_surface, FillMode::Gaps, &[crate::TILE_SIZE]).remove(0)
+}
+
+fn run_holes(kit: &Kit, pixel: f64) -> Run {
+    run_banded(kit, pixel, u32::MAX, TopSurface::FrontFacing, FillMode::Holes, &[crate::TILE_SIZE]).remove(0)
+}
+
+/// [`run_as`], then the gap fill by `mode` of the coloured raster read in bands of each number of
+/// rows.
+fn run_banded(
+    kit: &Kit,
+    pixel: f64,
+    tile: u32,
+    top_surface: TopSurface,
+    mode: FillMode,
+    bands: &[u32],
+) -> Vec<Run> {
+    let q = rotation_q();
+    let (index, cameras, photos) = kit.render(&q);
+    let volume = Kit::volume(&q, [-1.0, -1.0, -1.0], [13.0, 13.0, 5.0]);
+    let scene = Scene::new(&index, Kit::frame(&q), volume, &cameras).with_top_surface(top_surface);
+    let extent = plan_extent(&kit.internal_positions(&q), &scene.frame, &volume).unwrap();
+    let grid = Grid::new(&extent, pixel).unwrap();
+    let mut px = Pixels::empty(grid.width, grid.height, Reason::None);
+    let mut layered = 0;
+    let t = tile.min(grid.width.max(grid.height));
+    let (nx, ny) = grid.tiles(t);
+    for ty in 0..ny {
+        for tx in 0..nx {
+            let r = grid.tile_rect(t, tx, ty);
+            let (tile_px, l) = colour_rect(&scene, &grid, r, |c| {
+                let (w, h) = kit.cameras[c].size;
+                Some(Image { width: w, height: h, bands: 3, data: &photos[c] })
+            })
+            .unwrap();
+            px.blit(r.x0, r.y0, &tile_px);
+            layered += l;
+        }
+    }
+    bands
+        .iter()
+        .map(|&rows| {
+            let mut px = px.clone();
+            let fill = fill_in_bands(&scene, &grid, &mut px, mode, rows);
+            Run { grid, px, layered, fill }
+        })
+        .collect()
+}
+
+impl Run {
+    /// The model position of the centre of pixel i.
+    fn at(&self, i: usize) -> [f64; 2] {
+        self.grid.centre((i % self.grid.width as usize) as u32, (i / self.grid.width as usize) as u32)
+    }
+
+    fn pixels_in(&self, x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<usize> {
+        (0..self.px.state.len())
+            .filter(|&i| {
+                let p = self.at(i);
+                p[0] > x0 && p[0] < x1 && p[1] > y0 && p[1] < y1
+            })
+            .collect()
+    }
+
+    fn state(&self, i: usize) -> (State, Reason) {
+        (State::from_byte(self.px.state[i]).unwrap(), Reason::from_byte(self.px.reason[i]).unwrap())
+    }
+
+    /// The mean absolute colour error, in sRGB [0, 1], of the observed pixels against the pattern
+    /// read at a mapped position.
+    fn error(&self, map: impl Fn([f64; 2]) -> [f64; 2]) -> f64 {
+        let (mut sum, mut n) = (0.0, 0);
+        for i in 0..self.px.state.len() {
+            if self.px.state[i] != State::Observed as u8 {
+                continue;
+            }
+            let p = map(self.at(i));
+            let want = pattern(p[0], p[1]);
+            for k in 0..3 {
+                sum += (self.px.rgb[3 * i + k] as f64 / 255.0 - want[k]).abs();
+            }
+            n += 3;
+        }
+        sum / n as f64
+    }
+}
+
+fn floor_scene(hole: impl Fn(i32, i32) -> bool) -> Kit {
+    let mut kit = Kit::default();
+    kit.floor(0, 10, 0, 8, 0.0, hole);
+    above(&mut kit);
+    kit
+}
+
+#[test]
+fn plan_view_orthomosaic_matches_known_pattern() {
+    let cases: &[(&str, fn())] = &[
+        ("grid: a box that is not a whole number of pixels", grid_rounds_outwards),
+        ("grid: the automatic pixel size is not set by one close photo", automatic_pixel_size),
+        ("grid: the automatic pixel size finds a narrow surface in a wide extent", automatic_narrow_surface),
+        ("grid: the automatic pixel size of oblique photos is their photo pixel", automatic_oblique),
+        ("projection: a pattern with no symmetry in the frame Q", projection),
+        ("visibility: a back face hides a surface", back_face_hides),
+        ("states: an overhang shows the top front face", overhang),
+        ("topmost: a roof facing down is the top and is coloured from below", topmost_roof),
+        ("topmost: a surface seen only from below is coloured, sized and filled", topmost_ceiling),
+        ("states: seams repeat, with any tile split", tile_split),
+        ("states: an omitted tile fails, an empty tile passes", tile_domain),
+        ("tiles: a tile left unoccupied has no top point", unoccupied_tiles_have_no_top),
+        ("source: an observed pixel names the winner (nearest in plan at one height)", source_is_the_winner),
+        (
+            "source: a low camera near in plan does not colour a floor off in height",
+            oblique_camera_near_in_plan,
+        ),
+        (
+            "visibility: a steep rough surface leaves no pixel empty for occlusion",
+            steep_rough_surface_has_no_holes,
+        ),
+        ("gap fill: a small hole is filled and in the fill mask", small_hole),
+        ("gap fill: a large hole is not filled", large_hole),
+        ("gap fill: a masked region is not filled", masked_region),
+        ("gap fill: a gap beside a mask is not filled", gap_beside_mask),
+        ("gap fill: a gap that no image sees is not filled", unseen_gap),
+        ("gap fill: a plane seen only from below is not filled", plane_from_below),
+        ("gap fill: a footprint across a mask is not filled", footprint_across_mask),
+        ("hole fill: an occlusion hole and a gap no image sees are filled", holes_unseen_filled),
+        ("hole fill: a masked region and a hole beside it are not filled", holes_not_masks),
+        ("blend: a known pattern keeps its place, states and sources", blend_keeps_the_pattern),
+        ("blend: an exposure step between photos is spread across the seam", blend_spreads_an_exposure_step),
+        ("blend: tiles with a ring of the reach give the raster of one tile", blend_split),
+        ("blend: a tie takes the lower image id, the second source the other", blend_tie),
+    ];
+    let mut failed = Vec::new();
+    for (name, case) in cases {
+        if let Err(e) = std::panic::catch_unwind(case) {
+            let m = e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()));
+            failed.push(format!("{name}: {}", m.unwrap_or_default()));
+        }
+    }
+    assert!(failed.is_empty(), "failed cases:\n{}", failed.join("\n"));
+}
+
+/// Guards a cut-off edge: the box is rounded outwards from zero of the plan axes, and a point
+/// box has one pixel.
+fn grid_rounds_outwards() {
+    let extent = PlanRect { min: [0.1, -0.07], max: [9.93, 7.6] };
+    let g = Grid::new(&extent, 0.25).unwrap();
+    assert_eq!((g.left, g.top, g.width, g.height), (0, 31, 40, 32));
+    let c = g.corner();
+    assert!(c[0] <= extent.min[0] && c[1] >= extent.max[1]);
+    assert!(c[0] + 40.0 * 0.25 >= extent.max[0] && c[1] - 32.0 * 0.25 <= extent.min[1]);
+    // The centre of the first pixel is half a pixel in from the corner, rows going down.
+    assert_eq!(g.centre(0, 0), [0.125, 7.625]);
+    let point = PlanRect { min: [1.0, 2.0], max: [1.0, 2.0] };
+    let g = Grid::new(&point, 0.5).unwrap();
+    assert_eq!((g.width, g.height), (1, 1));
+}
+
+/// Guards a size set by one close photo: four far cameras (about 0.15 units per photo pixel) and
+/// one close one (about 0.025).
+fn automatic_pixel_size() {
+    let mut kit = floor_scene(|_, _| false);
+    kit.camera([5.0, 4.0, 2.0], [5.0, 4.0, 0.0]);
+    let q = rotation_q();
+    let (index, cameras, _) = kit.render(&q);
+    let volume = Kit::volume(&q, [-1.0, -1.0, -1.0], [13.0, 13.0, 5.0]);
+    let scene = Scene::new(&index, Kit::frame(&q), volume, &cameras);
+    let extent = plan_extent(&kit.internal_positions(&q), &scene.frame, &volume).unwrap();
+    let size = automatic(&scene, &extent);
+    assert!(matches!(size, PixelSize::Size { .. }), "no size: {size:?}");
+    let PixelSize::Size { value, places_with_value, .. } = size else { return };
+    assert!(value > 0.13 && value < 0.2, "size {value}");
+    assert!(places_with_value > 900, "{places_with_value} places");
+}
+
+/// Guards a surface that falls between the places of the first lattice (pxc-e4t: a steep band in
+/// a wide extent gave no size at all): a strip 0.3 wide between the centres of the 32 × 32 lattice,
+/// in an extent stretched to 32 units by two fragments seen from below (they give no top).
+fn automatic_narrow_surface() {
+    let mut kit = Kit::default();
+    kit.quad([5.6, 0.0, 0.0], [5.9, 0.0, 0.0], [5.9, 8.0, 0.0], [5.6, 8.0, 0.0], Material::Floor);
+    for x in [0.0, 31.8] {
+        // Clockwise from above: the normal points down.
+        kit.quad([x, 0.0, 0.0], [x, 0.2, 0.0], [x + 0.2, 0.2, 0.0], [x + 0.2, 0.0, 0.0], Material::Floor);
+    }
+    above(&mut kit);
+    let q = rotation_q();
+    let (index, cameras, _) = kit.render(&q);
+    let volume = Kit::volume(&q, [-1.0, -1.0, -1.0], [33.0, 13.0, 5.0]);
+    let scene =
+        Scene::new(&index, Kit::frame(&q), volume, &cameras).with_top_surface(TopSurface::FrontFacing);
+    let extent = plan_extent(&kit.internal_positions(&q), &scene.frame, &volume).unwrap();
+    assert!(extent.max[0] - extent.min[0] > 31.0, "extent {extent:?}");
+    let size = automatic(&scene, &extent);
+    assert!(matches!(size, PixelSize::Size { .. }), "no size: {size:?}");
+    let PixelSize::Size { value, places_with_value, .. } = size else { return };
+    // The cameras at height 12 with f = 80: about 0.15 units per photo pixel.
+    assert!(value > 0.13 && value < 0.2, "size {value}");
+    assert!(places_with_value as usize >= crate::PIXEL_SIZE_MIN_VALUES, "{places_with_value} places");
+}
+
+/// Guards the pixel of oblique photos (pxc-tocq: the less resolved plan direction gave 1.42 times
+/// the reference's pixel on `phone-28`): four cameras 60° from vertical, 12 units from the floor's
+/// centre, f = 80, so one photo pixel is about 0.15 units there, less on the nearer floor;
+/// stretched along the view it is twice that in the plan.
+fn automatic_oblique() {
+    let mut kit = Kit::default();
+    kit.floor(0, 10, 0, 8, 0.0, |_, _| false);
+    let (h, r) = (12.0 * 0.5, 12.0 * (3.0f64).sqrt() / 2.0);
+    for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+        kit.camera([5.0 + dx * r, 4.0 + dy * r, h], [5.0, 4.0, 0.0]);
+    }
+    let q = rotation_q();
+    let (index, cameras, _) = kit.render(&q);
+    let volume = Kit::volume(&q, [-1.0, -1.0, -1.0], [13.0, 13.0, 8.0]);
+    let scene = Scene::new(&index, Kit::frame(&q), volume, &cameras);
+    let extent = plan_extent(&kit.internal_positions(&q), &scene.frame, &volume).unwrap();
+    let size = automatic(&scene, &extent);
+    // 0.128 (the earlier rule: 0.184, the nearest camera's plan stretch).
+    assert!(matches!(size, PixelSize::Size { value, .. } if value > 0.10 && value < 0.155), "{size:?}");
+}
+
+/// Guards a shift, a mirror, and a wrong axis: the observed colours match the pattern at the
+/// pixel centres, and fit much worse at half a pixel off, mirrored, or with the axes swapped.
+fn projection() {
+    let kit = floor_scene(|_, _| false);
+    let r = run(&kit, 0.25);
+    let observed = r.px.state.iter().filter(|&&s| s == State::Observed as u8).count();
+    assert!(observed as f64 > 0.95 * r.px.state.len() as f64, "{observed} observed");
+    let p = r.grid.pixel;
+    let e0 = r.error(|q| q);
+    assert!(e0 < 0.02, "error at the centres {e0}");
+    for (what, e) in [
+        ("half a pixel along x", r.error(|q| [q[0] + p / 2.0, q[1]])),
+        ("half a pixel along y", r.error(|q| [q[0], q[1] - p / 2.0])),
+        ("mirrored", r.error(|q| [10.0 - q[0], q[1]])),
+        ("axes swapped", r.error(|q| [q[1], q[0]])),
+    ] {
+        assert!(e > 2.0 * e0, "{what}: error {e} is not clearly above {e0}");
+    }
+}
+
+/// Guards colour through an occluder: a roof that faces down (a back face from above) is not
+/// the top surface, but it hides the floor under it from the cameras above.
+fn back_face_hides() {
+    let mut kit = floor_scene(|_, _| false);
+    // Wound so that its normal points down.
+    kit.quad([4.0, 3.0, 3.0], [4.0, 5.0, 3.0], [6.0, 5.0, 3.0], [6.0, 3.0, 3.0], Material::Roof);
+    let r = run(&kit, 0.25);
+    let under = r.pixels_in(4.7, 3.7, 5.3, 4.3);
+    assert!(!under.is_empty());
+    for &i in &under {
+        assert_eq!(r.state(i), (State::Empty, Reason::Occlusion), "pixel at {:?}", r.at(i));
+    }
+    for i in 0..r.px.state.len() {
+        assert_ne!(r.px.rgb[3 * i..3 * i + 3], ROOF, "the roof's colour at {:?}", r.at(i));
+    }
+}
+
+/// Guards the floor through a roof: a roof that faces up is the top surface; the floor under it
+/// never shows, and the pixels count as layered.
+fn overhang() {
+    let mut kit = floor_scene(|_, _| false);
+    kit.quad([4.0, 3.0, 3.0], [6.0, 3.0, 3.0], [6.0, 5.0, 3.0], [4.0, 5.0, 3.0], Material::Roof);
+    let r = run(&kit, 0.25);
+    let under = r.pixels_in(4.2, 3.2, 5.8, 4.8);
+    for &i in &under {
+        assert_eq!(r.state(i).0, State::Observed);
+        assert_eq!(r.px.rgb[3 * i..3 * i + 3], ROOF, "pixel at {:?}", r.at(i));
+    }
+    assert!(r.layered >= under.len() as u64);
+}
+
+/// Guards the `topmost` rule against falling back to the front-facing one: a roof that faces down
+/// over the floor is the top, coloured by the camera under it (never by one above, which sees its
+/// back), and the floor under it is a second layer.
+fn topmost_roof() {
+    let mut kit = floor_scene(|_, _| false);
+    kit.quad([4.0, 3.0, 3.0], [4.0, 5.0, 3.0], [6.0, 5.0, 3.0], [6.0, 3.0, 3.0], Material::Roof);
+    kit.camera([5.0, 4.0, 0.5], [5.0, 4.0, 3.0]);
+    let below = kit.cameras.len() as u32;
+    let r = run_as(&kit, 0.25, u32::MAX, TopSurface::Topmost);
+    let under = r.pixels_in(4.4, 3.5, 5.6, 4.5);
+    assert!(!under.is_empty());
+    for &i in &under {
+        assert_eq!(r.state(i).0, State::Observed, "pixel at {:?}", r.at(i));
+        // The kit's image ids are 1 + the camera index.
+        assert_eq!(r.px.source[i], below, "pixel at {:?}", r.at(i));
+        assert_eq!(r.px.rgb[3 * i..3 * i + 3], ROOF, "pixel at {:?}", r.at(i));
+    }
+    assert!(r.layered >= under.len() as u64);
+}
+
+/// Guards the sign tests that assume an up-facing top (the footprint plane, the pixel size, the
+/// fill's plane): a ceiling that faces down with cameras only below it gives nothing with the
+/// front-facing rule, and with `topmost` its colours, a pixel size, and its one-cell hole filled.
+fn topmost_ceiling() {
+    let mut kit = Kit::default();
+    for cy in 0..8 {
+        for cx in 0..10 {
+            if (cx, cy) != (5, 4) {
+                let (x, y) = (f64::from(cx), f64::from(cy));
+                kit.quad(
+                    [x, y, 0.0],
+                    [x, y + 1.0, 0.0],
+                    [x + 1.0, y + 1.0, 0.0],
+                    [x + 1.0, y, 0.0],
+                    Material::Floor,
+                );
+            }
+        }
+    }
+    for (x, y) in [(2.5, 2.0), (7.5, 2.0), (2.5, 6.0), (7.5, 6.0)] {
+        kit.camera([x, y, -12.0], [x + 0.3, y - 0.2, 0.0]);
+    }
+    assert_eq!(run(&kit, 0.25).px.state.iter().filter(|&&s| s != State::Empty as u8).count(), 0);
+    let r = run_as(&kit, 0.25, u32::MAX, TopSurface::Topmost);
+    let observed = r.px.state.iter().filter(|&&s| s == State::Observed as u8).count();
+    assert!(observed as f64 > 0.95 * (r.px.state.len() - 16) as f64, "{observed} observed");
+    assert!(r.error(|q| q) < 0.02, "error {}", r.error(|q| q));
+    assert_eq!((r.fill.filled_gaps, r.fill.filled_pixels), (1, 16), "{:?}", r.fill);
+    let q = rotation_q();
+    let (index, cameras, _) = kit.render(&q);
+    let volume = Kit::volume(&q, [-1.0, -1.0, -1.0], [13.0, 13.0, 5.0]);
+    let scene = Scene::new(&index, Kit::frame(&q), volume, &cameras).with_top_surface(TopSurface::Topmost);
+    let extent = plan_extent(&kit.internal_positions(&q), &scene.frame, &volume).unwrap();
+    let size = automatic(&scene, &extent);
+    assert!(matches!(size, PixelSize::Size { value, .. } if value > 0.13 && value < 0.2), "{size:?}");
+}
+
+/// Guards seams that move with the split: tiles of 7 pixels give the same raster as one tile, and
+/// the gap fill read in bands of 1 or 7 rows gives the bytes and the report of one band (filled
+/// holes, a hole too wide, a hole beside a mask; gaps split by the bands).
+fn tile_split() {
+    let small = floor_scene(|x, y| (x, y) == (5, 4) || (x, y) == (2, 6));
+    let one = run(&small, 0.25);
+    let tiled = run_tiled(&small, 0.25, 7);
+    assert_eq!(one.px, tiled.px);
+    assert_eq!(one.fill, tiled.fill);
+    let mut beside_mask = floor_scene(|x, y| (x, y) == (5, 4));
+    for c in &mut beside_mask.cameras {
+        c.mask = Some([6.0, 4.0, 7.0, 5.0]);
+    }
+    let mut wide = Kit::default();
+    wide.floor(0, 12, 0, 12, 0.0, |x, y| (2..9).contains(&x) && (2..9).contains(&y));
+    for (x, y) in [(3.0, 3.0), (9.0, 3.0), (3.0, 9.0), (9.0, 9.0)] {
+        wide.camera([x, y, 14.0], [x, y, 0.0]);
+    }
+    for (kit, pixel) in [(&small, 0.25), (&beside_mask, 0.25), (&wide, 0.1)] {
+        for mode in [FillMode::Gaps, FillMode::Holes] {
+            let runs = run_banded(kit, pixel, u32::MAX, TopSurface::FrontFacing, mode, &[u32::MAX, 7, 1]);
+            for (r, rows) in runs[1..].iter().zip([7, 1]) {
+                assert_eq!(runs[0].px, r.px, "{mode:?} in bands of {rows}");
+                assert_eq!(runs[0].fill, r.fill, "{mode:?} in bands of {rows}");
+            }
+        }
+    }
+}
+
+/// Guards the tiles that the stage skips (no colour task): a far, tilted fragment widens the frame;
+/// a tile left unoccupied has no top point at any pixel centre (else the stage would lose
+/// surface), and the empty space between the parts is skipped.
+fn unoccupied_tiles_have_no_top() {
+    use crate::grid::occupied_tiles;
+    let mut kit = floor_scene(|_, _| false);
+    kit.quad([30.0, 20.0, 0.5], [30.7, 20.1, 0.9], [30.6, 20.8, 0.7], [29.9, 20.7, 0.4], Material::Roof);
+    let q = rotation_q();
+    let (index, cameras, _) = kit.render(&q);
+    let volume = Kit::volume(&q, [-1.0, -1.0, -1.0], [33.0, 23.0, 5.0]);
+    let scene = Scene::new(&index, Kit::frame(&q), volume, &cameras);
+    let positions = kit.internal_positions(&q);
+    let extent = plan_extent(&positions, &scene.frame, &volume).unwrap();
+    let grid = Grid::new(&extent, 0.25).unwrap();
+    let tile = 8;
+    let occupied = occupied_tiles(&grid, tile, &scene.frame, &positions, &kit.triangles);
+    let (nx, ny) = grid.tiles(tile);
+    let mut skipped = 0;
+    for ty in 0..ny {
+        for tx in 0..nx {
+            let r = grid.tile_rect(tile, tx, ty);
+            let topped = (r.y0..r.y0 + r.h)
+                .any(|j| (r.x0..r.x0 + r.w).any(|i| scene.top_at(grid.centre(i, j)).is_some()));
+            let o = occupied[(ty * nx + tx) as usize];
+            assert!(o || !topped, "tile {tx}, {ty} has a top point and is not occupied");
+            skipped += usize::from(!o);
+        }
+    }
+    assert!(skipped * 2 > occupied.len(), "{skipped} of {} tiles skipped", occupied.len());
+}
+
+/// Guards a missing tile read as empty space.
+fn tile_domain() {
+    let entry = |tx, ty| TileEntry { tx, ty, outcome: TileOutcome::Empty { reason: Reason::SurfaceGap } };
+    // 300 × 200 pixels in tiles of 256: 2 × 1 tiles.
+    assert_eq!(check_domain(0, 300, 200, 256, vec![entry(1, 0), entry(0, 0)]).unwrap().len(), 2);
+    assert_eq!(
+        check_domain(0, 300, 200, 256, vec![entry(0, 0)]),
+        Err(CheckError::MissingTile { level: 0, tx: 1, ty: 0 })
+    );
+    assert!(check_domain(0, 300, 200, 256, vec![entry(0, 0), entry(1, 0), entry(1, 0)]).is_err());
+    assert!(check_domain(0, 300, 200, 256, vec![entry(0, 0), entry(1, 0), entry(2, 0)]).is_err());
+}
+
+/// Guards the source layer against the winner rule (crate document, "Colour"): on an open floor
+/// the camera nearest in plan sees each point, so it is the source of (nearly) every observed
+/// pixel; no other pixel has a source.
+fn source_is_the_winner() {
+    let kit = floor_scene(|_, _| false);
+    let r = run(&kit, 0.25);
+    let (mut observed, mut nearest) = (0, 0);
+    for i in 0..r.px.state.len() {
+        let source = r.px.source[i];
+        if r.px.state[i] != State::Observed as u8 {
+            assert_eq!(source, crate::grid::NO_SOURCE, "pixel {i} is not observed");
+            continue;
+        }
+        observed += 1;
+        let p = r.at(i);
+        let d = |c: &crate::testkit::KitCamera| (c.centre[0] - p[0]).powi(2) + (c.centre[1] - p[1]).powi(2);
+        let best = (0..kit.cameras.len()).min_by(|&a, &b| d(&kit.cameras[a]).total_cmp(&d(&kit.cameras[b])));
+        // The kit's image ids are 1 + the camera index.
+        nearest += usize::from(best.map(|k| k as u32 + 1) == Some(source));
+    }
+    assert!(nearest as f64 > 0.95 * observed as f64, "{nearest} of {observed} from the nearest camera");
+}
+
+fn hole_pixels(r: &Run) -> Vec<usize> {
+    r.pixels_in(5.0, 4.0, 6.0, 5.0)
+}
+
+/// Guards an unmarked fill: the pixels of a one-cell hole are filled, marked as filled, never
+/// observed, with colours near the pattern.
+fn small_hole() {
+    let kit = floor_scene(|x, y| (x, y) == (5, 4));
+    let r = run(&kit, 0.25);
+    let hole = hole_pixels(&r);
+    assert_eq!(hole.len(), 16);
+    assert_eq!((r.fill.filled_gaps, r.fill.filled_pixels), (1, 16), "{:?}", r.fill);
+    for &i in &hole {
+        assert_eq!(r.state(i), (State::Filled, Reason::None));
+        let p = r.at(i);
+        let want = pattern(p[0], p[1]);
+        for k in 0..3 {
+            assert!((r.px.rgb[3 * i + k] as f64 / 255.0 - want[k]).abs() < 0.2);
+        }
+    }
+}
+
+/// Guards the width limit: a hole of 70 pixels across stays empty.
+fn large_hole() {
+    let mut kit = Kit::default();
+    kit.floor(0, 12, 0, 12, 0.0, |x, y| (2..9).contains(&x) && (2..9).contains(&y));
+    for (x, y) in [(3.0, 3.0), (9.0, 3.0), (3.0, 9.0), (9.0, 9.0)] {
+        kit.camera([x, y, 14.0], [x, y, 0.0]);
+    }
+    let r = run(&kit, 0.1);
+    assert_eq!(r.fill.refused.get("too_wide"), Some(&1), "{:?}", r.fill);
+    for i in r.pixels_in(2.0, 2.0, 9.0, 9.0) {
+        assert_eq!(r.state(i), (State::Empty, Reason::SurfaceGap));
+    }
+}
+
+/// Guards a fill of masked data: a region that every camera masks stays empty with its reason.
+fn masked_region() {
+    let mut kit = floor_scene(|_, _| false);
+    for c in &mut kit.cameras {
+        c.mask = Some([2.0, 2.0, 3.0, 3.0]);
+    }
+    let r = run(&kit, 0.25);
+    let inside = r.pixels_in(2.3, 2.3, 2.7, 2.7);
+    assert!(!inside.is_empty());
+    for i in inside {
+        assert_eq!(r.state(i), (State::Empty, Reason::Mask));
+    }
+    assert_eq!(r.fill.filled_pixels, 0);
+}
+
+/// Guards a gap whose border is not all observed: a hole next to a masked region.
+fn gap_beside_mask() {
+    let mut kit = floor_scene(|x, y| (x, y) == (5, 4));
+    for c in &mut kit.cameras {
+        c.mask = Some([6.0, 4.0, 7.0, 5.0]);
+    }
+    let r = run(&kit, 0.25);
+    // The raster edge can hold a sliver of gap too (the extent is rounded outwards).
+    assert!(r.fill.refused.get("not_enclosed").is_some_and(|&n| n >= 1), "{:?}", r.fill);
+    assert_eq!(r.fill.filled_pixels, 0);
+    for i in hole_pixels(&r) {
+        assert_eq!(r.state(i), (State::Empty, Reason::SurfaceGap));
+    }
+}
+
+/// Guards a fill that no image supports: a plate just above the hole, facing down (not the top
+/// surface), hides the hole's plane from every camera but not its border.
+fn unseen_gap() {
+    let mut kit = floor_scene(|x, y| (x, y) == (5, 4));
+    kit.quad([5.0, 4.0, 0.3], [5.0, 5.0, 0.3], [6.0, 5.0, 0.3], [6.0, 4.0, 0.3], Material::Roof);
+    let r = run(&kit, 0.25);
+    assert_eq!(r.fill.refused.get("no_camera"), Some(&1), "{:?}", r.fill);
+    for i in hole_pixels(&r) {
+        assert_eq!(r.state(i), (State::Empty, Reason::SurfaceGap));
+    }
+}
+
+/// Guards the facing rule of the fill: the cameras above have the hole masked; a camera below
+/// sees the hole's plane through it, from behind, and does not count.
+fn plane_from_below() {
+    let mut kit = floor_scene(|x, y| (x, y) == (5, 4));
+    for c in &mut kit.cameras {
+        c.mask = Some([5.01, 4.01, 5.99, 4.99]);
+    }
+    kit.camera([5.5, 4.5, -6.0], [5.5, 4.4, 0.0]);
+    let r = run(&kit, 0.25);
+    assert_eq!(r.fill.refused.get("no_camera"), Some(&1), "{:?}", r.fill);
+    for i in hole_pixels(&r) {
+        assert_eq!(r.state(i), (State::Empty, Reason::SurfaceGap));
+    }
+}
+
+/// Guards a fill where only part of the hole has an unmasked footprint: the whole hole stays
+/// empty.
+fn footprint_across_mask() {
+    let mut kit = floor_scene(|x, y| (x, y) == (5, 4));
+    for c in &mut kit.cameras {
+        c.mask = Some([5.5, 4.01, 5.99, 4.99]);
+    }
+    let r = run(&kit, 0.25);
+    assert_eq!(r.fill.refused.get("no_camera"), Some(&1), "{:?}", r.fill);
+    for i in hole_pixels(&r) {
+        assert_eq!(r.state(i), (State::Empty, Reason::SurfaceGap));
+    }
+}
+
+/// Guards the default fill (`holes`, owner decision pxc-maec): the floor under a roof that faces
+/// down (empty for occlusion with `gaps`) and a gap that no image sees are filled from their
+/// observed borders, marked filled, never observed.
+fn holes_unseen_filled() {
+    let mut kit = floor_scene(|_, _| false);
+    kit.quad([4.0, 3.0, 3.0], [4.0, 5.0, 3.0], [6.0, 5.0, 3.0], [6.0, 3.0, 3.0], Material::Roof);
+    let r = run_holes(&kit, 0.25);
+    let under = r.pixels_in(4.7, 3.7, 5.3, 4.3);
+    assert!(!under.is_empty());
+    for &i in &under {
+        assert_eq!(r.state(i), (State::Filled, Reason::None), "pixel at {:?}", r.at(i));
+    }
+    assert!(r.fill.filled_gaps >= 1 && !r.fill.refused.contains_key("no_camera"), "{:?}", r.fill);
+    let mut kit = floor_scene(|x, y| (x, y) == (5, 4));
+    kit.quad([5.0, 4.0, 0.3], [5.0, 5.0, 0.3], [6.0, 5.0, 0.3], [6.0, 4.0, 0.3], Material::Roof);
+    let r = run_holes(&kit, 0.25);
+    for i in hole_pixels(&r) {
+        assert_eq!(r.state(i), (State::Filled, Reason::None), "pixel at {:?}", r.at(i));
+    }
+}
+
+/// Guards the masks under the default fill: a masked region stays empty with its reason, and a
+/// hole whose border holds masked pixels is not enclosed.
+fn holes_not_masks() {
+    let mut kit = floor_scene(|_, _| false);
+    for c in &mut kit.cameras {
+        c.mask = Some([2.0, 2.0, 3.0, 3.0]);
+    }
+    let r = run_holes(&kit, 0.25);
+    let inside = r.pixels_in(2.3, 2.3, 2.7, 2.7);
+    assert!(!inside.is_empty());
+    for i in inside {
+        assert_eq!(r.state(i), (State::Empty, Reason::Mask));
+    }
+    let mut kit = floor_scene(|x, y| (x, y) == (5, 4));
+    for c in &mut kit.cameras {
+        c.mask = Some([6.0, 4.0, 7.0, 5.0]);
+    }
+    let r = run_holes(&kit, 0.25);
+    for i in hole_pixels(&r) {
+        assert_eq!(r.state(i), (State::Empty, Reason::SurfaceGap));
+    }
+}
+
+#[allow(dead_code)]
+fn rect(x0: u32, y0: u32, w: u32, h: u32) -> Rect {
+    Rect { x0, y0, w, h }
+}
+
+/// A largest side gives a grid whose longer side is that number or one less, never more, for
+/// extents on and off the lattice origin (the outward rounding can add a pixel at the first
+/// size), and no size for an extent with no length.
+#[test]
+fn long_side_bounds_the_grid() {
+    use crate::pixel_size::for_long_side;
+    let mut bad = Vec::new();
+    for (k, n) in (0..400u32).zip([2u32, 3, 7, 100, 4096].into_iter().cycle()) {
+        // Deterministic extents of varied size, offset, and aspect, straddling zero or not.
+        let t = f64::from(k);
+        let (x0, y0) = ((t * 0.731).sin() * 50.0, (t * 1.37).cos() * 20.0 - 5.0);
+        let (w, h) = (0.01 + (t * 0.193).sin().abs() * 30.0, 0.01 + (t * 0.877).cos().abs() * 30.0);
+        let extent = PlanRect { min: [x0, y0], max: [x0 + w, y0 + h] };
+        let pixel = for_long_side(&extent, n).unwrap();
+        let g = Grid::new(&extent, pixel).unwrap();
+        let side = g.width.max(g.height);
+        if !(n - 1..=n).contains(&side) {
+            bad.push((extent, n, side));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
+    assert_eq!(for_long_side(&PlanRect { min: [1.0, 1.0], max: [1.0, 1.0] }, 10), None);
+}
+
+/// A raster of every state and reason, with colours on the non-empty pixels, from a fixed
+/// sequence: odd sides, so the last reduced row and column have clipped footprints.
+fn mixed_raster(w: u32, h: u32) -> Pixels {
+    let mut px = Pixels::empty(w, h, Reason::SurfaceGap);
+    let mut s = 0x2545_f491_u32;
+    for i in 0..(w * h) as usize {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        // Mostly empty, as on a real raster; runs of non-empty pixels too.
+        let state = match s % 10 {
+            0..=4 => State::Empty,
+            5 => State::Filled,
+            _ => State::Observed,
+        };
+        px.state[i] = state as u8;
+        if state == State::Empty {
+            px.reason[i] = Reason::EMPTY[(s >> 8) as usize % 4] as u8;
+        } else {
+            px.reason[i] = Reason::None as u8;
+            px.rgb[3 * i..3 * i + 3].copy_from_slice(&(s >> 4).to_le_bytes()[..3]);
+        }
+    }
+    px
+}
+
+/// Guards the tile codec's source layer: ids in and out unchanged at level 0 (an observed pixel
+/// with no source included), a tile with no layer read as no source, and a source on a pixel
+/// that is not observed refused.
+#[test]
+fn tile_source_layer() {
+    use crate::grid::NO_SOURCE;
+    use crate::product::{TileHeader, decode_tile, encode_tile};
+    let mut px = mixed_raster(37, 23);
+    for i in 0..px.source.len() {
+        if px.state[i] == State::Observed as u8 {
+            px.source[i] = [7, 1 << 31, NO_SOURCE, 3][i % 4];
+        }
+    }
+    let header = TileHeader { level: 0, tx: 0, ty: 0, width: 37, height: 23 };
+    let (name, bytes) = encode_tile(header, &px).unwrap();
+    assert_eq!(decode_tile(&name, &bytes).unwrap(), (header, px.clone()));
+    let mut bad = px.clone();
+    let filled = bad.state.iter().position(|&s| s == State::Filled as u8).unwrap();
+    bad.source[filled] = 7;
+    let (name, bytes) = encode_tile(header, &bad).unwrap();
+    assert!(decode_tile(&name, &bytes).is_err());
+}
+
+/// Guards the reduced levels against their rule (crate document): rows split over threads, the
+/// clipped footprints of the last row and column, and the skip of all-empty footprints give the
+/// bytes of the plain per-pixel rule.
+#[test]
+fn reduced_level_follows_the_rule() {
+    use crate::grid::{linear_to_srgb, srgb_to_linear};
+    use crate::levels::reduce;
+    for (w, h) in [(37, 23), (1, 5), (6, 1)] {
+        let src = mixed_raster(w, h);
+        let out = reduce(&src);
+        assert_eq!((out.w, out.h), (w.div_ceil(2), h.div_ceil(2)));
+        assert!(out.reason.iter().all(|&r| r == Reason::None as u8));
+        for y in 0..out.h {
+            for x in 0..out.w {
+                let mut cells = Vec::new();
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let (sx, sy) = (2 * x + dx, 2 * y + dy);
+                    if sx < w && sy < h {
+                        cells.push((sy * w + sx) as usize);
+                    }
+                }
+                let st = |s: State| cells.iter().filter(|&&i| src.state[i] == s as u8).count();
+                let (obs, fil) = (st(State::Observed), st(State::Filled));
+                let want = if obs == cells.len() {
+                    State::Observed
+                } else if obs + fil == cells.len() {
+                    State::Filled
+                } else {
+                    State::Empty
+                };
+                let o = (y * out.w + x) as usize;
+                assert_eq!(out.state[o], want as u8, "({x}, {y}) of {w} × {h}");
+                let colour: [u8; 3] = if want == State::Empty {
+                    [0; 3]
+                } else {
+                    let full: Vec<usize> =
+                        cells.iter().copied().filter(|&i| src.state[i] != State::Empty as u8).collect();
+                    std::array::from_fn(|k| {
+                        let sum: f64 = full.iter().map(|&i| srgb_to_linear(src.rgb[3 * i + k])).sum();
+                        linear_to_srgb(sum / full.len() as f64)
+                    })
+                };
+                assert_eq!(out.rgb[3 * o..3 * o + 3], colour, "({x}, {y}) of {w} × {h}");
+            }
+        }
+    }
+}
+
+/// Guards the streamed levels: for every band height, the pyramid gives each reduced level's tile
+/// rows in order with the pixels of [`crate::levels::reduce`] on the whole level above (odd sides,
+/// a last band of a level with an odd number of rows), and every level down to one tile.
+#[test]
+fn pyramid_gives_the_levels_of_the_whole_raster() {
+    use crate::levels::{Pyramid, reduce, reduced_levels};
+    let (w, h, tile) = (37, 45, 4);
+    let src = mixed_raster(w, h);
+    let mut want = vec![src.clone()];
+    for _ in 0..reduced_levels(w, h, tile) {
+        let next = reduce(want.last().unwrap());
+        want.push(next);
+    }
+    for rows in [1, 3, 4, 8, 45] {
+        let mut got: Vec<Pixels> = want.iter().map(|_| Pixels::empty(0, 0, Reason::None)).collect();
+        let mut next = vec![0u32; want.len()];
+        let mut emit = |level: u32, ty: u32, px: &Pixels| -> Result<(), String> {
+            let l = level as usize;
+            if ty != next[l] || (px.h != tile && (ty + 1) * tile < want[l].h) {
+                return Err(format!("level {level}: tile row {ty} of {} rows", px.h));
+            }
+            next[l] += 1;
+            got[l].append_rows(px);
+            Ok(())
+        };
+        let mut pyramid = Pyramid::new(w, h, tile);
+        let mut y0 = 0;
+        while y0 < h {
+            let n = rows.min(h - y0);
+            pyramid.push(&src.crop(&Rect { x0: 0, y0, w, h: n }), &mut emit).unwrap();
+            y0 += n;
+        }
+        pyramid.finish(&mut emit).unwrap();
+        for l in 1..want.len() {
+            assert_eq!(got[l], want[l], "level {l} in bands of {rows}");
+        }
+    }
+}
+
+/// Guards the pixel counts of the manifest: every pixel once, empty ones by their reason code.
+#[test]
+fn counts_cover_every_pixel_by_reason() {
+    use crate::product::Counts;
+    let px = mixed_raster(41, 17);
+    let mut counts = Counts::default();
+    counts.add(&px);
+    let n = |s: State| px.state.iter().filter(|&&b| b == s as u8).count() as u64;
+    assert_eq!((counts.observed, counts.filled), (n(State::Observed), n(State::Filled)));
+    for r in Reason::EMPTY {
+        let want = (0..px.state.len())
+            .filter(|&i| px.state[i] == State::Empty as u8 && px.reason[i] == r as u8)
+            .count() as u64;
+        assert_eq!(counts.empty.get(r.code()).copied().unwrap_or(0), want, "{}", r.code());
+    }
+    assert_eq!(counts.total(), px.state.len() as u64);
+}
+
+/// Colours the raster of `model` (the surface the step reads) from photos rendered from `truth`
+/// (the scene they show), with the cameras of `truth`; no fill.
+fn run_on(truth: &Kit, model: &Kit, pixel: f64) -> Run {
+    let q = rotation_q();
+    let (_, cameras, photos) = truth.render(&q);
+    let index =
+        parallaxcraft_visibility::SurfaceIndex::new(&model.internal_positions(&q), &model.triangles).unwrap();
+    let volume = Kit::volume(&q, [-1.0, -1.0, -1.0], [13.0, 11.0, 5.0]);
+    let scene = Scene::new(&index, Kit::frame(&q), volume, &cameras);
+    let extent = plan_extent(&model.internal_positions(&q), &scene.frame, &volume).unwrap();
+    let grid = Grid::new(&extent, pixel).unwrap();
+    let rect = Rect { x0: 0, y0: 0, w: grid.width, h: grid.height };
+    let (px, layered) = colour_rect(&scene, &grid, rect, |c| {
+        let (w, h) = truth.cameras[c].size;
+        Some(Image { width: w, height: h, bands: 3, data: &photos[c] })
+    })
+    .unwrap();
+    Run { grid, px, layered, fill: FillReport::default() }
+}
+
+/// Guards the score (pxc-fol5): a low camera near in plan sees the floor at a grazing angle, so
+/// a height error of the surface moves its sample far; the high camera further away in plan
+/// colours the floor (the nadir distance chose the low one).
+fn oblique_camera_near_in_plan() {
+    let mut truth = Kit::default();
+    truth.floor(0, 10, 0, 8, 0.0, |_, _| false);
+    truth.camera([2.0, 4.0, 12.0], [7.0, 4.0, 0.0]);
+    truth.camera([5.0, 4.0, 1.5], [7.0, 4.0, 0.0]);
+    let mut model = truth.clone();
+    model.positions.iter_mut().for_each(|p| p[2] = 0.2);
+    let r = run_on(&truth, &model, 0.1);
+    let region = r.pixels_in(6.2, 3.5, 7.8, 4.5);
+    let high = region.iter().filter(|&&i| r.px.source[i] == 1).count();
+    assert!(high as f64 > 0.95 * region.len() as f64, "{high} of {} from the high camera", region.len());
+    // The sample of the high camera moves by 0.2 · 5/12 at most.
+    let e = r.error(|p| p);
+    assert!(e < 0.06, "pattern error {e}");
+}
+
+/// Guards the visibility of a footprint (pxc-fol5): on a steep, rough surface the plane of the top
+/// face passes behind its neighbours, so few sub-samples are seen; the pixel still takes the
+/// camera that sees its top point, and none is left empty for occlusion.
+fn steep_rough_surface_has_no_holes() {
+    let mut truth = Kit::default();
+    truth.floor(0, 12, 0, 10, 0.0, |_, _| false);
+    truth.dome([6.0, 5.0, 0.0], 2.5, 24, |p| 0.04 * (37.0 * p[0]).sin() * (41.0 * p[1] + 29.0 * p[2]).cos());
+    for k in 0..8 {
+        let a = std::f64::consts::TAU * k as f64 / 8.0;
+        let c = truth.camera([6.0 + 7.0 * a.cos(), 5.0 + 7.0 * a.sin(), 5.0], [6.0, 5.0, 0.5]);
+        c.size = (192, 144);
+        c.f = 160.0;
+    }
+    let r = run_on(&truth, &truth, 0.05);
+    let dome = r.pixels_in(3.6, 2.6, 8.4, 7.4);
+    let holes = dome.iter().filter(|&&i| r.state(i) == (State::Empty, Reason::Occlusion)).count();
+    assert_eq!(holes, 0, "{holes} of {} dome pixels empty for occlusion", dome.len());
+}
+
+/// The layers of the blend over a scene (both sources coloured from the photos, each scaled by its
+/// camera's gain), tile by tile, and the blend of the whole raster at `levels`.
+struct Layers {
+    grid: Grid,
+    px: Pixels,
+    second: Second,
+    blended: Pixels,
+}
+
+fn run_layers(kit: &Kit, gains: &[f64], pixel: f64, tile: u32, levels: u32) -> Layers {
+    let q = rotation_q();
+    let (index, cameras, mut photos) = kit.render(&q);
+    for (photo, g) in photos.iter_mut().zip(gains) {
+        for v in photo.iter_mut() {
+            *v = (f64::from(*v) * g).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    let volume = Kit::volume(&q, [-1.0, -1.0, -1.0], [13.0, 13.0, 5.0]);
+    let scene = Scene::new(&index, Kit::frame(&q), volume, &cameras);
+    let extent = plan_extent(&kit.internal_positions(&q), &scene.frame, &volume).unwrap();
+    let grid = Grid::new(&extent, pixel).unwrap();
+    let mut px = Pixels::empty(grid.width, grid.height, Reason::None);
+    let mut second = Second::none(px.state.len());
+    let t = tile.min(grid.width.max(grid.height));
+    let (nx, ny) = grid.tiles(t);
+    for ty in 0..ny {
+        for tx in 0..nx {
+            let r = grid.tile_rect(t, tx, ty);
+            let (tile_px, tile_second, _) = colour_layers(&scene, &grid, r, Sources::Two, |c| {
+                let (w, h) = kit.cameras[c].size;
+                Some(Image { width: w, height: h, bands: 3, data: &photos[c] })
+            })
+            .unwrap();
+            px.blit(r.x0, r.y0, &tile_px);
+            second.blit(grid.width, r.x0, r.y0, &tile_second, r.w);
+        }
+    }
+    let whole = rect(0, 0, grid.width, grid.height);
+    let blended = blend(&whole, &px, &second, (grid.width, grid.height), levels, &whole);
+    Layers { grid, px, second, blended }
+}
+
+/// The mean absolute colour error, in sRGB [0, 1], of the observed pixels of `px` against the
+/// pattern (the frame of `run_as`).
+fn pattern_error(grid: &Grid, px: &Pixels) -> f64 {
+    Run { grid: *grid, px: px.clone(), layered: 0, fill: FillReport::default() }.error(|p| p)
+}
+
+/// Guards a blend that moves or smears the content: on a floor whose photos agree, the blended
+/// colours are as near the pattern as the unblended ones, and the states and sources are those of
+/// the unblended raster (the blend changes colours only).
+fn blend_keeps_the_pattern() {
+    let kit = floor_scene(|_, _| false);
+    let l = run_layers(&kit, &[1.0; 4], 0.25, u32::MAX, 3);
+    let one = run(&kit, 0.25);
+    assert_eq!(l.px, one.px, "the selected layer is the raster of one source");
+    assert!(l.second.source.iter().any(|&s| s != crate::grid::NO_SOURCE), "no pixel has a second source");
+    assert_eq!((&l.blended.state, &l.blended.source), (&l.px.state, &l.px.source));
+    let (flat, blended) = (pattern_error(&l.grid, &l.px), pattern_error(&l.grid, &l.blended));
+    assert!(blended <= flat + 0.005, "blended error {blended}, unblended {flat}");
+}
+
+/// The mean, over the pairs of observed neighbours with different sources, of the colour step of
+/// `px` beyond the step of `reference` (in sRGB levels).
+fn seam_excess(px: &Pixels, reference: &Pixels, w: usize) -> f64 {
+    let (mut sum, mut n) = (0.0, 0);
+    let observed = |p: usize| px.state[p] == State::Observed as u8;
+    for p in 0..px.state.len() {
+        for q in [p + 1, p + w] {
+            if q >= px.state.len() || (q == p + 1 && q % w == 0) || !observed(p) || !observed(q) {
+                continue;
+            }
+            if px.source[p] == px.source[q] {
+                continue;
+            }
+            for k in 0..3 {
+                let step = (f64::from(px.rgb[3 * p + k]) - f64::from(px.rgb[3 * q + k])).abs();
+                let truth = (f64::from(reference.rgb[3 * p + k]) - f64::from(reference.rgb[3 * q + k])).abs();
+                sum += (step - truth).max(0.0);
+                n += 1;
+            }
+        }
+    }
+    assert!(n > 0, "no seam");
+    sum / f64::from(n)
+}
+
+/// Guards the purpose of the blend: one photo a third darker makes a step at its seams; the blend
+/// spreads it, so the excess step across the seams is less than half of the unblended raster's.
+fn blend_spreads_an_exposure_step() {
+    let kit = floor_scene(|_, _| false);
+    let even = run_layers(&kit, &[1.0; 4], 0.25, u32::MAX, 3);
+    let dark = run_layers(&kit, &[0.67, 1.0, 1.0, 1.0], 0.25, u32::MAX, 3);
+    let w = even.grid.width as usize;
+    let flat = seam_excess(&dark.px, &even.px, w);
+    let blended = seam_excess(&dark.blended, &even.blended, w);
+    assert!(flat > 3.0, "the darker photo makes no step: {flat}");
+    assert!(blended < 0.5 * flat, "excess step {blended} blended, {flat} unblended");
+}
+
+/// Guards seams and colours that move with the split: tiles of 7 pixels give the layers of one
+/// tile, and each tile blended from its window (the tile and a ring of the reach) gives the bytes
+/// of the whole raster's blend.
+fn blend_split() {
+    let kit = floor_scene(|x, y| (x, y) == (5, 4));
+    let levels = 2;
+    let one = run_layers(&kit, &[0.8, 1.0, 1.1, 0.9], 0.25, u32::MAX, levels);
+    let tiled = run_layers(&kit, &[0.8, 1.0, 1.1, 0.9], 0.25, 7, levels);
+    assert_eq!((&one.px, &one.second), (&tiled.px, &tiled.second));
+    let (g, r) = (&one.grid, reach(levels));
+    assert!(r < g.width / 2, "the reach covers the raster: no window is tested");
+    let w = g.width;
+    let (nx, ny) = g.tiles(7);
+    for ty in 0..ny {
+        for tx in 0..nx {
+            let t = g.tile_rect(7, tx, ty);
+            let x0 = t.x0.saturating_sub(r);
+            let y0 = t.y0.saturating_sub(r);
+            let window =
+                rect(x0, y0, (t.x0 + t.w + r).min(g.width) - x0, (t.y0 + t.h + r).min(g.height) - y0);
+            let px = blend(
+                &window,
+                &one.px.crop(&window),
+                &one.second.crop(w, &window),
+                (g.width, g.height),
+                levels,
+                &t,
+            );
+            assert_eq!(px, one.blended.crop(&t), "tile {tx}, {ty}");
+        }
+    }
+}
+
+/// Guards seams that depend on the order of equal scores: two cameras at the same place see every
+/// point with the same score, so every pixel takes the lower image id and its second source is
+/// the other; their photos agree, so the blend gives the colours of one source to a level.
+fn blend_tie() {
+    let mut kit = Kit::default();
+    kit.floor(0, 10, 0, 8, 0.0, |_, _| false);
+    for _ in 0..2 {
+        kit.camera([5.0, 4.0, 14.0], [5.2, 3.9, 0.0]);
+    }
+    let l = run_layers(&kit, &[1.0, 1.0], 0.25, u32::MAX, 3);
+    let mut observed = 0;
+    for p in 0..l.px.state.len() {
+        if l.px.state[p] != State::Observed as u8 {
+            continue;
+        }
+        observed += 1;
+        // The kit's image ids are 1 + the camera index.
+        assert_eq!((l.px.source[p], l.second.source[p]), (1, 2), "pixel {p}");
+        for k in 0..3 {
+            let d = i32::from(l.blended.rgb[3 * p + k]) - i32::from(l.px.rgb[3 * p + k]);
+            assert!(d.abs() <= 1, "pixel {p}: blended {d} levels from its source");
+        }
+    }
+    assert!(observed > 1000, "{observed} observed pixels");
+}

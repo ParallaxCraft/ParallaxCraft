@@ -1,0 +1,21 @@
+[package]
+name = "parallaxcraft-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Layer 7: the web target. In the MVP it compiles the shell for wasm32 with no viewer and no
+# commands (app subplan §10 row M0-07; the web build that shows the shell is M0-15). It depends
+# on no engine, coordinator, worker, or local file access (plans/fv/platform.md §3.3 "Web build
+# dependencies").
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+egui.workspace = true
+parallaxcraft-ui.workspace = true

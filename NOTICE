@@ -1,0 +1,11 @@
+ParallaxCraft
+Copyright (c) 2026 the ParallaxCraft authors
+
+ParallaxCraft is licensed under MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).
+
+ParallaxCraft is an independent photogrammetry program, not affiliated with any other photogrammetry
+software or its makers. Names of other products, where they appear, are used only to say what data
+a file format or a tool of ours can read or write.
+
+The notices of the dependencies are those of their own licences. The list of the dependencies
+with their licences comes from `cargo deny list`; `deny.toml` holds the licences that we allow.

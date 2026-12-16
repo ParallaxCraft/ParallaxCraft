@@ -1,0 +1,194 @@
+# A pipeline file (version 1): the C1 to C13 graph of MVP-00, with every step and its switch.
+# Run it with:  parallaxcraft-cli pipeline run examples/stub-run.toml --request-id stub-run-1
+#
+# Relative paths are relative to the folder of this file. Setup edits (add_images and the C7
+# threshold) come before the first computation step; each job step binds the results it reads
+# by step id. Every step can be switched off with `enabled = false`: it makes nothing, and a step
+# that reads it reads the current product of its kind made by a step of the same kind (for a
+# switched-off decimate a decimated surface, never the full one). With several such products, or
+# none current, the switched-off step names one: `product = "<header>"`. With none, the request
+# is refused before it changes the project.
+
+version = 1
+on_failure = "stop"
+
+[project]
+path = "stub-run.pxc"
+mode = "create"
+
+[[step]]
+id = "photos"
+kind = "add_images"
+folder = "photos"
+
+# Excluded images (setup edits, before the first computation step): the images named by label (the
+# file name without its extension, as `images list` shows it) stay in the inventory with their
+# features, and the match, depth and orthomosaic steps leave them out and count them
+# (`excluded_images`). `include_images` takes them back. For example:
+#   [[step]]
+#   id = "skip-blurred"
+#   kind = "exclude_images"
+#   images = ["IMG_0012", "IMG_0013"]
+# The CLI also excludes by sharpness: `images list <project> --sort sharpness` shows the lowest
+# first, and `images exclude <project> --below-sharpness <value>` excludes every image below a value
+# you pick (there is no default value).
+
+# C7: a setup edit, saved in the project before the job: the minimum support count of a point,
+# a whole number from 1 to 255 (a point at the value is kept). The mesh and the point export read
+# it from the pinned revision; the dense cloud never does. An optional `max = 9` (1 to 255, at
+# least the value) keeps only the points up to it in the point export and the cloud view, to look
+# at the weak points; the mesh never reads it. The step saves both: without `max`, no maximum.
+[[step]]
+id = "threshold"
+kind = "confidence_threshold"
+value = 4
+
+# C1: lists the folders, reads and hashes every photo.
+[[step]]
+id = "ingest"
+kind = "ingest"
+
+# C2: the features of each photo, all pairs matched and verified, tracks, and the tie points.
+# params.size: the image size of detection, "2x" (an upscale), "full", "1/2" (default), "1/4" or "1/8".
+# params.feature_limit: key points per image, "auto" (1,000 per megapixel, 8,000 to 40,000) or a whole
+# number, 0 keeps all. params.tie_point_limit: tie points per image, a minimum with a bounded surplus
+# (default 4,000), 0 keeps all. params.feature_limit_per_mpx: the rate of "auto", key points per
+# megapixel (default 1,000; only with "auto"). params.pair_selection: "all" (default) or "list";
+# with "list", params.pairs_file names a text file with one pair of image labels per line (two
+# labels split by a comma or by white space, `#` starts a comment line), relative to this file.
+[[step]]
+id = "match"
+kind = "match"
+inputs = ["ingest"]
+params = { size = "1/2", feature_limit = "auto", tie_point_limit = 4000 }
+
+# C3: the orientation from the image list and the matches: camera poses, one calibration per
+# sensor, and the tie points. It always starts again from the start calibrations. Its step
+# parameters take their defaults here; set them with, for example,
+# `params = { terms = ["f", "cx", "cy", "k1", "k2", "k3", "p1", "p2", "b1"], auto_terms = "off", min_track_length = 3 }`
+# (terms: the calibration terms to adjust for every sensor, from f, cx, cy, k1 to k4, p1 to p4,
+# b1, b2; [] fixes them all; not set: each sensor's saved states, the default set f, cx, cy, k1,
+# k2, k3, p1, p2; auto_terms: on holds a term that leaves the image position unfixed, off
+# estimates every free term, default on; min_track_length: the fewest images of a tie point,
+# 2 to 1000, default 2; principal_point: "sensor", one principal point per sensor, or "photo",
+# one per photo with the focal length and distortion shared, for phones whose stabilisation
+# moves the sensor between photos, default sensor).
+[[step]]
+id = "orient"
+kind = "orient"
+inputs = ["ingest", "match"]
+
+# C4: a job step with a state result (the model frame).
+[[step]]
+id = "frame"
+kind = "model_frame"
+inputs = ["orient"]
+
+# C5: reads the photos through the image list, the orientation, and its model frame. Its step
+# parameters take their defaults here; set them with, for example,
+# `params = { size = "1/4", filter = "keep_detail", neighbours = 16 }` (size: full, 1/2, 1/4, 1/8,
+# 1/16, default 1/2; filter: off, keep_detail, balanced, remove_more, default keep_detail;
+# neighbours: the neighbour images per depth map, 1 to 16, default 16).
+[[step]]
+id = "depth"
+kind = "depth"
+inputs = ["ingest", "orient", "frame"]
+
+# C6: `params = { density = 50, colours = "off" }` (density 1 to 400 percent, default 100;
+# colours on or off, default on: off reads no photo, and the cloud and its export have no colour).
+[[step]]
+id = "dense"
+kind = "dense_cloud"
+inputs = ["depth"]
+
+# C8: the surface with vertex colours, from the filtered depth maps (not the cloud). It reads the
+# saved threshold; `params = { threshold = 5 }` overrides it for this step (1 to 255, or "auto").
+# `params = { partial_input = true }` permits a depth product with absent items.
+# `params = { colours = "off" }` makes the surface without vertex colours (default "on"); the
+# decimated surface then has none either, and a surface export writes none. The size and filter
+# of the depth maps are those of the depth step.
+[[step]]
+id = "mesh"
+kind = "mesh"
+inputs = ["depth"]
+
+# C9: a second surface with at most `budget` faces (required, 1 to 2^31) and new vertex colours;
+# the full surface is kept. At or below the budget the step gives the surface back unchanged.
+[[step]]
+id = "decimate"
+kind = "decimate"
+inputs = ["mesh"]
+params = { budget = 100000 }
+
+# C10: the plan-view orthomosaic of one surface, the full mesh or the decimated surface (bind
+# exactly one), in the model frame, coloured from the photos. params.pixel_size: "auto" (the default)
+# or a positive number in model units. params.long_side: the largest side in pixels (at least 2)
+# in place of a numeric pixel size. params.region: a plan rectangle [min_x, min_y, max_x, max_y] in
+# model units (default: the whole work volume). params.fill: false leaves the gaps of the surface
+# empty (default true: small enclosed gaps are filled and kept apart in the fill mask).
+[[step]]
+id = "ortho"
+kind = "orthomosaic"
+inputs = ["ingest", "frame", "decimate"]
+params = { pixel_size = "auto" }
+
+# C11 to C13: exports, published by the engine to these paths with no replacement.
+# C11: the points in the range of the saved confidence filter, with a side file, in a new folder.
+# params: format ("ply", the default, or "text": one point a line), ply_encoding ("binary" or
+# "ascii", for ply only), normals, colours, confidence ("on", the default: written when the cloud
+# holds it, or "off"), shift (an array [x, y, z] subtracted from every coordinate; default none).
+[[step]]
+id = "points"
+kind = "export_points"
+inputs = ["dense", "frame"]
+path = "exports/{project}-{step}.txt"
+params = { format = "ply", ply_encoding = "binary" }
+
+# C12: the oriented cameras in the model frame, in a new folder: cameras.json (photo paths
+# relative to the folder) and, when the camera model maps exactly, the COLMAP text model
+# (cameras.txt, images.txt, points3D.txt). mode ("original_photos" or "undistorted_images") has
+# no default; names ("file", the default: COLMAP image names are relative to image_root, which
+# then has no default; "label": the image labels, no image_root); tie_points ("on", the default:
+# points3D.txt with its tracks; "off": no point and no observation); colmap_encoding ("text", the
+# default, or "binary": cameras.bin, images.bin, points3D.bin); shift = [x, y, z] in file units
+# (default [0, 0, 0]); component = <id> when the orientation has several components.
+# mode = "undistorted_images" writes each oriented photo again as pinhole images with mask files,
+# views.json (each written image to its photo) and the COLMAP model of the written images; names
+# and image_root have no effect there. Its settings: principal_point ("kept", the default, or
+# "centred"), pixels ("kept", the default, or "square"), views ("cover", the default: every usable
+# pixel, several views for a wide fisheye; "one_cropped": one view of the photo's size),
+# image_format ("png", the default, "jpeg", "tiff"), jpeg_quality (1 to 100, default 90).
+[[step]]
+id = "cameras"
+kind = "export_cameras"
+inputs = ["ingest", "orient", "frame"]
+path = "exports/{project}-{step}"
+params = { mode = "original_photos", image_root = "photos" }
+
+# C13: the orthomosaic as a PNG (the default), JPEG, or TIFF with a mask file and a side file in a
+# new folder. params: format ("png", "jpeg", "tiff"), background ("black", "white"), jpeg_quality
+# (1 to 100, for jpeg only), copy_long_side (a smaller copy, at least 1 pixel), world_file ("off",
+# "on": a .pgw, .jgw or .tfw beside each image, for a raster parallel to the XY plane); for tiff
+# only: tiff_compression ("none", "lzw", "deflate"), tiff_layout ("auto", "tiled", "strips"),
+# bigtiff ("auto", "on").
+[[step]]
+id = "raster"
+kind = "export_raster"
+inputs = ["ortho", "frame"]
+params = { format = "png", background = "black" }
+path = "exports/{project}-{step}"
+enabled = true
+
+# C13: the surface with vertex colours as a PLY (the default), OBJ, glTF, or GLB with a side file in a
+# new folder. params: format ("ply", "obj", "gltf", "glb"), ply_encoding ("binary", "ascii", for
+# ply only), gltf_scale (a positive number, required for gltf and glb: the assumed scale, for
+# viewing only), normals ("off", "on": computed from the faces when the surface holds none),
+# colours and confidence ("on", "off"), precision ("auto" or 0 to 17 digits after the decimal
+# point, for obj and ascii ply only), shift ([x, y, z] or "x,y,z", subtracted from every position).
+[[step]]
+id = "surface"
+kind = "export_surface"
+inputs = ["decimate", "frame"]
+params = { format = "ply" }
+path = "exports/{project}-{step}"
+enabled = true

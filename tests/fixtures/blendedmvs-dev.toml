@@ -1,0 +1,118 @@
+# Public set BlendedMVS, the development scene (plans/fv/evaluation.md §8.4; M4-09). Not
+# committed: `python3 xtask/datasets.py fetch blendedmvs-dev` fetches it by byte range from the
+# split zip of the release. Scene rule (fixed before any run): of the scene ids in sorted order
+# with 50 to 100 images, the first is the development scene, the second is blendedmvs-eval.
+# The rules below are fixed from the rendered depth before any run (pxc-wk92); this scene is the
+# development part: its values are reported and propose the limits of blendedmvs-eval
+# (`cargo xtask accuracy blendedmvs-dev-study`).
+
+schema = 1
+name = "blendedmvs-dev"
+root = "blendedmvs-dev"
+licence = "CC-BY-4.0 (checked 2026-12-07 in the README of https://github.com/YoYo000/BlendedMVS)"
+origin = "BlendedMVS (Yao et al., CVPR 2020), low-res set of release v1.0.0, scene 58c4bb4f4a69c55606122be4"
+# The pair-selection codebook was trained on 4 blended images of each of the 113 scenes.
+used_for_tuning = true
+
+[download]
+version = "v1.0.0"
+page = "https://github.com/YoYo000/BlendedMVS/releases/tag/v1.0.0"
+member_prefix = "BlendedMVS/58c4bb4f4a69c55606122be4/"
+skip_suffixes = ["_masked.jpg"]
+bytes = 153947263
+parts = [
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.z01",
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.z02",
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.z03",
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.z04",
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.z05",
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.z06",
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.z07",
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.z08",
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.z09",
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.z10",
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.z11",
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.z12",
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.z13",
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.z14",
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.z15",
+  "https://github.com/YoYo000/BlendedMVS/releases/download/v1.0.0/BlendedMVS.zip",
+]
+
+[checksums]
+file = "blendedmvs-dev.sha256"
+algorithm = "sha256"
+
+[input]
+photos = "blended_images"
+variant = "768 x 576 blended JPEG (low-res set), without the _masked copies"
+
+[truth]
+provenance = "rendered"
+uncertainty = "rendered reference geometry: exact for the reconstructed mesh it was rendered from, and no statement about the real place"
+file = "rendered_depth_maps"
+format = "blended_mvs"
+units = "the arbitrary units of the source reconstruction, not metres"
+frame = "the frame of cams/*_cam.txt (world-to-camera extrinsic and pinhole intrinsic on the 768 x 576 grid of the images and PFM depth maps); not stated by the source, settled on this scene (pxc-wk92): the intrinsic puts (0, 0) at the corner of the first pixel and the PFM rows run from the bottom (cross-view depth agreement median 3.6e-5 relative, against 2.1e-4 for the centre convention and 3.4e-3 with the rows as stored; crates/eval/src/truth.rs)"
+coverage = "pixels with a positive rendered depth; the mesh is incomplete, so an empty pixel has no truth"
+
+[[qualification]]
+measure = "depth maps"
+state = "qualified"
+truth = "rendered_depth_maps/*.pfm with cams/*_cam.txt; domain: pixels with a positive depth"
+max_uncertainty = "none: the claim is accuracy on the BlendedMVS rendered reference, never physical accuracy"
+note = "pixel-centre convention settled on this scene (frame above)"
+
+# The depth and dense rules (plans/fv/evaluation.md §8.4; the rule for a set with depth maps and no
+# surface). Fixed from the rendered depth before any run: median depth 1.0185, median pixel
+# footprint 0.00176 at 768 x 576. The distance is two footprints at the shipped depth size (1/2):
+# 0.007; the grid cell a quarter of it (about one rendered footprint, the spacing of the lifted
+# truth); the volume holds every lifted truth sample (min -1.471 -0.167 -1.310, max 1.377 1.166
+# 0.589) with a margin. density and seed are not used by the rendered-truth measures.
+[alignment]
+datum = "free"
+fit = "similarity"
+conditioning_limit = 1e-3
+min_cameras = 3
+
+[geometry]
+volume_min = [-1.6, -0.3, -1.45]
+volume_max = [1.5, 1.3, 0.75]
+distance = 0.007
+density = 330000.0
+seed = 1
+min_views = 2
+cloud_cell = 0.00175
+
+# Level 0: the rendered maps are on the photo grid. The error limit is the synthetic sets'
+# relative 0.5 %; the margin of known empty space is the distance.
+[depth]
+level = 0
+jump = 0.05
+error_limit = 0.005
+margin = 0.007
+
+[[qualification]]
+measure = "dense cloud and surface"
+state = "qualified"
+truth = "the valid depth samples lifted with their cameras, one per cell of the grid of [geometry] (cloud_cell), in its volume, held by at least min_views maps"
+max_uncertainty = "none: as for depth maps"
+note = "no reference surface is used (the textured meshes of v1.0.4 are not checked for a common frame)"
+
+[[qualification]]
+measure = "camera pose"
+state = "not_qualified"
+truth = "cams/*_cam.txt"
+max_uncertainty = "unknown"
+note = "the cameras are a reconstruction of another tool, not independent truth"
+
+[[qualification]]
+measure = "metric scale and control"
+state = "not_qualified"
+truth = "none"
+max_uncertainty = "not applicable"
+note = "no units, no control or check points, no measured length"
+
+[budget]
+machine = "one GPU workstation (tier 1)"
+hours = 1.0

@@ -1,0 +1,36 @@
+# Fixture manifest (plans/plan.md §8.7 rule 1; plans/fv/evaluation.md §8.3 "Manifest fields"),
+# read by parallaxcraft-eval. The pipeline gets only [input]; truth and comparison go to the
+# evaluator only.
+#
+# phone-42-checker (bead pxc-5vuf): 42 handheld photos of a printed checkerboard of known geometry
+# (9 x 6 inner corners, 25.0 mm squares, flat), a globe, a stone tile and a cable on a tiled floor.
+# Its truth is the board: the corners measured in 18 photos and its known spacing and flatness,
+# read by crate::board. No reference run yet. No thresholds yet: the values are reported (D23).
+
+schema = 1
+name = "phone-42-checker"
+root = "fixtures/phone-42-checker"
+licence = "the photos belong to the operator (fixtures/phone-42-checker/README.md); licence text in ATTRIBUTION.md is open (pxc-i1t8)"
+origin = "42 handheld iPhone 16 photos, 2026-12-07; board corners and a lens calibration measured with OpenCV 5.1.0 (fixtures/phone-42-checker/README.md)"
+used_for_tuning = false
+
+# An independent lens calibration (OpenCV on the board corners): a comparison, never truth.
+comparison = ["truth/opencv-calibration.json"]
+
+[checksums]
+file = "files.sha256"
+algorithm = "sha256"
+
+[input]
+photos = "photos"
+variant = "5712 x 4284 JPEG as committed (Git LFS), the stored grid"
+
+[truth]
+provenance = "physical"
+uncertainty = "the board's printed geometry (25.0 mm squares, caliper-checked; flat on a wooden board) and its corners measured in the photos (about 0.1 to 0.3 px); no camera truth"
+file = "truth/corners.json"
+format = "checkerboard"
+
+[budget]
+machine = "one GPU workstation (tier 1)"
+hours = 2.0

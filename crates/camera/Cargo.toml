@@ -1,0 +1,21 @@
+[package]
+name = "parallaxcraft-camera"
+description = "Layer 0: camera models, distortion, projection, back-projection to rays, derivatives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nalgebra.workspace = true
+parallaxcraft-types.workspace = true
+pulp.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+parallaxcraft-eval.workspace = true
+proptest.workspace = true

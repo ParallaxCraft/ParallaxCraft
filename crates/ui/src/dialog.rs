@@ -1,0 +1,404 @@
+//! The dialog host: one dialog for every stage, from its parameter schema (app subplan §6.5
+//! "Dialogs for steps", "Settings with no effect").
+//!
+//! A stage gives only its schema ([`StageUi`]). The host shows a basic part and an "Advanced"
+//! part; each setting with no effect in the chosen combination is disabled, and the dialog says
+//! why; the run action sends every value explicitly, so the command never takes a default the
+//! user did not see. A required parameter (no default, D14.4) starts empty and blocks the run
+//! until it is given. A stage that reads one product of a kind ([`StageUi::input`]) shows the
+//! input it reads: the one current product of that kind, or a choice when there are several
+//! (app subplan §2.1 step 10). The host is a choice of this package (`pxc-oo1`), not a plan rule: the plan
+//! asks each stage for its dialog from its schema and names no shared code.
+//!
+//! The form follows the reference's step dialogs (UI-015, UI-016; `pxc-hw4`): a "General" group
+//! and a collapsed "Advanced" group; a control with no effect stays in its place, disabled; the
+//! dialog opens with the values last run in this project, marks each value that is not the
+//! default (◆) and gives it a reset; OK starts the job and the progress window opens.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use craft_host::PickRequest;
+use egui::Ui;
+use parallaxcraft_client::{Command, ProductRow};
+use parallaxcraft_pipeline::info::{ADVANCED, ParamKind, ParamSpec};
+
+use crate::stages::{StageUi, Values};
+use crate::tr::Tr;
+
+/// An open stage dialog.
+#[derive(Clone, Debug)]
+pub struct Dialog {
+    pub entry: &'static StageUi,
+    /// The text of each value as the user typed or chose it.
+    pub values: Values,
+    /// Why a typed value is refused, by key.
+    pub errors: BTreeMap<String, String>,
+    pub advanced_open: bool,
+    /// The chosen input product (its header), when [`StageUi::input`] has several current ones.
+    pub input: Option<String>,
+    /// The preflight estimate line of the job system for [`Dialog::estimated`] (tasks, time,
+    /// disk space; plans/fv/jobs.md §4.12): the UI makes no estimate of its own.
+    pub estimate: Option<String>,
+    /// The values and input that the estimate was asked for; another value asks again.
+    pub estimated: Option<(Values, Option<String>)>,
+}
+
+/// The key under which the command of a stage gets the header of its input product.
+pub const INPUT_KEY: &str = "input";
+
+impl Dialog {
+    /// A dialog with the default of every parameter.
+    pub fn new(entry: &'static StageUi) -> Self {
+        let values = entry.params().map(|p| (p.key.to_string(), p.default.to_string())).collect();
+        Self {
+            entry,
+            values,
+            errors: BTreeMap::new(),
+            advanced_open: false,
+            input: None,
+            estimate: None,
+            estimated: None,
+        }
+    }
+
+    /// A dialog with the values last run (UI-016), each checked again by its spec; a key the
+    /// schema no longer has is dropped, and a value it now refuses shows its reason.
+    pub fn with_values(entry: &'static StageUi, last: Option<&Values>) -> Self {
+        let mut dialog = Self::new(entry);
+        for (key, value) in last.into_iter().flatten() {
+            if entry.param(key).is_some() && dialog.values.get(key) != Some(value) {
+                dialog.set(key, value);
+            }
+        }
+        dialog.advanced_open =
+            entry.params().any(|p| entry.group_of(p.key) == Some(ADVANCED) && !dialog.is_default(p.key));
+        dialog
+    }
+
+    /// Whether the value of `key` is its default.
+    pub fn is_default(&self, key: &str) -> bool {
+        let Some(spec) = self.entry.param(key) else { return true };
+        self.values.get(key).is_none_or(|v| v == spec.default)
+    }
+
+    /// Sets a value, checked by its spec.
+    pub fn set(&mut self, key: &str, text: &str) {
+        let Some(spec) = self.entry.param(key) else { return };
+        // A parameter whose default is empty (`component`) is optional: empty leaves the choice
+        // to the stage.
+        let checked =
+            if text.is_empty() && spec.default.is_empty() { Ok(String::new()) } else { spec.check(text) };
+        match checked {
+            Ok(canonical) => {
+                self.errors.remove(key);
+                self.values.insert(key.into(), canonical);
+            }
+            Err(reason) => {
+                self.errors.insert(key.into(), reason);
+                self.values.insert(key.into(), text.into());
+            }
+        }
+    }
+
+    /// The settings with no effect now, with the reason of each.
+    pub fn inert(&self) -> Vec<(&'static str, String)> {
+        (self.entry.inert)(&self.values)
+    }
+
+    /// The command with every value explicit, or the reasons it cannot run.
+    pub fn command(
+        &self,
+        project: &Path,
+        products: &[ProductRow],
+        request_id: String,
+    ) -> Result<Command, Vec<String>> {
+        let blocked = self.blocked(products);
+        if !blocked.is_empty() {
+            return Err(blocked);
+        }
+        let mut values = self.values.clone();
+        if let Ok(Some(input)) = self.chosen_input(products) {
+            values.insert(INPUT_KEY.into(), input.header.clone());
+        }
+        Ok((self.entry.command_of)(project, &values, products, request_id))
+    }
+
+    /// Why the run cannot start now: a refused value, a required value not given, or no input
+    /// product to read.
+    pub fn blocked(&self, products: &[ProductRow]) -> Vec<String> {
+        let mut reasons: Vec<String> = self.errors.values().cloned().collect();
+        for spec in self.entry.params().filter(|p| p.required()) {
+            if self.values.get(spec.key).is_none_or(String::is_empty) {
+                reasons.push(format!("{}: required, give a value", spec.key));
+            }
+        }
+        if let Err(reason) = self.chosen_input(products) {
+            reasons.push(reason);
+        }
+        reasons
+    }
+
+    /// The current products the stage can read.
+    pub fn inputs<'a>(&self, products: &'a [ProductRow]) -> Vec<&'a ProductRow> {
+        let Some(kind) = self.entry.input else { return Vec::new() };
+        products.iter().filter(|p| p.kind == kind && p.current).collect()
+    }
+
+    /// The input product the run reads: the chosen one, or the only current one. None for a
+    /// stage with no input kind.
+    fn chosen_input<'a>(&self, products: &'a [ProductRow]) -> Result<Option<&'a ProductRow>, String> {
+        let Some(kind) = self.entry.input else { return Ok(None) };
+        let inputs = self.inputs(products);
+        if let Some(chosen) = inputs.iter().find(|p| self.input.as_deref() == Some(p.header.as_str())) {
+            return Ok(Some(chosen));
+        }
+        match inputs.as_slice() {
+            [] => Err(format!("no current {kind}: make one first")),
+            [one] => Ok(Some(one)),
+            _ => Err(format!("several current {kind} products: choose the input")),
+        }
+    }
+
+    /// Shows the dialog body: the notes of the stage on the project's products, then the
+    /// fields; the window's footer has Run and Cancel.
+    pub fn show(&mut self, ui: &mut Ui, tr: &Tr, products: &[ProductRow]) {
+        self.input_field(ui, tr, products);
+        for note in (self.entry.notes)(&self.values, products) {
+            ui.label(note);
+        }
+        let inert = self.inert();
+        // The parts in the order of the schema's groups: the basic part ("General") first,
+        // then each named group, then the folded "Advanced" part.
+        let mut parts: Vec<(Option<&'static str>, Vec<&'static ParamSpec>)> = Vec::new();
+        for spec in self.entry.params() {
+            let group = self.entry.group_of(spec.key);
+            match parts.iter_mut().find(|(g, _)| *g == group) {
+                Some((_, specs)) => specs.push(spec),
+                None => parts.push((group, vec![spec])),
+            }
+        }
+        parts.sort_by_key(|(g, _)| match *g {
+            None => 0,
+            Some(ADVANCED) => 2,
+            Some(_) => 1,
+        });
+        let mut advanced = Vec::new();
+        for (group, specs) in parts {
+            let title = match group {
+                None => "General".to_string(),
+                Some(ADVANCED) => {
+                    advanced = specs;
+                    continue;
+                }
+                Some(name) => param_label(name),
+            };
+            ui.label(egui::RichText::new(tr.t(&title)).strong());
+            ui.group(|ui| {
+                for spec in specs {
+                    self.field(ui, tr, spec, &inert);
+                }
+            });
+        }
+        if !advanced.is_empty() {
+            let header = egui::CollapsingHeader::new(tr.t("Advanced")).default_open(self.advanced_open);
+            let shown = header.show(ui, |ui| {
+                for spec in advanced {
+                    self.field(ui, tr, spec, &inert);
+                }
+            });
+            self.advanced_open = shown.openness > 0.5;
+        }
+        // A value not known says so, never 0; a time is an estimate, not a promise (app
+        // subplan §6.5 "Dialogs for steps").
+        let estimate = self.estimate.as_deref().unwrap_or(tr.t("not known"));
+        ui.label(format!("{} {estimate}", tr.t("Estimate:")));
+    }
+
+    /// Whether the estimate shown is not for the values and input of now.
+    pub fn estimate_stale(&self) -> bool {
+        self.estimated.as_ref().is_none_or(|(values, input)| *values != self.values || *input != self.input)
+    }
+
+    /// The input product the run reads: shown when there is one, chosen when there are several.
+    fn input_field(&mut self, ui: &mut Ui, tr: &Tr, products: &[ProductRow]) {
+        if self.entry.input.is_none() {
+            return;
+        }
+        let inputs = self.inputs(products);
+        let shown = |p: &ProductRow| format!("{} {}, job {} ({:.8})", p.kind, p.scope, p.job, p.header);
+        match inputs.as_slice() {
+            [] => {
+                if let Err(reason) = self.chosen_input(products) {
+                    ui.colored_label(ui.visuals().error_fg_color, reason);
+                }
+            }
+            [one] => {
+                ui.label(format!("{} {}", tr.t("Input:"), shown(one)));
+            }
+            many => {
+                let selected = self
+                    .chosen_input(products)
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| tr.t("choose").to_string(), shown);
+                let mut chosen = self.input.clone();
+                ui.horizontal(|ui| {
+                    let name = tr.t("Input:");
+                    let label = ui.label(name);
+                    let combo = egui::ComboBox::from_id_salt("pxc-dialog-input")
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for p in many {
+                                ui.selectable_value(&mut chosen, Some(p.header.clone()), shown(p));
+                            }
+                        })
+                        .response;
+                    crate::panes::name_field(combo, &label, name);
+                });
+                self.input = chosen;
+            }
+        }
+    }
+
+    fn field(&mut self, ui: &mut Ui, tr: &Tr, spec: &ParamSpec, inert: &[(&'static str, String)]) {
+        let reason = inert.iter().find(|(k, _)| *k == spec.key).map(|(_, r)| r.clone());
+        let mut text = self.values.get(spec.key).cloned().unwrap_or_default();
+        let before = text.clone();
+        let caption = param_label(spec.key);
+        let changed = !self.is_default(spec.key);
+        let mut reset = false;
+        ui.add_enabled_ui(reason.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                let name = tr.t(&caption);
+                let label = ui.label(name);
+                let field = match spec.kind {
+                    // A choice reads in words (`keep_detail` → "keep detail", `2x` → "2x
+                    // (upscale)"); its value stays the word of the pipeline file, the CLI and MCP.
+                    ParamKind::Choice(words) => Some(
+                        egui::ComboBox::from_id_salt(("param", spec.key))
+                            .selected_text(choice_label(&text))
+                            .show_ui(ui, |ui| {
+                                for w in words {
+                                    ui.selectable_value(&mut text, (*w).to_string(), choice_label(w));
+                                }
+                            })
+                            .response,
+                    ),
+                    // A file the step reads: an Open picker beside the field, which the row
+                    // names itself.
+                    ParamKind::Path => {
+                        let request = PickRequest::open(spec.key).title(name);
+                        crate::paths::path_field(ui, name, &mut text, request);
+                        None
+                    }
+                    // A folder the step reads or writes (the image root of a camera export).
+                    ParamKind::Folder => {
+                        let request = PickRequest::folder(spec.key).title(name);
+                        crate::paths::path_field(ui, name, &mut text, request);
+                        None
+                    }
+                    ParamKind::Integer { .. }
+                    | ParamKind::IntegerOrAuto { .. }
+                    | ParamKind::IntegerOrLargest { .. }
+                    | ParamKind::IntegerOrNone { .. }
+                    | ParamKind::DecimalOrAuto
+                    | ParamKind::DecimalOrNone
+                    | ParamKind::Decimal
+                    | ParamKind::Number { .. }
+                    | ParamKind::Region
+                    | ParamKind::Vector3
+                    | ParamKind::Rotation
+                    | ParamKind::WordSet(_) => Some(ui.text_edit_singleline(&mut text)),
+                };
+                if let Some(field) = field {
+                    crate::panes::name_field(field, &label, name);
+                }
+                if changed {
+                    // The mark has a shape and a text; the reset names its setting.
+                    ui.label(format!("◆ {}", tr.t("changed")));
+                    let reset_name = format!("{} {name}", tr.t("Reset to the default:"));
+                    reset = ui.button(tr.t("Default")).accessible_name(reset_name).clicked();
+                }
+            });
+        });
+        if let Some(reason) = reason {
+            ui.label(format!("{} {reason}", tr.t("No effect:")));
+        }
+        if let Some(error) = self.errors.get(spec.key) {
+            ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+        }
+        if reset {
+            text = spec.default.to_string();
+        }
+        if text != before {
+            self.set(spec.key, &text);
+        }
+    }
+}
+
+/// The caption of a parameter: its key in words (`detection_size` → "Detection size"). The key
+/// stays the name in the pipeline file, the CLI and MCP.
+pub fn param_label(key: &str) -> String {
+    let words = key.replace('_', " ");
+    let mut chars = words.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// The words a choice shows: the upscale value `2x` reads "2x (upscale)" (owner 2026-12-07),
+/// any other value its word with spaces for underscores.
+fn choice_label(word: &str) -> String {
+    if word == "2x" { "2x (upscale)".into() } else { word.replace('_', " ") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stages::stub;
+
+    /// The run sends every value explicitly, defaults included; a refused value blocks the run
+    /// with its reason.
+    #[test]
+    fn the_run_sends_every_value_explicitly() {
+        let mut d = Dialog::new(&stub::ENTRY);
+        let cmd = d.command(Path::new("/p/p"), &[], "r".into());
+        assert!(
+            matches!(cmd, Ok(Command::DenseCloudMake { density: Some(100), partial_input: false, .. })),
+            "the defaults, sent explicitly: {cmd:?}"
+        );
+        d.set("density", "0");
+        assert!(d.command(Path::new("/p/p"), &[], "r".into()).is_err());
+        d.set("density", "50");
+        d.set("partial_input", "true");
+        let cmd = d.command(Path::new("/p/p"), &[], "r".into());
+        assert!(
+            matches!(cmd, Ok(Command::DenseCloudMake { density: Some(50), partial_input: true, .. })),
+            "{cmd:?}"
+        );
+    }
+
+    /// A dialog opens with the values last run (UI-016): a value of a key the schema does not
+    /// have is dropped, a remembered value is marked as not the default, and the reset gives the
+    /// default back.
+    #[test]
+    fn a_dialog_opens_with_the_values_last_run() {
+        let last: Values =
+            [("density".to_string(), "50".to_string()), ("gone".to_string(), "1".to_string())].into();
+        let mut d = Dialog::with_values(&stub::ENTRY, Some(&last));
+        assert_eq!(d.values.get("density").map(String::as_str), Some("50"));
+        assert!(!d.values.contains_key("gone"));
+        assert!(!d.is_default("density") && d.is_default("partial_input"));
+        d.set("density", "100");
+        assert!(d.is_default("density"));
+        assert_eq!(param_label("partial_input"), "Partial input");
+    }
+
+    /// A setting with no effect is named with its reason.
+    #[test]
+    fn an_inert_setting_has_its_reason() {
+        let mut d = Dialog::new(&stub::ENTRY);
+        assert!(d.inert().is_empty());
+        d.set("partial_input", "true");
+        assert_eq!(d.inert().first().map(|(k, _)| *k), Some("density"));
+    }
+}

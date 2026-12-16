@@ -1,0 +1,17 @@
+[package]
+name = "parallaxcraft-meta"
+description = "Layer 1: capture metadata from Exif, and the start values and sensor key that come from it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+craft-metadata.workspace = true
+craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }  # the craft-libs rev of the workspace
+parallaxcraft-types.workspace = true
+serde.workspace = true

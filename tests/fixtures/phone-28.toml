@@ -1,0 +1,71 @@
+# Fixture manifest (plans/plan.md §8.7 rule 1; plans/fv/evaluation.md §8.3 "Manifest fields"),
+# read by parallaxcraft-eval. The pipeline gets only [input]; truth and comparison go to the
+# evaluator only. Thresholds are committed here before the run they judge; none yet: the MVP
+# measures have no bar (D23), so their values are reported.
+#
+# phone-28 has no truth (D16, D18): its runs show completion, time and product checks, never
+# an accuracy claim. Its reference run (commercial photogrammetry software) is for diagnostics only.
+
+schema = 1
+name = "phone-28"
+root = "fixtures/phone-28"
+licence = "CC-BY-4.0 for the photos, which belong to the owner (D29; ATTRIBUTION.md)"
+origin = "28 handheld iPhone 16 photos, 2026-12-05, copied from the reference on commercial photogrammetry software; reference run job pcr-6fv2.1-ref3 (commercial photogrammetry software, version 2.3.2)"
+used_for_tuning = false
+
+# Reference comparison artifacts: diagnostics only (D18), never truth.
+comparison = ["reference-run"]
+
+# The functional condition of the C3 gate (plans/plan.md §8.10; plans/fv/evaluation.md §8.3
+# "phone-28 checks and diagnostics"), frozen by pxc-l07 (MVP-C3) before the run it judges. The
+# product check `poses` (crates/eval/src/cases.rs) fails its record when the tracks, poses or
+# calibrations are not valid or no solution status is reported; its value
+# `largest_component_images` is judged by the threshold below.
+[[conditions]]
+id = "c03-eligible"
+stage = "c03"
+text = "the 28 eligible images: each oriented in one component or named with its reason"
+
+[[conditions]]
+id = "c03-one-component"
+stage = "c03"
+text = "at least 90 % of the eligible images (26) with valid poses in one component (Proposal)"
+
+[[conditions]]
+id = "c03-valid-product"
+stage = "c03"
+text = "valid tracks, poses and calibrations, and the reported solution status of plans/plan.md §8.10"
+
+[thresholds."poses.largest_component_images"]
+min = 26
+source = "plans/fv/evaluation.md §8.3 \"phone-28 checks and diagnostics\": 26 of 28 in one component (Proposal); plans/plan.md §8.10"
+
+[thresholds."poses.eligible_images"]
+min = 28
+source = "plans/fv/evaluation.md §8.3 \"phone-28 checks and diagnostics\": the 28 eligible images"
+
+# The C1 product check `image_list` (MVP-C1, pxc-swyv): the 28 photos of the fixture, each listed once
+# and eligible.
+[thresholds."image_list.images"]
+max = 28
+source = "fixtures/phone-28: 28 photos, each listed once (plans/fv/sparse.md §5.1)"
+
+[thresholds."image_list.eligible_images"]
+min = 28
+source = "plans/fv/evaluation.md §8.3 \"phone-28 checks and diagnostics\": the 28 eligible images"
+
+[checksums]
+file = "files.sha256"
+algorithm = "sha256"
+
+[input]
+photos = "photos"
+variant = "4032 x 3024 JPEG as committed (Git LFS), the stored grid"
+
+[truth]
+provenance = "none"
+uncertainty = "no truth"
+
+[budget]
+machine = "one GPU workstation (tier 1)"
+hours = 2.0

@@ -1,0 +1,13 @@
+[package]
+name = "craft-colmap"
+description = "COLMAP sparse model types, the PINHOLE, OPENCV, OPENCV_FISHEYE and FULL_OPENCV projection, and the writer and strict reader of the text and binary models; bytes out, no app dependency"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

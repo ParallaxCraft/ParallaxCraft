@@ -1,0 +1,4593 @@
+[
+ {
+  "id": "agarwal2010-bundle-adjustment-large",
+  "cite": "Agarwal, Snavely, Seitz, Szeliski. \"Bundle adjustment in the large.\" ECCV 2010.",
+  "year": 2010,
+  "doi": "10.1007/978-3-642-15552-9_3",
+  "url": "https://doi.org/10.1007/978-3-642-15552-9_3",
+  "pdf": "https://grail.cs.washington.edu/projects/bal/bal.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "agrawal2012-flat-refractive-geometry",
+  "cite": "Agrawal, Ramalingam, Taguchi, Chari. \"A theory of multi-layer flat refractive geometry.\" CVPR 2012.",
+  "year": 2012,
+  "doi": "10.1109/CVPR.2012.6248073",
+  "url": "https://doi.org/10.1109/CVPR.2012.6248073",
+  "pdf": "https://www.merl.com/publications/docs/TR2012-047.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "albl2015-r6p-rolling-shutter",
+  "cite": "Albl, Kukelova, Pajdla. \"R6P – rolling shutter absolute camera pose.\" CVPR 2015.",
+  "year": 2015,
+  "doi": "10.1109/CVPR.2015.7298842",
+  "url": "https://doi.org/10.1109/CVPR.2015.7298842",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2015/papers/Albl_R6P_-_Rolling_2015_CVPR_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "arandjelovic2012-three-things-retrieval",
+  "cite": "Arandjelović, Zisserman. \"Three things everyone should know to improve object retrieval.\" CVPR 2012.",
+  "year": 2012,
+  "doi": "10.1109/CVPR.2012.6248018",
+  "url": "https://doi.org/10.1109/CVPR.2012.6248018",
+  "pdf": "https://www.robots.ox.ac.uk/~vgg/publications/2012/Arandjelovic12/arandjelovic12.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "arandjelovic2013-all-about-vlad",
+  "cite": "Arandjelović, Zisserman. \"All about VLAD.\" CVPR 2013.",
+  "year": 2013,
+  "doi": "10.1109/CVPR.2013.207",
+  "url": "https://doi.org/10.1109/CVPR.2013.207",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2013/papers/Arandjelovic_All_About_VLAD_2013_CVPR_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "axelsson2000-adaptive-tin-dem",
+  "cite": "Axelsson. \"DEM generation from laser scanner data using adaptive TIN models.\" International Archives of Photogrammetry and Remote Sensing 2000.",
+  "year": 2000,
+  "doi": null,
+  "url": "https://www.isprs.org/proceedings/XXXIII/congress/part4/111_XXXIII-part4.pdf",
+  "pdf": "https://www.isprs.org/proceedings/XXXIII/congress/part4/111_XXXIII-part4.pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "barath2020-magsac-plusplus",
+  "cite": "Barath, Noskova, Ivashechkin, Matas. \"MAGSAC++, a fast, reliable and accurate robust estimator.\" CVPR 2020.",
+  "year": 2020,
+  "doi": "10.1109/CVPR42600.2020.00138",
+  "url": "https://doi.org/10.1109/CVPR42600.2020.00138",
+  "pdf": "https://arxiv.org/pdf/1912.05909",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "barnes2009-patchmatch",
+  "cite": "Barnes, Shechtman, Finkelstein, Goldman. \"PatchMatch.\" SIGGRAPH 2009.",
+  "year": 2009,
+  "doi": "10.1145/1576246.1531330",
+  "url": "https://doi.org/10.1145/1576246.1531330",
+  "pdf": "https://gfx.cs.princeton.edu/pubs/Barnes_2009_PAR/patchmatch.pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "baumker2001-direct-georeferencing",
+  "cite": "Bäumker, Heimes. \"New calibration and computing method for direct georeferencing of image and scanner data using the position and angular data of an hybrid inertial navigation system.\" OEEPE Workshop on Integrated Sensor Orientation 2001.",
+  "year": 2001,
+  "doi": null,
+  "url": "https://www.eurosdr.net/sites/default/files/uploaded_files/eurosdr_publication_ndeg_43.pdf",
+  "pdf": "https://www.eurosdr.net/sites/default/files/uploaded_files/eurosdr_publication_ndeg_43.pdf",
+  "areas": [
+   "georef"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "besag1986-dirty-pictures",
+  "cite": "Besag. \"On the statistical analysis of dirty pictures.\" Journal of the Royal Statistical Society, Series B, 1986.",
+  "year": 1986,
+  "doi": "10.1111/j.2517-6161.1986.tb01412.x",
+  "url": "https://doi.org/10.1111/j.2517-6161.1986.tb01412.x",
+  "pdf": null,
+  "areas": [
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "besl1992-icp-registration",
+  "cite": "Besl, McKay. \"A method for registration of 3-D shapes.\" IEEE TPAMI 1992.",
+  "year": 1992,
+  "doi": "10.1109/34.121791",
+  "url": "https://doi.org/10.1109/34.121791",
+  "pdf": null,
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "bhowmick2014-divide-conquer-sfm",
+  "cite": "Bhowmick, Patra, Chatterjee, Govindu, Banerjee. \"Divide and conquer: efficient large-scale structure from motion using graph partitioning.\" ACCV 2014.",
+  "year": 2014,
+  "doi": "10.1007/978-3-319-16808-1_19",
+  "url": "https://doi.org/10.1007/978-3-319-16808-1_19",
+  "pdf": "https://vigir.missouri.edu/~gdesouza/Research/Conference_CDs/ACCV_2014/pages/PDF/741.pdf",
+  "areas": [
+   "sparse",
+   "cluster"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "bleyer2011-patchmatch-stereo",
+  "cite": "Bleyer, Rhemann, Rother. \"PatchMatch Stereo – stereo matching with slanted support windows.\" BMVC 2011.",
+  "year": 2011,
+  "doi": "10.5244/C.25.14",
+  "url": "https://doi.org/10.5244/C.25.14",
+  "pdf": "https://www.bmva-archive.org.uk/bmvc/2011/proceedings/paper14/paper14.pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "boykov2001-graph-cuts",
+  "cite": "Boykov, Veksler, Zabih. \"Fast approximate energy minimization via graph cuts.\" IEEE TPAMI 2001.",
+  "year": 2001,
+  "doi": "10.1109/34.969114",
+  "url": "https://doi.org/10.1109/34.969114",
+  "pdf": "https://www.csd.uwo.ca/~yuri/Papers/pami01.pdf",
+  "areas": [
+   "texture",
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "boykov2004-maxflow-comparison",
+  "cite": "Boykov, Kolmogorov. \"An experimental comparison of min-cut/max-flow algorithms for energy minimization in vision.\" IEEE TPAMI 2004.",
+  "year": 2004,
+  "doi": "10.1109/TPAMI.2004.60",
+  "url": "https://doi.org/10.1109/TPAMI.2004.60",
+  "pdf": "https://www.csd.uwo.ca/~yuri/Papers/pami04.pdf",
+  "areas": [
+   "dense",
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "bredies2010-total-generalized-variation",
+  "cite": "Bredies, Kunisch, Pock. \"Total generalized variation.\" SIAM Journal on Imaging Sciences 2010.",
+  "year": 2010,
+  "doi": "10.1137/090769521",
+  "url": "https://doi.org/10.1137/090769521",
+  "pdf": null,
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "brown1966-decentering-distortion",
+  "cite": "Brown, D. \"Decentering distortion of lenses.\" Photogrammetric Engineering 1966.",
+  "year": 1966,
+  "doi": null,
+  "url": "https://web.archive.org/web/20180312205006/https://www.asprs.org/wp-content/uploads/pers/1966journal/may/1966_may_444-462.pdf",
+  "pdf": "https://web.archive.org/web/20180312205006/https://www.asprs.org/wp-content/uploads/pers/1966journal/may/1966_may_444-462.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "brown1971-close-range-calibration",
+  "cite": "Brown, D. \"Close-range camera calibration.\" Photogrammetric Engineering 1971.",
+  "year": 1971,
+  "doi": null,
+  "url": "https://web.archive.org/web/2018/https://www.asprs.org/wp-content/uploads/pers/1971journal/aug/1971_aug_855-866.pdf",
+  "pdf": "https://web.archive.org/web/2018/https://www.asprs.org/wp-content/uploads/pers/1971journal/aug/1971_aug_855-866.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "brown2005-multi-scale-patches",
+  "cite": "Brown, Szeliski, Winder. \"Multi-image matching using multi-scale oriented patches.\" CVPR 2005.",
+  "year": 2005,
+  "doi": "10.1109/CVPR.2005.235",
+  "url": "https://doi.org/10.1109/CVPR.2005.235",
+  "pdf": "https://www.microsoft.com/en-us/research/wp-content/uploads/2005/06/cvpr05.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "brown2007-panoramic-stitching",
+  "cite": "Brown, Lowe. \"Automatic panoramic image stitching using invariant features.\" IJCV 2007.",
+  "year": 2007,
+  "doi": "10.1007/s11263-006-0002-3",
+  "url": "https://doi.org/10.1007/s11263-006-0002-3",
+  "pdf": "https://www.cs.ubc.ca/~lowe/papers/07brown.pdf",
+  "areas": [
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "bujnak2008-p4p-focal",
+  "cite": "Bujnak, Kukelova, Pajdla. \"A general solution to the P4P problem for camera with unknown focal length.\" CVPR 2008.",
+  "year": 2008,
+  "doi": "10.1109/CVPR.2008.4587793",
+  "url": "https://doi.org/10.1109/CVPR.2008.4587793",
+  "pdf": "https://cmp.felk.cvut.cz/~kukelova/publications/Bujnak-Kukelova-Pajdla-CVPR-2008.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "burt1983-multiresolution-spline",
+  "cite": "Burt, Adelson. \"A multiresolution spline with application to image mosaics.\" ACM ToG 1983.",
+  "year": 1983,
+  "doi": "10.1145/245.247",
+  "url": "https://doi.org/10.1145/245.247",
+  "pdf": "https://persci.mit.edu/pub_pdfs/spline83.pdf",
+  "areas": [
+   "texture",
+   "ortho"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "chambolle2011-primal-dual",
+  "cite": "Chambolle, Pock. \"A first-order primal-dual algorithm for convex problems with applications to imaging.\" Journal of Mathematical Imaging and Vision 2011.",
+  "year": 2011,
+  "doi": "10.1007/s10851-010-0251-1",
+  "url": "https://doi.org/10.1007/s10851-010-0251-1",
+  "pdf": "https://hal.science/hal-00490826/document",
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "chatterjee2013-rotation-averaging",
+  "cite": "Chatterjee, Govindu. \"Efficient and robust large-scale rotation averaging.\" ICCV 2013.",
+  "year": 2013,
+  "doi": "10.1109/ICCV.2013.70",
+  "url": "https://doi.org/10.1109/ICCV.2013.70",
+  "pdf": "https://openaccess.thecvf.com/content_iccv_2013/papers/Chatterjee_Efficient_and_Robust_2013_ICCV_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "chen1992-range-registration",
+  "cite": "Chen, Medioni. \"Object modelling by registration of multiple range images.\" Image and Vision Computing 1992.",
+  "year": 1992,
+  "doi": "10.1016/0262-8856(92)90066-C",
+  "url": "https://doi.org/10.1016/0262-8856(92)90066-C",
+  "pdf": null,
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "chen2020-graph-parallel-sfm",
+  "cite": "Chen, Shen, Chen, Wang. \"Graph-based parallel large scale structure from motion.\" Pattern Recognition 2020.",
+  "year": 2020,
+  "doi": "10.1016/j.patcog.2020.107537",
+  "url": "https://doi.org/10.1016/j.patcog.2020.107537",
+  "pdf": null,
+  "areas": [
+   "sparse",
+   "cluster"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "cheng2014-cascade-hashing",
+  "cite": "Cheng, Leng, Wu, Cui, Lu. \"Fast and accurate image matching with cascade hashing for 3D reconstruction.\" CVPR 2014.",
+  "year": 2014,
+  "doi": "10.1109/CVPR.2014.8",
+  "url": "https://doi.org/10.1109/CVPR.2014.8",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2014/papers/Cheng_Fast_and_Accurate_2014_CVPR_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "chernyaev1995-mc33",
+  "cite": "Chernyaev. \"Marching cubes 33: construction of topologically correct isosurfaces.\" CERN report CN/95-17, 1995.",
+  "year": 1995,
+  "doi": null,
+  "url": "https://cds.cern.ch/record/292771",
+  "pdf": "https://cds.cern.ch/record/292771/files/cn-95-017.pdf",
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "chum2003-lo-ransac",
+  "cite": "Chum, Matas, Kittler. \"Locally optimized RANSAC.\" DAGM 2003.",
+  "year": 2003,
+  "doi": "10.1007/978-3-540-45243-0_31",
+  "url": "https://doi.org/10.1007/978-3-540-45243-0_31",
+  "pdf": "https://cmp.felk.cvut.cz/ftp/articles/matas/chum-dagm03.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "chum2005-dominant-plane",
+  "cite": "Chum, Werner, Matas. \"Two-view geometry estimation unaffected by a dominant plane.\" CVPR 2005.",
+  "year": 2005,
+  "doi": "10.1109/CVPR.2005.354",
+  "url": "https://doi.org/10.1109/CVPR.2005.354",
+  "pdf": "https://cmp.felk.cvut.cz/ftp/articles/matas/chum-degen-cvpr05.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "chum2005-prosac",
+  "cite": "Chum, Matas. \"Matching with PROSAC – progressive sample consensus.\" CVPR 2005.",
+  "year": 2005,
+  "doi": "10.1109/CVPR.2005.221",
+  "url": "https://doi.org/10.1109/CVPR.2005.221",
+  "pdf": "http://cmp.felk.cvut.cz/~matas/papers/chum-prosac-cvpr05.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "chum2007-total-recall",
+  "cite": "Chum, Philbin, Sivic, Isard, Zisserman. \"Total recall: automatic query expansion with a generative feature model for object retrieval.\" ICCV 2007.",
+  "year": 2007,
+  "doi": "10.1109/ICCV.2007.4408891",
+  "url": "https://doi.org/10.1109/ICCV.2007.4408891",
+  "pdf": "https://www.robots.ox.ac.uk/~vgg/publications/2007/Chum07b/chum07b.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "cignoni1998-attribute-preservation",
+  "cite": "Cignoni, Montani, Rocchini, Scopigno. \"A general method for preserving attribute values on simplified meshes.\" IEEE Visualization 1998.",
+  "year": 1998,
+  "doi": "10.1109/VISUAL.1998.745285",
+  "url": "https://doi.org/10.1109/VISUAL.1998.745285",
+  "pdf": null,
+  "areas": [
+   "mesh",
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "cignoni2005-batched-mt",
+  "cite": "Cignoni et al. \"Batched multi triangulation.\" IEEE Visualization 2005.",
+  "year": 2005,
+  "doi": "10.1109/VISUAL.2005.1532797",
+  "url": "https://doi.org/10.1109/VISUAL.2005.1532797",
+  "pdf": "https://vcg.isti.cnr.it/Publications/2005/CGGMPS05/BatchedMT_Vis05.pdf",
+  "areas": [
+   "mesh",
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "curless1996-volumetric-range",
+  "cite": "Curless, Levoy. \"A volumetric method for building complex models from range images.\" SIGGRAPH 1996.",
+  "year": 1996,
+  "doi": "10.1145/237170.237269",
+  "url": "https://doi.org/10.1145/237170.237269",
+  "pdf": "https://graphics.stanford.edu/papers/volrange/volrange.pdf",
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "dean2004-mapreduce",
+  "cite": "Dean, Ghemawat. \"MapReduce: simplified data processing on large clusters.\" OSDI 2004.",
+  "year": 2004,
+  "doi": null,
+  "url": "https://www.usenix.org/legacy/publications/library/proceedings/osdi04/tech/dean.html",
+  "pdf": "https://static.usenix.org/event/osdi04/tech/full_papers/dean/dean.pdf",
+  "areas": [
+   "cluster",
+   "jobs"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "eriksson2016-consensus-ba",
+  "cite": "Eriksson, Bastian, Chin, Isaksson. \"A consensus-based framework for distributed bundle adjustment.\" CVPR 2016.",
+  "year": 2016,
+  "doi": "10.1109/CVPR.2016.194",
+  "url": "https://doi.org/10.1109/CVPR.2016.194",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2016/papers/Eriksson_A_Consensus-Based_Framework_CVPR_2016_paper.pdf",
+  "areas": [
+   "sparse",
+   "cluster"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "fischler1981-ransac",
+  "cite": "Fischler, Bolles. \"Random sample consensus.\" Communications of the ACM 1981.",
+  "year": 1981,
+  "doi": "10.1145/358669.358692",
+  "url": "https://doi.org/10.1145/358669.358692",
+  "pdf": null,
+  "areas": [
+   "sparse",
+   "general"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "forstner2016-photogrammetric-cv",
+  "cite": "Förstner, Wrobel. *Photogrammetric Computer Vision.* Springer 2016.",
+  "year": 2016,
+  "doi": "10.1007/978-3-319-11550-4",
+  "url": "https://doi.org/10.1007/978-3-319-11550-4",
+  "pdf": null,
+  "areas": [
+   "sparse",
+   "georef",
+   "general"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "fraser1997-self-calibration",
+  "cite": "Fraser. \"Digital camera self-calibration.\" ISPRS Journal of Photogrammetry and Remote Sensing 1997.",
+  "year": 1997,
+  "doi": "10.1016/S0924-2716(97)00005-1",
+  "url": "https://doi.org/10.1016/S0924-2716(97)00005-1",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "fuhrmann2014-floating-scale",
+  "cite": "Fuhrmann, Goesele. \"Floating scale surface reconstruction.\" ACM ToG 2014.",
+  "year": 2014,
+  "doi": "10.1145/2601097.2601163",
+  "url": "https://doi.org/10.1145/2601097.2601163",
+  "pdf": "https://download.hrz.tu-darmstadt.de/media/FB20/GCC/paper/Fuhrmann-2014-FSS.pdf",
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "furukawa2015-mvs-tutorial",
+  "cite": "Furukawa, Hernández. \"Multi-view stereo: a tutorial.\" Foundations and Trends in Computer Graphics and Vision 2015.",
+  "year": 2015,
+  "doi": "10.1561/0600000052",
+  "url": "https://doi.org/10.1561/0600000052",
+  "pdf": "http://carlos-hernandez.org/papers/fnt_mvs_2015.pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "fusiello2000-rectification",
+  "cite": "Fusiello, Trucco, Verri. \"A compact algorithm for rectification of stereo pairs.\" Machine Vision and Applications 2000.",
+  "year": 2000,
+  "doi": "10.1007/s001380050120",
+  "url": "https://doi.org/10.1007/s001380050120",
+  "pdf": "https://fusiello.github.io/papers/mva99.pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "galliani2015-surface-normal-diffusion",
+  "cite": "Galliani, Lasinger, Schindler. \"Massively parallel multiview stereopsis by surface normal diffusion.\" ICCV 2015.",
+  "year": 2015,
+  "doi": "10.1109/ICCV.2015.106",
+  "url": "https://doi.org/10.1109/ICCV.2015.106",
+  "pdf": "https://openaccess.thecvf.com/content_iccv_2015/papers/Galliani_Massively_Parallel_Multiview_ICCV_2015_paper.pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "garland1995-terrain-simplification",
+  "cite": "Garland, Heckbert. \"Fast polygonal approximation of terrains and height fields.\" Technical report CMU-CS-95-181, Carnegie Mellon University 1995.",
+  "year": 1995,
+  "doi": null,
+  "url": "https://www.cs.cmu.edu/~garland/scape/",
+  "pdf": "https://www.cs.cmu.edu/~garland/scape/scape.pdf",
+  "areas": [
+   "mesh",
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "garland1997-quadric-simplification",
+  "cite": "Garland, Heckbert. \"Surface simplification using quadric error metrics.\" SIGGRAPH 1997.",
+  "year": 1997,
+  "doi": "10.1145/258734.258849",
+  "url": "https://doi.org/10.1145/258734.258849",
+  "pdf": "https://www.cs.cmu.edu/~garland/Papers/quadrics.pdf",
+  "areas": [
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "goesele2007-community-mvs",
+  "cite": "Goesele, Snavely, Curless, Hoppe, Seitz. \"Multi-view stereo for community photo collections.\" ICCV 2007.",
+  "year": 2007,
+  "doi": "10.1109/ICCV.2007.4408933",
+  "url": "https://doi.org/10.1109/ICCV.2007.4408933",
+  "pdf": "http://grail.cs.washington.edu/projects/mvscpc/download/Goesele-2007-MVS.pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "goldman2010-vignette-exposure",
+  "cite": "Goldman. \"Vignette and exposure calibration and compensation.\" IEEE TPAMI 2010.",
+  "year": 2010,
+  "doi": "10.1109/TPAMI.2010.55",
+  "url": "https://doi.org/10.1109/TPAMI.2010.55",
+  "pdf": null,
+  "areas": [
+   "texture",
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "griwodz2018-popsift",
+  "cite": "Griwodz et al. \"PopSift: a faithful SIFT implementation for real-time applications.\" ACM MMSys 2018.",
+  "year": 2018,
+  "doi": "10.1145/3204949.3208136",
+  "url": "https://doi.org/10.1145/3204949.3208136",
+  "pdf": "https://home.simula.no/~paalh/publications/files/mmsys2018-popsift.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "hartley1997-eight-point",
+  "cite": "Hartley. \"In defense of the eight-point algorithm.\" IEEE TPAMI 1997.",
+  "year": 1997,
+  "doi": "10.1109/34.601246",
+  "url": "https://doi.org/10.1109/34.601246",
+  "pdf": "https://www.cse.unr.edu/~bebis/CS485/Handouts/hartley.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "hartley1997-triangulation",
+  "cite": "Hartley, Sturm. \"Triangulation.\" Computer Vision and Image Understanding 1997.",
+  "year": 1997,
+  "doi": "10.1006/cviu.1997.0547",
+  "url": "https://doi.org/10.1006/cviu.1997.0547",
+  "pdf": "https://users.cecs.anu.edu.au/~hartley/Papers/triangulation/triangulation.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "hartley2004-multiple-view-geometry",
+  "cite": "Hartley, Zisserman. *Multiple View Geometry in Computer Vision.* 2nd ed., Cambridge University Press 2004.",
+  "year": 2004,
+  "doi": "10.1017/CBO9780511811685",
+  "url": "https://doi.org/10.1017/CBO9780511811685",
+  "pdf": null,
+  "areas": [
+   "sparse",
+   "general"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "hartley2013-rotation-averaging",
+  "cite": "Hartley, Trumpf, Dai, Li. \"Rotation averaging.\" IJCV 2013.",
+  "year": 2013,
+  "doi": "10.1007/s11263-012-0601-0",
+  "url": "https://doi.org/10.1007/s11263-012-0601-0",
+  "pdf": "https://users.cecs.anu.edu.au/~hartley/Papers/PDF/Hartley-Trumpf:Rotation-averaging:IJCV.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "hedborg2012-rolling-shutter-ba",
+  "cite": "Hedborg, Forssén, Felsberg, Ringaby. \"Rolling shutter bundle adjustment.\" CVPR 2012.",
+  "year": 2012,
+  "doi": "10.1109/CVPR.2012.6247831",
+  "url": "https://doi.org/10.1109/CVPR.2012.6247831",
+  "pdf": "https://people.isy.liu.se/cvl/perfo/papers/hedborg_cvpr12.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "hirschmuller2008-sgm",
+  "cite": "Hirschmüller. \"Stereo processing by semiglobal matching and mutual information.\" IEEE TPAMI 2008.",
+  "year": 2008,
+  "doi": "10.1109/TPAMI.2007.1166",
+  "url": "https://doi.org/10.1109/TPAMI.2007.1166",
+  "pdf": null,
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "horn1987-absolute-orientation",
+  "cite": "Horn. \"Closed-form solution of absolute orientation using unit quaternions.\" JOSA A 1987.",
+  "year": 1987,
+  "doi": "10.1364/JOSAA.4.000629",
+  "url": "https://doi.org/10.1364/JOSAA.4.000629",
+  "pdf": null,
+  "areas": [
+   "sparse",
+   "georef"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "isard2007-dryad",
+  "cite": "Isard, Budiu, Yu, Birrell, Fetterly. \"Dryad: distributed data-parallel programs from sequential building blocks.\" EuroSys 2007.",
+  "year": 2007,
+  "doi": "10.1145/1272996.1273005",
+  "url": "https://doi.org/10.1145/1272996.1273005",
+  "pdf": "https://www.microsoft.com/en-us/research/wp-content/uploads/2007/03/eurosys07.pdf",
+  "areas": [
+   "jobs",
+   "cluster"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "jancosek2011-weakly-supported-surfaces",
+  "cite": "Jancosek, Pajdla. \"Multi-view reconstruction preserving weakly-supported surfaces.\" CVPR 2011.",
+  "year": 2011,
+  "doi": "10.1109/CVPR.2011.5995693",
+  "url": "https://doi.org/10.1109/CVPR.2011.5995693",
+  "pdf": null,
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "jegou2010-vlad",
+  "cite": "Jégou, Douze, Schmid, Pérez. \"Aggregating local descriptors into a compact image representation.\" CVPR 2010.",
+  "year": 2010,
+  "doi": "10.1109/CVPR.2010.5540039",
+  "url": "https://doi.org/10.1109/CVPR.2010.5540039",
+  "pdf": "https://hal.inria.fr/inria-00548637/document",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "jegou2011-product-quantization",
+  "cite": "Jégou, Douze, Schmid. \"Product quantization for nearest neighbor search.\" IEEE TPAMI 2011.",
+  "year": 2011,
+  "doi": "10.1109/TPAMI.2010.57",
+  "url": "https://doi.org/10.1109/TPAMI.2010.57",
+  "pdf": "https://hal.inria.fr/inria-00514462/document",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "jin2021-wide-baseline-matching",
+  "cite": "Jin et al. \"Image matching across wide baselines: from paper to practice.\" IJCV 2021.",
+  "year": 2021,
+  "doi": "10.1007/s11263-020-01385-0",
+  "url": "https://doi.org/10.1007/s11263-020-01385-0",
+  "pdf": "https://arxiv.org/pdf/2003.01587",
+  "areas": [
+   "eval",
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "jordt2016-refractive-reconstruction",
+  "cite": "Jordt, Köser, Koch. \"Refractive 3D reconstruction on underwater images.\" Methods in Oceanography 2016.",
+  "year": 2016,
+  "doi": "10.1016/j.mio.2016.03.001",
+  "url": "https://doi.org/10.1016/j.mio.2016.03.001",
+  "pdf": null,
+  "areas": [
+   "sparse",
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "jylanki2010-bin-packing",
+  "cite": "Jylänki. \"A thousand ways to pack the bin.\" 2010.",
+  "year": 2010,
+  "doi": null,
+  "url": "https://github.com/juj/RectangleBinPack",
+  "pdf": "https://raw.githubusercontent.com/juj/RectangleBinPack/master/RectangleBinPack.pdf",
+  "areas": [
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "kannala2006-generic-camera-model",
+  "cite": "Kannala, Brandt. \"A generic camera model and calibration method for conventional, wide-angle, and fish-eye lenses.\" IEEE TPAMI 2006.",
+  "year": 2006,
+  "doi": "10.1109/TPAMI.2006.153",
+  "url": "https://doi.org/10.1109/TPAMI.2006.153",
+  "pdf": "https://users.aalto.fi/~kannalj1/calibration/Kannala_Brandt_calibration.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "karney2011-transverse-mercator",
+  "cite": "Karney. \"Transverse Mercator with an accuracy of a few nanometers.\" Journal of Geodesy 2011.",
+  "year": 2011,
+  "doi": "10.1007/s00190-011-0445-3",
+  "url": "https://doi.org/10.1007/s00190-011-0445-3",
+  "pdf": "https://arxiv.org/pdf/1002.1417",
+  "areas": [
+   "georef"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "karypis1998-multilevel-partitioning",
+  "cite": "Karypis, Kumar. \"A fast and high quality multilevel scheme for partitioning irregular graphs.\" SIAM Journal on Scientific Computing 1998.",
+  "year": 1998,
+  "doi": "10.1137/S1064827595287997",
+  "url": "https://doi.org/10.1137/S1064827595287997",
+  "pdf": null,
+  "areas": [
+   "sparse",
+   "cluster"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "kazhdan2006-poisson-reconstruction",
+  "cite": "Kazhdan, Bolitho, Hoppe. \"Poisson surface reconstruction.\" Symposium on Geometry Processing 2006.",
+  "year": 2006,
+  "doi": "10.2312/SGP/SGP06/061-070",
+  "url": "https://doi.org/10.2312/SGP/SGP06/061-070",
+  "pdf": "http://hhoppe.com/poissonrecon.pdf",
+  "areas": [
+   "mesh",
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "kazhdan2013-screened-poisson",
+  "cite": "Kazhdan, Hoppe. \"Screened Poisson surface reconstruction.\" ACM Transactions on Graphics 2013.",
+  "year": 2013,
+  "doi": "10.1145/2487228.2487237",
+  "url": "https://doi.org/10.1145/2487228.2487237",
+  "pdf": "http://hhoppe.com/screenedpoisson.pdf",
+  "areas": [
+   "mesh",
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "kazhdan2023-distributed-poisson",
+  "cite": "Kazhdan, Hoppe. \"Distributed Poisson surface reconstruction.\" Computer Graphics Forum 2023.",
+  "year": 2023,
+  "doi": "10.1111/cgf.14925",
+  "url": "https://doi.org/10.1111/cgf.14925",
+  "pdf": "https://www.hhoppe.com/distribpoisson.pdf",
+  "areas": [
+   "mesh",
+   "cluster"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "kerbl2023-gaussian-splatting",
+  "cite": "Kerbl, Kopanas, Leimkühler, Drettakis. \"3D Gaussian splatting for real-time radiance field rendering.\" SIGGRAPH 2023.",
+  "year": 2023,
+  "doi": "10.1145/3592433",
+  "url": "https://doi.org/10.1145/3592433",
+  "pdf": "https://arxiv.org/pdf/2308.04079",
+  "areas": [
+   "dense",
+   "general"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "kerschner2001-twin-snakes",
+  "cite": "Kerschner. \"Seamline detection in colour orthoimage mosaicking by use of twin snakes.\" ISPRS Journal of Photogrammetry and Remote Sensing 2001.",
+  "year": 2001,
+  "doi": "10.1016/S0924-2716(01)00033-8",
+  "url": "https://doi.org/10.1016/S0924-2716(01)00033-8",
+  "pdf": null,
+  "areas": [
+   "ortho"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "kim2008-radiometric-calibration",
+  "cite": "Kim, Pollefeys. \"Robust radiometric calibration and vignetting correction.\" IEEE TPAMI 2008.",
+  "year": 2008,
+  "doi": "10.1109/TPAMI.2007.70732",
+  "url": "https://doi.org/10.1109/TPAMI.2007.70732",
+  "pdf": null,
+  "areas": [
+   "sparse",
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "kneip2011-p3p",
+  "cite": "Kneip, Scaramuzza, Siegwart. \"A novel parametrization of the perspective-three-point problem.\" CVPR 2011.",
+  "year": 2011,
+  "doi": "10.1109/CVPR.2011.5995464",
+  "url": "https://doi.org/10.1109/CVPR.2011.5995464",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "kraus2007-photogrammetry",
+  "cite": "Kraus. *Photogrammetry: Geometry from Images and Laser Scans.* 2nd ed., de Gruyter 2007.",
+  "year": 2007,
+  "doi": "10.1515/9783110892871",
+  "url": "https://doi.org/10.1515/9783110892871",
+  "pdf": null,
+  "areas": [
+   "ortho",
+   "georef",
+   "general"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "krogius2019-fiducial-layouts",
+  "cite": "Krogius, Haggenmiller, Olson. \"Flexible layouts for fiducial tags.\" IROS 2019.",
+  "year": 2019,
+  "doi": "10.1109/IROS40897.2019.8967787",
+  "url": "https://doi.org/10.1109/IROS40897.2019.8967787",
+  "pdf": "https://april.eecs.umich.edu/media/pdfs/krogius2019iros.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "kushal2012-visibility-preconditioning",
+  "cite": "Kushal, Agarwal. \"Visibility based preconditioning for bundle adjustment.\" CVPR 2012.",
+  "year": 2012,
+  "doi": "10.1109/CVPR.2012.6247832",
+  "url": "https://doi.org/10.1109/CVPR.2012.6247832",
+  "pdf": "http://www.cs.washington.edu/homes/sagarwal/vbp.pdf",
+  "areas": [
+   "sparse",
+   "cluster"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "kwatra2003-graphcut-textures",
+  "cite": "Kwatra, Schödl, Essa, Turk, Bobick. \"Graphcut textures.\" SIGGRAPH 2003.",
+  "year": 2003,
+  "doi": "10.1145/882262.882264",
+  "url": "https://doi.org/10.1145/882262.882264",
+  "pdf": null,
+  "areas": [
+   "ortho",
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "labatut2009-range-data-surface",
+  "cite": "Labatut, Pons, Keriven. \"Robust and efficient surface reconstruction from range data.\" Computer Graphics Forum 2009.",
+  "year": 2009,
+  "doi": "10.1111/j.1467-8659.2009.01530.x",
+  "url": "https://doi.org/10.1111/j.1467-8659.2009.01530.x",
+  "pdf": null,
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "larsson2017-minimal-solvers",
+  "cite": "Larsson, Kukelova, Zheng. \"Making minimal solvers for absolute pose estimation compact and robust.\" ICCV 2017.",
+  "year": 2017,
+  "doi": "10.1109/ICCV.2017.254",
+  "url": "https://doi.org/10.1109/ICCV.2017.254",
+  "pdf": "https://openaccess.thecvf.com/content_ICCV_2017/papers/Larsson_Making_Minimal_Solvers_ICCV_2017_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "lemoine1998-egm96",
+  "cite": "Lemoine et al. \"The development of the joint NASA GSFC and NIMA geopotential model EGM96.\" NASA/TP-1998-206861, 1998.",
+  "year": 1998,
+  "doi": null,
+  "url": "https://ntrs.nasa.gov/citations/19980218814",
+  "pdf": "https://ntrs.nasa.gov/api/citations/19980218814/downloads/19980218814.pdf",
+  "areas": [
+   "georef"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "lempitsky2007-seamless-mosaicing",
+  "cite": "Lempitsky, Ivanov. \"Seamless mosaicing of image-based texture maps.\" CVPR 2007.",
+  "year": 2007,
+  "doi": "10.1109/CVPR.2007.383078",
+  "url": "https://doi.org/10.1109/CVPR.2007.383078",
+  "pdf": "https://www.cs.jhu.edu/~misha/ReadingSeminar/Papers/Lempitsky07.pdf",
+  "areas": [
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "lepetit2009-epnp",
+  "cite": "Lepetit, Moreno-Noguer, Fua. \"EPnP: an accurate O(n) solution to the PnP problem.\" IJCV 2009.",
+  "year": 2009,
+  "doi": "10.1007/s11263-008-0152-6",
+  "url": "https://doi.org/10.1007/s11263-008-0152-6",
+  "pdf": "https://infoscience.epfl.ch/record/160138/files/top.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "levenberg1944-damped-least-squares",
+  "cite": "Levenberg. \"A method for the solution of certain non-linear problems in least squares.\" Quarterly of Applied Mathematics 1944.",
+  "year": 1944,
+  "doi": "10.1090/qam/10666",
+  "url": "https://doi.org/10.1090/qam/10666",
+  "pdf": "https://www.ams.org/journals/qam/1944-02-02/S0033-569X-1944-10666-0/S0033-569X-1944-10666-0.pdf",
+  "areas": [
+   "sparse",
+   "general"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "levy2002-lscm",
+  "cite": "Lévy, Petitjean, Ray, Maillot. \"Least squares conformal maps for automatic texture atlas generation.\" SIGGRAPH 2002.",
+  "year": 2002,
+  "doi": "10.1145/566570.566590",
+  "url": "https://doi.org/10.1145/566570.566590",
+  "pdf": "https://brunolevy.github.io/papers/LSCM_SIGGRAPH_2002.pdf",
+  "areas": [
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "lewiner2003-marching-cubes",
+  "cite": "Lewiner, Lopes, Vieira, Tavares. \"Efficient implementation of marching cubes' cases with topological guarantees.\" Journal of Graphics Tools 2003.",
+  "year": 2003,
+  "doi": "10.1080/10867651.2003.10487582",
+  "url": "https://doi.org/10.1080/10867651.2003.10487582",
+  "pdf": "http://thomas.lewiner.org/pdfs/marching_cubes_jgt.pdf",
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "liepa2003-filling-holes",
+  "cite": "Liepa. \"Filling holes in meshes.\" Symposium on Geometry Processing 2003.",
+  "year": 2003,
+  "doi": "10.2312/SGP/SGP03/200-206",
+  "url": "https://doi.org/10.2312/SGP/SGP03/200-206",
+  "pdf": null,
+  "areas": [
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "lindstrom2000-out-of-core",
+  "cite": "Lindstrom. \"Out-of-core simplification of large polygonal models.\" SIGGRAPH 2000.",
+  "year": 2000,
+  "doi": "10.1145/344779.344912",
+  "url": "https://doi.org/10.1145/344779.344912",
+  "pdf": null,
+  "areas": [
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "lorensen1987-marching-cubes",
+  "cite": "Lorensen, Cline. \"Marching cubes.\" SIGGRAPH 1987.",
+  "year": 1987,
+  "doi": "10.1145/37402.37422",
+  "url": "https://doi.org/10.1145/37402.37422",
+  "pdf": null,
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "lowe2004-sift",
+  "cite": "Lowe. \"Distinctive image features from scale-invariant keypoints.\" IJCV 2004.",
+  "year": 2004,
+  "doi": "10.1023/B:VISI.0000029664.99615.94",
+  "url": "https://doi.org/10.1023/B:VISI.0000029664.99615.94",
+  "pdf": "https://www.cs.ubc.ca/~lowe/papers/ijcv04.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "luhmann2023-close-range",
+  "cite": "Luhmann, Robson, Kyle, Boehm. Close-Range Photogrammetry and 3D Imaging. de Gruyter, 4th ed. 2023.",
+  "year": 2023,
+  "doi": "10.1515/9783111029672",
+  "url": "https://doi.org/10.1515/9783111029672",
+  "pdf": null,
+  "areas": [
+   "general",
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "malkov2020-hnsw",
+  "cite": "Malkov, Yashunin. \"Efficient and robust approximate nearest neighbor search using hierarchical navigable small world graphs.\" IEEE TPAMI 2020.",
+  "year": 2020,
+  "doi": "10.1109/TPAMI.2018.2889473",
+  "url": "https://doi.org/10.1109/TPAMI.2018.2889473",
+  "pdf": "https://arxiv.org/pdf/1603.09320",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "marquardt1963-nonlinear-parameters",
+  "cite": "Marquardt. \"An algorithm for least-squares estimation of nonlinear parameters.\" SIAM Journal on Applied Mathematics 1963.",
+  "year": 1963,
+  "doi": "10.1137/0111030",
+  "url": "https://doi.org/10.1137/0111030",
+  "pdf": null,
+  "areas": [
+   "sparse",
+   "general"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "mcglone2013-manual-photogrammetry",
+  "cite": "McGlone (ed.). Manual of Photogrammetry. 6th ed., ASPRS 2013.",
+  "year": 2013,
+  "doi": null,
+  "url": "https://www.asprs.org",
+  "pdf": null,
+  "areas": [
+   "general"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "merrell2007-depth-fusion",
+  "cite": "Merrell et al. \"Real-time visibility-based fusion of depth maps.\" ICCV 2007.",
+  "year": 2007,
+  "doi": "10.1109/ICCV.2007.4408984",
+  "url": "https://doi.org/10.1109/ICCV.2007.4408984",
+  "pdf": "https://cvg-pub.inf.ethz.ch/WebBIB/papers/2007/MerrellICCV07.pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "mostegel2017-scalable-surface",
+  "cite": "Mostegel, Prettenthaler, Fraundorfer, Bischof. \"Scalable surface reconstruction from point clouds with extreme scale and density diversity.\" CVPR 2017.",
+  "year": 2017,
+  "doi": "10.1109/CVPR.2017.268",
+  "url": "https://doi.org/10.1109/CVPR.2017.268",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2017/papers/Mostegel_Scalable_Surface_Reconstruction_CVPR_2017_paper.pdf",
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "moulon2012-ac-sfm",
+  "cite": "Moulon, Monasse, Marlet. \"Adaptive structure from motion with a contrario model estimation.\" ACCV 2012.",
+  "year": 2012,
+  "doi": "10.1007/978-3-642-37447-0_20",
+  "url": "https://doi.org/10.1007/978-3-642-37447-0_20",
+  "pdf": "https://imagine.enpc.fr/~marletr/publi/ACCV-2012-Moulon-et-al.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": false
+ },
+ {
+  "id": "moulon2012-feature-tracking",
+  "cite": "Moulon, Monasse. \"Unordered feature tracking made fast and easy.\" CVMP 2012.",
+  "year": 2012,
+  "doi": null,
+  "url": "https://hal.science/hal-00769267",
+  "pdf": "https://hal.science/hal-00769267/document",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "moulon2013-global-fusion",
+  "cite": "Moulon, Monasse, Marlet. \"Global fusion of relative motions for robust, accurate and scalable structure from motion.\" ICCV 2013.",
+  "year": 2013,
+  "doi": "10.1109/ICCV.2013.403",
+  "url": "https://doi.org/10.1109/ICCV.2013.403",
+  "pdf": "https://openaccess.thecvf.com/content_iccv_2013/papers/Moulon_Global_Fusion_of_2013_ICCV_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "muja2014-flann",
+  "cite": "Muja, Lowe. \"Scalable nearest neighbor algorithms for high dimensional data.\" IEEE TPAMI 2014.",
+  "year": 2014,
+  "doi": "10.1109/TPAMI.2014.2321376",
+  "url": "https://doi.org/10.1109/TPAMI.2014.2321376",
+  "pdf": "https://www.cs.ubc.ca/research/flann/uploads/FLANN/flann_pami2014.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "niessner2013-voxel-hashing",
+  "cite": "Nießner, Zollhöfer, Izadi, Stamminger. \"Real-time 3D reconstruction at scale using voxel hashing.\" SIGGRAPH Asia 2013.",
+  "year": 2013,
+  "doi": "10.1145/2508363.2508374",
+  "url": "https://doi.org/10.1145/2508363.2508374",
+  "pdf": "https://graphics.stanford.edu/~niessner/papers/2013/4hashing/niessner2013hashing.pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "nister2004-five-point",
+  "cite": "Nistér. \"An efficient solution to the five-point relative pose problem.\" IEEE TPAMI 2004.",
+  "year": 2004,
+  "doi": "10.1109/TPAMI.2004.17",
+  "url": "https://doi.org/10.1109/TPAMI.2004.17",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "nister2006-vocabulary-tree",
+  "cite": "Nistér, Stewénius. \"Scalable recognition with a vocabulary tree.\" CVPR 2006.",
+  "year": 2006,
+  "doi": "10.1109/CVPR.2006.264",
+  "url": "https://doi.org/10.1109/CVPR.2006.264",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "olson2011-apriltag",
+  "cite": "Olson. \"AprilTag: a robust and flexible visual fiducial system.\" ICRA 2011.",
+  "year": 2011,
+  "doi": "10.1109/ICRA.2011.5979561",
+  "url": "https://doi.org/10.1109/ICRA.2011.5979561",
+  "pdf": "https://april.eecs.umich.edu/media/pdfs/olson2011tags.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "ozyesil2015-camera-location",
+  "cite": "Özyeşil, Singer. \"Robust camera location estimation by convex programming.\" CVPR 2015.",
+  "year": 2015,
+  "doi": "10.1109/CVPR.2015.7298883",
+  "url": "https://doi.org/10.1109/CVPR.2015.7298883",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2015/papers/Ozyesil_Robust_Camera_Location_2015_CVPR_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "pan2024-glomap",
+  "cite": "Pan, Baráth, Pollefeys, Schönberger. \"Global structure-from-motion revisited.\" ECCV 2024.",
+  "year": 2024,
+  "doi": "10.1007/978-3-031-73661-2_4",
+  "url": "https://doi.org/10.1007/978-3-031-73661-2_4",
+  "pdf": "https://arxiv.org/pdf/2407.20219",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "pavlis2012-egm2008",
+  "cite": "Pavlis, Holmes, Kenyon, Factor. \"The development and evaluation of the Earth Gravitational Model 2008 (EGM2008).\" Journal of Geophysical Research 2012.",
+  "year": 2012,
+  "doi": "10.1029/2011JB008916",
+  "url": "https://doi.org/10.1029/2011JB008916",
+  "pdf": null,
+  "areas": [
+   "georef"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "pechpacheco2000-diatom-autofocus",
+  "cite": "Pech-Pacheco, Cristóbal, Chamorro-Martínez, Fernández-Valdivia. \"Diatom autofocusing in brightfield microscopy: a comparative study.\" ICPR 2000.",
+  "year": 2000,
+  "doi": "10.1109/ICPR.2000.903548",
+  "url": "https://doi.org/10.1109/ICPR.2000.903548",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "perez2003-poisson-editing",
+  "cite": "Pérez, Gangnet, Blake. \"Poisson image editing.\" SIGGRAPH 2003.",
+  "year": 2003,
+  "doi": "10.1145/882262.882269",
+  "url": "https://doi.org/10.1145/882262.882269",
+  "pdf": "https://www.cs.jhu.edu/~misha/Fall07/Papers/Perez03.pdf",
+  "areas": [
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "perlin2002-improving-noise",
+  "cite": "Perlin. \"Improving noise.\" ACM ToG 2002.",
+  "year": 2002,
+  "doi": "10.1145/566654.566636",
+  "url": "https://doi.org/10.1145/566654.566636",
+  "pdf": "https://mrl.cs.nyu.edu/~perlin/paper445.pdf",
+  "areas": [
+   "eval"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "persson2018-lambda-twist",
+  "cite": "Persson, Nordberg. \"Lambda Twist: an accurate fast robust perspective three point (P3P) solver.\" ECCV 2018.",
+  "year": 2018,
+  "doi": "10.1007/978-3-030-01225-0_20",
+  "url": "https://doi.org/10.1007/978-3-030-01225-0_20",
+  "pdf": "https://www.ecva.net/papers/eccv_2018/papers_ECCV/papers/Mikael_Persson_Lambda_Twist_An_ECCV_2018_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "rusu2008-object-maps",
+  "cite": "Rusu, Marton, Blodow, Dolha, Beetz. \"Towards 3D point cloud based object maps for household environments.\" Robotics and Autonomous Systems 2008.",
+  "year": 2008,
+  "doi": "10.1016/j.robot.2008.08.005",
+  "url": "https://doi.org/10.1016/j.robot.2008.08.005",
+  "pdf": null,
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "schonberger2016-pixelwise-mvs",
+  "cite": "Schönberger, Zheng, Frahm, Pollefeys. \"Pixelwise view selection for unstructured multi-view stereo.\" ECCV 2016.",
+  "year": 2016,
+  "doi": "10.1007/978-3-319-46487-9_31",
+  "url": "https://doi.org/10.1007/978-3-319-46487-9_31",
+  "pdf": "https://demuc.de/papers/schoenberger2016mvs.pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "schonberger2016-sfm-revisited",
+  "cite": "Schönberger, Frahm. \"Structure-from-motion revisited.\" CVPR 2016.",
+  "year": 2016,
+  "doi": "10.1109/CVPR.2016.445",
+  "url": "https://doi.org/10.1109/CVPR.2016.445",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2016/papers/Schonberger_Structure-From-Motion_Revisited_CVPR_2016_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "schutz2016-potree-thesis",
+  "cite": "Schütz. \"Potree: rendering large point clouds in web browsers.\" Thesis, TU Wien 2016.",
+  "year": 2016,
+  "doi": null,
+  "url": "https://www.cg.tuwien.ac.at/research/publications/2016/SCHUETZ-2016-POT/",
+  "pdf": "https://www.cg.tuwien.ac.at/research/publications/2016/SCHUETZ-2016-POT/SCHUETZ-2016-POT-thesis.pdf",
+  "areas": [
+   "dense",
+   "general"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "schutz2020-octree-generation",
+  "cite": "Schütz, Ohrhallinger, Wimmer. \"Fast out-of-core octree generation for massive point clouds.\" Computer Graphics Forum 2020.",
+  "year": 2020,
+  "doi": "10.1111/cgf.14134",
+  "url": "https://doi.org/10.1111/cgf.14134",
+  "pdf": "https://www.cg.tuwien.ac.at/research/publications/2020/SCHUETZ-2020-MPC/SCHUETZ-2020-MPC-paper.pdf",
+  "areas": [
+   "dense",
+   "formats"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "segal2009-generalized-icp",
+  "cite": "Segal, Haehnel, Thrun. \"Generalized-ICP.\" Robotics: Science and Systems 2009.",
+  "year": 2009,
+  "doi": "10.15607/RSS.2009.V.021",
+  "url": "https://doi.org/10.15607/RSS.2009.V.021",
+  "pdf": "https://www.roboticsproceedings.org/rss05/p21.pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "shewchuk1997-robust-predicates",
+  "cite": "Shewchuk. \"Adaptive precision floating-point arithmetic and fast robust geometric predicates.\" Discrete & Computational Geometry 1997.",
+  "year": 1997,
+  "doi": "10.1007/PL00009321",
+  "url": "https://doi.org/10.1007/PL00009321",
+  "pdf": "https://people.eecs.berkeley.edu/~jrs/papers/robustr.pdf",
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "shi2000-normalized-cuts",
+  "cite": "Shi, Malik. \"Normalized cuts and image segmentation.\" IEEE TPAMI 2000.",
+  "year": 2000,
+  "doi": "10.1109/34.868688",
+  "url": "https://doi.org/10.1109/34.868688",
+  "pdf": null,
+  "areas": [
+   "sparse",
+   "cluster"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "snavely2006-photo-tourism",
+  "cite": "Snavely, Seitz, Szeliski. \"Photo tourism: exploring photo collections in 3D.\" SIGGRAPH 2006.",
+  "year": 2006,
+  "doi": "10.1145/1141911.1141964",
+  "url": "https://doi.org/10.1145/1141911.1141964",
+  "pdf": "https://phototour.cs.washington.edu/Photo_Tourism.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "snavely2008-skeletal-graphs",
+  "cite": "Snavely, Seitz, Szeliski. \"Skeletal graphs for efficient structure from motion.\" CVPR 2008.",
+  "year": 2008,
+  "doi": "10.1109/CVPR.2008.4587678",
+  "url": "https://doi.org/10.1109/CVPR.2008.4587678",
+  "pdf": "https://www.cs.cornell.edu/~snavely/publications/papers/skeletalsets_cvpr08.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "sola2018-micro-lie",
+  "cite": "Solà, Deray, Atchuthan. \"A micro Lie theory for state estimation in robotics.\" arXiv 2018.",
+  "year": 2018,
+  "doi": "10.48550/arXiv.1812.01537",
+  "url": "https://arxiv.org/abs/1812.01537",
+  "pdf": "https://arxiv.org/pdf/1812.01537",
+  "areas": [
+   "sparse",
+   "general"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "stewenius2006-relative-orientation",
+  "cite": "Stewénius, Engels, Nistér. \"Recent developments on direct relative orientation.\" ISPRS Journal of Photogrammetry and Remote Sensing 2006.",
+  "year": 2006,
+  "doi": "10.1016/j.isprsjprs.2006.03.005",
+  "url": "https://doi.org/10.1016/j.isprsjprs.2006.03.005",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "szeliski2022-cv-book",
+  "cite": "Szeliski. Computer Vision: Algorithms and Applications. 2nd ed., Springer 2022.",
+  "year": 2022,
+  "doi": "10.1007/978-3-030-34372-9",
+  "url": "https://doi.org/10.1007/978-3-030-34372-9",
+  "pdf": null,
+  "areas": [
+   "general"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "tarjan1975-union-find",
+  "cite": "Tarjan. \"Efficiency of a good but not linear set union algorithm.\" Journal of the ACM 1975.",
+  "year": 1975,
+  "doi": "10.1145/321879.321884",
+  "url": "https://doi.org/10.1145/321879.321884",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "taubin1995-fair-surface-design",
+  "cite": "Taubin. \"A signal processing approach to fair surface design.\" SIGGRAPH 1995.",
+  "year": 1995,
+  "doi": "10.1145/218380.218473",
+  "url": "https://doi.org/10.1145/218380.218473",
+  "pdf": null,
+  "areas": [
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "terekhov2023-tangent-sampson",
+  "cite": "Terekhov, Larsson. \"Tangent Sampson error: fast approximate two-view reprojection error for central camera models.\" ICCV 2023.",
+  "year": 2023,
+  "doi": "10.1109/ICCV51070.2023.00312",
+  "url": "https://doi.org/10.1109/ICCV51070.2023.00312",
+  "pdf": "https://openaccess.thecvf.com/content/ICCV2023/papers/Terekhov_Tangent_Sampson_Error_Fast_Approximate_Two-view_Reprojection_Error_for_Central_ICCV_2023_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "toldo2015-hierarchical-sfm",
+  "cite": "Toldo, Gherardi, Farenzena, Fusiello. \"Hierarchical structure-and-motion recovery from uncalibrated images.\" Computer Vision and Image Understanding 2015.",
+  "year": 2015,
+  "doi": "10.1016/j.cviu.2015.05.011",
+  "url": "https://doi.org/10.1016/j.cviu.2015.05.011",
+  "pdf": null,
+  "areas": [
+   "sparse",
+   "cluster"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "torr1998-model-selection",
+  "cite": "Torr. \"Geometric motion segmentation and model selection.\" Philosophical Transactions of the Royal Society A 1998.",
+  "year": 1998,
+  "doi": "10.1098/rsta.1998.0224",
+  "url": "https://doi.org/10.1098/rsta.1998.0224",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "triggs2000-bundle-adjustment",
+  "cite": "Triggs, McLauchlan, Hartley, Fitzgibbon. \"Bundle adjustment – a modern synthesis.\" Vision Algorithms: Theory and Practice 2000.",
+  "year": 2000,
+  "doi": "10.1007/3-540-44480-7_21",
+  "url": "https://doi.org/10.1007/3-540-44480-7_21",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "umeyama1991-similarity-fit",
+  "cite": "Umeyama. \"Least-squares estimation of transformation parameters between two point patterns.\" IEEE TPAMI 1991.",
+  "year": 1991,
+  "doi": "10.1109/34.88573",
+  "url": "https://doi.org/10.1109/34.88573",
+  "pdf": null,
+  "areas": [
+   "sparse",
+   "georef",
+   "eval"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "vu2012-visibility-consistent-mvs",
+  "cite": "Vu, Labatut, Pons, Keriven. \"High accuracy and visibility-consistent dense multiview stereo.\" IEEE TPAMI 2012.",
+  "year": 2012,
+  "doi": "10.1109/TPAMI.2011.172",
+  "url": "https://doi.org/10.1109/TPAMI.2011.172",
+  "pdf": null,
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "waechter2014-let-there-be-color",
+  "cite": "Waechter, Moehrle, Goesele. \"Let there be color! Large-scale texturing of 3D reconstructions.\" ECCV 2014.",
+  "year": 2014,
+  "doi": "10.1007/978-3-319-10602-1_54",
+  "url": "https://doi.org/10.1007/978-3-319-10602-1_54",
+  "pdf": null,
+  "areas": [
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "wang2004-ssim",
+  "cite": "Wang, Bovik, Sheikh, Simoncelli. \"Image quality assessment: from error visibility to structural similarity.\" IEEE Transactions on Image Processing 2004.",
+  "year": 2004,
+  "doi": "10.1109/TIP.2003.819861",
+  "url": "https://doi.org/10.1109/TIP.2003.819861",
+  "pdf": "https://www.cns.nyu.edu/pub/eero/wang03-reprint.pdf",
+  "areas": [
+   "eval",
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "wang2016-apriltag2",
+  "cite": "Wang, Olson. \"AprilTag 2: efficient and robust fiducial detection.\" IROS 2016.",
+  "year": 2016,
+  "doi": "10.1109/IROS.2016.7759617",
+  "url": "https://doi.org/10.1109/IROS.2016.7759617",
+  "pdf": "https://april.eecs.umich.edu/media/pdfs/wang2016iros.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "wilson2014-1dsfm",
+  "cite": "Wilson, Snavely. \"Robust global translations with 1DSfM.\" ECCV 2014.",
+  "year": 2014,
+  "doi": "10.1007/978-3-319-10578-9_5",
+  "url": "https://doi.org/10.1007/978-3-319-10578-9_5",
+  "pdf": "https://research.cs.cornell.edu/1dsfm/docs/1dsfm_eccv14.pdf",
+  "areas": [
+   "sparse",
+   "eval"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "worley1996-cellular-texture",
+  "cite": "Worley. \"A cellular texture basis function.\" SIGGRAPH 1996.",
+  "year": 1996,
+  "doi": "10.1145/237170.237267",
+  "url": "https://doi.org/10.1145/237170.237267",
+  "pdf": null,
+  "areas": [
+   "eval"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "wu2011-multicore-ba",
+  "cite": "Wu, Agarwal, Curless, Seitz. \"Multicore bundle adjustment.\" CVPR 2011.",
+  "year": 2011,
+  "doi": "10.1109/CVPR.2011.5995552",
+  "url": "https://doi.org/10.1109/CVPR.2011.5995552",
+  "pdf": "https://grail.cs.washington.edu/projects/mcba/pba.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "wu2013-linear-time-sfm",
+  "cite": "Wu. \"Towards linear-time incremental structure from motion.\" 3DV 2013.",
+  "year": 2013,
+  "doi": "10.1109/3DV.2013.25",
+  "url": "https://doi.org/10.1109/3DV.2013.25",
+  "pdf": "https://grail.cs.washington.edu/wp-content/uploads/2015/08/wu2013tli.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "xu2019-acmm",
+  "cite": "Xu, Tao. \"Multi-scale geometric consistency guided multi-view stereo.\" CVPR 2019.",
+  "year": 2019,
+  "doi": "10.1109/CVPR.2019.00563",
+  "url": "https://doi.org/10.1109/CVPR.2019.00563",
+  "pdf": "https://arxiv.org/pdf/1904.08103",
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "xu2020-acmp",
+  "cite": "Xu, Tao. \"Planar prior assisted PatchMatch multi-view stereo.\" AAAI 2020.",
+  "year": 2020,
+  "doi": "10.1609/aaai.v34i07.6940",
+  "url": "https://doi.org/10.1609/aaai.v34i07.6940",
+  "pdf": "https://arxiv.org/pdf/1912.11744",
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "xu2022-acmmp",
+  "cite": "Xu, Kong, Tao, Pollefeys. \"Multi-scale geometric consistency guided and planar prior assisted multi-view stereo.\" IEEE TPAMI 2022.",
+  "year": 2022,
+  "doi": "10.1109/TPAMI.2022.3200074",
+  "url": "https://doi.org/10.1109/TPAMI.2022.3200074",
+  "pdf": null,
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "yoon2006-adaptive-support-weight",
+  "cite": "Yoon, Kweon. \"Adaptive support-weight approach for correspondence search.\" IEEE TPAMI 2006.",
+  "year": 2006,
+  "doi": "10.1109/TPAMI.2006.70",
+  "url": "https://doi.org/10.1109/TPAMI.2006.70",
+  "pdf": null,
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zach2007-tvl1-range",
+  "cite": "Zach, Pock, Bischof. \"A globally optimal algorithm for robust TV-L1 range image integration.\" ICCV 2007.",
+  "year": 2007,
+  "doi": "10.1109/ICCV.2007.4408983",
+  "url": "https://doi.org/10.1109/ICCV.2007.4408983",
+  "pdf": null,
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zach2008-depthmap-fusion",
+  "cite": "Zach. \"Fast and high quality fusion of depth maps.\" 3DPVT 2008.",
+  "year": 2008,
+  "doi": null,
+  "url": null,
+  "pdf": null,
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "zaharia2010-delay-scheduling",
+  "cite": "Zaharia et al. \"Delay scheduling: a simple technique for achieving locality and fairness in cluster scheduling.\" EuroSys 2010.",
+  "year": 2010,
+  "doi": "10.1145/1755913.1755940",
+  "url": "https://doi.org/10.1145/1755913.1755940",
+  "pdf": "https://cs.stanford.edu/~matei/papers/2010/eurosys_delay_scheduling.pdf",
+  "areas": [
+   "jobs",
+   "cluster"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zaharia2012-rdd",
+  "cite": "Zaharia et al. \"Resilient distributed datasets.\" NSDI 2012.",
+  "year": 2012,
+  "doi": null,
+  "url": "https://www.usenix.org/conference/nsdi12/technical-sessions/presentation/zaharia",
+  "pdf": "https://www.usenix.org/system/files/conference/nsdi12/nsdi12-final138.pdf",
+  "areas": [
+   "jobs",
+   "cluster"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "zhang2000-camera-calibration",
+  "cite": "Zhang, Z. \"A flexible new technique for camera calibration.\" IEEE TPAMI 2000.",
+  "year": 2000,
+  "doi": "10.1109/34.888718",
+  "url": "https://doi.org/10.1109/34.888718",
+  "pdf": "https://www.microsoft.com/en-us/research/wp-content/uploads/2016/02/tr98-71.pdf",
+  "areas": [
+   "general",
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zhang2015-guided-mesh-normal",
+  "cite": "Zhang, Deng, Zhang, Bouaziz, Liu. \"Guided mesh normal filtering.\" Pacific Graphics (Computer Graphics Forum) 2015.",
+  "year": 2015,
+  "doi": "10.1111/cgf.12742",
+  "url": "https://doi.org/10.1111/cgf.12742",
+  "pdf": null,
+  "areas": [
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zhang2016-cloth-simulation",
+  "cite": "Zhang et al. \"An easy-to-use airborne LiDAR data filtering method based on cloth simulation.\" Remote Sensing 2016.",
+  "year": 2016,
+  "doi": "10.3390/rs8060501",
+  "url": "https://doi.org/10.3390/rs8060501",
+  "pdf": "https://www.mdpi.com/2072-4292/8/6/501/pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zhang2017-distributed-ba",
+  "cite": "Zhang, Zhu, Fang, Quan. \"Distributed very large scale bundle adjustment by global camera consensus.\" ICCV 2017.",
+  "year": 2017,
+  "doi": "10.1109/ICCV.2017.13",
+  "url": "https://doi.org/10.1109/ICCV.2017.13",
+  "pdf": "https://openaccess.thecvf.com/content_ICCV_2017/papers/Zhang_Distributed_Very_Large_ICCV_2017_paper.pdf",
+  "areas": [
+   "sparse",
+   "cluster"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zhou2020-stochastic-ba",
+  "cite": "Zhou, Zhu, Shen, Zhang, Fang, Quan. \"Stochastic bundle adjustment for efficient and scalable 3D reconstruction.\" ECCV 2020.",
+  "year": 2020,
+  "doi": "10.1007/978-3-030-58555-6_22",
+  "url": "https://doi.org/10.1007/978-3-030-58555-6_22",
+  "pdf": "https://arxiv.org/pdf/2008.00446",
+  "areas": [
+   "sparse",
+   "cluster"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zhu2018-distributed-motion-averaging",
+  "cite": "Zhu et al. \"Very large-scale global SfM by distributed motion averaging.\" CVPR 2018.",
+  "year": 2018,
+  "doi": "10.1109/CVPR.2018.00480",
+  "url": "https://doi.org/10.1109/CVPR.2018.00480",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2018/papers/Zhu_Very_Large-Scale_Global_CVPR_2018_paper.pdf",
+  "areas": [
+   "sparse",
+   "cluster"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zhuang2018-baseline-desensitizing",
+  "cite": "Zhuang, Cheong, Lee. \"Baseline desensitizing in translation averaging.\" CVPR 2018.",
+  "year": 2018,
+  "doi": "10.1109/CVPR.2018.00477",
+  "url": "https://doi.org/10.1109/CVPR.2018.00477",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2018/papers/Zhuang_Baseline_Desensitizing_in_CVPR_2018_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zhuo2011-defocus-map",
+  "cite": "Zhuo, Sim. \"Defocus map estimation from a single image.\" Pattern Recognition 2011.",
+  "year": 2011,
+  "doi": "10.1016/j.patcog.2011.03.009",
+  "url": "https://doi.org/10.1016/j.patcog.2011.03.009",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zuiderveld1994-clahe",
+  "cite": "Zuiderveld. \"Contrast limited adaptive histogram equalization.\" Graphics Gems IV, 1994.",
+  "year": 1994,
+  "doi": "10.1016/B978-0-12-336156-1.50061-6",
+  "url": "https://doi.org/10.1016/B978-0-12-336156-1.50061-6",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "barath2025-superansac",
+  "cite": "Barath. \"SupeRANSAC: one RANSAC to rule them all.\" arXiv 2025.",
+  "year": 2025,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2506.04803",
+  "pdf": "https://arxiv.org/pdf/2506.04803",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "barazzetti2014-true-ortho",
+  "cite": "Barazzetti, Brumana, Oreni, Previtali, Roncoroni. \"True-orthophoto generation from UAV images: implementation of a combined photogrammetric and computer vision approach.\" ISPRS Annals II-5, 2014.",
+  "year": 2014,
+  "doi": "10.5194/isprsannals-II-5-57-2014",
+  "url": "https://isprs-annals.copernicus.org/articles/II-5/57/2014/",
+  "pdf": "https://isprs-annals.copernicus.org/articles/II-5/57/2014/isprsannals-II-5-57-2014.pdf",
+  "areas": [
+   "ortho"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "berton2025-megaloc",
+  "cite": "Berton, Masone. \"MegaLoc: one retrieval to place them all.\" arXiv 2025.",
+  "year": 2025,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2502.17237",
+  "pdf": "https://arxiv.org/pdf/2502.17237",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "bi2017-patch-texture",
+  "cite": "Bi, Kalantari, Ramamoorthi. \"Patch-based optimization for image-based texture mapping.\" ACM Transactions on Graphics 2017 (SIGGRAPH).",
+  "year": 2017,
+  "doi": "10.1145/3072959.3073610",
+  "url": "https://doi.org/10.1145/3072959.3073610",
+  "pdf": "https://people.engr.tamu.edu/nimak/Data/SIGGRAPH17_Texturemapping.pdf",
+  "areas": [
+   "texture"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "bochkovskii2025-depthpro",
+  "cite": "Bochkovskii, Delaunoy, Germain, et al. \"Depth Pro: sharp monocular metric depth in less than a second.\" ICLR 2025.",
+  "year": 2025,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2410.02073",
+  "pdf": "https://arxiv.org/pdf/2410.02073",
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "brachmann2024-ace0",
+  "cite": "Brachmann, Cavallari, Prisacariu. \"Scene coordinate reconstruction: posing of image collections via incremental learning of a relocalizer.\" ECCV 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2404.14351",
+  "pdf": "https://arxiv.org/pdf/2404.14351",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "cao2022-mvsformer",
+  "cite": "Cao, Ren, Fu. \"MVSFormer: multi-view stereo by learning robust image features and temperature-based depth.\" TMLR 2022.",
+  "year": 2022,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2208.02541",
+  "pdf": "https://arxiv.org/pdf/2208.02541",
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": false
+ },
+ {
+  "id": "chen2024-pgsr",
+  "cite": "Chen, Li, Xu, et al. \"PGSR: planar-based Gaussian splatting for efficient and high-fidelity surface reconstruction.\" IEEE TVCG 2024.",
+  "year": 2024,
+  "doi": "10.1109/TVCG.2024.3494046",
+  "url": "https://arxiv.org/abs/2406.06521",
+  "pdf": "https://arxiv.org/pdf/2406.06521",
+  "areas": [
+   "mesh",
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "dellaert2020-shonan",
+  "cite": "Dellaert, Rosen, Wu, Mahony, Carlone. \"Shonan rotation averaging: global optimality by surfing SO(p)^n.\" ECCV 2020.",
+  "year": 2020,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2008.02737",
+  "pdf": "https://arxiv.org/pdf/2008.02737",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "demmel2021-sqrtba",
+  "cite": "Demmel, Sommer, Cremers, Usenko. \"Square root bundle adjustment for large-scale reconstruction.\" CVPR 2021.",
+  "year": 2021,
+  "doi": "10.1109/CVPR46437.2021.01155",
+  "url": "https://arxiv.org/abs/2103.01843",
+  "pdf": "https://arxiv.org/pdf/2103.01843",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "detone2018-superpoint",
+  "cite": "DeTone, Malisiewicz, Rabinovich. \"SuperPoint: self-supervised interest point detection and description.\" CVPR Workshops 2018.",
+  "year": 2018,
+  "doi": null,
+  "url": "https://arxiv.org/abs/1712.07629",
+  "pdf": "https://arxiv.org/pdf/1712.07629",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": false
+ },
+ {
+  "id": "duisterhof2024-mast3rsfm",
+  "cite": "Duisterhof, Zust, Weinzaepfel, Leroy, Cabon, Revaud. \"MASt3R-SfM: a fully-integrated solution for unconstrained structure-from-motion.\" arXiv 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2409.19152",
+  "pdf": "https://arxiv.org/pdf/2409.19152",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "edstedt2023-dkm",
+  "cite": "Edstedt, Athanasiadis, Wadenbäck, Felsberg. \"DKM: dense kernelized feature matching for geometry estimation.\" CVPR 2023.",
+  "year": 2023,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2202.00667",
+  "pdf": "https://arxiv.org/pdf/2202.00667",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "edstedt2024-dedode",
+  "cite": "Edstedt, Bökman, Wadenbäck, Felsberg. \"DeDoDe: detect, don't describe, describe, don't detect for local feature matching.\" 3DV 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2308.08479",
+  "pdf": "https://arxiv.org/pdf/2308.08479",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "edstedt2024-roma",
+  "cite": "Edstedt, Sun, Bökman, Wadenbäck, Felsberg. \"RoMa: robust dense feature matching.\" CVPR 2024.",
+  "year": 2024,
+  "doi": "10.1109/CVPR52733.2024.01871",
+  "url": "https://arxiv.org/abs/2305.15404",
+  "pdf": "https://arxiv.org/pdf/2305.15404",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "edstedt2025-romav2",
+  "cite": "Edstedt, et al. \"RoMa v2: harder better faster denser feature matching.\" arXiv 2025.",
+  "year": 2025,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2511.15706",
+  "pdf": "https://arxiv.org/pdf/2511.15706",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": false
+ },
+ {
+  "id": "eriksson2018-rotation-duality",
+  "cite": "Eriksson, Olsson, Kahl, Chin. \"Rotation averaging and strong duality.\" CVPR 2018.",
+  "year": 2018,
+  "doi": null,
+  "url": "https://arxiv.org/abs/1705.01362",
+  "pdf": "https://arxiv.org/pdf/1705.01362",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "gu2020-casmvsnet",
+  "cite": "Gu, Fan, Zhu, Dai, Tan, Tan. \"Cascade cost volume for high-resolution multi-view stereo and stereo matching.\" CVPR 2020.",
+  "year": 2020,
+  "doi": null,
+  "url": "https://arxiv.org/abs/1912.06378",
+  "pdf": "https://arxiv.org/pdf/1912.06378",
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "guedon2024-sugar",
+  "cite": "Guédon, Lepetit. \"SuGaR: surface-aligned Gaussian splatting for efficient 3D mesh reconstruction and high-quality mesh rendering.\" CVPR 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2311.12775",
+  "pdf": "https://arxiv.org/pdf/2311.12775",
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "guedon2025-milo",
+  "cite": "Guédon, Gomez, Nanda, et al. \"MILo: mesh-in-the-loop Gaussian splatting for detailed and efficient surface reconstruction.\" arXiv 2025.",
+  "year": 2025,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2506.24096",
+  "pdf": "https://arxiv.org/pdf/2506.24096",
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "he2024-detectorfree-sfm",
+  "cite": "He, Sun, Wang, Huang, Bao, Zhou. \"Detector-free structure from motion.\" CVPR 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2306.15669",
+  "pdf": "https://arxiv.org/pdf/2306.15669",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "hu2020-fast-tetwild",
+  "cite": "Hu, Schneider, Wang, Zorin, Panozzo. \"Fast tetrahedral meshing in the wild.\" ACM Transactions on Graphics 2020 (SIGGRAPH).",
+  "year": 2020,
+  "doi": "10.1145/3386569.3392385",
+  "url": "https://doi.org/10.1145/3386569.3392385",
+  "pdf": "https://arxiv.org/pdf/1908.03581",
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "huang2023-nksr",
+  "cite": "Huang, Gojcic, Atzmon, Litany, Fidler, Williams. \"Neural kernel surface reconstruction.\" CVPR 2023.",
+  "year": 2023,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2305.19590",
+  "pdf": "https://arxiv.org/pdf/2305.19590",
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "huang2024-2dgs",
+  "cite": "Huang, Yu, Chen, Geiger, Gao. \"2D Gaussian splatting for geometrically accurate radiance fields.\" SIGGRAPH 2024.",
+  "year": 2024,
+  "doi": "10.1145/3641519.3657428",
+  "url": "https://arxiv.org/abs/2403.17888",
+  "pdf": "https://arxiv.org/pdf/2403.17888",
+  "areas": [
+   "mesh",
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "izquierdo2024-salad",
+  "cite": "Izquierdo, Civera. \"Optimal transport aggregation for visual place recognition.\" CVPR 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2311.15937",
+  "pdf": "https://arxiv.org/pdf/2311.15937",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "izquierdo2025-mvsanywhere",
+  "cite": "Izquierdo, Sayed, Firman, et al. \"MVSAnywhere: zero-shot multi-view stereo.\" CVPR 2025.",
+  "year": 2025,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2503.22430",
+  "pdf": "https://arxiv.org/pdf/2503.22430",
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "keetha2025-mapanything",
+  "cite": "Keetha, Müller, Schönberger, et al. \"MapAnything: universal feed-forward metric 3D reconstruction.\" arXiv 2025.",
+  "year": 2025,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2509.13414",
+  "pdf": "https://arxiv.org/pdf/2509.13414",
+  "areas": [
+   "sparse",
+   "dense",
+   "georef"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "kerbl2024-hier3dgs",
+  "cite": "Kerbl, Meuleman, Kopanas, Wimmer, Lanvin, Drettakis. \"A hierarchical 3D Gaussian representation for real-time rendering of very large datasets.\" SIGGRAPH 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2406.12080",
+  "pdf": "https://arxiv.org/pdf/2406.12080",
+  "areas": [
+   "cluster",
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "kirillov2023-sam",
+  "cite": "Kirillov, Mintun, Ravi, et al. \"Segment Anything.\" ICCV 2023.",
+  "year": 2023,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2304.02643",
+  "pdf": "https://arxiv.org/pdf/2304.02643",
+  "areas": [
+   "sparse",
+   "dense",
+   "ortho"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "lao2018-rolling-shutter-lines",
+  "cite": "Lao, Ait-Aider. \"A robust method for strong rolling shutter effects correction using lines with automatic feature selection.\" CVPR 2018.",
+  "year": 2018,
+  "doi": "10.1109/CVPR.2018.00504",
+  "url": "https://openaccess.thecvf.com/content_cvpr_2018/html/Lao_A_Robust_Method_CVPR_2018_paper.html",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2018/papers/Lao_A_Robust_Method_CVPR_2018_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "leroy2024-mast3r",
+  "cite": "Leroy, Cabon, Revaud. \"Grounding image matching in 3D with MASt3R.\" ECCV 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2406.09756",
+  "pdf": "https://arxiv.org/pdf/2406.09756",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "li2018-megadepth",
+  "cite": "Li, Snavely. \"MegaDepth: learning single-view depth prediction from internet photos.\" CVPR 2018.",
+  "year": 2018,
+  "doi": null,
+  "url": "https://arxiv.org/abs/1804.00607",
+  "pdf": "https://arxiv.org/pdf/1804.00607",
+  "areas": [
+   "eval"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "li2023-neuralangelo",
+  "cite": "Li, Müller, Evans, Taylor, Unberath, Liu, Lin. \"Neuralangelo: high-fidelity neural surface reconstruction.\" CVPR 2023.",
+  "year": 2023,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2306.03092",
+  "pdf": "https://arxiv.org/pdf/2306.03092",
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "lindenberger2021-pixelperfect",
+  "cite": "Lindenberger, Sarlin, Larsson, Pollefeys. \"Pixel-perfect structure-from-motion with featuremetric refinement.\" ICCV 2021.",
+  "year": 2021,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2108.08291",
+  "pdf": "https://arxiv.org/pdf/2108.08291",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "lindenberger2023-lightglue",
+  "cite": "Lindenberger, Sarlin, Pollefeys. \"LightGlue: local feature matching at light speed.\" ICCV 2023.",
+  "year": 2023,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2306.13643",
+  "pdf": "https://arxiv.org/pdf/2306.13643",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "liu2020-whu-omvs",
+  "cite": "Liu, Ji. \"A novel recurrent encoder-decoder structure for large-scale multi-view stereo reconstruction from an open aerial dataset.\" CVPR 2020.",
+  "year": 2020,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2003.00637",
+  "pdf": "https://arxiv.org/pdf/2003.00637",
+  "areas": [
+   "eval",
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "morelli2022-now-and-then",
+  "cite": "Morelli, Bellavia, Menna, Remondino. \"Photogrammetry now and then: from hand-crafted to deep-learning tie points.\" ISPRS Archives XLVIII-2/W1-2022.",
+  "year": 2022,
+  "doi": "10.5194/isprs-archives-XLVIII-2-W1-2022-163-2022",
+  "url": "https://isprs-archives.copernicus.org/articles/XLVIII-2-W1-2022/163/2022/",
+  "pdf": "https://isprs-archives.copernicus.org/articles/XLVIII-2-W1-2022/163/2022/isprs-archives-XLVIII-2-W1-2022-163-2022.pdf",
+  "areas": [
+   "sparse",
+   "eval"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "oquab2024-dinov2",
+  "cite": "Oquab, Darcet, Moutakkil, et al. \"DINOv2: learning robust visual features without supervision.\" TMLR 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2304.07193",
+  "pdf": "https://arxiv.org/pdf/2304.07193",
+  "areas": [
+   "sparse",
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "potamias2022-neural-mesh-simplification",
+  "cite": "Potamias, Ploumpis, Zafeiriou. \"Neural mesh simplification.\" CVPR 2022.",
+  "year": 2022,
+  "doi": "10.1109/CVPR52688.2022.01803",
+  "url": "https://openaccess.thecvf.com/content/CVPR2022/papers/Potamias_Neural_Mesh_Simplification_CVPR_2022_paper.pdf",
+  "pdf": "https://openaccess.thecvf.com/content/CVPR2022/papers/Potamias_Neural_Mesh_Simplification_CVPR_2022_paper.pdf",
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "potje2024-xfeat",
+  "cite": "Potje, Cadar, Araujo, Martins, Nascimento. \"XFeat: accelerated features for lightweight image matching.\" CVPR 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2404.19174",
+  "pdf": "https://arxiv.org/pdf/2404.19174",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "ravi2025-sam2",
+  "cite": "Ravi, Gabeur, Hu, et al. \"SAM 2: segment anything in images and videos.\" ICLR 2025.",
+  "year": 2025,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2408.00714",
+  "pdf": "https://arxiv.org/pdf/2408.00714",
+  "areas": [
+   "sparse",
+   "dense",
+   "ortho"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "ren2022-megba",
+  "cite": "Ren, Liang, Zhang, Zhou, Li, Lian, Feng, Fang, Zhou, Wang. \"MegBA: a GPU-based distributed library for large-scale bundle adjustment.\" ECCV 2022.",
+  "year": 2022,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2112.01349",
+  "pdf": "https://arxiv.org/pdf/2112.01349",
+  "areas": [
+   "sparse",
+   "cluster"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "revaud2019-r2d2",
+  "cite": "Revaud, Weinzaepfel, de Souza, Pion, Csurka, Cabon, Humenberger. \"R2D2: repeatable and reliable detector and descriptor.\" NeurIPS 2019.",
+  "year": 2019,
+  "doi": null,
+  "url": "https://arxiv.org/abs/1906.06195",
+  "pdf": "https://arxiv.org/pdf/1906.06195",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "sarlin2019-hloc",
+  "cite": "Sarlin, Cadena, Siegwart, Dymczyk. \"From coarse to fine: robust hierarchical localization at large scale.\" CVPR 2019.",
+  "year": 2019,
+  "doi": null,
+  "url": "https://arxiv.org/abs/1812.03506",
+  "pdf": "https://arxiv.org/pdf/1812.03506",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "sarlin2020-superglue",
+  "cite": "Sarlin, DeTone, Malisiewicz, Rabinovich. \"SuperGlue: learning feature matching with graph neural networks.\" CVPR 2020.",
+  "year": 2020,
+  "doi": null,
+  "url": "https://arxiv.org/abs/1911.11763",
+  "pdf": "https://arxiv.org/pdf/1911.11763",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "sawhney2017-bff",
+  "cite": "Sawhney, Crane. \"Boundary first flattening.\" ACM Transactions on Graphics 2017.",
+  "year": 2017,
+  "doi": "10.1145/3132705",
+  "url": "https://arxiv.org/abs/1704.06873",
+  "pdf": "https://arxiv.org/pdf/1704.06873",
+  "areas": [
+   "texture",
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "schops2020-camera-model",
+  "cite": "Schöps, Larsson, Pajdla, Pollefeys. \"Why having 10,000 parameters in your camera model is better than twelve.\" CVPR 2020.",
+  "year": 2020,
+  "doi": null,
+  "url": "https://arxiv.org/abs/1912.02908",
+  "pdf": "https://arxiv.org/pdf/1912.02908",
+  "areas": [
+   "sparse",
+   "georef"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": false
+ },
+ {
+  "id": "shen2024-gim",
+  "cite": "Shen, Zhao, Wang, et al. \"GIM: learning generalizable image matcher from internet videos.\" ICLR 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2402.11095",
+  "pdf": "https://arxiv.org/pdf/2402.11095",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": false
+ },
+ {
+  "id": "sun2021-loftr",
+  "cite": "Sun, Shen, Wang, Bao, Zhou. \"LoFTR: detector-free local feature matching with transformers.\" CVPR 2021.",
+  "year": 2021,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2104.00680",
+  "pdf": "https://arxiv.org/pdf/2104.00680",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "tyszkiewicz2020-disk",
+  "cite": "Tyszkiewicz, Fua, Trulls. \"DISK: learning local features with policy gradient.\" NeurIPS 2020.",
+  "year": 2020,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2006.13566",
+  "pdf": "https://arxiv.org/pdf/2006.13566",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "usenko2018-double-sphere",
+  "cite": "Usenko, Demmel, Cremers. \"The double sphere camera model.\" 3DV 2018.",
+  "year": 2018,
+  "doi": "10.1109/3DV.2018.00069",
+  "url": "https://arxiv.org/abs/1807.08957",
+  "pdf": "https://arxiv.org/pdf/1807.08957",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "veicht2024-geocalib",
+  "cite": "Veicht, Sarlin, Lindenberger, Pollefeys. \"GeoCalib: learning single-image calibration with geometric optimization.\" ECCV 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2409.06704",
+  "pdf": "https://arxiv.org/pdf/2409.06704",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "wang2021-patchmatchnet",
+  "cite": "Wang, Galliani, Vogel, Speciale, Pollefeys. \"PatchmatchNet: learned multi-view patchmatch stereo.\" CVPR 2021.",
+  "year": 2021,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2012.01411",
+  "pdf": "https://arxiv.org/pdf/2012.01411",
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "wang2022-itermvs",
+  "cite": "Wang, Galliani, Vogel, Pollefeys. \"IterMVS: iterative probability estimation for efficient multi-view stereo.\" CVPR 2022.",
+  "year": 2022,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2112.05126",
+  "pdf": "https://arxiv.org/pdf/2112.05126",
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "wang2023-neus2",
+  "cite": "Wang, Liu, Wang, et al. \"NeuS2: fast learning of neural implicit surfaces for multi-view reconstruction.\" ICCV 2023.",
+  "year": 2023,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2212.05231",
+  "pdf": "https://arxiv.org/pdf/2212.05231",
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "wang2024-dust3r",
+  "cite": "Wang, Leroy, Cabon, Chidlovskii, Revaud. \"DUSt3R: geometric 3D vision made easy.\" CVPR 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2312.14132",
+  "pdf": "https://arxiv.org/pdf/2312.14132",
+  "areas": [
+   "sparse",
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "wang2024-tortho-gaussian",
+  "cite": "Wang, Zhang, Xie, Ai, Yuan, Zhan. \"Tortho-Gaussian: splatting true digital orthophoto maps.\" arXiv 2411.19594 (submitted to IEEE TGRS), 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2411.19594",
+  "pdf": "https://arxiv.org/pdf/2411.19594",
+  "areas": [
+   "ortho"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": false
+ },
+ {
+  "id": "wang2024-vggsfm",
+  "cite": "Wang, Karaev, Rupprecht, Novotny. \"Visual geometry grounded deep structure from motion.\" CVPR 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2312.04563",
+  "pdf": "https://arxiv.org/pdf/2312.04563",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "wang2025-vggt",
+  "cite": "Wang, Chen, Karaev, Vedaldi, Rupprecht, Novotny. \"VGGT: visual geometry grounded transformer.\" CVPR 2025.",
+  "year": 2025,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2503.11651",
+  "pdf": "https://arxiv.org/pdf/2503.11651",
+  "areas": [
+   "sparse",
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "yang2024-depthanything2",
+  "cite": "Yang, Kang, Huang, Zhao, Xu, Feng, Zhao. \"Depth Anything V2.\" NeurIPS 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2406.09414",
+  "pdf": "https://arxiv.org/pdf/2406.09414",
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "yao2018-mvsnet",
+  "cite": "Yao, Luo, Li, Fang, Quan. \"MVSNet: depth inference for unstructured multi-view stereo.\" ECCV 2018.",
+  "year": 2018,
+  "doi": null,
+  "url": "https://arxiv.org/abs/1804.02505",
+  "pdf": "https://arxiv.org/pdf/1804.02505",
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "yeshwanth2023-scannetpp",
+  "cite": "Yeshwanth, Liu, Nießner, Dai. \"ScanNet++: a high-fidelity dataset of 3D indoor scenes.\" ICCV 2023.",
+  "year": 2023,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2308.11417",
+  "pdf": "https://arxiv.org/pdf/2308.11417",
+  "areas": [
+   "eval"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "yu2024-gof",
+  "cite": "Yu, Sattler, Geiger. \"Gaussian opacity fields: efficient adaptive surface reconstruction in unbounded scenes.\" SIGGRAPH Asia 2024.",
+  "year": 2024,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2404.10772",
+  "pdf": "https://arxiv.org/pdf/2404.10772",
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "zhao2023-aliked",
+  "cite": "Zhao, Wu, Zhou, Li, Zhang, Wang. \"ALIKED: a lighter keypoint and descriptor extraction network via deformable transformation.\" IEEE Transactions on Instrumentation and Measurement 2023.",
+  "year": 2023,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2304.03608",
+  "pdf": "https://arxiv.org/pdf/2304.03608",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "dong2015-dsp-sift",
+  "cite": "Dong, Soatto. \"Domain-size pooling in local descriptors: DSP-SIFT.\" CVPR 2015.",
+  "year": 2015,
+  "doi": "10.1109/CVPR.2015.7299145",
+  "url": "https://doi.org/10.1109/CVPR.2015.7299145",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2015/papers/Dong_Domain-Size_Pooling_in_2015_CVPR_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "cavalli2020-adalam",
+  "cite": "Cavalli, Larsson, Oswald, Sattler, Pollefeys. \"Handcrafted outlier detection revisited (AdaLAM).\" ECCV 2020.",
+  "year": 2020,
+  "doi": "10.1007/978-3-030-58529-7_45",
+  "url": "https://doi.org/10.1007/978-3-030-58529-7_45",
+  "pdf": "https://arxiv.org/pdf/2006.04250",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "barath2018-gc-ransac",
+  "cite": "Barath, Matas. \"Graph-cut RANSAC.\" CVPR 2018.",
+  "year": 2018,
+  "doi": "10.1109/CVPR.2018.00704",
+  "url": "https://doi.org/10.1109/CVPR.2018.00704",
+  "pdf": "https://arxiv.org/pdf/1706.00984",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "johnson2021-faiss-gpu",
+  "cite": "Johnson, Douze, Jégou. \"Billion-scale similarity search with GPUs.\" IEEE Transactions on Big Data 2021.",
+  "year": 2021,
+  "doi": "10.1109/TBDATA.2019.2921572",
+  "url": "https://doi.org/10.1109/TBDATA.2019.2921572",
+  "pdf": "https://arxiv.org/pdf/1702.08734",
+  "areas": [
+   "sparse",
+   "jobs"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "sweeney2015-viewing-graph",
+  "cite": "Sweeney, Sattler, Höllerer, Turk, Pollefeys. \"Optimizing the viewing graph for structure-from-motion.\" ICCV 2015.",
+  "year": 2015,
+  "doi": "10.1109/ICCV.2015.98",
+  "url": "https://doi.org/10.1109/ICCV.2015.98",
+  "pdf": "https://openaccess.thecvf.com/content_iccv_2015/papers/Sweeney_Optimizing_the_Viewing_ICCV_2015_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "cui2015-similarity-averaging",
+  "cite": "Cui, Tan. \"Global structure-from-motion by similarity averaging.\" ICCV 2015.",
+  "year": 2015,
+  "doi": "10.1109/ICCV.2015.105",
+  "url": "https://doi.org/10.1109/ICCV.2015.105",
+  "pdf": "https://openaccess.thecvf.com/content_iccv_2015/papers/Cui_Global_Structure-From-Motion_by_ICCV_2015_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "goldstein2016-shapefit",
+  "cite": "Goldstein, Hand, Lee, Voroninski, Soatto. \"ShapeFit and ShapeKick for robust, scalable structure from motion.\" ECCV 2016.",
+  "year": 2016,
+  "doi": "10.1007/978-3-319-46478-7_18",
+  "url": "https://doi.org/10.1007/978-3-319-46478-7_18",
+  "pdf": "https://arxiv.org/pdf/1608.02165",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "kasten2019-gpsfm",
+  "cite": "Kasten, Geifman, Galun, Basri. \"GPSfM: global projective SFM using algebraic constraints on multi-view fundamental matrices.\" CVPR 2019.",
+  "year": 2019,
+  "doi": "10.1109/CVPR.2019.00338",
+  "url": "https://doi.org/10.1109/CVPR.2019.00338",
+  "pdf": "https://openaccess.thecvf.com/content_CVPR_2019/papers/Kasten_GPSfM_Global_Projective_SFM_Using_Algebraic_Constraints_on_Multi-View_Fundamental_CVPR_2019_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "chen2021-hybrid-rotation-averaging",
+  "cite": "Chen, Zhao, Kneip. \"Hybrid rotation averaging: a fast and robust rotation averaging approach.\" CVPR 2021.",
+  "year": 2021,
+  "doi": "10.1109/CVPR46437.2021.01022",
+  "url": "https://doi.org/10.1109/CVPR46437.2021.01022",
+  "pdf": "https://arxiv.org/pdf/2101.09116",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "moreira2021-rotation-averaging-split-second",
+  "cite": "Moreira, Marques, Costeira. \"Rotation averaging in a split second: a primal-dual method and a closed-form for cycle graphs.\" ICCV 2021.",
+  "year": 2021,
+  "doi": "10.1109/ICCV48922.2021.00540",
+  "url": "https://doi.org/10.1109/ICCV48922.2021.00540",
+  "pdf": "https://arxiv.org/pdf/2109.08046",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "zhang2023-revisiting-rotation-averaging",
+  "cite": "Zhang, Larsson, Barath. \"Revisiting rotation averaging: uncertainties and robust losses.\" CVPR 2023.",
+  "year": 2023,
+  "doi": "10.1109/CVPR52729.2023.01651",
+  "url": "https://doi.org/10.1109/CVPR52729.2023.01651",
+  "pdf": "https://arxiv.org/pdf/2303.05195",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "weber2023-power-ba",
+  "cite": "Weber, Demmel, Chan, Cremers. \"Power bundle adjustment for large-scale 3D reconstruction.\" CVPR 2023.",
+  "year": 2023,
+  "doi": "10.1109/CVPR52729.2023.00035",
+  "url": "https://doi.org/10.1109/CVPR52729.2023.00035",
+  "pdf": "https://openaccess.thecvf.com/content/CVPR2023/papers/Weber_Power_Bundle_Adjustment_for_Large-Scale_3D_Reconstruction_CVPR_2023_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "fan2023-daba",
+  "cite": "Fan, Ortiz, Hsiao, Monge, Dong, Murphey, Mukadam. \"Decentralization and acceleration enables large-scale bundle adjustment.\" RSS 2023.",
+  "year": 2023,
+  "doi": "10.15607/RSS.2023.XIX.111",
+  "url": "https://doi.org/10.15607/RSS.2023.XIX.111",
+  "pdf": "https://arxiv.org/pdf/2305.07026",
+  "areas": [
+   "sparse",
+   "cluster"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "romanoni2019-tapa-mvs",
+  "cite": "Romanoni, Matteucci. \"TAPA-MVS: textureless-aware PatchMatch multi-view stereo.\" ICCV 2019.",
+  "year": 2019,
+  "doi": "10.1109/ICCV.2019.01051",
+  "url": "https://doi.org/10.1109/ICCV.2019.01051",
+  "pdf": "https://arxiv.org/pdf/1903.10929",
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "ren2023-hpm-mvs",
+  "cite": "Ren, Xu, Zhang, Yang. \"Hierarchical prior mining for non-local multi-view stereo.\" ICCV 2023.",
+  "year": 2023,
+  "doi": "10.1109/ICCV51070.2023.00334",
+  "url": "https://doi.org/10.1109/ICCV51070.2023.00334",
+  "pdf": "https://openaccess.thecvf.com/content/ICCV2023/papers/Ren_Hierarchical_Prior_Mining_for_Non-local_Multi-View_Stereo_ICCV_2023_paper.pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "tan2023-mp-mvs",
+  "cite": "Tan, Wang, Wang, Yan, Sun, Feng. \"MP-MVS: multi-scale windows PatchMatch and planar prior multi-view stereo.\" arXiv 2023.",
+  "year": 2023,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2309.13294",
+  "pdf": "https://arxiv.org/pdf/2309.13294",
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": false
+ },
+ {
+  "id": "wang2023-apd-mvs",
+  "cite": "Wang, Zeng, Guan, Yang, Chen, Liu, Xu, Luo. \"Adaptive patch deformation for textureless-resilient multi-view stereo.\" CVPR 2023.",
+  "year": 2023,
+  "doi": "10.1109/CVPR52729.2023.00162",
+  "url": "https://doi.org/10.1109/CVPR52729.2023.00162",
+  "pdf": "https://openaccess.thecvf.com/content/CVPR2023/papers/Wang_Adaptive_Patch_Deformation_for_Textureless-Resilient_Multi-View_Stereo_CVPR_2023_paper.pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "yuan2024-tsar-mvs",
+  "cite": "Yuan, Cao, Wang, Li. \"TSAR-MVS: textureless-aware segmentation and correlative refinement guided multi-view stereo.\" Pattern Recognition 2024.",
+  "year": 2024,
+  "doi": "10.1016/j.patcog.2024.110565",
+  "url": "https://doi.org/10.1016/j.patcog.2024.110565",
+  "pdf": "https://arxiv.org/pdf/2308.09990",
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "zhou2018-open3d",
+  "cite": "Zhou, Park, Koltun. \"Open3D: a modern library for 3D data processing.\" arXiv 2018.",
+  "year": 2018,
+  "doi": null,
+  "url": "https://arxiv.org/abs/1801.09847",
+  "pdf": "https://arxiv.org/pdf/1801.09847",
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "vizzo2022-vdbfusion",
+  "cite": "Vizzo, Guadagnino, Behley, Stachniss. \"VDBFusion: flexible and efficient TSDF integration of range sensor data.\" Sensors 2022.",
+  "year": 2022,
+  "doi": "10.3390/s22031296",
+  "url": "https://doi.org/10.3390/s22031296",
+  "pdf": "https://mdpi-res.com/d_attachment/sensors/sensors-22-01296/article_deploy/sensors-22-01296.pdf",
+  "areas": [
+   "dense",
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "dyken2008-histopyramid-mc",
+  "cite": "Dyken, Ziegler, Theobalt, Seidel. \"High-speed marching cubes using HistoPyramids.\" Computer Graphics Forum 2008.",
+  "year": 2008,
+  "doi": "10.1111/j.1467-8659.2008.01182.x",
+  "url": "https://doi.org/10.1111/j.1467-8659.2008.01182.x",
+  "pdf": null,
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zhou2011-data-parallel-octrees",
+  "cite": "Zhou, Gong, Huang, Guo. \"Data-parallel octrees for surface reconstruction.\" IEEE TVCG 2011.",
+  "year": 2011,
+  "doi": "10.1109/TVCG.2010.75",
+  "url": "https://doi.org/10.1109/TVCG.2010.75",
+  "pdf": "http://www.kunzhou.net/2010/ParallelOctree-preprint.pdf",
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "cao2014-gdel3d",
+  "cite": "Cao, Nanjappa, Gao, Tan. \"A GPU accelerated algorithm for 3D Delaunay triangulation.\" I3D 2014.",
+  "year": 2014,
+  "doi": "10.1145/2556700.2556710",
+  "url": "https://doi.org/10.1145/2556700.2556710",
+  "pdf": null,
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "sulzer2021-dgnn",
+  "cite": "Sulzer, Landrieu, Marlet, Vallet. \"Scalable surface reconstruction with Delaunay-graph neural networks.\" Computer Graphics Forum 2021.",
+  "year": 2021,
+  "doi": "10.1111/cgf.14364",
+  "url": "https://doi.org/10.1111/cgf.14364",
+  "pdf": "https://arxiv.org/pdf/2107.06130",
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zhou2014-color-map-optimization",
+  "cite": "Zhou, Koltun. \"Color map optimization for 3D reconstruction with consumer depth cameras.\" ACM Transactions on Graphics (SIGGRAPH) 2014.",
+  "year": 2014,
+  "doi": "10.1145/2601097.2601134",
+  "url": "https://doi.org/10.1145/2601097.2601134",
+  "pdf": "https://vladlen.info/papers/color-mapping.pdf",
+  "areas": [
+   "texture"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "fu2018-rgbd-texture-mapping",
+  "cite": "Fu, Yan, Yang, Liao, Xiao. \"Texture mapping for 3D reconstruction with RGB-D sensor.\" CVPR 2018.",
+  "year": 2018,
+  "doi": "10.1109/CVPR.2018.00488",
+  "url": "https://doi.org/10.1109/CVPR.2018.00488",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2018/papers/Fu_Texture_Mapping_for_CVPR_2018_paper.pdf",
+  "areas": [
+   "texture"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "li2018-superpixel-seamline",
+  "cite": "Li, Yao, Shi, Yuan, Zhang, Li. \"Superpixel-based optimal seamline detection in the gradient domain via graph cuts for orthoimage mosaicking.\" International Journal of Remote Sensing 2018.",
+  "year": 2018,
+  "doi": "10.1080/01431161.2018.1447164",
+  "url": "https://doi.org/10.1080/01431161.2018.1447164",
+  "pdf": null,
+  "areas": [
+   "ortho"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "merrill2016-decoupled-lookback",
+  "cite": "Merrill, Garland. \"Single-pass parallel prefix scan with decoupled look-back.\" NVIDIA Technical Report NVR-2016-002, 2016.",
+  "year": 2016,
+  "doi": null,
+  "url": "https://research.nvidia.com/publication/2016-03_single-pass-parallel-prefix-scan-decoupled-look-back",
+  "pdf": "https://research.nvidia.com/sites/default/files/pubs/2016-03_Single-pass-Parallel-Prefix/nvr-2016-002.pdf",
+  "areas": [
+   "jobs"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "adinets2022-onesweep",
+  "cite": "Adinets, Merrill. \"Onesweep: a faster least significant digit radix sort for GPUs.\" arXiv 2022.",
+  "year": 2022,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2206.01784",
+  "pdf": "https://arxiv.org/pdf/2206.01784",
+  "areas": [
+   "jobs"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "smith2025-decoupled-fallback",
+  "cite": "Smith, Levien, Owens. \"Decoupled fallback: a portable single-pass GPU scan.\" SPAA 2025.",
+  "year": 2025,
+  "doi": "10.1145/3694906.3743326",
+  "url": "https://doi.org/10.1145/3694906.3743326",
+  "pdf": null,
+  "areas": [
+   "jobs"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "oh2025-parallel-mesh-optimization",
+  "cite": "Oh, Yuan, Wei, Shi, Xiang, Liu, Su. \"PaMO: parallel mesh optimization for intersection-free low-poly modeling on the GPU.\" Computer Graphics Forum (Pacific Graphics) 2025.",
+  "year": 2025,
+  "doi": "10.1111/cgf.70267",
+  "url": "https://doi.org/10.1111/cgf.70267",
+  "pdf": "https://arxiv.org/pdf/2509.05595",
+  "areas": [
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "gautron2023-gpu-decimation",
+  "cite": "Gautron, Kubisch. \"Interactive GPU-based decimation of large meshes.\" SIGGRAPH Talks 2023.",
+  "year": 2023,
+  "doi": "10.1145/3587421.3595422",
+  "url": "https://doi.org/10.1145/3587421.3595422",
+  "pdf": "https://dl.acm.org/doi/pdf/10.1145/3587421.3595422",
+  "areas": [
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "papageorgiou2015-gpu-simplification",
+  "cite": "Papageorgiou, Platis. \"Triangular mesh simplification on the GPU.\" The Visual Computer 2015.",
+  "year": 2015,
+  "doi": "10.1007/s00371-014-1039-x",
+  "url": "https://doi.org/10.1007/s00371-014-1039-x",
+  "pdf": null,
+  "areas": [
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "wu2002-multiple-choice-decimation",
+  "cite": "Wu, Kobbelt. \"Fast mesh decimation by multiple-choice techniques.\" Vision, Modeling, and Visualization (VMV) 2002.",
+  "year": 2002,
+  "doi": null,
+  "url": "https://graphics.rwth-aachen.de/publication/03121",
+  "pdf": "https://www.graphics.rwth-aachen.de/media/papers/mcd_vmv021.pdf",
+  "areas": [
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "koh2018-gpu-multiple-choice",
+  "cite": "Koh, Zhang, Zheng, Cai. \"GPU-based multiple-choice scheme for mesh simplification.\" Computer Graphics International (CGI) 2018.",
+  "year": 2018,
+  "doi": "10.1145/3208159.3208195",
+  "url": "https://doi.org/10.1145/3208159.3208195",
+  "pdf": "https://dr.ntu.edu.sg/server/api/core/bitstreams/bddbe664-bb49-4ee9-9dfb-03a7eb4762ec/content",
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "lee2016-tree-collapsing",
+  "cite": "Lee, Kyung. \"Parallel mesh simplification using embedded tree collapsing.\" The Visual Computer 2016.",
+  "year": 2016,
+  "doi": "10.1007/s00371-016-1242-z",
+  "url": "https://doi.org/10.1007/s00371-016-1242-z",
+  "pdf": null,
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "mousa2021-gpu-simplification",
+  "cite": "Mousa, Hussein. \"High-performance simplification of triangular surfaces using a GPU.\" PLOS ONE 2021.",
+  "year": 2021,
+  "doi": "10.1371/journal.pone.0255832",
+  "url": "https://doi.org/10.1371/journal.pone.0255832",
+  "pdf": "https://journals.plos.org/plosone/article/file?id=10.1371/journal.pone.0255832&type=printable",
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "decoro2007-gpu-simplification",
+  "cite": "DeCoro, Tatarchuk. \"Real-time mesh simplification using the GPU.\" Symposium on Interactive 3D Graphics and Games (I3D) 2007.",
+  "year": 2007,
+  "doi": "10.1145/1230100.1230128",
+  "url": "https://doi.org/10.1145/1230100.1230128",
+  "pdf": "https://pixl.cs.princeton.edu/pubs/DeCoro_2007_RMS/real_time_simplification.pdf",
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "camposeco2018-hybrid-pose",
+  "cite": "Camposeco, Cohen, Pollefeys, Sattler. \"Hybrid camera pose estimation.\" CVPR 2018.",
+  "year": 2018,
+  "doi": "10.1109/CVPR.2018.00022",
+  "url": "https://doi.org/10.1109/CVPR.2018.00022",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2018/papers/Camposeco_Hybrid_Camera_Pose_CVPR_2018_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "georges2007-rigorous-java-perf",
+  "cite": "Georges, Buytaert, Eeckhout. \"Statistically rigorous Java performance evaluation.\" OOPSLA 2007.",
+  "year": 2007,
+  "doi": "10.1145/1297027.1297033",
+  "url": "https://doi.org/10.1145/1297027.1297033",
+  "pdf": "https://dri.es/files/oopsla07-georges.pdf",
+  "areas": [
+   "general"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "kalibera2013-rigorous-benchmarking",
+  "cite": "Kalibera, Jones. \"Rigorous benchmarking in reasonable time.\" ISMM 2013.",
+  "year": 2013,
+  "doi": "10.1145/2464157.2464160",
+  "url": "https://doi.org/10.1145/2464157.2464160",
+  "pdf": "https://kar.kent.ac.uk/id/document/3127886",
+  "areas": [
+   "general"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "mytkowicz2009-wrong-data",
+  "cite": "Mytkowicz, Diwan, Hauswirth, Sweeney. \"Producing wrong data without doing anything obviously wrong!\" ASPLOS 2009.",
+  "year": 2009,
+  "doi": "10.1145/1508244.1508275",
+  "url": "https://doi.org/10.1145/1508244.1508275",
+  "pdf": null,
+  "areas": [
+   "general"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "yao2020-blendedmvs",
+  "cite": "Yao, Luo, Li, Zhang, Ren, Zhou, Fang, Quan. \"BlendedMVS: a large-scale dataset for generalized multi-view stereo networks.\" CVPR 2020.",
+  "year": 2020,
+  "doi": "10.1109/CVPR42600.2020.00186",
+  "url": "https://doi.org/10.1109/CVPR42600.2020.00186",
+  "pdf": "https://arxiv.org/pdf/1911.10127",
+  "areas": ["eval"],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "nex2015-isprs-benchmark",
+  "cite": "Nex, Gerke, Remondino, Przybilla, Bäumker, Zurhorst. \"ISPRS benchmark for multi-platform photogrammetry.\" ISPRS Annals II-3/W4, 2015.",
+  "year": 2015,
+  "doi": "10.5194/isprsannals-II-3-W4-135-2015",
+  "url": "https://doi.org/10.5194/isprsannals-II-3-W4-135-2015",
+  "pdf": null,
+  "areas": ["eval"],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "jensen2014-multiview-stereopsis",
+  "cite": "Jensen, Dahl, Vogiatzis, Tola, Aanæs. \"Large scale multi-view stereopsis evaluation.\" CVPR 2014.",
+  "year": 2014,
+  "doi": "10.1109/CVPR.2014.59",
+  "url": "https://doi.org/10.1109/CVPR.2014.59",
+  "pdf": null,
+  "areas": ["eval"],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "aanaes2016-multiview-data",
+  "cite": "Aanæs, Jensen, Vogiatzis, Tola, Dahl. \"Large-scale data for multiple-view stereopsis.\" IJCV 120(2), 2016.",
+  "year": 2016,
+  "doi": "10.1007/s11263-016-0902-9",
+  "url": "https://doi.org/10.1007/s11263-016-0902-9",
+  "pdf": null,
+  "areas": ["eval"],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "knapitsch2017-tanks-temples",
+  "cite": "Knapitsch, Park, Zhou, Koltun. \"Tanks and temples: benchmarking large-scale scene reconstruction.\" ACM TOG 36(4), 2017.",
+  "year": 2017,
+  "doi": "10.1145/3072959.3073599",
+  "url": "https://doi.org/10.1145/3072959.3073599",
+  "pdf": null,
+  "areas": ["eval"],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "schops2017-multiview-benchmark",
+  "cite": "Schöps, Schönberger, Galliani, Sattler, Schindler, Pollefeys, Geiger. \"A multi-view stereo benchmark with high-resolution images and multi-camera videos.\" CVPR 2017.",
+  "year": 2017,
+  "doi": "10.1109/CVPR.2017.272",
+  "url": "https://doi.org/10.1109/CVPR.2017.272",
+  "pdf": null,
+  "areas": ["eval"],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "mokhov2018-build-systems",
+  "cite": "Mokhov, Mitchell, Peyton Jones. \"Build systems à la carte.\" Proceedings of the ACM on Programming Languages 2 (ICFP) 2018.",
+  "year": 2018,
+  "doi": "10.1145/3236774",
+  "url": "https://doi.org/10.1145/3236774",
+  "pdf": "https://www.microsoft.com/en-us/research/uploads/prod/2018/03/build-systems.pdf",
+  "areas": [
+   "jobs"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "dolstra2006-nix-thesis",
+  "cite": "Dolstra. The Purely Functional Software Deployment Model. PhD thesis, Utrecht University 2006.",
+  "year": 2006,
+  "doi": null,
+  "url": "https://edolstra.github.io/pubs/phd-thesis.pdf",
+  "pdf": "https://edolstra.github.io/pubs/phd-thesis.pdf",
+  "areas": [
+   "jobs"
+  ],
+  "list": "sources",
+  "paper_only": true,
+  "verified": false
+ },
+ {
+  "id": "mazumder2026-ozaki-low-precision",
+  "cite": "Mazumder, Calotoiu, Hoefler. \"FP64 is all you want, INT8 is all you need, FP4/6/8 is all you have.\" arXiv 2609.37693, 2026.",
+  "year": 2026,
+  "doi": null,
+  "url": "https://arxiv.org/abs/2609.37693",
+  "pdf": "https://arxiv.org/pdf/2609.37693",
+  "areas": ["sparse", "speed"],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "barron2019-adaptive-robust-loss",
+  "cite": "Barron. \"A general and adaptive robust loss function.\" CVPR 2019.",
+  "year": 2019,
+  "doi": "10.1109/CVPR.2019.00446",
+  "url": "https://doi.org/10.1109/CVPR.2019.00446",
+  "pdf": "https://arxiv.org/pdf/1701.03077",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "polic2018-camera-covariance",
+  "cite": "Polic, Förstner, Pajdla. \"Fast and accurate camera covariance computation for large 3D reconstruction.\" ECCV 2018.",
+  "year": 2018,
+  "doi": "10.1007/978-3-030-01216-8_42",
+  "url": "https://doi.org/10.1007/978-3-030-01216-8_42",
+  "pdf": "https://arxiv.org/pdf/1808.02414",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zach2014-robust-ba",
+  "cite": "Zach. \"Robust bundle adjustment revisited.\" ECCV 2014.",
+  "year": 2014,
+  "doi": "10.1007/978-3-319-10602-1_50",
+  "url": "https://doi.org/10.1007/978-3-319-10602-1_50",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zach2018-robust-cost-optimization",
+  "cite": "Zach, Bourmaud. \"Descending, lifting or smoothing: secrets of robust cost optimization.\" ECCV 2018.",
+  "year": 2018,
+  "doi": "10.1007/978-3-030-01258-8_34",
+  "url": "https://doi.org/10.1007/978-3-030-01258-8_34",
+  "pdf": "https://openaccess.thecvf.com/content_ECCV_2018/papers/Christopher_Zach_Descending_lifting_or_ECCV_2018_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "dembo1982-inexact-newton",
+  "cite": "Dembo, Eisenstat, Steihaug. \"Inexact Newton methods.\" SIAM Journal on Numerical Analysis 1982.",
+  "year": 1982,
+  "doi": "10.1137/0719025",
+  "url": "https://doi.org/10.1137/0719025",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "eisenstat1996-forcing-terms",
+  "cite": "Eisenstat, Walker. \"Choosing the forcing terms in an inexact Newton method.\" SIAM Journal on Scientific Computing 1996.",
+  "year": 1996,
+  "doi": "10.1137/0917003",
+  "url": "https://doi.org/10.1137/0917003",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "byrod2010-conjugate-gradient-ba",
+  "cite": "Byröd, Åström. \"Conjugate gradient bundle adjustment.\" ECCV 2010.",
+  "year": 2010,
+  "doi": "10.1007/978-3-642-15552-9_9",
+  "url": "https://doi.org/10.1007/978-3-642-15552-9_9",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "byrod2009-multiscale-preconditioning",
+  "cite": "Byröd, Åström. \"Bundle adjustment using conjugate gradients with multiscale preconditioning.\" BMVC 2009.",
+  "year": 2009,
+  "doi": "10.5244/C.23.36",
+  "url": "https://doi.org/10.5244/C.23.36",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "jeong2012-pushing-envelope-ba",
+  "cite": "Jeong, Nistér, Steedly, Szeliski, Kweon. \"Pushing the envelope of modern methods for bundle adjustment.\" IEEE TPAMI 2012.",
+  "year": 2012,
+  "doi": "10.1109/TPAMI.2011.256",
+  "url": "https://doi.org/10.1109/TPAMI.2011.256",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "ni2007-out-of-core-ba",
+  "cite": "Ni, Steedly, Dellaert. \"Out-of-core bundle adjustment for large-scale 3D reconstruction.\" ICCV 2007.",
+  "year": 2007,
+  "doi": "10.1109/ICCV.2007.4409085",
+  "url": "https://doi.org/10.1109/ICCV.2007.4409085",
+  "pdf": null,
+  "areas": [
+   "sparse",
+   "cluster"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "dellaert2010-subgraph-pcg",
+  "cite": "Dellaert, Carlson, Ila, Ni, Thorpe. \"Subgraph-preconditioned conjugate gradients for large scale SLAM.\" IROS 2010.",
+  "year": 2010,
+  "doi": "10.1109/IROS.2010.5650422",
+  "url": "https://doi.org/10.1109/IROS.2010.5650422",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "katyan2020-two-grid-ba",
+  "cite": "Katyan, Das, Kumar. \"Two-grid preconditioned solver for bundle adjustment.\" WACV 2020.",
+  "year": 2020,
+  "doi": "10.1109/WACV45572.2020.9093265",
+  "url": "https://doi.org/10.1109/WACV45572.2020.9093265",
+  "pdf": "https://openaccess.thecvf.com/content_WACV_2020/papers/Katyan_Two-Grid_Preconditioned_Solver_for_Bundle_Adjustment_WACV_2020_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "kuczynski1992-lanczos-random-start",
+  "cite": "Kuczyński, Woźniakowski. \"Estimating the largest eigenvalue by the power and Lanczos algorithms with a random start.\" SIAM Journal on Matrix Analysis and Applications 1992.",
+  "year": 1992,
+  "doi": "10.1137/0613066",
+  "url": "https://doi.org/10.1137/0613066",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "halko2011-randomized-matrix",
+  "cite": "Halko, Martinsson, Tropp. \"Finding structure with randomness: probabilistic algorithms for constructing approximate matrix decompositions.\" SIAM Review 2011.",
+  "year": 2011,
+  "doi": "10.1137/090771806",
+  "url": "https://doi.org/10.1137/090771806",
+  "pdf": "https://arxiv.org/pdf/0909.4061",
+  "areas": [
+   "sparse",
+   "general"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "kaess2012-isam2",
+  "cite": "Kaess, Johannsson, Roberts, Ila, Leonard, Dellaert. \"iSAM2: incremental smoothing and mapping using the Bayes tree.\" International Journal of Robotics Research 2012.",
+  "year": 2012,
+  "doi": "10.1177/0278364911430419",
+  "url": "https://doi.org/10.1177/0278364911430419",
+  "pdf": "https://www.cs.cmu.edu/~kaess/pub/Kaess12ijrr.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "zheng2014-joint-view-selection",
+  "cite": "Zheng, Dunn, Jojic, Frahm. \"PatchMatch based joint view selection and depthmap estimation.\" CVPR 2014.",
+  "year": 2014,
+  "doi": "10.1109/CVPR.2014.196",
+  "url": "https://doi.org/10.1109/CVPR.2014.196",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2014/papers/Zheng_PatchMatch_Based_Joint_2014_CVPR_paper.pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "furukawa2010-internet-scale-mvs",
+  "cite": "Furukawa, Curless, Seitz, Szeliski. \"Towards Internet-scale multi-view stereo.\" CVPR 2010.",
+  "year": 2010,
+  "doi": "10.1109/CVPR.2010.5539802",
+  "url": "https://doi.org/10.1109/CVPR.2010.5539802",
+  "pdf": "https://grail.cs.washington.edu/wp-content/uploads/2015/08/furukawa2010tim.pdf",
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "tola2012-large-scale-mvs",
+  "cite": "Tola, Strecha, Fua. \"Efficient large-scale multi-view stereo for ultra high-resolution image sets.\" Machine Vision and Applications 2012.",
+  "year": 2012,
+  "doi": "10.1007/s00138-011-0346-8",
+  "url": "https://doi.org/10.1007/s00138-011-0346-8",
+  "pdf": null,
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "wolff2016-point-cloud-outlier-removal",
+  "cite": "Wolff, Kim, Zimmer, Schroers, Botsch, Sorkine-Hornung, Sorkine-Hornung. \"Point cloud noise and outlier removal for image-based 3D reconstruction.\" 3DV 2016.",
+  "year": 2016,
+  "doi": "10.1109/3DV.2016.20",
+  "url": "https://doi.org/10.1109/3DV.2016.20",
+  "pdf": null,
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "campbell2008-multiple-hypotheses",
+  "cite": "Campbell, Vogiatzis, Hernández, Cipolla. \"Using multiple hypotheses to improve depth-maps for multi-view stereo.\" ECCV 2008.",
+  "year": 2008,
+  "doi": "10.1007/978-3-540-88682-2_58",
+  "url": "https://doi.org/10.1007/978-3-540-88682-2_58",
+  "pdf": null,
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "hu2012-least-commitment-mvs",
+  "cite": "Hu, Mordohai. \"Least commitment, viewpoint-based, multi-view stereo.\" 3DIMPVT 2012.",
+  "year": 2012,
+  "doi": "10.1109/3DIMPVT.2012.60",
+  "url": "https://doi.org/10.1109/3DIMPVT.2012.60",
+  "pdf": null,
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "shen2013-patch-based-mvs",
+  "cite": "Shen. \"Accurate multiple view 3D reconstruction using patch-based stereo for large-scale scenes.\" IEEE Transactions on Image Processing 2013.",
+  "year": 2013,
+  "doi": "10.1109/TIP.2013.2237921",
+  "url": "https://doi.org/10.1109/TIP.2013.2237921",
+  "pdf": null,
+  "areas": [
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "agarwala2004-photomontage",
+  "cite": "Agarwala, Dontcheva, Agrawala, Drucker, Colburn, Curless, Salesin, Cohen. \"Interactive digital photomontage.\" ACM Transactions on Graphics (SIGGRAPH) 2004.",
+  "year": 2004,
+  "doi": "10.1145/1015706.1015718",
+  "url": "https://doi.org/10.1145/1015706.1015718",
+  "pdf": "https://grail.cs.washington.edu/projects/photomontage/photomontage.pdf",
+  "areas": [
+   "ortho",
+   "texture"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "uyttendaele2001-ghosting-exposure",
+  "cite": "Uyttendaele, Eden, Szeliski. \"Eliminating ghosting and exposure artifacts in image mosaics.\" CVPR 2001.",
+  "year": 2001,
+  "doi": "10.1109/CVPR.2001.991005",
+  "url": "https://doi.org/10.1109/CVPR.2001.991005",
+  "pdf": null,
+  "areas": [
+   "ortho",
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "davis1998-mosaics-moving-objects",
+  "cite": "Davis. \"Mosaics of scenes with moving objects.\" CVPR 1998.",
+  "year": 1998,
+  "doi": "10.1109/CVPR.1998.698630",
+  "url": "https://doi.org/10.1109/CVPR.1998.698630",
+  "pdf": null,
+  "areas": [
+   "ortho"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "chon2010-seamline-mismatch",
+  "cite": "Chon, Kim, Lin. \"Seam-line determination for image mosaicking: a technique minimizing the maximum local mismatch and the global cost.\" ISPRS Journal of Photogrammetry and Remote Sensing 2010.",
+  "year": 2010,
+  "doi": "10.1016/j.isprsjprs.2009.09.001",
+  "url": "https://doi.org/10.1016/j.isprsjprs.2009.09.001",
+  "pdf": null,
+  "areas": [
+   "ortho"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "pan2009-seamline-voronoi",
+  "cite": "Pan, Wang, Li, Li. \"Automatic generation of seamline network using area Voronoi diagrams with overlap.\" IEEE Transactions on Geoscience and Remote Sensing 2009.",
+  "year": 2009,
+  "doi": "10.1109/TGRS.2008.2009880",
+  "url": "https://doi.org/10.1109/TGRS.2008.2009880",
+  "pdf": null,
+  "areas": [
+   "ortho"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "park2016-color-consistency",
+  "cite": "Park, Tai, Sinha, Kweon. \"Efficient and robust color consistency for community photo collections.\" CVPR 2016.",
+  "year": 2016,
+  "doi": "10.1109/CVPR.2016.53",
+  "url": "https://doi.org/10.1109/CVPR.2016.53",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2016/papers/Park_Efficient_and_Robust_CVPR_2016_paper.pdf",
+  "areas": [
+   "ortho",
+   "texture"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "xia2019-color-correction-closed-form",
+  "cite": "Xia, Yao, Gao. \"A closed-form solution for multi-view color correction with gradient preservation.\" ISPRS Journal of Photogrammetry and Remote Sensing 2019.",
+  "year": 2019,
+  "doi": "10.1016/j.isprsjprs.2019.09.004",
+  "url": "https://doi.org/10.1016/j.isprsjprs.2019.09.004",
+  "pdf": null,
+  "areas": [
+   "ortho",
+   "texture"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "delong2008-scalable-graph-cut",
+  "cite": "Delong, Boykov. \"A scalable graph-cut algorithm for N-D grids.\" CVPR 2008.",
+  "year": 2008,
+  "doi": "10.1109/CVPR.2008.4587464",
+  "url": "https://doi.org/10.1109/CVPR.2008.4587464",
+  "pdf": "https://www.csd.uwo.ca/~yboykov/Papers/cvpr08.pdf",
+  "areas": [
+   "ortho",
+   "texture",
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "strandmark2010-graph-cut-dual-decomposition",
+  "cite": "Strandmark, Kahl. \"Parallel and distributed graph cuts by dual decomposition.\" CVPR 2010.",
+  "year": 2010,
+  "doi": "10.1109/CVPR.2010.5539886",
+  "url": "https://doi.org/10.1109/CVPR.2010.5539886",
+  "pdf": null,
+  "areas": [
+   "ortho",
+   "texture"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "davis2002-volumetric-diffusion",
+  "cite": "Davis, Marschner, Garr, Levoy. \"Filling holes in complex surfaces using volumetric diffusion.\" 3DPVT 2002.",
+  "year": 2002,
+  "doi": "10.1109/TDPVT.2002.1024098",
+  "url": "https://doi.org/10.1109/TDPVT.2002.1024098",
+  "pdf": "https://graphics.stanford.edu/papers/holefill-3dpvt02/hole.pdf",
+  "areas": [
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "calakli2011-smooth-signed-distance",
+  "cite": "Calakli, Taubin. \"SSD: smooth signed distance surface reconstruction.\" Computer Graphics Forum 2011.",
+  "year": 2011,
+  "doi": "10.1111/j.1467-8659.2011.02058.x",
+  "url": "https://doi.org/10.1111/j.1467-8659.2011.02058.x",
+  "pdf": "http://mesh.brown.edu/ssd/pdf/Calakli-pg2011.pdf",
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "ummenhofer2015-billion-points",
+  "cite": "Ummenhofer, Brox. \"Global, dense multiscale reconstruction for a billion points.\" ICCV 2015.",
+  "year": 2015,
+  "doi": "10.1109/ICCV.2015.158",
+  "url": "https://doi.org/10.1109/ICCV.2015.158",
+  "pdf": "https://openaccess.thecvf.com/content_iccv_2015/papers/Ummenhofer_Global_Dense_Multiscale_ICCV_2015_paper.pdf",
+  "areas": [
+   "mesh",
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "kazhdan2020-envelope-constraints",
+  "cite": "Kazhdan, Chuang, Rusinkiewicz, Hoppe. \"Poisson surface reconstruction with envelope constraints.\" Computer Graphics Forum (SGP) 2020.",
+  "year": 2020,
+  "doi": "10.1111/cgf.14077",
+  "url": "https://doi.org/10.1111/cgf.14077",
+  "pdf": "https://www.cs.jhu.edu/~misha/MyPapers/SGP20.pdf",
+  "areas": [
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "jancosek2014-weakly-supported-visibility",
+  "cite": "Jancosek, Pajdla. \"Exploiting visibility information in surface reconstruction to preserve weakly supported surfaces.\" International Scholarly Research Notices 2014.",
+  "year": 2014,
+  "doi": "10.1155/2014/798595",
+  "url": "https://doi.org/10.1155/2014/798595",
+  "pdf": null,
+  "areas": [
+   "mesh",
+   "dense"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "ju2004-robust-repair",
+  "cite": "Ju. \"Robust repair of polygonal models.\" ACM Transactions on Graphics (SIGGRAPH) 2004.",
+  "year": 2004,
+  "doi": "10.1145/1015706.1015815",
+  "url": "https://doi.org/10.1145/1015706.1015815",
+  "pdf": null,
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "berger2017-surface-reconstruction-survey",
+  "cite": "Berger, Tagliasacchi, Seversky, Alliez, Guennebaud, Levine, Sharf, Silva. \"A survey of surface reconstruction from point clouds.\" Computer Graphics Forum 2017.",
+  "year": 2017,
+  "doi": "10.1111/cgf.12802",
+  "url": "https://doi.org/10.1111/cgf.12802",
+  "pdf": null,
+  "areas": [
+   "mesh"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "ozaki2026-scheme-ii",
+  "cite": "Ozaki, Uchino, Imamura. \"Ozaki Scheme II: a GEMM-oriented emulation of floating-point matrix multiplication using an integer modular technique.\" International Journal of High Performance Computing Applications 2026 (arXiv 2504.08009).",
+  "year": 2026,
+  "doi": "10.1177/10943420261467787",
+  "url": "https://doi.org/10.1177/10943420261467787",
+  "pdf": "https://arxiv.org/pdf/2504.08009",
+  "areas": [
+   "sparse",
+   "speed"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "chan2006-global-minimizers",
+  "cite": "Chan, Esedoglu, Nikolova. \"Algorithms for finding global minimizers of image segmentation and denoising models.\" SIAM Journal on Applied Mathematics 2006.",
+  "year": 2006,
+  "doi": "10.1137/040615286",
+  "url": "https://doi.org/10.1137/040615286",
+  "pdf": null,
+  "areas": [
+   "mesh",
+   "dense"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "podolak2005-atomic-volumes",
+  "cite": "Podolak, Rusinkiewicz. \"Atomic volumes for mesh completion.\" Symposium on Geometry Processing 2005.",
+  "year": 2005,
+  "doi": "10.2312/SGP/SGP05/033-041",
+  "url": "https://doi.org/10.2312/SGP/SGP05/033-041",
+  "pdf": null,
+  "areas": [
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "paris2011-local-laplacian",
+  "cite": "Paris, Hasinoff, Kautz. \"Local Laplacian filters: edge-aware image processing with a Laplacian pyramid.\" ACM Transactions on Graphics (SIGGRAPH) 2011.",
+  "year": 2011,
+  "doi": "10.1145/2010324.1964963",
+  "url": "https://doi.org/10.1145/2010324.1964963",
+  "pdf": "https://people.csail.mit.edu/sparis/publi/2011/siggraph/Paris_11_Local_Laplacian_Filters.pdf",
+  "areas": [
+   "ortho",
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "aubry2014-fast-local-laplacian",
+  "cite": "Aubry, Paris, Hasinoff, Kautz, Durand. \"Fast local Laplacian filters: theory and applications.\" ACM Transactions on Graphics 2014.",
+  "year": 2014,
+  "doi": "10.1145/2629645",
+  "url": "https://doi.org/10.1145/2629645",
+  "pdf": null,
+  "areas": [
+   "ortho",
+   "texture"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "cui2017-hsfm",
+  "cite": "Cui, Gao, Shen, Hu. \"HSfM: hybrid structure-from-motion.\" CVPR 2017.",
+  "year": 2017,
+  "doi": "10.1109/CVPR.2017.257",
+  "url": "https://doi.org/10.1109/CVPR.2017.257",
+  "pdf": "https://openaccess.thecvf.com/content_cvpr_2017/papers/Cui_HSfM_Hybrid_Structure-from-Motion_CVPR_2017_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "cai2023-ligt",
+  "cite": "Cai, Zhang, Wu, Yu, Hu. \"A pose-only solution to visual reconstruction and navigation.\" IEEE TPAMI 2023.",
+  "year": 2023,
+  "doi": "10.1109/TPAMI.2021.3139681",
+  "url": "https://doi.org/10.1109/TPAMI.2021.3139681",
+  "pdf": "https://arxiv.org/pdf/2103.01530",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "manam2024-triplets",
+  "cite": "Manam, Govindu. \"Leveraging camera triplets for efficient and accurate structure-from-motion.\" CVPR 2024.",
+  "year": 2024,
+  "doi": "10.1109/CVPR52733.2024.00474",
+  "url": "https://doi.org/10.1109/CVPR52733.2024.00474",
+  "pdf": "https://openaccess.thecvf.com/content/CVPR2024/papers/Manam_Leveraging_Camera_Triplets_for_Efficient_and_Accurate_Structure-from-Motion_CVPR_2024_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "tao2024-translation-tracks",
+  "cite": "Tao, Cui, Rong, Shen. \"Revisiting global translation estimation with feature tracks.\" CVPR 2024.",
+  "year": 2024,
+  "doi": "10.1109/CVPR52733.2024.01955",
+  "url": "https://doi.org/10.1109/CVPR52733.2024.01955",
+  "pdf": "https://openaccess.thecvf.com/content/CVPR2024/papers/Tao_Revisiting_Global_Translation_Estimation_with_Feature_Tracks_CVPR_2024_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "parra2021-rotation-coordinate-descent",
+  "cite": "Parra, Chng, Chin, Eriksson, Reid. \"Rotation coordinate descent for fast globally optimal rotation averaging.\" CVPR 2021.",
+  "year": 2021,
+  "doi": "10.1109/CVPR46437.2021.00428",
+  "url": "https://doi.org/10.1109/CVPR46437.2021.00428",
+  "pdf": "https://openaccess.thecvf.com/content/CVPR2021/papers/Parra_Rotation_Coordinate_Descent_for_Fast_Globally_Optimal_Rotation_Averaging_CVPR_2021_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "lee2022-hara",
+  "cite": "Lee, Civera. \"HARA: a hierarchical approach for robust rotation averaging.\" CVPR 2022.",
+  "year": 2022,
+  "doi": "10.1109/CVPR52688.2022.01532",
+  "url": "https://doi.org/10.1109/CVPR52688.2022.01532",
+  "pdf": "https://openaccess.thecvf.com/content/CVPR2022/papers/Lee_HARA_A_Hierarchical_Approach_for_Robust_Rotation_Averaging_CVPR_2022_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "chatterjee2018-robust-relative-rotation-averaging",
+  "cite": "Chatterjee, Govindu. \"Robust relative rotation averaging.\" IEEE TPAMI 2018.",
+  "year": 2018,
+  "doi": "10.1109/TPAMI.2017.2693984",
+  "url": "https://doi.org/10.1109/TPAMI.2017.2693984",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": true
+ },
+ {
+  "id": "jiang2013-global-linear",
+  "cite": "Jiang, Cui, Tan. \"A global linear method for camera pose registration.\" ICCV 2013.",
+  "year": 2013,
+  "doi": "10.1109/ICCV.2013.66",
+  "url": "https://doi.org/10.1109/ICCV.2013.66",
+  "pdf": "https://openaccess.thecvf.com/content_iccv_2013/papers/Jiang_A_Global_Linear_2013_ICCV_paper.pdf",
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ },
+ {
+  "id": "govindu2001-two-view-constraints",
+  "cite": "Govindu. \"Combining two-view constraints for motion estimation.\" CVPR 2001.",
+  "year": 2001,
+  "doi": "10.1109/CVPR.2001.990963",
+  "url": "https://doi.org/10.1109/CVPR.2001.990963",
+  "pdf": null,
+  "areas": [
+   "sparse"
+  ],
+  "list": "newer",
+  "paper_only": false,
+  "verified": true
+ }
+]
