@@ -19,7 +19,7 @@ Own work is under MIT OR Apache-2.0, as the code is (`LICENSE-MIT`, `LICENSE-APA
 | `fixtures/phone-28/photos/` | 28 photographs of the project operator: iPhone 16, handheld, taken on 2026-12-05 (`fixtures/phone-28/README.md`). The photos belong to the owner. | CC-BY-4.0 (owner decision 2026-12-07, D29; reference text <https://creativecommons.org/licenses/by/4.0/legalcode>) |
 | `fixtures/phone-28/README.md` | Own text. | MIT OR Apache-2.0 (own work) |
 | `fixtures/phone-28/files.sha256` | Hashes of the committed files of `phone-28`, made by us. | MIT OR Apache-2.0 (own work) |
-| `fixtures/phone-42-checker/photos/` | 42 photographs of the project operator: iPhone 16, handheld, taken on 2026-12-07 (`fixtures/phone-42-checker/README.md`). The photos belong to the owner. | **Open: the licence text for the photos is the owner's choice** (question pxc-i1t8) |
+| `fixtures/phone-42-checker/photos/` | 42 photographs of the project operator: iPhone 16, handheld, taken on 2026-12-07 (`fixtures/phone-42-checker/README.md`). The photos belong to the owner. | CC-BY-4.0 (owner decision 2026-12-16; reference text <https://creativecommons.org/licenses/by/4.0/legalcode>) |
 | `fixtures/phone-42-checker/README.md` | Own text. | MIT OR Apache-2.0 (own work) |
 | `fixtures/phone-42-checker/truth/` | Board corners and a lens calibration measured in the photos with OpenCV 5.1.0 (Apache-2.0) by us (bead pxc-5vuf; method in `fixtures/phone-42-checker/README.md`). | MIT OR Apache-2.0 (own work) |
 | `fixtures/phone-42-checker/files.sha256` | Hashes of the committed files of `phone-42-checker`, made by us. | MIT OR Apache-2.0 (own work) |
