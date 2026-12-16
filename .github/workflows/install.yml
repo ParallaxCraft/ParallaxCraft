@@ -1,0 +1,65 @@
+name: install
+
+# Proves every install method of the README on clean runners: Homebrew (macOS, Linux), Scoop
+# (Windows) from the latest release, and the Nix flake from this commit.
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: "Also test the Homebrew and Scoop packages (needs a release with SHA256SUMS)"
+        type: boolean
+        default: true
+  release:
+    types: [published]
+
+jobs:
+  homebrew:
+    if: github.event_name == 'release' || inputs.packages
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Homebrew on the path (Linux)
+        if: runner.os == 'Linux'
+        run: echo "/home/linuxbrew/.linuxbrew/bin" >> "$GITHUB_PATH"
+      - run: brew install parallaxcraft/tap/parallaxcraft
+      - run: parallaxcraft-cli --version
+      - run: brew test parallaxcraft/tap/parallaxcraft
+
+  scoop:
+    if: github.event_name == 'release' || inputs.packages
+    runs-on: windows-latest
+    steps:
+      - name: Scoop
+        shell: pwsh
+        run: |
+          Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
+          Invoke-RestMethod -Uri https://get.scoop.sh | Invoke-Expression
+          "$env:USERPROFILE\scoop\shims" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - shell: pwsh
+        run: |
+          scoop bucket add parallaxcraft https://github.com/ParallaxCraft/scoop-bucket
+          scoop install parallaxcraft/parallaxcraft
+      - shell: pwsh
+        run: parallaxcraft-cli --version
+
+  nix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - run: nix build -L .#parallaxcraft
+      - run: nix run .#cli -- --version
+      - name: The lock file in use (for the repository, when it has none yet)
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: flake-lock
+          path: flake.lock
