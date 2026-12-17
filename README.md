@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/parallaxcraft-mark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="brand/parallaxcraft-mark-light-bg.svg">
+    <img src="brand/parallaxcraft-mark-light-bg.svg" width="120" alt="ParallaxCraft">
+  </picture>
+</p>
+
 # ParallaxCraft
 
 ParallaxCraft is a photogrammetry program in Rust: from photos to camera poses, depth maps, a dense

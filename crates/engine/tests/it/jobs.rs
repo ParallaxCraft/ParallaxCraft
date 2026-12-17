@@ -193,6 +193,7 @@ fn export_records(h: &StageHarness, name: &str) -> usize {
         .count()
 }
 
+#[cfg(unix)]
 fn inode(path: &Path) -> u64 {
     std::os::unix::fs::MetadataExt::ino(&std::fs::symlink_metadata(path).unwrap())
 }
@@ -244,6 +245,7 @@ fn product_commit_survives_each_crash_point_export_steps() {
 /// The other export cases of `product_commit_survives_each_crash_point`: cancel before and after
 /// the publication, a destination that recovery cannot explain, a protected backup, the
 /// refusals before any write, a declared `unrepresentable` end, and a failed flush.
+#[cfg(unix)]
 #[test]
 fn product_commit_survives_each_crash_point_export_cases() {
     // A folder replacement cancelled before its publication: the stop after the old output

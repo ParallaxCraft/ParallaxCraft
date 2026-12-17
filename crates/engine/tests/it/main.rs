@@ -3,6 +3,9 @@
 //! runs the stages before the one it tests. Source photos are tiny JPEGs made here, with the
 //! Exif tags each case needs; `phone-28` is read for its metadata only (no pixels).
 
+// The symlink and inode tests are unix-only; on Windows their helpers and imports stay unused.
+#![cfg_attr(not(unix), allow(unused_imports, dead_code))]
+
 mod bench_coord;
 mod bench_query;
 mod c01;
@@ -175,6 +178,7 @@ fn labels(inv: &Inventory) -> Vec<(u64, &str, &str)> {
     inv.images.iter().map(|i| (i.id.0, i.label.as_str(), i.source.path.as_str())).collect()
 }
 
+#[cfg(unix)]
 #[test]
 fn ingest_lists_every_file_once() {
     let tmp = tempfile::tempdir().unwrap();
