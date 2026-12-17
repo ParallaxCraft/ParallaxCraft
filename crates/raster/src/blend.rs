@@ -4,11 +4,15 @@
 //!
 //! The input of a window of the raster is, per observed pixel, the colour of its selected image
 //! (the seam selection: the recorded source of [`Pixels`]), which makes the mosaic `M`, and the
-//! colour of its second valid image ([`Second`]), or none when the pixel has exactly one valid
-//! source. Per image `i`:
+//! colour of its second valid image ([`Second`]: the image across the nearest seam, crate
+//! document "Colour"), or none when the pixel has exactly one valid source. Per image `i`:
 //!
 //! - its validity weight `V_i` is 1 where it gave one of the two colours, its seam weight `T_i`
-//!   1 where it is the selected image (`T_i ≤ V_i`);
+//!   where it is the selected image of a pixel with a second source the fade (below) of the
+//!   share of the observed pixels under the kernel `[1 4 6 4 1]²` about the pixel that `V_i`
+//!   holds, 1 where the pixel has one source, and 1 less the selected image's weight where it is
+//!   the second source (`T_i ≤ V_i`, the seam weights of a pixel sum to 1): near the edge of the
+//!   selected image's validity (its frame edge) the pixel is the second source's at level 0;
 //! - its difference to the mosaic `D_i`: 0 where it is the selected image, its colour less the
 //!   selected colour where it is the second source (linear light);
 //! - its masked Gaussian pyramid on the common lattice: sample `k` of level `l + 1` sits at sample
@@ -20,9 +24,14 @@
 //!   (the same kernel scaled by two, normalised by the expanded weights); the top level is its
 //!   value.
 //!
-//! Each level mixes the bands of the images by their seam weights of that level, normalised by
-//! their sum: an image's band exists wherever its seam weight is above zero (its validity holds
+//! Each level mixes the bands of the images by their seam weights of that level, each faded by
+//! the share of the level's observed pixels that the image's validity holds, normalised
+//! by their sum: an image's band exists wherever its seam weight is above zero (its validity holds
 //! its selection), so a missing band never enters as black, and the empty pixels never enter.
+//! Without the fade and the hand-over of level 0, a seam along a photo's frame edge kept most of
+//! its step (84 % of the excess on the frame edge of the raster tests): the photo's difference
+//! past its edge extrapolates as none, and its bands kept their weight there (pxc-0z1r). The fade of a share is 1 at a share of 1, falls
+//! linearly to a floor of 0.001 at a share of 0.75 and stays there below.
 //! The collapse adds the mixed band of each level to the expansion of the level above normalised
 //! by the observed pixels (the sum of the seam weights). The result is the correction of the
 //! mosaic: the blended colour is `M` plus it, clamped to 0 … 1 and stored as 8-bit sRGB.
@@ -44,7 +53,8 @@
 //! # The window and the split
 //!
 //! Every value is a fixed function, in a fixed order of operations (the kernel's taps in order, the
-//! images in ascending id), of a fixed neighbourhood of the common lattice. A pixel's blended
+//! images in ascending id; the shares of level 0 are sums of whole numbers), of a fixed
+//! neighbourhood of the common lattice. A pixel's blended
 //! colour reads the input less than [`reach`] pixels away, so a window that holds a rectangle
 //! and that many pixels around it (or the raster's border) gives that rectangle the colours of
 //! the whole raster blended at once, bit for bit: the result does not depend on the split.
@@ -59,10 +69,17 @@ use crate::pyramid::{Plane, expand_sum, reduce_sum_onto};
 /// The pixels around a rectangle whose input its blend with `levels` levels above level 0 reads:
 /// the band of level `l` reads less than `6 · 2^l` pixels about its sample, the collapse from
 /// level `l` less than `2^(l+1)` more, and the top level `L` its own `2^(L+1)` and the collapse
-/// `2^(L+1)`, so the reach is `4 · 2^L − 4`.
+/// `2^(L+1)`, so the reach is `4 · 2^L − 4`, and the seam weights of level 0 read two pixels
+/// more (the radius of the kernel of their shares).
 pub fn reach(levels: u32) -> u32 {
-    (4u32 << levels.min(24)) - 4
+    (4u32 << levels.min(24)) - 4 + EDGE as u32
 }
+
+/// The radius of the kernel of the selection's share at level 0 ([`selection_weights`]).
+const EDGE: usize = 2;
+
+/// The kernel of the selection's share at level 0, per axis: the pyramid's binomial kernel.
+const EDGE_KERNEL: [f32; 2 * EDGE + 1] = [1.0, 4.0, 6.0, 4.0, 1.0];
 
 /// The second valid source of each pixel of a rectangle, beside its [`Pixels`] (whose source is
 /// the selected image): the image id, [`NO_SOURCE`] where the pixel has one valid source (or is
@@ -156,8 +173,10 @@ struct Mixed {
 }
 
 /// The box `[x0, y0, x1, y1)` of each image's valid pixels in the window (window pixels), for the
-/// images that are the selected image of a pixel of it, in ascending id.
-fn image_boxes(window: &Rect, px: &Pixels, second: &Second) -> Vec<(u32, [usize; 4])> {
+/// images with a seam weight above zero in it (the selected image of a pixel, or its second source
+/// where the selection's weight is below 1: [`selection_weights`]), in ascending id. An image with
+/// none has no weight on any level of the window, and leaving it out does not change a value.
+fn image_boxes(window: &Rect, px: &Pixels, second: &Second, selection: &[f32]) -> Vec<(u32, [usize; 4])> {
     let w = window.w as usize;
     let mut boxes: BTreeMap<u32, ([usize; 4], bool)> = BTreeMap::new();
     for (p, &state) in px.state.iter().enumerate() {
@@ -165,23 +184,62 @@ fn image_boxes(window: &Rect, px: &Pixels, second: &Second) -> Vec<(u32, [usize;
             continue;
         }
         let (x, y) = (p % w, p / w);
-        for (id, selected) in [(px.source[p], true), (second.source[p], false)] {
+        for (id, weighted) in [(px.source[p], true), (second.source[p], selection[p] < 1.0)] {
             if id == NO_SOURCE {
                 continue;
             }
             let e = boxes.entry(id).or_insert(([x, y, x + 1, y + 1], false));
             e.0 = [e.0[0].min(x), e.0[1].min(y), e.0[2].max(x + 1), e.0[3].max(y + 1)];
-            e.1 |= selected;
+            e.1 |= weighted;
         }
     }
-    boxes.into_iter().filter(|(_, (_, selected))| *selected).map(|(id, (b, _))| (id, b)).collect()
+    boxes.into_iter().filter(|(_, (_, weighted))| *weighted).map(|(id, (b, _))| (id, b)).collect()
 }
 
-/// Level 0 of image `id` in the window over the box `[x0, y0, x1, y1)` of its valid pixels.
+/// The selected image's seam weight at level 0 of each pixel of the window (row order): where the
+/// pixel has a second source, the fade ([`fade`]) of the share of the observed pixels under the
+/// kernel [`EDGE_KERNEL`]² about it that the selected image's validity holds; 1 elsewhere. The
+/// rest of the pixel's seam weight is its second source's.
+fn selection_weights(window: &Rect, px: &Pixels, second: &Second) -> Vec<f32> {
+    let (w, h) = (window.w as usize, window.h as usize);
+    let observed = |p: usize| px.state[p] == State::Observed as u8;
+    let mut out = vec![1.0f32; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, o) in row.iter_mut().enumerate() {
+            let p = y * w + x;
+            if !observed(p) || second.source[p] == NO_SOURCE {
+                continue;
+            }
+            let a = px.source[p];
+            // Sums of whole numbers below 2^24: exact in any order.
+            let (mut held, mut all) = (0.0f32, 0.0f32);
+            for (j, ky) in EDGE_KERNEL.iter().enumerate() {
+                let Some(yy) = (y + j).checked_sub(EDGE).filter(|&v| v < h) else { continue };
+                for (i, kx) in EDGE_KERNEL.iter().enumerate() {
+                    let Some(xx) = (x + i).checked_sub(EDGE).filter(|&v| v < w) else { continue };
+                    let q = yy * w + xx;
+                    if !observed(q) {
+                        continue;
+                    }
+                    all += ky * kx;
+                    if px.source[q] == a || second.source[q] == a {
+                        held += ky * kx;
+                    }
+                }
+            }
+            *o = fade(held / all);
+        }
+    });
+    out
+}
+
+/// Level 0 of image `id` in the window over the box `[x0, y0, x1, y1)` of its valid pixels, with
+/// the selected images' seam weights `selection` ([`selection_weights`]).
 fn image_level(
     window: &Rect,
     px: &Pixels,
     second: &Second,
+    selection: &[f32],
     id: u32,
     [x0, y0, x1, y1]: [usize; 4],
 ) -> ImageLevel {
@@ -200,12 +258,13 @@ fn image_level(
             // The image's difference to the mosaic: none where it is the selected image, its
             // colour less the selected colour where it is the second source.
             if px.source[p] == id {
-                out.seam.v[q] = 1.0;
+                out.seam.v[q] = selection[p];
             } else if second.source[p] == id {
                 for k in 0..3 {
                     let d = srgb_to_linear(second.rgb[3 * p + k]) - srgb_to_linear(px.rgb[3 * p + k]);
                     out.diff[k].v[q] = d as f32;
                 }
+                out.seam.v[q] = 1.0 - selection[p];
             } else {
                 continue;
             }
@@ -215,7 +274,30 @@ fn image_level(
     out
 }
 
-/// Adds the seam-weighted bands and the seam weights of an image's `levels` to `mix`.
+/// The share of the observed pixels under the kernel that an image's validity holds at and below
+/// which its seam weight is faded to [`FADE_FLOOR`] ([`fade`]; ours, pxc-0z1r: on `gopro-415`'s
+/// unblended layers, the seam excess of the whole raster was 3.52 grey levels with no fade, 3.35
+/// with the fade from a share of 0.5 and 3.18 from 0.75, both with the hand-over of level 0,
+/// [`selection_weights`]).
+const FADE_LOW: f32 = 0.75;
+
+/// The least factor of the fade: an image's band stays defined wherever its seam weight is.
+const FADE_FLOOR: f32 = 1.0e-3;
+
+/// The factor of an image's seam weight at a sample where its validity holds `share` of the
+/// observed pixels under the kernel: [`FADE_FLOOR`] up to [`FADE_LOW`], rising linearly to 1 at a
+/// share of 1. Near the edge of an image's validity (its frame edge, where no other image has it as
+/// the second source) its difference to the mosaic is not known on the other side and extrapolates
+/// as none; the images valid across the edge take the bands there, so the seam is blended on the
+/// image's side.
+fn fade(share: f32) -> f32 {
+    let ramp = ((share - FADE_LOW) / (1.0 - FADE_LOW)).clamp(0.0, 1.0);
+    FADE_FLOOR + (1.0 - FADE_FLOOR) * ramp
+}
+
+/// Adds the mixed bands and the mixing weights of an image's `levels` to `mix`. The mixing
+/// weight of a sample is the image's seam weight there, faded by the share of the kernel's
+/// observed pixels that the image's validity holds ([`fade`]).
 fn add_image(levels: &[ImageLevel], mix: &mut [Mixed]) {
     let top = levels.len() - 1;
     for (l, lv) in levels.iter().enumerate() {
@@ -228,6 +310,7 @@ fn add_image(levels: &[ImageLevel], mix: &mut [Mixed]) {
         });
         let m = &mut mix[l];
         let (dx, dy, mw) = ((x0 - m.seam.x0) as usize, (y0 - m.seam.y0) as usize, m.seam.w as usize);
+        let observed = &m.observed;
         let [b0, b1, b2] = &mut m.band;
         let rows =
             b0.v.par_chunks_mut(mw)
@@ -238,12 +321,16 @@ fn add_image(levels: &[ImageLevel], mix: &mut [Mixed]) {
                 .take(h as usize);
         rows.enumerate().for_each(|(r, (((o0, o1), o2), ot))| {
             let out = [o0, o1, o2];
+            let seen = &observed.v[(dy + r) * mw..(dy + r + 1) * mw];
             for c in 0..w as usize {
                 let q = r * w as usize + c;
                 let t = lv.seam.v[q];
                 if t <= 0.0 {
                     continue;
                 }
+                // The share of the observed pixels under the kernel that the image's validity
+                // holds (its validity is within the observed pixels, by the same sums).
+                let t = t * fade((lv.valid.v[q] / seen[dx + c]).min(1.0));
                 // t > 0 implies a validity weight above zero (the seam weight is at most the
                 // validity, by the same sums), and so an expanded validity above zero.
                 let v = lv.valid.v[q];
@@ -275,7 +362,8 @@ pub fn blend(
     target: &Rect,
 ) -> Pixels {
     let mut out = px.crop(&Rect { x0: target.x0 - window.x0, y0: target.y0 - window.y0, ..*target });
-    let boxes = image_boxes(window, px, second);
+    let selection = selection_weights(window, px, second);
+    let boxes = image_boxes(window, px, second, &selection);
     if boxes.is_empty() {
         return out;
     }
@@ -311,7 +399,7 @@ pub fn blend(
     // The images in ascending id: each pixel's sums run in the same order in every window.
     for (id, bounds) in boxes {
         let mut pyramid = Vec::with_capacity(levels as usize + 1);
-        pyramid.push(image_level(window, px, second, id, bounds));
+        pyramid.push(image_level(window, px, second, &selection, id, bounds));
         for l in 1..=levels {
             let next = pyramid[l as usize - 1].reduce(dims(size, l));
             pyramid.push(next);
@@ -507,16 +595,18 @@ mod tests {
     }
 
     /// A scene with regions, islands, two sources, one-source pixels and empty pixels.
+    /// Regions of 12 images with stray pixels, holes, and second sources of any image: a window
+    /// holds a few of the images as selected ones and more as second sources only.
     fn rough_scene(w: u32, h: u32) -> (Pixels, Second) {
         let region = |x: u32, y: u32| {
-            let id = (x / 23 + 3 * (y / 19)) % 6;
-            if noise(x, y, 1) < 0.05 { (id + 1 + (noise(x, y, 2) * 4.0) as u32) % 6 } else { id }
+            let id = (x / 23 + 5 * (y / 19)) % 12;
+            if noise(x, y, 1) < 0.05 { (id + 1 + (noise(x, y, 2) * 4.0) as u32) % 12 } else { id }
         };
         scene(
             w,
             h,
             |x, y| (noise(x / 5, y / 5, 3) > 0.08).then(|| region(x, y)),
-            |x, y| (noise(x, y, 4) > 0.15).then(|| (region(x, y) + 1 + (noise(x, y, 5) * 3.0) as u32) % 6),
+            |x, y| (noise(x, y, 4) > 0.15).then(|| (region(x, y) + 1 + (noise(x, y, 5) * 11.0) as u32) % 12),
             |id, x, y| {
                 let v = |c: u32| (40.0 + 150.0 * noise(x, y, 10 + c) * (0.6 + 0.08 * f64::from(id))) as u8;
                 [v(0), v(1), v(2)]

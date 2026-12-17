@@ -8,7 +8,7 @@
 use crate::blend::{Second, blend, reach};
 use crate::colour::{Image, Sources, colour_layers, colour_rect};
 use crate::fill::{FillMode, FillReport, fill_in_bands};
-use crate::grid::{Grid, Pixels, PlanRect, Reason, Rect, State, plan_extent};
+use crate::grid::{Grid, NO_SOURCE, Pixels, PlanRect, Reason, Rect, State, plan_extent};
 use crate::pixel_size::{PixelSize, automatic};
 use crate::product::{CheckError, TileEntry, TileOutcome, check_domain};
 use crate::surface::{Scene, TopSurface};
@@ -170,7 +170,9 @@ fn plan_view_orthomosaic_matches_known_pattern() {
         ("blend: a known pattern keeps its place, states and sources", blend_keeps_the_pattern),
         ("blend: an exposure step between photos is spread across the seam", blend_spreads_an_exposure_step),
         ("blend: tiles with a ring of the reach give the raster of one tile", blend_split),
-        ("blend: a tie takes the lower image id, the second source the other", blend_tie),
+        ("blend: a tie takes the lower image id, and no seam gives no second source", blend_tie),
+        ("blend: the second source is the image across the seam", blend_second_across),
+        ("blend: a seam at a photo's frame edge is blended on the photo's side", blend_frame_edge),
     ];
     let mut failed = Vec::new();
     for (name, case) in cases {
@@ -994,9 +996,55 @@ fn blend_split() {
     }
 }
 
+/// Guards the second source by the seam (pxc-0z1r): a twin of the left camera ties with it
+/// everywhere and loses the tie, so on the left it is the next valid camera in score order; the
+/// second source there is the camera across the seam, and on the right the left one.
+fn blend_second_across() {
+    let mut kit = Kit::default();
+    kit.floor(0, 10, 0, 8, 0.0, |_, _| false);
+    kit.camera([3.0, 4.0, 14.0], [3.3, 3.8, 0.0]);
+    kit.camera([3.0, 4.0, 14.0], [3.3, 3.8, 0.0]);
+    kit.camera([7.0, 4.0, 14.0], [6.7, 3.8, 0.0]);
+    let l = run_layers(&kit, &[1.0; 3], 0.25, 9, 3);
+    let mut seen = [0; 2];
+    for p in 0..l.px.state.len() {
+        if l.px.state[p] != State::Observed as u8 {
+            continue;
+        }
+        // The kit's image ids are 1 + the camera index.
+        let a = l.px.source[p];
+        assert!(a == 1 || a == 3, "pixel {p} took image {a}");
+        let expected = 4 - a;
+        seen[usize::from(expected == 1)] += 1;
+        assert_eq!(l.second.source[p], expected, "pixel {p} of image {}", l.px.source[p]);
+    }
+    assert!(seen.iter().all(|&n| n > 100), "pixels of each side: {seen:?}");
+}
+
+/// Guards the fade of the mixing weights (pxc-0z1r): a low camera sees a part of the floor and is
+/// the best there, a far one sees all of it; their seam is the low photo's frame edge, where that
+/// photo has no sample on the other side. With the low photo a third darker, the blend leaves a
+/// small part of the excess step across the seam (without the fade and the hand-over it left 84 %
+/// of it: the low photo's difference past its edge was taken as none).
+fn blend_frame_edge() {
+    let mut kit = Kit::default();
+    kit.floor(0, 10, 0, 8, 0.0, |_, _| false);
+    kit.camera([3.0, 4.0, 6.0], [3.0, 4.0, 0.0]);
+    kit.camera([14.0, 4.0, 10.0], [5.0, 4.0, 0.0]);
+    let even = run_layers(&kit, &[1.0, 1.0], 0.25, u32::MAX, 3);
+    let dark = run_layers(&kit, &[0.67, 1.0], 0.25, u32::MAX, 3);
+    let w = even.grid.width as usize;
+    let low = even.px.source.iter().filter(|&&s| s == 1).count();
+    assert!(low > 200 && low < even.px.source.len() / 2, "{low} pixels of the low photo");
+    let flat = seam_excess(&dark.px, &even.px, w);
+    let blended = seam_excess(&dark.blended, &even.blended, w);
+    assert!(flat > 3.0, "the darker photo makes no step: {flat}");
+    assert!(blended < 0.25 * flat, "excess step {blended} blended, {flat} unblended");
+}
+
 /// Guards seams that depend on the order of equal scores: two cameras at the same place see every
-/// point with the same score, so every pixel takes the lower image id and its second source is
-/// the other; their photos agree, so the blend gives the colours of one source to a level.
+/// point with the same score, so every pixel takes the lower image id; with no seam within the
+/// blend's reach no pixel has a second source (`seams`), and the blend keeps each colour.
 fn blend_tie() {
     let mut kit = Kit::default();
     kit.floor(0, 10, 0, 8, 0.0, |_, _| false);
@@ -1011,11 +1059,8 @@ fn blend_tie() {
         }
         observed += 1;
         // The kit's image ids are 1 + the camera index.
-        assert_eq!((l.px.source[p], l.second.source[p]), (1, 2), "pixel {p}");
-        for k in 0..3 {
-            let d = i32::from(l.blended.rgb[3 * p + k]) - i32::from(l.px.rgb[3 * p + k]);
-            assert!(d.abs() <= 1, "pixel {p}: blended {d} levels from its source");
-        }
+        assert_eq!((l.px.source[p], l.second.source[p]), (1, NO_SOURCE), "pixel {p}");
+        assert_eq!(&l.blended.rgb[3 * p..3 * p + 3], &l.px.rgb[3 * p..3 * p + 3], "pixel {p}");
     }
     assert!(observed > 1000, "{observed} observed pixels");
 }

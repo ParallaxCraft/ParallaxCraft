@@ -21,7 +21,10 @@
 //! passes them, and the segments of that one go to the device together with those of every
 //! other pixel of the round, of this rectangle and of the next ones. A pixel whose candidate is
 //! then hidden goes on in the next round. Each pixel's answer is the CPU rule on the same tests
-//! in the same order, so the round structure and the batch sizes are scheduling only.
+//! in the same order, so the round structure and the batch sizes are scheduling only. With the
+//! blend the pass walks twice: the selection of the rectangles' pixels and of the lattice points
+//! of the ring around them ([`crate::seams::ring`]), then the second sources of the pixels with a
+//! target (the target first, then the candidates after the selected one).
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -36,6 +39,7 @@ use rayon::prelude::*;
 use crate::MAX_SUBSAMPLES;
 use crate::blend::Second;
 use crate::grid::{Grid, NO_SOURCE, Pixels, Reason, Rect, State, linear_to_srgb, srgb_to_linear};
+use crate::seams;
 use crate::surface::{Ranked, Scene, Slopes, Top};
 
 /// A pixel that chose a camera: its samples are `samples[first..first + count]`; `second`: the
@@ -50,8 +54,10 @@ struct Assignment {
 }
 
 /// How many valid sources a pixel's walk looks for: the selected image alone (the blend off: one
-/// image per pixel), or also the next valid one in the same order (the blend's second source,
-/// [`crate::blend`]; none found means the pixel has exactly one valid source).
+/// image per pixel), or also a second one (the blend's, [`crate::blend`]): the image across the
+/// nearest seam when it has a valid sample ([`crate::seams`]), else the next valid one in score
+/// order after the selected; none (no seam within the blend's reach, or no other valid camera)
+/// means the pixel has exactly one valid source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sources {
     One,
@@ -335,49 +341,167 @@ fn centres(grid: &Grid, rect: &Rect) -> Vec<(u32, u32, [f64; 2])> {
     out
 }
 
-/// The geometry pass of a rectangle (crate document, "Colour"), with the CPU operation.
+/// The geometry pass of a rectangle (crate document, "Colour"), with the CPU operation: its
+/// pixels as [`tiles_geometry_with`] gives them.
 pub fn tile_geometry(scene: &Scene<'_>, grid: &Grid, rect: Rect, sources: Sources) -> TileGeometry {
-    let at = centres(grid, &rect);
-    let tops: Vec<Option<Top>> = at.iter().map(|&(_, _, xy)| scene.top_at(xy)).collect();
-    let cams = candidates(scene, grid, &rect, &tops);
-    let slopes = Slopes::new(scene, grid, &rect);
-    let mut queries = tops.len() as u64;
-    let choices = tops
-        .iter()
-        .zip(&at)
-        .map(|(top, &(i, j, _))| {
-            let top = top.as_ref()?;
-            let mut failed = Failed::NoValidImage;
-            let mut first: Option<Sampled> = None;
-            let tangents = scene.plan_tangents(slopes.gradient(i, j));
-            let mut ranked = scene.ranked(top, &tangents, &cams, grid.pixel);
-            while let Some(c) = ranked.next(scene) {
-                match camera_sample(scene, grid, c, top, (i, j), &mut queries) {
-                    Ok(samples) => match first {
-                        None if sources == Sources::One => return Some(Ok(((c, samples), None))),
-                        None => first = Some((c, samples)),
-                        Some(f) => return Some(Ok((f, Some((c, samples))))),
-                    },
-                    Err(f) if first.is_none() => failed = failed.max(f),
-                    Err(_) => {}
-                }
-            }
-            Some(first.map(|f| (f, None)).ok_or(failed))
-        })
-        .collect();
-    finish(scene, rect, &tops, choices, queries)
+    match tiles_geometry_with(scene, grid, std::slice::from_ref(&rect), Rays::Cpu, ROUND_WALKS, sources) {
+        Ok(mut g) if g.len() == 1 => g.swap_remove(0),
+        // Not reached: the CPU operation asks no device.
+        _ => {
+            let n = rect.w as usize * rect.h as usize;
+            finish(scene, rect, &vec![None; n], vec![None; n], 0)
+        }
+    }
 }
 
-/// One pixel's walk over its candidates in the rounds of [`tiles_geometry_with`].
+/// Some pixels of the raster in a rectangle (all of its pixels, or the lattice points of the
+/// ring of [`seams::ring`]): their top points, the candidate cameras of the rectangle, its slopes,
+/// the ray queries, and the choice of each pixel.
+struct Part {
+    rect: Rect,
+    at: Vec<(u32, u32, [f64; 2])>,
+    tops: Vec<Option<Top>>,
+    cams: Vec<usize>,
+    slopes: Slopes,
+    queries: u64,
+    choices: Vec<Option<Choice>>,
+}
+
+impl Part {
+    /// The part of the pixels `at` in `rect`, with their top points.
+    fn new(
+        scene: &Scene<'_>,
+        grid: &Grid,
+        rect: Rect,
+        at: Vec<(u32, u32, [f64; 2])>,
+        tops: Vec<Option<Top>>,
+    ) -> Part {
+        let cams = candidates(scene, grid, &rect, &tops);
+        let slopes = Slopes::new(scene, grid, &rect);
+        let n = tops.len();
+        Part { rect, at, tops, cams, slopes, queries: n as u64, choices: vec![None; n] }
+    }
+
+    /// [`Part::new`] with the top points of `rays` (the plan rays' front hits on the device are
+    /// confirmed on the CPU, so the tops are the CPU operation's).
+    fn with_rays(
+        scene: &Scene<'_>,
+        grid: &Grid,
+        rect: Rect,
+        at: Vec<(u32, u32, [f64; 2])>,
+        rays: Rays<'_>,
+    ) -> Result<Part, GpuError> {
+        let tops = match rays {
+            Rays::Cpu => at.iter().map(|&(_, _, xy)| scene.top_at(xy)).collect(),
+            Rays::Device(service) => {
+                let (volume, merge, facing) = (scene.volume_box(), scene.layer_merge(), scene.facing());
+                let plan_rays: Vec<_> = at.par_iter().map(|&(_, _, xy)| scene.top_ray(xy)).collect();
+                service
+                    .front_hits(&plan_rays, &volume, merge, facing)?
+                    .into_par_iter()
+                    .zip(&plan_rays)
+                    .map(|(a, r)| scene.top_of(r, scene.index.confirm_front(r, &volume, merge, facing, a)))
+                    .collect()
+            }
+        };
+        Ok(Part::new(scene, grid, rect, at, tops))
+    }
+
+    /// The candidates of pixel `p` in score order.
+    fn ranked(&self, scene: &Scene<'_>, grid: &Grid, p: usize, top: &Top) -> Ranked {
+        let (i, j, _) = self.at[p];
+        let tangents = scene.plan_tangents(self.slopes.gradient(i, j));
+        scene.ranked(top, &tangents, &self.cams, grid.pixel)
+    }
+
+    /// The selected camera of pixel `p` (the label of [`seams`]).
+    fn label(&self, p: usize) -> seams::Label {
+        match &self.choices[p] {
+            Some(Ok(((c, _), _))) => u32::try_from(*c).ok(),
+            _ => None,
+        }
+    }
+}
+
+/// The selection with the CPU operation: each pixel of a part with a top point takes its
+/// candidates in score order up to the first with a valid sample.
+fn cpu_select(scene: &Scene<'_>, grid: &Grid, part: &mut Part) {
+    let mut queries = 0;
+    let choices = (0..part.tops.len())
+        .map(|p| {
+            let top = part.tops[p].as_ref()?;
+            let (i, j, _) = part.at[p];
+            let mut ranked = part.ranked(scene, grid, p, top);
+            let mut failed = Failed::NoValidImage;
+            while let Some(c) = ranked.next(scene) {
+                match camera_sample(scene, grid, c, top, (i, j), &mut queries) {
+                    Ok(samples) => return Some(Ok(((c, samples), None))),
+                    Err(f) => failed = failed.max(f),
+                }
+            }
+            Some(Err(failed))
+        })
+        .collect();
+    part.choices = choices;
+    part.queries += queries;
+}
+
+/// The second source with the CPU operation: each selected pixel of a part with a target
+/// ([`seams`]) asks the target first, then its candidates in score order after the selected one
+/// (those before it gave no valid sample), up to the first with a valid sample.
+fn cpu_second(scene: &Scene<'_>, grid: &Grid, part: &mut Part, targets: &[seams::Label]) {
+    let mut queries = 0;
+    for (p, target) in targets.iter().enumerate() {
+        let (Some(t), Some(top)) = (target.map(|t| t as usize), part.tops[p]) else { continue };
+        let Some(Ok(((sel, _), None))) = &part.choices[p] else { continue };
+        let sel = *sel;
+        let (i, j, _) = part.at[p];
+        let second = match camera_sample(scene, grid, t, &top, (i, j), &mut queries) {
+            Ok(samples) => Some((t, samples)),
+            Err(_) => {
+                let mut ranked = part.ranked(scene, grid, p, &top);
+                let mut passed = false;
+                let mut found = None;
+                while let Some(c) = ranked.next(scene) {
+                    if !passed {
+                        passed = c == sel;
+                        continue;
+                    }
+                    if c == t {
+                        continue;
+                    }
+                    if let Ok(samples) = camera_sample(scene, grid, c, &top, (i, j), &mut queries) {
+                        found = Some((c, samples));
+                        break;
+                    }
+                }
+                found
+            }
+        };
+        if let Some(Ok((_, s))) = &mut part.choices[p] {
+            *s = second;
+        }
+    }
+    part.queries += queries;
+}
+
+/// One pixel's walk over its candidates in the rounds of [`tiles_geometry_with`]: the selection
+/// (up to the first candidate with a valid sample), or the second source of a selected pixel
+/// (its target, then its candidates in score order after the selected one).
 struct Walk {
-    /// The rectangle of the pixel, and the pixel in it.
+    /// The part of the pixel, and the pixel in it.
     rect: u32,
     pixel: u32,
+    /// The candidates in score order, made when first asked.
     order: Option<Ranked>,
     failed: Failed,
-    /// The sources the walk looks for, and the first valid one once found.
-    sources: Sources,
+    /// The selected camera: found by the walk, or given to the second's walk.
     first: Option<Sampled>,
+    /// The second's walk: the target, asked first; then the candidates in score order are passed
+    /// over up to the selected one, and the target is not asked again.
+    target: Option<usize>,
+    passed: Option<usize>,
+    skip: Option<usize>,
     /// The candidate whose segments are asked this round: the camera, its footprint, and the
     /// first of its queries in the round's batch.
     asked: Option<(usize, Footprint, usize)>,
@@ -388,11 +512,64 @@ struct Walk {
 }
 
 impl Walk {
+    fn select(rect: u32, pixel: u32) -> Walk {
+        Walk {
+            rect,
+            pixel,
+            order: None,
+            failed: Failed::NoValidImage,
+            first: None,
+            target: None,
+            passed: None,
+            skip: None,
+            asked: None,
+            segments: Vec::new(),
+            end: None,
+        }
+    }
+
+    fn second(rect: u32, pixel: u32, first: Sampled, target: usize) -> Walk {
+        let passed = Some(first.0);
+        Walk {
+            first: Some(first),
+            target: Some(target),
+            passed,
+            skip: Some(target),
+            ..Walk::select(rect, pixel)
+        }
+    }
+
+    /// The next candidate of the walk.
+    fn next_candidate(&mut self, scene: &Scene<'_>, grid: &Grid, part: &Part, top: &Top) -> Option<usize> {
+        if let Some(t) = self.target.take() {
+            return Some(t);
+        }
+        let order = self.order.get_or_insert_with(|| part.ranked(scene, grid, self.pixel as usize, top));
+        while let Some(c) = order.next(scene) {
+            if let Some(p) = self.passed {
+                if c == p {
+                    self.passed = None;
+                }
+                continue;
+            }
+            if Some(c) != self.skip {
+                return Some(c);
+            }
+        }
+        None
+    }
+
     /// Takes the candidates through the CPU tests up to the first that passes them and makes its
     /// segments; with no candidate left, the walk ends.
-    fn advance(&mut self, scene: &Scene<'_>, grid: &Grid, top: &Top, (i, j): (u32, u32)) {
-        while let Some(c) = self.order.as_mut().and_then(|o| o.next(scene)) {
-            match footprint(scene, grid, c, top, i, j) {
+    fn advance(&mut self, scene: &Scene<'_>, grid: &Grid, part: &Part) {
+        let p = self.pixel as usize;
+        let Some(top) = part.tops[p] else {
+            self.end = Some(Err(self.failed));
+            return;
+        };
+        let (i, j, _) = part.at[p];
+        while let Some(c) = self.next_candidate(scene, grid, part, &top) {
+            match footprint(scene, grid, c, &top, i, j) {
                 Ok(fp) => {
                     let centre = *scene.cameras[c].centre();
                     let target = Target::Face { face: top.face };
@@ -407,7 +584,8 @@ impl Walk {
                     self.asked = Some((c, fp, 0));
                     return;
                 }
-                Err(f) => self.failed = self.failed.max(f),
+                Err(f) if self.first.is_none() => self.failed = self.failed.max(f),
+                Err(_) => {}
             }
         }
         self.end = Some(match self.first.take() {
@@ -426,8 +604,7 @@ impl Walk {
             Ok(visible(fp, &seen[first + 1..first + 1 + count]))
         };
         match (result, self.first.take()) {
-            (Ok(samples), None) if self.sources == Sources::One => self.end = Some(Ok(((c, samples), None))),
-            (Ok(samples), None) => self.first = Some((c, samples)),
+            (Ok(samples), None) => self.end = Some(Ok(((c, samples), None))),
             (Ok(samples), Some(f)) => self.end = Some(Ok((f, Some((c, samples))))),
             (Err(f), None) => self.failed = self.failed.max(f),
             (Err(_), first) => self.first = first,
@@ -440,105 +617,33 @@ impl Walk {
 /// alone was.
 pub const ROUND_WALKS: usize = (crate::TILE_SIZE * crate::TILE_SIZE) as usize;
 
-/// One rectangle of [`tiles_geometry_with`]: its pixels, their top points, its candidate cameras,
-/// its queries and the choices of its pixels.
-struct Part {
-    rect: Rect,
-    at: Vec<(u32, u32, [f64; 2])>,
-    tops: Vec<Option<Top>>,
-    cams: Vec<usize>,
-    slopes: Slopes,
-    queries: u64,
-    choices: Vec<Option<Choice>>,
-}
-
-/// The geometry pass of several rectangles with the ray tests of `rays` (module document, "The ray
-/// tests on the device"): for each rectangle the same result as [`tile_geometry`] of it alone.
-///
-/// With a device, the pixels of all the rectangles walk their candidates in shared rounds, at most
-/// `window` walks in a round (at least one): a walk that ends leaves its place to the next pixel,
-/// in rectangle order, so each round asks the device once for the segments of every walk it holds,
-/// and the long tail of a rectangle's walks shares its rounds with the next rectangles' first ones
-/// (pxc-9y7v: one rectangle at a time, a colour task of 16 tiles on `gopro-415` made about 2,400
-/// device calls of a few queries each, and waited on the device's lease for each). The CPU work of
-/// each round (the candidates' tests, the confirmations, the answers) runs over the walks on the
-/// threads of the current rayon pool; the batch is gathered in walk order, so the result does not
-/// depend on them, nor on `window`.
-pub fn tiles_geometry_with(
+/// The walks of `pending` (part and pixel, in order) on the device in shared rounds, at most
+/// `window` walks in a round: a walk that ends leaves its place to the next one, its choice set
+/// on its pixel. `start` makes the walk of a pixel.
+fn rounds(
     scene: &Scene<'_>,
     grid: &Grid,
-    rects: &[Rect],
-    rays: Rays<'_>,
+    parts: &mut [Part],
+    service: &dyn RayService,
     window: usize,
-    sources: Sources,
-) -> Result<Vec<TileGeometry>, GpuError> {
-    let Rays::Device(service) = rays else {
-        return Ok(rects.iter().map(|&r| tile_geometry(scene, grid, r, sources)).collect());
-    };
-    let (volume, merge, facing) = (scene.volume_box(), scene.layer_merge(), scene.facing());
-    let mut parts = Vec::with_capacity(rects.len());
-    for &rect in rects {
-        let at = centres(grid, &rect);
-        let plan_rays: Vec<_> = at.par_iter().map(|&(_, _, xy)| scene.top_ray(xy)).collect();
-        let tops: Vec<Option<Top>> = service
-            .front_hits(&plan_rays, &volume, merge, facing)?
-            .into_par_iter()
-            .zip(&plan_rays)
-            .map(|(a, r)| scene.top_of(r, scene.index.confirm_front(r, &volume, merge, facing, a)))
-            .collect();
-        let cams = candidates(scene, grid, &rect, &tops);
-        let slopes = Slopes::new(scene, grid, &rect);
-        let n = tops.len();
-        parts.push(Part { rect, at, tops, cams, slopes, queries: n as u64, choices: vec![None; n] });
-    }
-    // The pixels with a top point, in rectangle order then pixel order: each walks once.
-    let pending: Vec<(u32, u32)> = parts
-        .iter()
-        .enumerate()
-        .flat_map(|(r, part)| {
-            part.tops.iter().enumerate().filter(|(_, t)| t.is_some()).map(move |(p, _)| (r as u32, p as u32))
-        })
-        .collect();
+    pending: &[(u32, u32)],
+    mut start: impl FnMut(&mut [Part], u32, u32) -> Walk,
+) -> Result<(), GpuError> {
     let window = window.max(1);
     let mut started = 0;
     let mut walks: Vec<Walk> = Vec::new();
     let mut segments: Vec<Segment> = Vec::new();
     loop {
         let take = window.saturating_sub(walks.len()).min(pending.len() - started);
-        let parts_ref = &parts;
-        walks.par_extend(pending[started..started + take].par_iter().map(|&(rect, pixel)| {
-            let part = &parts_ref[rect as usize];
-            let order = match &part.tops[pixel as usize] {
-                Some(top) => {
-                    let (i, j, _) = part.at[pixel as usize];
-                    let tangents = scene.plan_tangents(part.slopes.gradient(i, j));
-                    Some(scene.ranked(top, &tangents, &part.cams, grid.pixel))
-                }
-                None => None,
-            };
-            Walk {
-                rect,
-                pixel,
-                order,
-                failed: Failed::NoValidImage,
-                sources,
-                first: None,
-                asked: None,
-                segments: Vec::new(),
-                end: None,
-            }
-        }));
+        for &(rect, pixel) in &pending[started..started + take] {
+            walks.push(start(parts, rect, pixel));
+        }
         started += take;
         if walks.is_empty() {
             break;
         }
-        walks.par_iter_mut().for_each(|w| {
-            let part = &parts_ref[w.rect as usize];
-            if let Some(top) = &part.tops[w.pixel as usize] {
-                let (i, j, _) = part.at[w.pixel as usize];
-                w.advance(scene, grid, top, (i, j));
-            }
-        });
+        let parts_ref = &*parts;
+        walks.par_iter_mut().for_each(|w| w.advance(scene, grid, &parts_ref[w.rect as usize]));
         segments.clear();
         for w in &mut walks {
             if let Some(asked) = &mut w.asked {
@@ -563,6 +668,126 @@ pub fn tiles_geometry_with(
             }
             None => true,
         });
+    }
+    Ok(())
+}
+
+/// The selection of every pixel of `parts` with a top point.
+fn select(
+    scene: &Scene<'_>,
+    grid: &Grid,
+    parts: &mut [Part],
+    rays: Rays<'_>,
+    window: usize,
+) -> Result<(), GpuError> {
+    let Rays::Device(service) = rays else {
+        parts.iter_mut().for_each(|p| cpu_select(scene, grid, p));
+        return Ok(());
+    };
+    // The pixels with a top point, in part order then pixel order: each walks once.
+    let pending: Vec<(u32, u32)> = parts
+        .iter()
+        .enumerate()
+        .flat_map(|(r, part)| {
+            part.tops.iter().enumerate().filter(|(_, t)| t.is_some()).map(move |(p, _)| (r as u32, p as u32))
+        })
+        .collect();
+    rounds(scene, grid, parts, service, window, &pending, |_, r, p| Walk::select(r, p))
+}
+
+/// The second source of every selected pixel of `parts` with a target.
+fn second(
+    scene: &Scene<'_>,
+    grid: &Grid,
+    parts: &mut [Part],
+    targets: &[Vec<seams::Label>],
+    rays: Rays<'_>,
+    window: usize,
+) -> Result<(), GpuError> {
+    let Rays::Device(service) = rays else {
+        for (part, t) in parts.iter_mut().zip(targets) {
+            cpu_second(scene, grid, part, t);
+        }
+        return Ok(());
+    };
+    let pending: Vec<(u32, u32)> = parts
+        .iter()
+        .zip(targets)
+        .enumerate()
+        .flat_map(|(r, (part, t))| {
+            t.iter()
+                .enumerate()
+                .filter(move |(p, t)| t.is_some() && matches!(part.choices[*p], Some(Ok((_, None)))))
+                .map(move |(p, _)| (r as u32, p as u32))
+        })
+        .collect();
+    rounds(scene, grid, parts, service, window, &pending, |parts, r, p| {
+        let choice = parts[r as usize].choices[p as usize].take();
+        match (choice, targets[r as usize][p as usize]) {
+            (Some(Ok((first, None))), Some(t)) => Walk::second(r, p, first, t as usize),
+            // Not reached: the pending pixels are selected, with a target and no second source.
+            (other, _) => {
+                Walk { end: Some(other.unwrap_or(Err(Failed::NoValidImage))), ..Walk::select(r, p) }
+            }
+        }
+    })
+}
+
+/// The geometry pass of several rectangles with the ray tests of `rays` (module document, "The ray
+/// tests on the device"): for each rectangle the same result as [`tile_geometry`] of it alone.
+///
+/// The pass first selects each pixel's camera, with [`Sources::Two`] together with the lattice
+/// points of the ring around the rectangles ([`seams::ring`]); it then finds each pixel's target,
+/// the image across the nearest seam ([`seams`]), and walks each selected pixel with a target to
+/// its second source.
+///
+/// With a device, the pixels walk their candidates in shared rounds, at most `window` walks in a
+/// round (at least one): a walk that ends leaves its place to the next pixel, in rectangle order,
+/// so each round asks the device once for the segments of every walk it holds, and the long tail
+/// of a rectangle's walks shares its rounds with the next rectangles' first ones (pxc-9y7v: one
+/// rectangle at a time, a colour task of 16 tiles on `gopro-415` made about 2,400 device calls of
+/// a few queries each, and waited on the device's lease for each). The CPU work of each round
+/// (the candidates' tests, the confirmations, the answers) runs over the walks on the threads of
+/// the current rayon pool; the batch is gathered in walk order, so the result does not depend on
+/// them, nor on `window`.
+pub fn tiles_geometry_with(
+    scene: &Scene<'_>,
+    grid: &Grid,
+    rects: &[Rect],
+    rays: Rays<'_>,
+    window: usize,
+    sources: Sources,
+) -> Result<Vec<TileGeometry>, GpuError> {
+    let mut parts: Vec<Part> = rects
+        .iter()
+        .map(|&rect| Part::with_rays(scene, grid, rect, centres(grid, &rect), rays))
+        .collect::<Result<_, _>>()?;
+    if sources == Sources::Two {
+        for (rect, points) in seams::ring(grid, rects) {
+            let at = points.into_iter().map(|(x, y)| (x, y, grid.centre(x, y))).collect();
+            parts.push(Part::with_rays(scene, grid, rect, at, rays)?);
+        }
+    }
+    // One selection of the rectangles' pixels and the ring's lattice points: shared rounds.
+    select(scene, grid, &mut parts, rays, window)?;
+    let ring = parts.split_off(rects.len());
+    if sources == Sources::Two {
+        let labels: BTreeMap<(u32, u32), u32> = ring
+            .iter()
+            .flat_map(|part| {
+                (0..part.at.len()).filter_map(|p| part.label(p).map(|c| ((part.at[p].0, part.at[p].1), c)))
+            })
+            .collect();
+        // The ring's ray queries are the pass's: counted with its first rectangle's.
+        let extra: u64 = ring.iter().map(|p| p.queries).sum();
+        drop(ring);
+        if let Some(first) = parts.first_mut() {
+            first.queries += extra;
+        }
+        let targets =
+            seams::targets(grid, rects, |r, p| parts[r].label(p), |x, y| labels.get(&(x, y)).copied());
+        drop(labels);
+        second(scene, grid, &mut parts, &targets, rays, window)?;
     }
     Ok(parts.into_iter().map(|p| finish(scene, p.rect, &p.tops, p.choices, p.queries)).collect())
 }

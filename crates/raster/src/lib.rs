@@ -105,9 +105,19 @@
 //! (pxc-dce2). A score of the angle to the normal of the surface was tried and dropped: it takes
 //! oblique, farther cameras on slopes, which moved the synthetic aerial scene's shifts (95 %) by
 //! about a quarter. The first candidate with
-//! a valid sample gives the colour (the selected image, which the product records); with the
-//! blend, the next candidate with a valid sample is the pixel's second source ([`colour::Sources`]).
-//! There is no seam setting.
+//! a valid sample gives the colour (the selected image, which the product records). There is no
+//! seam setting.
+//!
+//! With the blend each pixel also has a second source ([`colour::Sources`]): the image selected
+//! across the nearest seam when it has a valid sample at the pixel, else the next candidate after
+//! the selected one with a valid sample ([`seams`]). The blend mixes two images across a seam only
+//! where each is a source on the other's side; the next valid camera in score order often is not
+//! the image across (on `gopro-415`, 407 photos, only 15 % of the seam pixel pairs had it on both
+//! sides, and there the blend took the step from 5.1 to 1.7 grey levels, against 9.2 to 8.4 where
+//! neither side had it; pxc-0z1r). The seams are found on a lattice of [`SEAM_LATTICE`] pixels;
+//! a colour task selects the lattice points of a ring of the blend's reach around its tiles as
+//! well, the same choices as the tasks that hold them, so the targets do not depend on the split.
+//! A pixel with no seam within the reach has no second source: its blend is its own colour.
 //!
 //! A sample is valid when the camera sees the front of the top face; the footprint of the
 //! output pixel (its four corners and a k × k pattern of sub-samples, all on the plane of the
@@ -135,8 +145,10 @@
 //! [`BLEND_LEVELS`] levels above the raster (dense §5.14a, DP-093): low frequencies across a wide
 //! band about each seam, fine ones across a narrow one, so a step of exposure between photos is
 //! spread and the detail stays sharp. The pyramid works on each image's difference to the mosaic
-//! of the selected colours, so photos that agree give that mosaic. A pixel with one valid source
-//! keeps its colour; states, reasons and sources do not change. A blended pixel reads the input
+//! of the selected colours, so photos that agree give that mosaic. Near the edge of an image's
+//! validity (a photo's frame edge) its weights fade and the second source takes the pixel at the
+//! finest level, so a seam along a frame edge is blended on the photo's side. A pixel with one
+//! valid source keeps its colour; states, reasons and sources do not change. A blended pixel reads the input
 //! less than [`blend::reach`] pixels away on one lattice for the whole raster, so a window of
 //! tiles with that ring gives the bytes of the whole raster blended at once.
 //!
@@ -226,6 +238,7 @@ pub mod levels;
 pub mod pixel_size;
 pub mod product;
 pub mod pyramid;
+pub mod seams;
 pub mod surface;
 /// Always built: the check row of [`gpu`] runs its scenes on a node.
 pub mod testkit;
@@ -238,8 +251,9 @@ mod tests;
 /// visibility of a footprint by its centre (pxc-fol5). 6: the automatic pixel size is the photo
 /// pixel's axial footprint (pxc-tocq). 7: the score counts the plan length of a photo pixel
 /// (pxc-dce2). 8: the fill closes the enclosed holes of `fill = holes` (pxc-re03). 9: the blend
-/// (its second valid sources and pyramid, pxc-erho).
-pub const KERNEL_VERSION: u32 = 9;
+/// (its second valid sources and pyramid, pxc-erho). 10: the second source is the image across the
+/// nearest seam, and the blend fades an image's mixing weight by its validity's share (pxc-0z1r).
+pub const KERNEL_VERSION: u32 = 10;
 /// The height error of the surface that the source score weighs against the resolution of the
 /// photo, in output pixels (ours; measured on `phone-42-checker` in pxc-dce2: at 4 or less the
 /// board's pieces no longer line up across seams, at 16 the globe's text smears again).
@@ -249,6 +263,11 @@ pub const SCORE_HEIGHT_ERROR: f64 = 8.0;
 pub const SLOPE_STEP: u32 = 16;
 /// The side of a tile, pixels.
 pub const TILE_SIZE: u32 = 256;
+/// The pixels between two points of the lattice on which the seams of the second sources are taken
+/// ([`seams`]; ours: a target is one of the images across a seam within the blend's reach of 252
+/// pixels, so the lattice only has to find the nearest seam; the selection of the ring of lattice
+/// points around a colour task's 4 × 4 tiles is 8 % of its pixels).
+pub const SEAM_LATTICE: u32 = 4;
 /// The levels of the blend's pyramid above level 0 ([`blend`]; Proposal: the depth of the
 /// reference's push–pull fill, DP-094; its blend's band count is not known, DP-093). Its reach,
 /// `4 · 2^6 − 4` = 252 pixels, stays within one tile.

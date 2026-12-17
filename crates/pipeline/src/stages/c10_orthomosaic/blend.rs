@@ -1,6 +1,7 @@
 //! The blend task of C10 (FV-01; plans/fv/dense.md §5.14a, the item "Blend in linear light with a
 //! Laplacian pyramid"; the method is `parallaxcraft_raster::blend`). With the step setting `blend`
-//! = `pyramid` (the default) the colour tasks look for each pixel's second valid source, the
+//! = `pyramid` (the default) the colour tasks look for each pixel's second valid source (the
+//! image across the nearest seam, `parallaxcraft_raster::seams`), the
 //! windows sample both sources, the merges give unblended tiles (the colours of both,
 //! `parallaxcraft_raster::product::UNBLENDED_KIND`), and a blend task per merge task gives the
 //! tiles of the product:

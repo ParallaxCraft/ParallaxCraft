@@ -26,8 +26,9 @@ use crate::testkit::{Kit, Material, rotation_q};
 
 /// The kernel id of the GPU variant of the colour task.
 pub const KERNEL_ID: &str = "raster.colour";
-/// The kernel version. 2: the walks look for the second valid source of the blend.
-pub const KERNEL_VERSION: u32 = 2;
+/// The kernel version. 2: the walks look for the second valid source of the blend. 3: the second
+/// source is the image across the nearest seam (the ring's selection, then the targets' walks).
+pub const KERNEL_VERSION: u32 = 3;
 
 /// The CPU slots of the GPU variant: the CPU work of each round of the geometry pass (the
 /// candidates' tests, the confirmations) and the photo reads run on them. A task holds the device

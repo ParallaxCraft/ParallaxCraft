@@ -776,9 +776,13 @@ const GEOMETRY_PER_PIXEL: u64 = 64 + 144 + 16 * (MAX_SUBSAMPLES as u64) * (MAX_S
 /// `MAX_SUBSAMPLES²` samples of 16 bytes and a count each (the requests themselves take the
 /// samples of the geometry pass, tile by tile).
 const REQUEST_PER_PIXEL: u64 = 1 + 16 * (MAX_SUBSAMPLES as u64) * (MAX_SUBSAMPLES as u64);
-/// Per pixel of a colour task's tiles with the blend: the second source's layers (7), its choice
-/// (48), its sub-sample positions and its requests.
-const SECOND_PER_PIXEL: u64 = 7 + 48 + 2 * 16 * (MAX_SUBSAMPLES as u64) * (MAX_SUBSAMPLES as u64);
+/// Per pixel of a colour task's tiles with the blend: the second source's layers (7), its target
+/// (8), its choice (48), its sub-sample positions and its requests.
+const SECOND_PER_PIXEL: u64 = 7 + 8 + 48 + 2 * 16 * (MAX_SUBSAMPLES as u64) * (MAX_SUBSAMPLES as u64);
+/// Per lattice point of the ring of a colour task's tiles with the blend
+/// ([`parallaxcraft_raster::seams::ring`]): its plan position (24), top point (64), choice (48)
+/// and sub-sample positions while the ring is selected, and its label (40).
+const RING_PER_POINT: u64 = 24 + 64 + 48 + 16 * (MAX_SUBSAMPLES as u64) * (MAX_SUBSAMPLES as u64) + 40;
 /// Per photo pixel while a window task reads a photo: its file, its decoded samples (at most 4
 /// bands of 16 bits) and their 8-bit copy.
 const PHOTO_PER_PIXEL: u64 = 16;
@@ -838,9 +842,14 @@ impl GridMemory {
         }
     }
 
-    fn colour(&self, tiles: usize, tile: u32, sources: Sources) -> u64 {
-        let second = if sources == Sources::Two { SECOND_PER_PIXEL } else { 0 };
+    /// A colour task of `tiles` tiles, with the `ring` lattice points of its seams' ring.
+    fn colour(&self, tiles: usize, tile: u32, sources: Sources, ring: u64) -> u64 {
+        let (second, ring) = match sources {
+            Sources::Two => (SECOND_PER_PIXEL, ring * RING_PER_POINT),
+            Sources::One => (0, 0),
+        };
         self.colour_base
+            + ring
             + tiles as u64
                 * u64::from(tile)
                 * u64::from(tile)
@@ -2000,12 +2009,22 @@ impl StagePackage for OrthomosaicPackage {
         // The blend off goes to the colour and merge tasks only when set (pyramid is the default).
         let blend_off = inputs.settings.get(BLEND).is_some_and(|v| v == BLEND_OFF);
         let blend_param = || blend_off.then(|| (BLEND.to_string(), BLEND_OFF.to_string()));
-        for (k, group) in tiles.chunks((BLOCK_SIDE * BLOCK_SIDE) as usize).enumerate() {
+        let per_task = (BLOCK_SIDE * BLOCK_SIDE) as usize;
+        for (k, (group, at)) in tiles.chunks(per_task).zip(order.chunks(per_task)).enumerate() {
             let mut params = shared.clone();
             params.extend(blend_param());
+            let sources = sources_of(&params);
+            let ring = match sources {
+                Sources::Two => {
+                    let rects: Vec<_> =
+                        at.iter().map(|&(tx, ty)| plan.grid.tile_rect(plan.tile_size, tx, ty)).collect();
+                    parallaxcraft_raster::seams::ring_len(&plan.grid, &rects)
+                }
+                Sources::One => 0,
+            };
             params.insert(
                 PARAM_MEMORY.to_string(),
-                memory.colour(group.len(), plan.tile_size, sources_of(&params)).to_string(),
+                memory.colour(group.len(), plan.tile_size, sources, ring).to_string(),
             );
             params.insert(PARAM_WINDOW_PHOTOS.to_string(), window_photos.clone());
             tasks.push(PlannedTask {
