@@ -195,6 +195,7 @@ fn publish_ortho(
         counts: counts.clone(),
         fill: FillReport::default(),
         enhancement: None,
+        ghosting: None,
     };
     let (_, bytes) = encode_manifest(&manifest).unwrap();
     let manifest_hash = s.h.put(&bytes, NameRule::Container).unwrap();

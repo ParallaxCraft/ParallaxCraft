@@ -175,6 +175,30 @@ impl std::fmt::Debug for GpuLease {
     }
 }
 
+/// The device's lease memory held by a task ([`TaskEnv::gpu_memory`]): released when the last
+/// clone of its hold is dropped.
+pub struct GpuMemory {
+    _hold: Option<std::sync::Arc<dyn Send + Sync>>,
+}
+
+impl GpuMemory {
+    /// The lease memory held until `hold` (shared by the task's holds of it) is dropped.
+    pub fn new(hold: std::sync::Arc<dyn Send + Sync>) -> Self {
+        Self { _hold: Some(hold) }
+    }
+
+    /// No hold: an environment that runs one task on its device at a time needs none.
+    pub fn none() -> Self {
+        Self { _hold: None }
+    }
+}
+
+impl std::fmt::Debug for GpuMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuMemory").field("held", &self._hold.is_some()).finish()
+    }
+}
+
 /// What a running task can use.
 pub trait TaskEnv: Sync {
     /// The artifact store of the project.
@@ -217,6 +241,28 @@ pub trait TaskEnv: Sync {
     /// task's CPU variant.
     fn gpu(&self) -> Result<GpuLease, TaskFailure> {
         Err(TaskFailure::DeviceLost("this environment has no GPU".into()))
+    }
+
+    /// [`TaskEnv::gpu`] that waits for the device `patience` at most: `None` when another task
+    /// still holds it then, so the caller does that piece of work on its CPU instead (a C10
+    /// colour round behind a C6 fuse tile that holds the device for minutes: pxc-2qe1). The
+    /// default waits as long as [`TaskEnv::gpu`].
+    fn gpu_within(&self, patience: std::time::Duration) -> Result<Option<GpuLease>, TaskFailure> {
+        let _ = patience;
+        self.gpu().map(Some)
+    }
+
+    /// The device's lease memory without the device, for a kind whose device buffers live under
+    /// the lease ([`TaskKind::gpu_memory_under_lease`]) and that has several device parts with
+    /// CPU work between them: it holds this from before its first device buffer to after its
+    /// last, and takes [`TaskEnv::gpu`] only for each device part, so other tasks' passes run
+    /// between the parts while no other lease-memory task makes its buffers beside its own
+    /// (plans/speed.md §S3 "Who holds the GPU when"; pxc-fssj). A lease of such a kind takes the
+    /// lease memory itself (the same hold, while the task holds it). Waits for it as
+    /// [`TaskEnv::gpu`] waits for the device. The default, an environment with one task on its
+    /// device at a time, holds nothing.
+    fn gpu_memory(&self) -> Result<GpuMemory, TaskFailure> {
+        Ok(GpuMemory::none())
     }
 
     /// The warm GPU runner of this runner process without the device, for work on it that runs

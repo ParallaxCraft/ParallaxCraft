@@ -891,7 +891,7 @@ fn run_layers(kit: &Kit, gains: &[f64], pixel: f64, tile: u32, levels: u32) -> L
     for ty in 0..ny {
         for tx in 0..nx {
             let r = grid.tile_rect(t, tx, ty);
-            let (tile_px, tile_second, _) = colour_layers(&scene, &grid, r, Sources::Two, |c| {
+            let (tile_px, tile_second, _) = colour_layers(&scene, &grid, r, Sources::Two, None, |c| {
                 let (w, h) = kit.cameras[c].size;
                 Some(Image { width: w, height: h, bands: 3, data: &photos[c] })
             })

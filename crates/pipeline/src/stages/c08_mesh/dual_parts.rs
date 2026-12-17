@@ -187,7 +187,7 @@ fn depth_and_lattice(
     Ok((depth, blocks::depth_lattice(plan, depth).map_err(wrong_input)?))
 }
 
-/// A part's graph for the trimming: its identities, levels, support and (with `triangles`)
+/// A part's graph for the trimming: its identities, levels, support, agreement and (with `triangles`)
 /// triangles.
 fn read_graph(
     store: &dyn ArtifactStore,
@@ -201,11 +201,13 @@ fn read_graph(
         return Err(wrong_input("a part of another tree"));
     }
     let ids = blocks::read_ids(&c[0]);
-    let supported = c[2].iter().map(|b| *b != 0).collect();
+    let supported = c[2].iter().map(|b| b & blocks::SUPPORTED != 0).collect();
+    let agreed = c[2].iter().map(|b| b & blocks::AGREED != 0).collect();
     let graph = PartGraph::new(
         &ids,
         blocks::read_f32s(&c[1]),
         supported,
+        agreed,
         c.get(3).map(|t| blocks::read_triangles(t)).unwrap_or_default(),
         depth,
         &node_box(h.node, depth),

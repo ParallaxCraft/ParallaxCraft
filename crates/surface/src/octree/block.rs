@@ -358,6 +358,9 @@ pub struct Field {
     pub keys: Vec<u64>,
     pub u: Vec<f32>,
     pub band: Vec<u8>,
+    /// The maps that agree with each leaf and that see through it ([`super::vote::Seen`]).
+    pub agree: Vec<u8>,
+    pub through: Vec<u8>,
     pub supported: Vec<bool>,
 }
 
@@ -371,6 +374,8 @@ impl Field {
                 out.keys.push(*k);
                 out.u.push(self.u[i]);
                 out.band.push(self.band[i]);
+                out.agree.push(self.agree[i]);
+                out.through.push(self.through[i]);
                 out.supported.push(self.supported[i]);
             }
         }
@@ -402,6 +407,13 @@ pub fn mesh_block(
     let band: Vec<u8> = order.iter().map(|(_, b, i)| fields[*b as usize].band[*i as usize]).collect();
     let supported: Vec<bool> =
         order.iter().map(|(_, b, i)| fields[*b as usize].supported[*i as usize]).collect();
+    let agreed: Vec<bool> = order
+        .iter()
+        .map(|(_, b, i)| {
+            let f = &fields[*b as usize];
+            params.agrees(f.agree[*i as usize], f.through[*i as usize])
+        })
+        .collect();
     drop(order);
     drop(fields);
     if cancel() {
@@ -411,7 +423,8 @@ pub fn mesh_block(
     let cell = root_side(volume) / f64::from(1u32 << depth);
     let box_extent: [f64; 3] = std::array::from_fn(|a| (volume.max[a] - volume.min[a]) / cell);
     let extract = if params.extraction == 1 { super::corner::corner } else { mesh::dual };
-    extract(&grid, &u, &band, &supported, box_extent, params.support_floor, Some(owned), cancel)
+    let leaves = mesh::Leaves { band: &band, supported: &supported, agreed: &agreed };
+    extract(&grid, &u, &leaves, box_extent, params.support_floor, Some(owned), cancel)
 }
 
 /// The window `[x0, y0, width, height]` of `view` that sees the part of the box `[lo, hi]`

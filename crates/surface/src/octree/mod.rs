@@ -50,7 +50,7 @@ use crate::{Cancelled, SurfaceError};
 use tree::{Grid, ancestor};
 
 /// The id and version of the method: raise it when what it computes changes.
-pub const OCTREE_KERNEL: &str = "surface.cpu_octree/3";
+pub const OCTREE_KERNEL: &str = "surface.cpu_octree/4";
 
 /// The finest cell the octree can make in a work volume: its largest side over `2^max_depth`.
 pub fn finest_cell(volume: &VolumeBox, params: &OctreeParams) -> f64 {
@@ -200,6 +200,12 @@ pub struct OctreeParams {
     pub trim_part_support: f64,
     /// A patch's support is at least this (1: the threshold 1 keeps every trimmed patch).
     pub support_floor: u32,
+    /// The trimming keeps a vertex only where the maps agree with it (after the reference's rule,
+    /// DP-064): one of its two leaves has at least `agree_min` maps that agree with it, and they
+    /// are at least `agree_share` of those and the maps that see through it ([`vote::Seen`]).
+    /// 0 and 0: every vertex may stay.
+    pub agree_min: u32,
+    pub agree_share: f64,
     /// The surface of the field: 0, dual marching cubes on the leaf centres ([`mesh::dual`]); 1,
     /// primal marching cubes on the leaf corners, the reference's form ([`corner::corner`]).
     pub extraction: u32,
@@ -346,6 +352,17 @@ impl Default for OctreeParams {
             // cells near the surface have no band votes: the threshold cut 4.75 of the area
             // (phone-28, 44.95 -> 40.20). The reference keeps every trimmed face.
             support_floor: 1,
+            // Measured (pxc-g952): same input, the rule (agree_min, agree_share) against none.
+            // gopro-415 our maps (accuracy / completeness within 2 cells by area, area): none
+            // 0.513 / 0.530 / 1289; (0, 0.1) and (0, 0.5) the same within noise; (1, 0.1) 0.573 /
+            // 0.522 / 1136; (2, 0.1) 0.600 / 0.517; (3, 0.1), the reference's in-core values,
+            // 0.632 / 0.507. The rim's lids have no map that sees through them (no photo sees
+            // them): only the floor cuts them, and it cuts space few photos saw on small sets too:
+            // phone-28 our maps completeness by area 0.708 -> 0.681 (1), 0.636 (2), 0.528 (3);
+            // the checker's globe area -11.5 % (1). The shares cost nothing there (0.1, 0.3, 0.5:
+            // the same mesh).
+            agree_min: 0,
+            agree_share: 0.1,
             extraction: 0,
             // Measured (pxc-e5tz): gopro-415, all 32 stored solve fields of a kept job joined, the
             // step over the whole field, meshed and trimmed as c08.dual, against the reference mesh
@@ -410,6 +427,7 @@ impl OctreeParams {
         if !(0.0..1.0).contains(&self.trim_softness)
             || !(0.0..=1.0).contains(&self.trim_quantile)
             || !(0.0..=1.0).contains(&self.trim_part_support)
+            || !(0.0..=1.0).contains(&self.agree_share)
         {
             return Err("a trimming value of method D is out of range".into());
         }
@@ -430,6 +448,18 @@ impl OctreeParams {
         Ok(())
     }
 
+    /// Whether a leaf with `agree` maps that agree with it and `through` that see through it holds
+    /// a vertex the trimming may keep ([`OctreeParams::agree_min`]).
+    pub fn agrees(&self, agree: u8, through: u8) -> bool {
+        let (a, t) = (f64::from(agree), f64::from(through));
+        u32::from(agree) >= self.agree_min && a >= self.agree_share * (a + t)
+    }
+
+    /// Whether each leaf holds a vertex the trimming may keep ([`OctreeParams::agrees`]).
+    pub fn agreed(&self, agree: &[u8], through: &[u8]) -> Vec<bool> {
+        agree.iter().zip(through).map(|(a, t)| self.agrees(*a, *t)).collect()
+    }
+
     /// These values with some changed by `key=value,…` (the names of the fields; trials).
     pub fn with_text(&self, text: &str) -> Result<Self, String> {
         let mut p = *self;
@@ -444,6 +474,8 @@ impl OctreeParams {
                 "behind_weight" => p.behind_weight = v.parse().map_err(|e| bad(&e))?,
                 "front_until" => p.front_until = v.parse().map_err(|e| bad(&e))?,
                 "support_floor" => p.support_floor = v.parse().map_err(|e| bad(&e))?,
+                "agree_min" => p.agree_min = v.parse().map_err(|e| bad(&e))?,
+                "agree_share" => p.agree_share = v.parse().map_err(|e| bad(&e))?,
                 "extraction" => p.extraction = v.parse().map_err(|e| bad(&e))?,
                 "plane_factor" => p.plane_factor = v.parse().map_err(|e| bad(&e))?,
                 "depth_quantile" => p.depth_quantile = v.parse().map_err(|e| bad(&e))?,
@@ -505,6 +537,8 @@ impl OctreeParams {
         m.insert("octree.trim_open_border".into(), self.trim_open_border.to_string());
         m.insert("octree.trim_part_support".into(), num(self.trim_part_support));
         m.insert("octree.support_floor".into(), self.support_floor.to_string());
+        m.insert("octree.agree_min".into(), self.agree_min.to_string());
+        m.insert("octree.agree_share".into(), num(self.agree_share));
         // Absent: no speck joined (the plans made before it).
         if self.speck_volume > 0.0 && self.speck_sides > 0 {
             m.insert("octree.speck_volume".into(), num(self.speck_volume));
@@ -582,6 +616,9 @@ pub struct Solved {
     pub u: Vec<f32>,
     /// The maps that voted in the band, saturating.
     pub band: Vec<u8>,
+    /// The maps that agree with each leaf and that see through it ([`vote::Seen`]), saturating.
+    pub agree: Vec<u8>,
+    pub through: Vec<u8>,
     /// The leaves with a vote.
     pub voted: u64,
     /// Whether each leaf has a vote.
@@ -826,7 +863,14 @@ impl<'a> Prepared<'a> {
         let voted_at: Vec<bool> = votes.hist.par_iter().map(|h| h.iter().any(|c| *c > 0.0)).collect();
         let voted = voted_at.iter().filter(|v| **v).count() as u64;
         self.lap("solve");
-        Ok(Solved { u: fields.u, band: votes.band, voted, voted_at })
+        Ok(Solved {
+            u: fields.u,
+            band: votes.band,
+            agree: votes.agree,
+            through: votes.through,
+            voted,
+            voted_at,
+        })
     }
 
     /// The field of the leaves whose lower corner lies in `owned` (finest units; a block's
@@ -838,7 +882,16 @@ impl<'a> Prepared<'a> {
         cancel: &(dyn Fn() -> bool + Sync),
     ) -> Result<(block::Field, u64), SurfaceError> {
         let n = self.fine.len();
-        if solved.u.len() != n || solved.band.len() != n || solved.voted_at.len() != n {
+        if [
+            solved.u.len(),
+            solved.band.len(),
+            solved.agree.len(),
+            solved.through.len(),
+            solved.voted_at.len(),
+        ]
+        .iter()
+        .any(|len| *len != n)
+        {
             return Err(SurfaceError::Input("a solved field of another size than the octree".into()));
         }
         let u = self.joined(&solved.u, cancel)?;
@@ -851,6 +904,8 @@ impl<'a> Prepared<'a> {
                 f.keys.push(*k);
                 f.u.push(u[i]);
                 f.band.push(solved.band[i]);
+                f.agree.push(solved.agree[i]);
+                f.through.push(solved.through[i]);
                 f.supported.push(self.supported[i]);
                 voted += u64::from(solved.voted_at[i]);
             }
@@ -898,15 +953,22 @@ impl<'a> Prepared<'a> {
             return Ok((c, self.report));
         }
         let n = self.fine.len();
-        if solved.u.len() != n || solved.band.len() != n {
+        if [solved.u.len(), solved.band.len(), solved.agree.len(), solved.through.len()]
+            .iter()
+            .any(|len| *len != n)
+        {
             return Err(SurfaceError::Input("a solved field of another size than the octree".into()));
         }
         self.report.leaves_voted = solved.voted;
         let u = self.joined(&solved.u, cancel)?;
         let floor = self.params.support_floor;
         let extract = if self.params.extraction == 1 { corner::corner } else { mesh::dual };
-        let dual =
-            extract(&self.fine, &u, &solved.band, &self.supported, self.box_extent, floor, None, cancel)?;
+        let leaves = mesh::Leaves {
+            band: &solved.band,
+            supported: &self.supported,
+            agreed: &self.params.agreed(&solved.agree, &solved.through),
+        };
+        let dual = extract(&self.fine, &u, &leaves, self.box_extent, floor, None, cancel)?;
         self.lap("mesh");
         let voxels = VoxelCounts {
             known: self.report.leaves_voted,

@@ -8,7 +8,7 @@
 //! 1. **The threshold** (pass 1, the parts' vertices without their triangles): the supported
 //!    levels counted by value (the levels are half-integers, so the counts are few), each border
 //!    vertex once by identity, give the quantile.
-//! 2. **The spread** is the connection of the vertices at or above the threshold along the
+//! 2. **The spread** is the connection of the agreed vertices at or above the threshold along the
 //!    triangle sides: per group, its components (pass 2); a vertex in two groups (by identity: a
 //!    vertex of the groups' borders) joins the components of both, and a component holds a kept
 //!    vertex when one of the joined components does. Pass 3 marks each vertex reached (a bit a
@@ -223,7 +223,7 @@ pub fn trim_groups<S: PartSource>(
     let cancelled = || if source.cancelled() { Err(SurfaceError::Cancelled) } else { Ok(()) };
 
     // Pass 1: the supported levels by value, each border vertex once, and the border table.
-    type Scan = (BTreeMap<u32, u64>, Vec<(u128, u32, u32, u32, bool)>, usize);
+    type Scan = (BTreeMap<u32, u64>, Vec<(u128, u32, u32, u32, [bool; 2])>, usize);
     let scans: Vec<Scan> = (0..n)
         .into_par_iter()
         .map(|p| {
@@ -235,7 +235,8 @@ pub fn trim_groups<S: PartSource>(
                 .iter()
                 .map(|(i, id)| {
                     on_border[*i as usize] = true;
-                    (*id, p as u32, *i, g.levels[*i as usize].to_bits(), g.supported[*i as usize])
+                    let i = *i as usize;
+                    (*id, p as u32, i as u32, g.levels[i].to_bits(), [g.supported[i], g.agreed[i]])
                 })
                 .collect();
             let mut counts = BTreeMap::new();
@@ -257,11 +258,11 @@ pub fn trim_groups<S: PartSource>(
     }
     border.par_sort_unstable();
     for run in border.chunk_by(|a, b| a.0 == b.0) {
-        let (id, _, _, level, supported) = run[0];
-        if run.iter().any(|e| e.3 != level || e.4 != supported) {
+        let (id, _, _, level, marks) = run[0];
+        if run.iter().any(|e| e.3 != level || e.4 != marks) {
             return Err(SurfaceError::Input(format!("two blocks made vertex {id:x} differently")).into());
         }
-        if supported {
+        if marks[0] {
             *counts.entry(order(f32::from_bits(level))).or_insert(0) += 1;
         }
     }
@@ -297,7 +298,8 @@ pub fn trim_groups<S: PartSource>(
     // Pass 2: the components of the spread per group, joined across the groups.
     let spread = |group: &Group| {
         let j = &group.joined;
-        let ok: Vec<bool> = j.levels.iter().map(|l| f64::from(*l) >= threshold).collect();
+        let ok: Vec<bool> =
+            j.levels.iter().zip(&j.agreed).map(|(l, a)| *a && f64::from(*l) >= threshold).collect();
         let labels = components(ok.len(), &j.triangles, |a, b| ok[a as usize] && ok[b as usize]);
         let mut seeded = vec![false; ok.len()];
         for v in (0..ok.len()).filter(|v| ok[*v] && j.supported[*v]) {

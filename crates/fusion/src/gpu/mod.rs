@@ -323,15 +323,31 @@ pub fn fuse<S: FusionSource + Sync>(
 where
     S::Error: Send,
 {
-    fuse_leased(|| Ok(runner), source, lattice, tile, params, dp, sizes, cancel)
+    fuse_leased(runner, || Ok(()), &no_turn, source, lattice, tile, params, dp, sizes, cancel)
 }
 
-/// [`fuse`] on the device that `lease` gives, taken only for the steps that run on it: step 1
-/// (the samples, on the CPU) runs before, steps 6 and 7 (on the CPU) after the lease is dropped,
-/// so another task's passes can run beside them (plans/speed.md §S3 "Who holds the GPU when").
+/// The device, held for one device part of the fuse until it is dropped ([`fuse_leased`]).
+pub type Turn = Box<dyn Send>;
+
+/// The device's turn of a runner that has it to itself.
+fn no_turn() -> Result<Turn, GpuError> {
+    Ok(Box::new(()))
+}
+
+/// [`fuse`] on `runner`, whose device memory `memory` gives and whose device `turn` gives for
+/// each device part (plans/speed.md §S3 "Who holds the GPU when"). Step 1 (the samples, on the
+/// CPU) runs before the memory is taken, steps 6 and 7 (on the CPU) after it is dropped. Between
+/// them the device buffers live under the memory, and the device is held only for the passes and
+/// the downloads that wait for them: a group slab's count and its write, a support part, a
+/// thinning slab, a colour batch, the slabs brought back at a step's end. The map loads, decodes,
+/// packing, group sorts and uploads into staging between them run without it, so other tasks'
+/// passes run beside them (pxc-fssj: one hold of the whole of steps 2 to 5 was 88 to 121 s on
+/// `gopro-415`, nearly all CPU work).
 #[allow(clippy::too_many_arguments)]
-pub fn fuse_leased<S: FusionSource + Sync, L: std::ops::Deref<Target = Runner>>(
-    lease: impl FnOnce() -> Result<L, GpuFuseError<S::Error>>,
+pub fn fuse_leased<S: FusionSource + Sync, M>(
+    runner: &Runner,
+    memory: impl FnOnce() -> Result<M, GpuFuseError<S::Error>>,
+    turn: &(dyn Fn() -> Result<Turn, GpuError> + Sync),
     source: &S,
     lattice: &Lattice,
     tile: &Tile,
@@ -345,8 +361,8 @@ where
 {
     let gathered = gather_step(source, lattice, tile, params, dp)?;
     let made = {
-        let runner = lease()?;
-        make_from(&runner, gathered, source, lattice, tile, params, dp, sizes, cancel)?
+        let _memory = memory()?;
+        make_from(runner, turn, gathered, source, lattice, tile, params, dp, sizes, cancel)?
     };
     let mut counts = made.counts;
     let g = &made.groups;
@@ -410,7 +426,7 @@ where
     S::Error: Send,
 {
     let gathered = gather_step(source, lattice, tile, params, dp)?;
-    make_from(runner, gathered, source, lattice, tile, params, dp, sizes, cancel)
+    make_from(runner, &no_turn, gathered, source, lattice, tile, params, dp, sizes, cancel)
 }
 
 /// Step 1, on the CPU before the device: the samples sorted by cube, the cube table and the node
@@ -453,6 +469,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn make_from<S: FusionSource + Sync>(
     runner: &Runner,
+    turn: &(dyn Fn() -> Result<Turn, GpuError> + Sync),
     gathered: Gathered,
     source: &S,
     lattice: &Lattice,
@@ -472,6 +489,7 @@ where
     let slab_limit = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
     let ctx = Ctx {
         runner,
+        turn,
         lattice,
         tile,
         params,
@@ -562,6 +580,8 @@ where
 /// What every step reads.
 struct Ctx<'a> {
     runner: &'a Runner,
+    /// The device for one device part ([`fuse_leased`]).
+    turn: &'a (dyn Fn() -> Result<Turn, GpuError> + Sync),
     lattice: &'a Lattice,
     /// The tile: its own nodes are counted and kept.
     tile: &'a Tile,
@@ -575,6 +595,14 @@ struct Ctx<'a> {
     /// the same for every slab, so that any slab plan gives the same bytes.
     origin: [u32; 3],
     cancel: &'a AtomicBool,
+}
+
+impl Ctx<'_> {
+    /// The device, until the turn is dropped: for the passes of a device part and the downloads
+    /// that wait for them, never for the host's work before or after.
+    fn device(&self) -> Result<Turn, GpuError> {
+        (self.turn)()
+    }
 }
 
 /// The node list on the device's terms.
@@ -1032,6 +1060,7 @@ fn group_slab(
     let totals = storage(runner, "fusion.group.totals", &[0u32; 4])?;
     let inputs = sample_buf.len() + cube_buf.len() + node_buf.len() + count_buf.len();
 
+    let turn = ctx.device()?;
     let bind = bind_group(
         runner,
         "fusion.group.count",
@@ -1049,8 +1078,11 @@ fn group_slab(
     )?;
     report.stats =
         report.stats + passes(ctx, "fusion.group.count", count_pipeline, &[&bind], &pass, 0..n, 0..0)?;
+    // One download each: a joined one goes through one staging buffer of their sum, past the
+    // device's buffer size on a large slab.
     let made: Vec<u32> = u32s(&runner.download(&count_buf)?).take(2 * n).collect();
     let total: Vec<u32> = u32s(&runner.download(&totals)?).collect();
+    drop(turn);
 
     // The nodes past a bound, made by the CPU kernel (in parallel, each alone).
     let overflow: Vec<usize> = (0..n).filter(|i| made[2 * i] == OVERFLOW).collect();
@@ -1104,6 +1136,7 @@ fn group_slab(
     let ginfo = runner.buffer("fusion.group.info", (16 * ng as u64).max(16), usage)?;
     let entries = runner.buffer("fusion.group.entries", (4 * ne as u64).max(16), usage)?;
     report.device_bytes(inputs + gpos.len() + gnorm.len() + ginfo.len() + entries.len());
+    let turn = ctx.device()?;
     let bind = bind_group(
         runner,
         "fusion.group.write",
@@ -1128,6 +1161,7 @@ fn group_slab(
     append(&mut groups.normal, &runner.download(&gnorm)?, ng);
     append(&mut groups.info, &runner.download(&ginfo)?, ng);
     append(&mut groups.entries, &runner.download(&entries)?, ne);
+    drop(turn);
     if groups.pos.len() != g0 + ng || groups.info.len() != g0 + ng || groups.entries.len() != e0 + ne {
         return Err(GpuError::Kernel(format!("{KERNEL}: the group step downloaded another size")));
     }
@@ -1654,8 +1688,13 @@ impl<'a> Resident<'a> {
         Ok(())
     }
 
-    /// Brings what the steps wrote back to the host and frees the slabs.
+    /// Brings what the steps wrote back to the host (holding the device for it) and frees the
+    /// slabs.
     fn leave(&mut self, groups: &mut Groups) -> Result<(), GpuError> {
+        let _turn = match self.held.iter().any(|h| h.2 != 0) {
+            true => Some(self.ctx.device()?),
+            false => None,
+        };
         for (t, b, w) in std::mem::take(&mut self.held) {
             self.sync_slab(t, &b, w, groups)?;
         }
@@ -2044,6 +2083,7 @@ where
                     (11, xf.binding()),
                 ],
             )?;
+            let turn = ctx.device()?;
             let passes_span = tracing::info_span!("support.passes", groups = g.len()).entered();
             report.stats = report.stats
                 + passes(
@@ -2058,6 +2098,7 @@ where
             drop(passes_span);
             let _down = tracing::info_span!("support.down").entered();
             let got = runner.download_all(&[&info_buf, &entry_buf])?;
+            drop(turn);
             let (got_info, got_entries) = (got[0].as_chunks::<16>().0, got[1].as_chunks::<4>().0);
             if got_info.len() < g.len() || got_entries.len() < places.len() {
                 return Err(GpuError::Kernel(format!("{KERNEL}: the support downloaded another size")).into());
@@ -2088,6 +2129,8 @@ fn thin_slab(
     let rounds: Vec<Vec<Range<usize>>> = (0..ctx.params.thin_rounds as usize)
         .map(|r| resident.items(s, groups, |slab| &slab.rounds[r]))
         .collect();
+    // The slab's entry may bring another back and its rounds run on the device: one turn.
+    let _turn = ctx.device()?;
     resident.enter(s, groups, WRITES_MARKS)?;
     resident.refresh_below(s, groups)?;
     let pipeline = runner.pipeline("fusion.thin_round", &POINTS_MODULE, "thin_round")?;
@@ -2239,10 +2282,13 @@ where
     let threads = rayon::current_num_threads();
     in_batches(&used, threads, load, side, 16, ctx.sizes.photo_bytes, max_layers, |batch, photos| {
         let sizes: Vec<(u32, u32)> = photos.iter().map(|p| p.as_ref().map_or((1, 1), side)).collect();
-        let (_texture, view) =
-            runner.texture_array("fusion.colour.photos", wgpu::TextureFormat::Rgba32Uint, &sizes, |z| {
-                photos[z].as_ref().map(|p| rgba_texels(&p.rgb))
-            })?;
+        // Staged without the device: the copies run with the batch's first pass, in its turn.
+        let (_texture, view) = runner.stage_texture_array(
+            "fusion.colour.photos",
+            wgpu::TextureFormat::Rgba32Uint,
+            &sizes,
+            |z| photos[z].as_ref().map(|p| rgba_texels(&p.rgb)),
+        )?;
         let largest = sizes.iter().map(|s| u64::from(s.0)).max().unwrap_or(1)
             * sizes.iter().map(|s| u64::from(s.1)).max().unwrap_or(1);
         let batch_bytes = 16 * largest * sizes.len() as u64;
@@ -2268,6 +2314,7 @@ where
             }
         }
         let photo_buf = storage(runner, "fusion.colour.photos", &w.0)?;
+        let _turn = ctx.device()?;
         for s in 0..resident.slabs.len() {
             let items = resident.items(s, groups, |slab| std::slice::from_ref(&slab.core));
             let b = resident.enter(s, groups, WRITES_SUMS)?;

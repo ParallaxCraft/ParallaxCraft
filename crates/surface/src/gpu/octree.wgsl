@@ -245,10 +245,18 @@ struct VoteRules {
 // Per cell its key, low word first (tree.rs: 19 bits a coordinate, then the level).
 @group(0) @binding(13) var<storage, read> keys: array<vec2<u32>>;
 @group(0) @binding(14) var<storage, read_write> tally: array<f32>;
-// Per cell the maps that voted in the band.
+// Per cell three counts of maps, a byte each, saturating at 255 (vote.rs Seen): bits 0-7 in the
+// band, 8-15 agreeing, 16-23 seeing through.
 @group(0) @binding(15) var<storage, read_write> in_band: array<u32>;
 // Depth and sample radius (0: no depth).
 @group(0) @binding(16) var pyramid: texture_2d_array<f32>;
+
+// Adds one map to the count at bit `shift` of cell c's word, saturating at 255.
+fn count(c: u32, shift: u32) {
+    if (((in_band[c] >> shift) & 255u) < 255u) {
+        in_band[c] += 1u << shift;
+    }
+}
 
 fn add(c: u32, bin: u32, weight: f32) {
     let i = BINS * c + bin;
@@ -289,9 +297,6 @@ fn vote(@builtin(global_invocation_id) id: vec3<u32>) {
         s *= 2.0;
     }
     let fade = clamp((votes.fade1 - s / r) / (votes.fade1 - votes.fade0), 0.0, 1.0);
-    if (fade <= 0.0) {
-        return;
-    }
     // The depth and the radius at the level, bilinear over the valid pixels.
     let scale = f32(1u << level);
     let place = map.level[level];
@@ -325,6 +330,18 @@ fn vote(@builtin(global_invocation_id) id: vec3<u32>) {
     // The ray of the pixel, scaled to z = 1.
     let t = (d - x.z) * length(vec3<f32>(n, 1.0)) / band;
     let edge = votes.cell * f32(size);
+    // Agreeing within the reach (the band, or the edge where that is more), seeing through behind it.
+    let along = t * band;
+    let reach = max(band, edge);
+    if (abs(along) <= reach) {
+        count(c, 8u);
+    } else if (along > reach) {
+        count(c, 16u);
+    }
+    // A map whose pixel is too coarse to vote in the cell still agrees with it or sees through it.
+    if (fade <= 0.0) {
+        return;
+    }
     if (t < -1.0 && (votes.inside <= 0.0 || (t + 1.5) * band < -votes.inside * edge)) {
         return;
     }
@@ -341,13 +358,14 @@ fn vote(@builtin(global_invocation_id) id: vec3<u32>) {
         add(c, lo + 1u, weight * part);
     }
     if (abs(t) <= 1.0) {
-        in_band[c] += 1u;
+        count(c, 0u);
     }
 }
 
 // ---- The result ----
 
-// Per cell: u, and the maps in the band (at most 255) with bit 8 set where a map voted.
+// Per cell: u, and the maps in the band (bits 0-7) with bit 8 set where a map voted, the maps
+// agreeing in bits 16-23 and seeing through in bits 24-31.
 @group(0) @binding(17) var<storage, read_write> result: array<vec2<u32>>;
 
 @compute @workgroup_size(64)
@@ -362,5 +380,6 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
             voted = 256u;
         }
     }
-    result[c] = vec2<u32>(bitcast<u32>(fields[c].w), min(in_band[c], 255u) | voted);
+    let seen = in_band[c];
+    result[c] = vec2<u32>(bitcast<u32>(fields[c].w), (seen & 255u) | voted | ((seen >> 8u) << 16u));
 }

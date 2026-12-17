@@ -22,13 +22,14 @@
 //! a point of value zero is that point (one vertex for every segment that meets it there).
 //!
 //! A vertex's level is the mean level of the leaves around its segment (or point), and it is
-//! supported when one of them lies in a sample cube; a patch's support is the most band votes of
+//! supported when one of them lies in a sample cube, agreed when one of them is
+//! ([`super::mesh::Leaves`]); a patch's support is the most band votes of
 //! the leaves that touch its leaf. A leaf that reaches past the work volume makes nothing.
 
 use nalgebra::Vector3;
 use rayon::prelude::*;
 
-use super::mesh::{Dual, DualPatch, Vertex, join_parts};
+use super::mesh::{Dual, DualPatch, Leaves, Vertex, join_parts};
 use super::tree::{Grid, coords_of, key, level_of};
 use crate::extract::coords_key;
 use crate::{Cancelled, SurfaceError};
@@ -60,10 +61,11 @@ pub fn level_of_vertex(identity: u128) -> Option<u32> {
 struct Point {
     value: f64,
     real: bool,
-    /// The finest level around it, the mean level, whether one of them is supported.
+    /// The finest level around it, the mean level, whether one of them is supported and agreed.
     finest: u32,
     level: f32,
     supported: bool,
+    agreed: bool,
     /// Whether a leaf around it is positive (zero counts) and whether one is negative.
     pos: bool,
     neg: bool,
@@ -72,8 +74,7 @@ struct Point {
 struct Ctx<'a> {
     grid: &'a Grid,
     u: &'a [f32],
-    band: &'a [u8],
-    supported: &'a [bool],
+    leaves: Leaves<'a>,
     side: u64,
 }
 
@@ -115,10 +116,11 @@ impl Ctx<'_> {
             levels += l;
             n += 1;
             pt.finest = pt.finest.max(l);
-            pt.supported |= self.supported[i];
+            pt.supported |= self.leaves.supported[i];
+            pt.agreed |= self.leaves.agreed[i];
             pt.pos |= v >= 0.0;
             pt.neg |= v < 0.0;
-            *band = (*band).max(self.band[i]);
+            *band = (*band).max(self.leaves.band[i]);
         }
         if n == 0 {
             return None;
@@ -132,10 +134,10 @@ impl Ctx<'_> {
     }
 
     /// The mean level of the leaves around the segment along `axis` from `lower`, and whether one
-    /// of them is supported.
-    fn around(&self, hint: u32, axis: usize, lower: [u64; 3]) -> (f32, bool) {
+    /// of them is supported and one agreed.
+    fn around(&self, hint: u32, axis: usize, lower: [u64; 3]) -> (f32, bool, bool) {
         let (b, c) = ((axis + 1) % 3, (axis + 2) % 3);
-        let (mut levels, mut n, mut sup) = (0u32, 0u32, false);
+        let (mut levels, mut n, mut sup, mut agr) = (0u32, 0u32, false, false);
         for o in 0..4u64 {
             let mut q = lower;
             let (db, dc) = (o & 1, o >> 1);
@@ -147,10 +149,11 @@ impl Ctx<'_> {
             if let Some(i) = self.leaf(hint, q) {
                 levels += level_of(self.grid.keys[i]);
                 n += 1;
-                sup |= self.supported[i];
+                sup |= self.leaves.supported[i];
+                agr |= self.leaves.agreed[i];
             }
         }
-        (if n > 0 { levels as f32 / n as f32 } else { hint as f32 }, sup)
+        (if n > 0 { levels as f32 / n as f32 } else { hint as f32 }, sup, agr)
     }
 }
 
@@ -176,8 +179,7 @@ struct Part {
 pub fn corner(
     grid: &Grid,
     u: &[f32],
-    band: &[u8],
-    supported: &[bool],
+    leaves: &Leaves,
     box_extent: [f64; 3],
     floor: u32,
     owned: Option<([u64; 3], [u64; 3])>,
@@ -185,7 +187,7 @@ pub fn corner(
 ) -> Result<Dual, SurfaceError> {
     const CHUNK: usize = 1 << 12;
     let n = grid.len();
-    let ctx = Ctx { grid, u, band, supported, side: 1u64 << grid.depth };
+    let ctx = Ctx { grid, u, leaves: *leaves, side: 1u64 << grid.depth };
     let parts: Vec<Dual> = (0..n.div_ceil(CHUNK))
         .into_par_iter()
         .map(|ci| {
@@ -256,6 +258,7 @@ impl Cache<'_, '_> {
             at: x.map(|v| v as f64),
             level: pt.level,
             supported: pt.supported,
+            agreed: pt.agreed,
         };
         let vertex = if pl.value == 0.0 {
             at_point(lo, pl)
@@ -265,8 +268,8 @@ impl Cache<'_, '_> {
             let t = pl.value / (pl.value - ph.value);
             let mut x = lo.map(|v| v as f64);
             x[axis] += t * len as f64;
-            let (level, supported) = self.ctx.around(self.hint, axis, lo);
-            Vertex { id: key, at: x, level, supported }
+            let (level, supported, agreed) = self.ctx.around(self.hint, axis, lo);
+            Vertex { id: key, at: x, level, supported, agreed }
         };
         Crossing { key, vertex }
     }
@@ -582,9 +585,11 @@ pub(crate) mod tests {
     fn closed_and_joined(balanced: bool) {
         let (grid, u, supported) = sphere(balanced);
         let band = vec![1u8; grid.len()];
+        let agreed = vec![true; grid.len()];
         let levels: std::collections::BTreeSet<u32> = grid.keys.iter().map(|k| level_of(*k)).collect();
         assert!(levels.len() >= 3, "{levels:?}");
-        let whole = corner(&grid, &u, &band, &supported, [64.0; 3], 1, None, &|| false).unwrap_or_default();
+        let leaves = Leaves { band: &band, supported: &supported, agreed: &agreed };
+        let whole = corner(&grid, &u, &leaves, [64.0; 3], 1, None, &|| false).unwrap_or_default();
         assert!(whole.triangles.len() > 1000, "{}", whole.triangles.len());
         let mut directed: HashMap<(u32, u32), u32> = HashMap::new();
         for t in &whole.triangles {
@@ -615,7 +620,8 @@ pub(crate) mod tests {
             let pick = |v: &[f32]| keep.iter().map(|i| v[*i]).collect::<Vec<_>>();
             let s: Vec<bool> = keep.iter().map(|i| supported[*i]).collect();
             let b: Vec<u8> = keep.iter().map(|i| band[*i]).collect();
-            let part = corner(&g, &pick(&u), &b, &s, [64.0; 3], 1, Some((lo, hi)), &|| false);
+            let leaves = Leaves { band: &b, supported: &s, agreed: &agreed[..keep.len()] };
+            let part = corner(&g, &pick(&u), &leaves, [64.0; 3], 1, Some((lo, hi)), &|| false);
             parts.push(part.unwrap_or_default());
         }
         let joined = join_parts(parts).unwrap_or_default();

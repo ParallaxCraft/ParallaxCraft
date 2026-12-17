@@ -11,7 +11,8 @@
 //! pyramid, the default, or off); and the side the raster is seen
 //! from (above the model frame, one of its other sides, or the direction of the 3D view when the
 //! dialog opened, pxc-gx1b); and the colour enhancement (off by default) with its four strengths
-//! (FV-09). Each value is checked by the stage's own spec. The run is the registered
+//! (FV-09); and the ghosting filter (off by default) with its size, tolerance and voters (FV-08).
+//! Each value is checked by the stage's own spec. The run is the registered
 //! command `orthomosaic.make` with every value explicit (the surface is named, never left to
 //! the engine's default). The product is shown in the Raster view ([`crate::raster`]).
 
@@ -20,8 +21,10 @@ use std::path::Path;
 use egui::Ui;
 use parallaxcraft_client::{Command, ProductRow};
 use parallaxcraft_pipeline::info::{
-    BLEND, BLEND_OFF, C10, COLOUR_ENHANCEMENT, ENHANCEMENT_STRENGTHS, FILL, FILLS, FRONT_FACING, LONG_SIDE,
-    PROJECTION, PROJECTIONS, PYRAMID, REGION, TOP_SURFACE, TOPMOST, VIEW,
+    BLEND, BLEND_OFF, C10, COLOUR_ENHANCEMENT, CONTENT, ENHANCEMENT_STRENGTHS, FILL, FILLS, FRONT_FACING,
+    GHOSTING_FILTER, GHOSTING_SIZE, GHOSTING_SIZES, GHOSTING_TOLERANCE, GHOSTING_VIEWS, LONG_SIDE,
+    PROJECTION, PROJECTIONS, PYRAMID, REGION, SCORE, SEAM_SCALE, SEAM_SCALES, SEAM_STAY, SEAMS, TOP_SURFACE,
+    TOPMOST, VIEW,
 };
 use parallaxcraft_pipeline::workflow::PIXEL_SIZE;
 
@@ -79,6 +82,12 @@ pub struct OrthoDialog {
     pub fill: usize,
     /// The blend is on (`pyramid`; else `off`).
     pub blend: bool,
+    /// The seams move by image content (`content`; else `score`).
+    pub seams_by_content: bool,
+    /// With them: the map they move on, an index of [`SEAM_SCALES`], and how strongly a pixel
+    /// stays with its best photo, as typed.
+    pub seam_scale: usize,
+    pub seam_stay: String,
     /// The top surface is the highest face whatever its facing (else the highest that faces up).
     pub topmost: bool,
     /// The side the raster is seen from: an index of [`PROJECTIONS`].
@@ -91,6 +100,13 @@ pub struct OrthoDialog {
     /// Its strengths as typed, in the order of [`ENHANCEMENT_STRENGTHS`]: contrast, brightness,
     /// shadows, saturation.
     pub strengths: [String; 4],
+    /// The ghosting filter is on.
+    pub ghosting: bool,
+    /// Its size: an index of [`GHOSTING_SIZES`].
+    pub ghosting_size: usize,
+    /// Its tolerance and voters as typed.
+    pub ghosting_tolerance: String,
+    pub ghosting_views: String,
 }
 
 /// The names of [`ENHANCEMENT_STRENGTHS`] in the dialog.
@@ -134,12 +150,29 @@ impl OrthoDialog {
             region: Default::default(),
             fill: FILLS.iter().position(|f| *f == default(FILL)).unwrap_or(0),
             blend: default(BLEND) != BLEND_OFF,
+            seams_by_content: default(SEAMS) == CONTENT,
+            seam_scale: SEAM_SCALES.iter().position(|s| *s == default(SEAM_SCALE)).unwrap_or(0),
+            seam_stay: default(SEAM_STAY),
             topmost: default(TOP_SURFACE) == TOPMOST,
             projection: PROJECTIONS.iter().position(|p| *p == default(PROJECTION)).unwrap_or(0),
             view: view.and_then(|q| checked(VIEW, &q.map(|v| v.to_string()).join(",")).ok()),
             enhance: default(COLOUR_ENHANCEMENT) == "on",
             strengths: ENHANCEMENT_STRENGTHS.map(default),
+            ghosting: default(GHOSTING_FILTER) == "on",
+            ghosting_size: GHOSTING_SIZES.iter().position(|s| *s == default(GHOSTING_SIZE)).unwrap_or(0),
+            ghosting_tolerance: default(GHOSTING_TOLERANCE),
+            ghosting_views: default(GHOSTING_VIEWS),
         }
+    }
+
+    /// The filter's size, tolerance and voters in canonical text, or why one is refused.
+    pub fn ghosting_settings(&self) -> Result<[String; 3], String> {
+        let size = GHOSTING_SIZES.get(self.ghosting_size).copied().unwrap_or(GHOSTING_SIZES[0]);
+        Ok([
+            checked(GHOSTING_SIZE, size)?,
+            checked(GHOSTING_TOLERANCE, &self.ghosting_tolerance)?,
+            checked(GHOSTING_VIEWS, &self.ghosting_views)?,
+        ])
     }
 
     /// The strengths of the enhancement in canonical text, or why one is refused.
@@ -185,6 +218,8 @@ impl OrthoDialog {
             .err()
             .or_else(|| self.use_region.then(|| self.plan_region().err()).flatten())
             .or_else(|| self.enhance.then(|| self.enhancement().err()).flatten())
+            .or_else(|| self.ghosting.then(|| self.ghosting_settings().err()).flatten())
+            .or_else(|| self.seams_by_content.then(|| checked(SEAM_STAY, &self.seam_stay).err()).flatten())
     }
 
     /// The command with every value explicit, or why it cannot run.
@@ -201,6 +236,9 @@ impl OrthoDialog {
         // The strengths go with the enhancement on only (the stage refuses them otherwise).
         let [contrast, brightness, shadows, saturation] =
             if self.enhance { self.enhancement()?.map(Some) } else { Default::default() };
+        // The filter's settings likewise go with the filter on only.
+        let [ghosting_size, ghosting_tolerance, ghosting_views] =
+            if self.ghosting { self.ghosting_settings()?.map(Some) } else { Default::default() };
         Ok(Command::OrthomosaicMake {
             project: project.to_path_buf(),
             surface,
@@ -209,6 +247,12 @@ impl OrthoDialog {
             region: if self.use_region { Some(self.plan_region()?) } else { None },
             fill: Some(FILLS.get(self.fill).copied().unwrap_or(FILLS[0]).to_string()),
             blend: Some(if self.blend { PYRAMID } else { BLEND_OFF }.to_string()),
+            seams: Some(if self.seams_by_content { CONTENT } else { SCORE }.to_string()),
+            // The two settings go with seams by content only (the stage refuses them otherwise).
+            seam_scale: self
+                .seams_by_content
+                .then(|| SEAM_SCALES.get(self.seam_scale).copied().unwrap_or("1/4").to_string()),
+            seam_stay: if self.seams_by_content { Some(checked(SEAM_STAY, &self.seam_stay)?) } else { None },
             top_surface: Some(if self.topmost { TOPMOST } else { FRONT_FACING }.to_string()),
             projection: Some(self.projection_word().to_string()),
             view: if self.projection_word() == "view" { self.view.clone() } else { None },
@@ -217,6 +261,10 @@ impl OrthoDialog {
             enhancement_brightness: brightness,
             enhancement_shadows: shadows,
             enhancement_saturation: saturation,
+            ghosting_filter: Some(if self.ghosting { "on" } else { "off" }.to_string()),
+            ghosting_size,
+            ghosting_tolerance,
+            ghosting_views,
             request_id,
         })
     }
@@ -330,6 +378,47 @@ impl OrthoDialog {
             crate::panes::name_field(combo.response, &caption, name);
         });
         ui.horizontal(|ui| {
+            let name = tr.t("Seams");
+            let caption = ui.label(name);
+            let words = [tr.t("Best photo"), tr.t("By image content")];
+            let combo = egui::ComboBox::from_id_salt("pxc-ortho-seams")
+                .selected_text(if self.seams_by_content { words[1] } else { words[0] })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.seams_by_content, false, words[0])
+                        .on_hover_text(tr.t("Each pixel from the photo that sees it best."));
+                    ui.selectable_value(&mut self.seams_by_content, true, words[1]).on_hover_text(tr.t(
+                        "The seams move to where the photos agree, round things that differ between them.",
+                    ));
+                });
+            crate::panes::name_field(combo.response, &caption, name);
+        });
+        ui.add_enabled_ui(self.seams_by_content, |ui| {
+            ui.horizontal(|ui| {
+                let name = tr.t("Seam map");
+                let caption = ui.label(name);
+                let selected = SEAM_SCALES.get(self.seam_scale).copied().unwrap_or("1/4");
+                let combo = egui::ComboBox::from_id_salt("pxc-ortho-seam-scale")
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for (i, word) in SEAM_SCALES.iter().enumerate() {
+                            ui.selectable_value(&mut self.seam_scale, i, *word);
+                        }
+                    });
+                crate::panes::name_field(combo.response, &caption, name);
+            });
+            ui.horizontal(|ui| {
+                let name = tr.t("Stay with the best photo (0 or more)");
+                let caption = ui.label(name);
+                let field = ui.add(egui::TextEdit::singleline(&mut self.seam_stay).desired_width(60.0));
+                crate::panes::name_field(field, &caption, name);
+            });
+        });
+        if self.seams_by_content
+            && let Err(reason) = checked(SEAM_STAY, &self.seam_stay)
+        {
+            ui.colored_label(ui.visuals().error_fg_color, reason);
+        }
+        ui.horizontal(|ui| {
             let name = tr.t("Seen from");
             let caption = ui.label(name);
             let selected = tr.t(PROJECTION_NAMES.get(self.projection).copied().unwrap_or("Top"));
@@ -370,6 +459,42 @@ impl OrthoDialog {
         });
         if self.enhance
             && let Err(reason) = self.enhancement()
+        {
+            ui.colored_label(ui.visuals().error_fg_color, reason);
+        }
+        ui.checkbox(&mut self.ghosting, tr.t("Ghosting filter (leave out what only some photos show)"))
+            .on_hover_text(
+                tr.t("A car, a person or a shadow in only some photos is left out of the seams and the \
+                 blend where most of the best photos agree without it."),
+            );
+        ui.add_enabled_ui(self.ghosting, |ui| {
+            ui.horizontal(|ui| {
+                let name = tr.t("Compared at");
+                let caption = ui.label(name);
+                let selected = GHOSTING_SIZES.get(self.ghosting_size).copied().unwrap_or("1/4");
+                let combo = egui::ComboBox::from_id_salt("pxc-ortho-ghosting-size")
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for (i, size) in GHOSTING_SIZES.iter().enumerate() {
+                            ui.selectable_value(&mut self.ghosting_size, i, *size);
+                        }
+                    });
+                crate::panes::name_field(combo.response, &caption, name);
+            });
+            for (text, name) in [
+                (&mut self.ghosting_tolerance, "Tolerance (0.01 to 5)"),
+                (&mut self.ghosting_views, "Photos that vote (3 or more)"),
+            ] {
+                ui.horizontal(|ui| {
+                    let name = tr.t(name);
+                    let caption = ui.label(name);
+                    let field = ui.add(egui::TextEdit::singleline(text).desired_width(60.0));
+                    crate::panes::name_field(field, &caption, name);
+                });
+            }
+        });
+        if self.ghosting
+            && let Err(reason) = self.ghosting_settings()
         {
             ui.colored_label(ui.visuals().error_fg_color, reason);
         }
@@ -442,6 +567,25 @@ mod tests {
         d.topmost = true; // the default; the other value is checked below
         assert!(d.blend, "the blend is on by default");
         d.blend = false;
+        assert!(!d.seams_by_content, "the seams follow the score by default");
+        let cmd = d.command(project, "r".into());
+        assert!(
+            matches!(&cmd, Ok(Command::OrthomosaicMake { seams: Some(s), seam_scale: None, seam_stay: None, .. })
+                if s == "score"),
+            "{cmd:?}"
+        );
+        d.seams_by_content = true;
+        d.seam_scale = 1;
+        d.seam_stay = "0.5".into();
+        let cmd = d.command(project, "r".into());
+        assert!(
+            matches!(&cmd, Ok(Command::OrthomosaicMake { seams: Some(s), seam_scale: Some(c), seam_stay: Some(t), .. })
+                if s == "content" && c == "1/2" && t == "0.5"),
+            "{cmd:?}"
+        );
+        d.seam_stay = "-1".into();
+        assert!(d.command(project, "r".into()).is_err(), "a negative stay is refused");
+        d.seams_by_content = false;
         let cmd = d.command(project, "r".into());
         assert!(
             matches!(&cmd, Ok(Command::OrthomosaicMake {
@@ -477,6 +621,21 @@ mod tests {
             matches!(&cmd, Ok(Command::OrthomosaicMake {
                 colour_enhancement: Some(c), enhancement_brightness: Some(b), enhancement_shadows: Some(s), ..
             }) if c == "on" && b == "auto" && s == "0.75"),
+            "{cmd:?}"
+        );
+        // The ghosting filter: off by default with no settings sent; on, they are checked and sent.
+        assert!(matches!(&cmd, Ok(Command::OrthomosaicMake {
+            ghosting_filter: Some(g), ghosting_views: None, ..
+        }) if g == "off"));
+        d.ghosting = true;
+        d.ghosting_views = "2".into();
+        assert!(d.command(project, "r".into()).is_err(), "two voters");
+        d.ghosting_views = "7".into();
+        let cmd = d.command(project, "r".into());
+        assert!(
+            matches!(&cmd, Ok(Command::OrthomosaicMake {
+                ghosting_filter: Some(g), ghosting_size: Some(z), ghosting_views: Some(v), ..
+            }) if g == "on" && z == "1/4" && v == "7"),
             "{cmd:?}"
         );
         let mut d = OrthoDialog::new(&products, Some([-0.5, 0.5, 0.5, 0.5]));

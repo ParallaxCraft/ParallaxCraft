@@ -636,11 +636,22 @@ const _: () = assert!(DEFAULT_TIE_POINT_LIMIT == 4_000);
 /// - `blend`: `pyramid` (the default; the reference run's multi-band blending): the colours of
 ///   the photos mixed by the masked Laplacian pyramid of dense §5.14a
 ///   (`parallaxcraft_raster::blend`), or `off`: each pixel from its selected photo alone.
+/// - `seams`: `score` (the default: each pixel from its best valid photo by the score) or
+///   `content`: the seams moved by image content (dense §5.14a, `parallaxcraft_raster::seams`),
+///   with `seam_scale` (`full`, `1/2`, `1/4` the default, `1/8`: the map on which the seams move)
+///   and `seam_stay` (at least 0, default 1: how strongly a pixel stays with its best photo by the
+///   score), which only `content` takes.
 ///
 /// - `colour_enhancement`: `off` (the default) or `on`: the colour enhancement of dense §5.14a
 ///   (`parallaxcraft_raster::enhance`), with its strengths `enhancement_contrast` (0 to 1),
 ///   `enhancement_brightness` (`auto`, `keep`, or the lightness of the median, 0.2 to 0.8),
 ///   `enhancement_shadows` (0 to 1) and `enhancement_saturation` (0 to 1), which only it takes.
+/// - `ghosting_filter`: `off` (the default) or `on`: the ghosting filter of dense §5.14a
+///   (`parallaxcraft_raster::ghost`), with `ghosting_size` (the size at which the photos are
+///   compared: `full`, `1/2`, `1/4` the default, or `1/8` of the output pixel),
+///   `ghosting_tolerance` (the difference of contrast that is no ghost, 0.01 to 5, default 0.15)
+///   and `ghosting_views` (the voters of the consensus, at least 3, default 5), which only it
+///   takes.
 ///
 /// Only the pixel size is written out (it was before; the others leave the keys of steps that
 /// do not set them unchanged).
@@ -666,6 +677,14 @@ const C10_PARAMS: &[ParamSpec] = &[
         default: PYRAMID,
         written: false,
     },
+    ParamSpec { key: SEAMS, kind: ParamKind::Choice(&[SCORE, CONTENT]), default: SCORE, written: false },
+    ParamSpec { key: SEAM_SCALE, kind: ParamKind::Choice(SEAM_SCALES), default: "1/4", written: false },
+    ParamSpec {
+        key: SEAM_STAY,
+        kind: ParamKind::Number { min_milli: 0, max_milli: 1_000_000, words: &[] },
+        default: "1",
+        written: false,
+    },
     ParamSpec { key: PROJECTION, kind: ParamKind::Choice(PROJECTIONS), default: "top", written: false },
     ParamSpec { key: VIEW, kind: ParamKind::Rotation, default: "", written: false },
     ParamSpec {
@@ -683,7 +702,36 @@ const C10_PARAMS: &[ParamSpec] = &[
     },
     ParamSpec { key: ENHANCEMENT_SHADOWS, kind: SHARE, default: "0.5", written: false },
     ParamSpec { key: ENHANCEMENT_SATURATION, kind: SHARE, default: "0.25", written: false },
+    ParamSpec {
+        key: GHOSTING_FILTER,
+        kind: ParamKind::Choice(&["off", "on"]),
+        default: "off",
+        written: false,
+    },
+    ParamSpec { key: GHOSTING_SIZE, kind: ParamKind::Choice(GHOSTING_SIZES), default: "1/4", written: false },
+    ParamSpec {
+        key: GHOSTING_TOLERANCE,
+        kind: ParamKind::Number { min_milli: 10, max_milli: 5000, words: &[] },
+        default: "0.15",
+        written: false,
+    },
+    ParamSpec {
+        key: GHOSTING_VIEWS,
+        kind: ParamKind::Integer { min: 3, max: u32::MAX as u64 },
+        default: "5",
+        written: false,
+    },
 ];
+
+/// The C10 switch of the ghosting filter ([`C10_PARAMS`]) and its three settings.
+pub const GHOSTING_FILTER: &str = "ghosting_filter";
+pub const GHOSTING_SIZE: &str = "ghosting_size";
+pub const GHOSTING_TOLERANCE: &str = "ghosting_tolerance";
+pub const GHOSTING_VIEWS: &str = "ghosting_views";
+/// The sizes of [`GHOSTING_SIZE`]: the cells of the filter are 1, 2, 4 or 8 output pixels.
+pub const GHOSTING_SIZES: &[&str] = &["full", "1/2", "1/4", "1/8"];
+/// The settings that only `ghosting_filter` = `on` takes.
+pub const GHOSTING_SETTINGS: [&str; 3] = [GHOSTING_SIZE, GHOSTING_TOLERANCE, GHOSTING_VIEWS];
 
 /// A strength from 0 to 1.
 const SHARE: ParamKind = ParamKind::Number { min_milli: 0, max_milli: 1000, words: &[] };
@@ -698,17 +746,24 @@ pub const ENHANCEMENT_SATURATION: &str = "enhancement_saturation";
 pub const ENHANCEMENT_STRENGTHS: [&str; 4] =
     [ENHANCEMENT_CONTRAST, ENHANCEMENT_BRIGHTNESS, ENHANCEMENT_SHADOWS, ENHANCEMENT_SATURATION];
 
-/// The groups of the C10 parameters: the enhancement's switch and strengths together.
-const C10_GROUPS: &[ParamGroup] = &[ParamGroup {
-    name: "colour_enhancement",
-    keys: &[
-        COLOUR_ENHANCEMENT,
-        ENHANCEMENT_CONTRAST,
-        ENHANCEMENT_BRIGHTNESS,
-        ENHANCEMENT_SHADOWS,
-        ENHANCEMENT_SATURATION,
-    ],
-}];
+/// The groups of the C10 parameters: the enhancement's switch and strengths together, the
+/// ghosting filter's switch and settings together.
+const C10_GROUPS: &[ParamGroup] = &[
+    ParamGroup {
+        name: "colour_enhancement",
+        keys: &[
+            COLOUR_ENHANCEMENT,
+            ENHANCEMENT_CONTRAST,
+            ENHANCEMENT_BRIGHTNESS,
+            ENHANCEMENT_SHADOWS,
+            ENHANCEMENT_SATURATION,
+        ],
+    },
+    ParamGroup {
+        name: "ghosting_filter",
+        keys: &[GHOSTING_FILTER, GHOSTING_SIZE, GHOSTING_TOLERANCE, GHOSTING_VIEWS],
+    },
+];
 
 /// The C10 step parameter of the side the orthomosaic is seen from (pxc-gx1b):
 /// from above the model frame (`top`), from one of its other five sides, or from the view of
@@ -737,6 +792,15 @@ pub const FILLS: &[&str] = &["holes", "gaps", "off"];
 pub const BLEND: &str = "blend";
 pub const PYRAMID: &str = "pyramid";
 pub const BLEND_OFF: &str = "off";
+/// The C10 step parameter of the seams ([`C10_PARAMS`]), its two words, and the two settings
+/// that only `content` takes.
+pub const SEAMS: &str = "seams";
+pub const SCORE: &str = "score";
+pub const CONTENT: &str = "content";
+pub const SEAM_SCALE: &str = "seam_scale";
+pub const SEAM_STAY: &str = "seam_stay";
+/// The words of [`SEAM_SCALE`]: the seam map's size per side as a fraction of the raster's.
+pub const SEAM_SCALES: &[&str] = &["full", "1/2", "1/4", "1/8"];
 
 /// The rules between the parameters of an orthomosaic step: a largest side and a numeric pixel
 /// size exclude each other (each sets the pixel); the projection `view` comes with its view.
@@ -748,6 +812,18 @@ fn check_ortho_params(params: &BTreeMap<String, String>) -> Result<(), String> {
         && let Some(k) = ENHANCEMENT_STRENGTHS.iter().find(|k| params.contains_key(**k))
     {
         return Err(format!("{k} is a strength of the colour enhancement: it takes colour_enhancement = on"));
+    }
+    if params.get(GHOSTING_FILTER).is_none_or(|v| v != "on")
+        && let Some(k) = GHOSTING_SETTINGS.iter().find(|k| params.contains_key(**k))
+    {
+        return Err(format!("{k} is a setting of the ghosting filter: it takes ghosting_filter = on"));
+    }
+    if params.get(SEAMS).is_none_or(|v| v != CONTENT)
+        && let Some(k) = [SEAM_SCALE, SEAM_STAY].iter().find(|k| params.contains_key(**k))
+    {
+        return Err(format!(
+            "{k} is a setting of the seams moved by image content: it takes seams = content"
+        ));
     }
     if params.get(PROJECTION).is_some_and(|p| p == "view") != params.contains_key(VIEW) {
         return Err(

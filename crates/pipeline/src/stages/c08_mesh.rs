@@ -205,8 +205,9 @@ pub const USABLE_VERTICES: &str = "vertices";
 /// colour cameras declare the artifacts they name (pxc-tqf8), 8 since its artifacts are stored
 /// coded (LZ4 after the record filter, pxc-0j5a), 9 since the plan holds each item's samples by
 /// footprint bin (pxc-hxps), 10 since a `c08.cubes` counts the leaves its cubes make per sub-cell
-/// (pxc-ygvv).
-pub const KIND_VERSION: u32 = 10;
+/// (pxc-ygvv), 11 since `surface.cpu_octree/4`: a field counts the maps that agree with each leaf
+/// and that see through it, a part marks its agreed vertices (pxc-g952).
+pub const KIND_VERSION: u32 = 11;
 /// The cells along one side of a tile.
 pub const TILE_CELLS: u64 = 128;
 /// The tiles along one side of a block: one `c08.integrate` and one `c08.extract` task per

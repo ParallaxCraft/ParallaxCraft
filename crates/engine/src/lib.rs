@@ -2785,6 +2785,9 @@ impl InProcessClient {
                 region,
                 fill,
                 blend,
+                seams,
+                seam_scale,
+                seam_stay,
                 top_surface,
                 projection,
                 view,
@@ -2793,6 +2796,10 @@ impl InProcessClient {
                 enhancement_brightness,
                 enhancement_shadows,
                 enhancement_saturation,
+                ghosting_filter,
+                ghosting_size,
+                ghosting_tolerance,
+                ghosting_views,
                 request_id,
             } => {
                 // The parameters are checked before the project is opened: a refusal makes no edit.
@@ -2825,6 +2832,12 @@ impl InProcessClient {
                 if let Some(b) = blend {
                     given.insert(BLEND.to_string(), b);
                 }
+                use parallaxcraft_pipeline::info::{SEAM_SCALE, SEAM_STAY, SEAMS};
+                for (key, value) in [(SEAMS, seams), (SEAM_SCALE, seam_scale), (SEAM_STAY, seam_stay)] {
+                    if let Some(v) = value {
+                        given.insert(key.to_string(), v);
+                    }
+                }
                 if let Some(t) = top_surface {
                     given.insert(TOP_SURFACE.to_string(), t);
                 }
@@ -2844,6 +2857,10 @@ impl InProcessClient {
                     (ENHANCEMENT_BRIGHTNESS, enhancement_brightness),
                     (ENHANCEMENT_SHADOWS, enhancement_shadows),
                     (ENHANCEMENT_SATURATION, enhancement_saturation),
+                    (parallaxcraft_pipeline::info::GHOSTING_FILTER, ghosting_filter),
+                    (parallaxcraft_pipeline::info::GHOSTING_SIZE, ghosting_size),
+                    (parallaxcraft_pipeline::info::GHOSTING_TOLERANCE, ghosting_tolerance),
+                    (parallaxcraft_pipeline::info::GHOSTING_VIEWS, ghosting_views),
                 ] {
                     if let Some(v) = value {
                         given.insert(key.to_string(), v);

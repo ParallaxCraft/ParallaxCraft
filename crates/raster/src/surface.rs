@@ -352,6 +352,12 @@ impl Ord for Keyed {
 impl Ranked {
     /// The next camera in score order, or `None` when all were given.
     pub fn next(&mut self, scene: &Scene<'_>) -> Option<usize> {
+        self.next_scored(scene).map(|(c, _)| c)
+    }
+
+    /// [`Ranked::next`] with the camera's score (the plan error of its sample in output pixels;
+    /// infinite for a camera level with the point, below it, or behind the face).
+    pub fn next_scored(&mut self, scene: &Scene<'_>) -> Option<(usize, f64)> {
         while let Some(&(bound, shift, image, c)) = self.by_bound.get(self.next) {
             if self.keyed.peek().is_some_and(|Reverse(k)| bound > k.0) {
                 break;
@@ -367,7 +373,7 @@ impl Ranked {
             };
             self.keyed.push(Reverse(Keyed(key, image, c)));
         }
-        self.keyed.pop().map(|Reverse(k)| k.2)
+        self.keyed.pop().map(|Reverse(k)| (k.2, k.0))
     }
 }
 
@@ -442,8 +448,14 @@ impl Slopes {
 
     /// The plan gradient of the top surface at the centre of pixel (i, j) of the rectangle.
     pub fn gradient(&self, i: u32, j: u32) -> [f64; 2] {
+        self.gradient_at(f64::from(i) + 0.5, f64::from(j) + 0.5)
+    }
+
+    /// The plan gradient at a point of the rectangle given in pixel units from the raster's
+    /// corner ([`crate::grid::Grid::plan_at`]).
+    pub fn gradient_at(&self, x: f64, y: f64) -> [f64; 2] {
         let b = f64::from(crate::SLOPE_STEP);
-        let (ci, cj) = ((f64::from(i) + 0.5) / b, (f64::from(j) + 0.5) / b);
+        let (ci, cj) = (x / b, y / b);
         let (n, m) = (ci.floor(), cj.floor());
         let (fx, fy) = (ci - n, cj - m);
         let (c, r) = ((n as i64 - self.n0) as usize, (m as i64 - self.m0) as usize);

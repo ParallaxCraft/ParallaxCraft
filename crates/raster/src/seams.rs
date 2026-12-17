@@ -38,6 +38,12 @@ fn reach_steps() -> u32 {
     crate::blend::reach(crate::BLEND_LEVELS) / SEAM_LATTICE
 }
 
+/// The pixels by which the lattice points that the targets of a rectangle read ([`ring`]) reach
+/// past it on each side, at most.
+pub fn ring_margin() -> u32 {
+    (reach_steps() + 1) * SEAM_LATTICE
+}
+
 /// The lattice cells (columns and rows of lattice points) of the raster.
 fn cells(grid: &Grid) -> (u32, u32) {
     (grid.width.div_ceil(SEAM_LATTICE), grid.height.div_ceil(SEAM_LATTICE))
@@ -298,6 +304,24 @@ mod tests {
                 let (x, y) = ((k % w) as i64, (k / w) as i64);
                 assert_eq!((x - qx).pow(2) + (y - qy).pow(2), d, "point at {q}");
             }
+        }
+    }
+
+    /// Guards the ghosting filter's masks in the colour step: a colour task reads the masks of
+    /// the tiles within [`ring_margin`] of its own (pipeline C10), so a ring point farther away
+    /// would select without the filter there while its own task selects with it.
+    #[test]
+    fn ring_points_lie_within_the_margin() {
+        let grid = Grid { pixel: 1.0, left: 0, top: 0, width: 2000, height: 1500 };
+        let m = ring_margin();
+        let rects = [Rect { x0: 512, y0: 256, w: 256, h: 256 }, Rect { x0: 768, y0: 256, w: 101, h: 37 }];
+        let points: Vec<(u32, u32)> = ring(&grid, &rects).into_iter().flat_map(|(_, p)| p).collect();
+        assert!(!points.is_empty());
+        for (x, y) in points {
+            let near = rects
+                .iter()
+                .any(|r| x + m >= r.x0 && x < r.x0 + r.w + m && y + m >= r.y0 && y < r.y0 + r.h + m);
+            assert!(near, "ring point ({x}, {y}) beyond the margin {m}");
         }
     }
 }

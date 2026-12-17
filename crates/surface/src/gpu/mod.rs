@@ -41,8 +41,9 @@ pub use volume::VOLUME_KERNEL_ID;
 /// The version of both kernels: the methods of `fusion.cpu_volume/4` and `surface.cpu_extract/1`
 /// and the output meaning.
 pub const KERNEL_VERSION: u32 = 4;
-/// The version of `surface.octree`: the method of `surface.cpu_octree/3`.
-pub const OCTREE_KERNEL_VERSION: u32 = 3;
+/// The version of `surface.octree`: the method of `surface.cpu_octree/4` (4: the maps agreeing
+/// with each leaf and seeing through it, pxc-g952).
+pub const OCTREE_KERNEL_VERSION: u32 = 4;
 /// The GPU memory each kernel asks for: a batch of maps ([`volume::BATCH_BYTES`]), the state and
 /// outputs of a tile at 128 voxels a side (280 MiB), the staging of the download; rounded up.
 pub const GPU_MEMORY: u64 = 1 << 30;

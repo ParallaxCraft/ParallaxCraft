@@ -23,6 +23,7 @@ parallaxcraft-artifact.workspace = true
 parallaxcraft-camera.workspace = true
 parallaxcraft-types.workspace = true
 parallaxcraft-gpu = { workspace = true, features = ["device"] }
+parallaxcraft-geometry = { path = "../geometry" }
 parallaxcraft-visibility = { path = "../visibility" }
 serde.workspace = true
 serde_json.workspace = true

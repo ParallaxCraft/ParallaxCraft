@@ -5040,6 +5040,7 @@ dependencies = [
  "nalgebra",
  "parallaxcraft-artifact",
  "parallaxcraft-camera",
+ "parallaxcraft-geometry",
  "parallaxcraft-gpu",
  "parallaxcraft-types",
  "parallaxcraft-visibility",

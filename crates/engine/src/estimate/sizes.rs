@@ -587,6 +587,24 @@ pub static STAGES: &[StageKinds] = &[
         title: "Orthomosaic",
         kinds: &[
             cpu("c10.plan", |s, _| s.get(Fact::Faces), 4.0e-4),
+            // The ghosting filter, only with `ghosting_filter` on (off by default), at the default
+            // cells of 1/4: on the checker set (pxc-qu0x, 55.2 M pixels, CPU) its task time was
+            // 0.37 (cells) and 0.30 (judges) of the colour tasks' and 1.47 of the windows'.
+            KindInfo {
+                usual: never,
+                tasks: |s| (s.get(Fact::RasterPixels) / 0.4e6).ceil(),
+                ..cpu("c10.ghost_cells", |s, _| s.get(Fact::RasterPixels), 2.4e-3)
+            },
+            KindInfo {
+                usual: never,
+                tasks: |s| (s.get(Fact::Photos) / 4.0).ceil(),
+                ..cpu("c10.ghost_window", |s, _| s.get(Fact::Pixels), 2.2e-5)
+            },
+            KindInfo {
+                usual: never,
+                tasks: |s| (s.get(Fact::RasterPixels) / 0.4e6).ceil(),
+                ..cpu("c10.ghost", |s, _| s.get(Fact::RasterPixels), 1.9e-3)
+            },
             // The colour tasks without the photos (pxc-rlzv: 1,737 of 4,770 task-s on gopro-415
             // were the photo step), each photo decoded once by a window (0.3 s a 27 MP photo, and
             // its sampling), the merges reading and writing the tiles.
@@ -603,6 +621,24 @@ pub static STAGES: &[StageKinds] = &[
             KindInfo {
                 tasks: |s| (s.get(Fact::RasterPixels) / 0.4e6).ceil(),
                 ..cpu("c10.merge", |s, _| s.get(Fact::RasterPixels), 1.5e-4)
+            },
+            // The seams moved by image content, only with `seams` = `content` (`score` by default),
+            // at the default scale of 1/4: on the checker set (pxc-r197, 55.2 M pixels, CPU) the
+            // stack tasks took 106 s, the 160 pass tasks 187 s and the apply tasks 30 s.
+            KindInfo {
+                usual: never,
+                tasks: |s| (s.get(Fact::RasterPixels) / 0.4e6).ceil(),
+                ..cpu("c10.stack", |s, _| s.get(Fact::RasterPixels), 1.9e-3)
+            },
+            KindInfo {
+                usual: never,
+                tasks: |s| (s.get(Fact::RasterPixels) / 0.35e6).ceil(),
+                ..cpu("c10.seam_pass", |s, _| s.get(Fact::RasterPixels), 3.4e-3)
+            },
+            KindInfo {
+                usual: never,
+                tasks: |s| (s.get(Fact::RasterPixels) / 0.4e6).ceil(),
+                ..cpu("c10.seam_apply", |s, _| s.get(Fact::RasterPixels), 5.4e-4)
             },
             // The blend (`blend` = `pyramid`, the default): a merge task's tiles in blocks with a
             // ring of one tile, each image's pyramid over its box. 2.8 times the merge's task

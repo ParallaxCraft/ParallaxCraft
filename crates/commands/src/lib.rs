@@ -434,6 +434,9 @@ pub static COMMANDS: &[CommandInfo] = &[
 /// A command with its parameters. The tag of each variant is its registry id with `_` in place
 /// of `.` (`pipeline_run`), the name of its MCP tool; the tool's input schema is the variant's
 /// part of the generated schema ([`command_schema`]).
+// A command is made once per request and moved a few times: the size of its largest variant (the
+// step settings of the orthomosaic, flat for the tool's schema) costs nothing worth boxing them.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
@@ -787,7 +790,11 @@ pub enum Command {
     /// closes: `holes` (the default: surface gaps, occlusion and no valid image), `gaps` (surface
     /// gaps only, each with the plane and camera checks) or `off`; `blend` is `pyramid` (the
     /// default: the photos' colours mixed across the seams by a pyramid) or `off` (each pixel
-    /// from one photo alone); `top_surface` is `front_facing` (the highest face that faces up) or
+    /// from one photo alone); `seams` is `score` (the default: each pixel from its best photo by
+    /// the score) or `content` (the seams moved where the photos agree), which alone takes
+    /// `seam_scale` (`full`, `1/2`, `1/4` the default, `1/8`: the map the seams move on) and
+    /// `seam_stay` (a number of at least 0, default 1: how strongly a pixel stays with its best
+    /// photo), given as text; `top_surface` is `front_facing` (the highest face that faces up) or
     /// `topmost` (the highest face whatever its facing); `projection` is the side the raster is
     /// seen from: `top` (the default), `bottom`, `front`, `back`, `left` or `right` of the model
     /// frame, or `view`, whose `view` is the rotation `w,x,y,z` with the view's right, up and
@@ -796,6 +803,11 @@ pub enum Command {
     /// the raster, with its strengths `enhancement_contrast` (0 to 1), `enhancement_brightness`
     /// (`auto`, `keep`, or the lightness of the median from 0.2 to 0.8), `enhancement_shadows`
     /// (0 to 1) and `enhancement_saturation` (0 to 1), given as text; only `on` takes them.
+    /// `ghosting_filter` is `off` (the default) or `on`: samples that disagree with most of the
+    /// best photos (a car or a person in only some photos) are left out of the seams and the
+    /// blend, with `ghosting_size` (`full`, `1/2`, `1/4` the default, `1/8`: the size at which
+    /// the photos are compared), `ghosting_tolerance` (0.01 to 5, default 0.15) and
+    /// `ghosting_views` (the photos that vote, at least 3, default 5); only `on` takes them.
     OrthomosaicMake {
         project: PathBuf,
         #[serde(default)]
@@ -810,6 +822,12 @@ pub enum Command {
         fill: Option<String>,
         #[serde(default)]
         blend: Option<String>,
+        #[serde(default)]
+        seams: Option<String>,
+        #[serde(default)]
+        seam_scale: Option<String>,
+        #[serde(default)]
+        seam_stay: Option<String>,
         #[serde(default)]
         top_surface: Option<String>,
         #[serde(default)]
@@ -826,6 +844,14 @@ pub enum Command {
         enhancement_shadows: Option<String>,
         #[serde(default)]
         enhancement_saturation: Option<String>,
+        #[serde(default)]
+        ghosting_filter: Option<String>,
+        #[serde(default)]
+        ghosting_size: Option<String>,
+        #[serde(default)]
+        ghosting_tolerance: Option<String>,
+        #[serde(default)]
+        ghosting_views: Option<String>,
         request_id: String,
     },
     /// Runs the dense cloud step (C6) on a depth product: `depth` names its header, else the one

@@ -34,6 +34,38 @@ fn the_kernels_compile_and_bind_on_the_noop_device() -> Result<(), String> {
         .map_err(|e| format!("{e:?}"))?;
     assert!(made.report.stats.passes > 0 && made.report.slabs[0] > 0);
 
+    // The device per device part, within one hold of the lease memory (pxc-fssj): a fuse that
+    // takes the device once for all its steps holds it through their CPU work again, and one that
+    // takes it outside the memory lets another lease-memory task allocate beside its buffers.
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    let memory = AtomicU32::new(0);
+    let held = AtomicBool::new(false);
+    let turns = AtomicU32::new(0);
+    let outside = AtomicBool::new(false);
+    struct Release<'a>(&'a AtomicBool);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, SeqCst);
+        }
+    }
+    let take_memory = || {
+        memory.fetch_add(1, SeqCst);
+        held.store(true, SeqCst);
+        Ok(Release(&held))
+    };
+    let turn = || -> Result<Turn, GpuError> {
+        turns.fetch_add(1, SeqCst);
+        outside.fetch_or(!held.load(SeqCst), SeqCst);
+        Ok(Box::new(()))
+    };
+    let tile = Tile::whole(&lattice);
+    fuse_leased(&runner, take_memory, &turn, &source, &lattice, &tile, &params, &dp, &sizes, &cancel)
+        .map_err(|e| format!("{e:?}"))?;
+    let turns = turns.load(SeqCst);
+    assert_eq!(memory.load(SeqCst), 1);
+    assert!(turns >= 2 * made.report.slabs[0], "{turns} turns for {} group slabs", made.report.slabs[0]);
+    assert!(!outside.load(SeqCst), "the device taken outside the lease memory");
+
     // One group at the first node, seen by both images.
     let nodes = Nodes::new(&lattice, made.node_keys[..1].to_vec());
     let mut groups = Groups {
@@ -49,6 +81,7 @@ fn the_kernels_compile_and_bind_on_the_noop_device() -> Result<(), String> {
     let tile = Tile::whole(&lattice);
     let ctx = Ctx {
         runner: &runner,
+        turn: &no_turn,
         lattice: &lattice,
         tile: &tile,
         params: &params,

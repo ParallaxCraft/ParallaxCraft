@@ -168,7 +168,9 @@ use super::c04_model_frame::{
 use super::stub::{StubKind, StubStage};
 
 mod blend;
+mod content_seams;
 mod enhance;
+mod ghost;
 use crate::info::C10 as INFO;
 use crate::info::{
     BLEND, BLEND_OFF, FILL, FRONT_FACING, LONG_SIDE, PROJECTION, REGION, TOP_SURFACE, TOPMOST, VIEW,
@@ -566,6 +568,9 @@ pub fn forget_kept() {
 
 /// The task kind of the colour tasks.
 const COLOUR_KIND: &str = "c10.colour";
+/// The statistic of the colour rounds answered on the CPU because another task held the device
+/// longer than [`DEVICE_PATIENCE`].
+const STAT_DEVICE_HELD_ROUNDS: &str = "c10.rounds_on_cpu";
 
 /// The output of `c10.plan`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -667,6 +672,10 @@ pub struct Tiles {
     /// `c10.fill` when the step has it on).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enhancement: Option<enhance::Enhanced>,
+    /// With the seams moved by image content: the observed pixels whose image the seams changed
+    /// (the output of `c10.seam_apply`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seam_changed: Option<u64>,
 }
 
 impl Tiles {
@@ -689,6 +698,9 @@ struct Geometry {
     layered: u64,
     /// Per window, its requests from this task's pixels ([`encode_requests`]).
     requests: BTreeMap<u32, ContentHash>,
+    /// With the ghosting filter, the counts of its observed pixels ([`ghost`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ghost: Option<parallaxcraft_raster::ghost::PixelCounts>,
 }
 
 /// The output of a window task (`c10.window`): per colour task, the colours of its pixels that
@@ -721,7 +733,7 @@ static INDEX: IndexTask = IndexTask;
 static STUB_KIND: StubKind = StubKind { id: "stub.c10", per_image: false, export: false };
 static STUB_KINDS: [&dyn TaskKind; 1] = [&STUB_KIND];
 static STUB: StubStage = StubStage { info: &INFO, kinds: &STUB_KINDS, kind: &STUB_KIND };
-static KINDS: [&dyn TaskKind; 13] = [
+static KINDS: [&dyn TaskKind; 19] = [
     &PLAN,
     &COLOUR,
     &WINDOW,
@@ -735,6 +747,12 @@ static KINDS: [&dyn TaskKind; 13] = [
     &enhance::REDUCE,
     &enhance::COARSE,
     &enhance::APPLY,
+    &ghost::CELLS,
+    &ghost::GHOST_WINDOW,
+    &ghost::GHOST,
+    &content_seams::STACK,
+    &content_seams::PASS,
+    &content_seams::APPLY,
 ];
 
 /// The version of the stage's own outputs beside the method's (the plan's fields): raised when
@@ -788,7 +806,9 @@ const RING_PER_POINT: u64 = 24 + 64 + 48 + 16 * (MAX_SUBSAMPLES as u64) * (MAX_S
 const PHOTO_PER_PIXEL: u64 = 16;
 /// Per photo pixel of a window's photos: their requests and colours (ours: up to an eighth of a
 /// photo's pixels chosen, at two samples each; on `gopro-415` a photo's pixels choose it 1 % of
-/// the photo's size on average, pxc-rlzv).
+/// the photo's size on average, pxc-rlzv). With seams by content every valid source of a pixel
+/// asks its photo, up to [`parallaxcraft_raster::content_seams::SEAM_SOURCES`] samples in place of two
+/// (gopro-415's region: windows of four photos held up to 1.41 GB, pxc-r197).
 const WINDOW_PER_PHOTO_PIXEL: u64 = 5;
 /// Per pixel of a merge task's tiles: the tile read and its encoded copy, and the colours.
 const MERGE_PER_PIXEL: u64 = 32;
@@ -821,7 +841,7 @@ struct GridMemory {
 }
 
 impl GridMemory {
-    fn of(plan: &RasterPlan, scene: u64, photo_pixels: u64) -> Self {
+    fn of(plan: &RasterPlan, scene: u64, photo_pixels: u64, sources: Sources) -> Self {
         let g = &plan.grid;
         let t = plan.tile_size;
         let band = u64::from(g.width) * u64::from(t) * READ_PER_BAND_PIXEL;
@@ -833,7 +853,9 @@ impl GridMemory {
             // One photo decoded at a time, the requests of all the window's photos.
             window: MEMORY_BASE
                 + photo_pixels.saturating_mul(PHOTO_PER_PIXEL)
-                + photo_pixels.saturating_mul(u64::from(WINDOW_PHOTOS) * WINDOW_PER_PHOTO_PIXEL),
+                + photo_pixels.saturating_mul(
+                    u64::from(WINDOW_PHOTOS) * WINDOW_PER_PHOTO_PIXEL * sources.count().max(2) as u64 / 2,
+                ),
             fill: MEMORY_BASE + scene + band + tiles + parallaxcraft_raster::fill::memory(g.width, t),
             index: MEMORY_BASE
                 + band
@@ -847,6 +869,9 @@ impl GridMemory {
         let (second, ring) = match sources {
             Sources::Two => (SECOND_PER_PIXEL, ring * RING_PER_POINT),
             Sources::One => (0, 0),
+            Sources::Seams => {
+                (u64::from(parallaxcraft_raster::content_seams::SEAM_SOURCES) * SECOND_PER_PIXEL, 0)
+            }
         };
         self.colour_base
             + ring
@@ -1086,42 +1111,95 @@ fn put_packed<T: Serialize>(
 /// less; with 4 in flight the stage was bound by their CPU work, not the device (pxc-bu25).
 const GPU_PLACES: u32 = 1;
 
+/// How long a colour round waits for the device before its CPU answers it ([`HeldRays`]): longer
+/// than the other colour tasks' holds (99 % under 50 ms, all under 0.52 s on `gopro-415`), far
+/// shorter than a hold of another stage (a C6 fuse tile held it 88 to 121 s, pxc-2qe1).
+const DEVICE_PATIENCE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long a round waits after one whose wait ran out, until a round has the device again: the
+/// device is most likely still held for long, so the round takes it only when it is free now.
+const BUSY_PATIENCE: std::time::Duration = std::time::Duration::from_millis(2);
+
 /// The device's ray answers with the device held for each call only: a colour task's CPU rounds
-/// between its calls do not keep the other GPU tasks off the device. A lease that cannot be had
+/// between its calls do not keep the other GPU tasks off the device. A call that waited
+/// [`DEVICE_PATIENCE`] for the device (another task holds it for long) is answered on the CPU
+/// instead: every answer [`SegmentAnswer::Close`] (and its kin), so the raster decides each query
+/// as the CPU variant does, with the same bytes (plans/fv/dense.md §5.14a; the raster's module
+/// document, "The ray tests on the device"), on the task's own threads. A lease that cannot be had
 /// (a cancel, a lost device) is kept as the task's failure.
 struct HeldRays<'a> {
     rays: &'a GpuRays<'a>,
     env: &'a dyn TaskEnv,
     failure: Mutex<Option<TaskFailure>>,
+    /// The last round's wait for the device ran out.
+    busy: std::sync::atomic::AtomicBool,
+    /// The rounds and queries answered on the CPU because the device was held.
+    on_cpu: Mutex<(u64, u64)>,
 }
 
-impl HeldRays<'_> {
-    fn hold(&self) -> Result<GpuLease, GpuError> {
-        self.env.gpu().map_err(|f| {
+impl<'a> HeldRays<'a> {
+    fn new(rays: &'a GpuRays<'a>, env: &'a dyn TaskEnv) -> Self {
+        Self {
+            rays,
+            env,
+            failure: Mutex::new(None),
+            busy: std::sync::atomic::AtomicBool::new(false),
+            on_cpu: Mutex::new((0, 0)),
+        }
+    }
+
+    /// The device for one round, or `None` when it stayed held by another task.
+    fn hold(&self) -> Result<Option<GpuLease>, GpuError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let patience = if self.busy.load(Relaxed) { BUSY_PATIENCE } else { DEVICE_PATIENCE };
+        let lease = self.env.gpu_within(patience).map_err(|f| {
             let e = match &f {
                 TaskFailure::Cancelled => GpuError::Cancelled,
                 other => GpuError::DeviceLost(other.to_string()),
             };
             *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(f);
             e
-        })
+        })?;
+        self.busy.store(lease.is_none(), Relaxed);
+        Ok(lease)
+    }
+
+    /// `answer` of the device, or `n` answers `close` (the CPU decides) when the device stayed
+    /// held.
+    fn answer<T: Clone>(
+        &self,
+        n: usize,
+        close: T,
+        answer: impl FnOnce() -> Result<Vec<T>, GpuError>,
+    ) -> Result<Vec<T>, GpuError> {
+        let Some(lease) = self.hold()? else {
+            let mut c = self.on_cpu.lock().unwrap_or_else(PoisonError::into_inner);
+            *c = (c.0 + 1, c.1 + n as u64);
+            return Ok(vec![close; n]);
+        };
+        let answers = answer();
+        drop(lease);
+        answers
     }
 
     /// The failure of a lease that could not be had, if one could not.
     fn failure(&self) -> Option<TaskFailure> {
         self.failure.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
+
+    /// The rounds and queries answered on the CPU because the device was held.
+    fn on_cpu(&self) -> (u64, u64) {
+        *self.on_cpu.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl RayService for HeldRays<'_> {
     fn segments(&self, queries: &[Segment]) -> Result<Vec<SegmentAnswer>, GpuError> {
-        let _lease = self.hold()?;
-        self.rays.segments(queries)
+        self.answer(queries.len(), SegmentAnswer::Close, || self.rays.segments(queries))
     }
 
     fn first_hits(&self, rays: &[Ray]) -> Result<Vec<FirstAnswer>, GpuError> {
-        let _lease = self.hold()?;
-        self.rays.first_hits(rays)
+        self.answer(rays.len(), FirstAnswer::Close, || self.rays.first_hits(rays))
     }
 
     fn front_hits(
@@ -1131,8 +1209,7 @@ impl RayService for HeldRays<'_> {
         merge: f64,
         facing: Facing,
     ) -> Result<Vec<FrontAnswer>, GpuError> {
-        let _lease = self.hold()?;
-        self.rays.front_hits(rays, volume, merge, facing)
+        self.answer(rays.len(), FrontAnswer::Close, || self.rays.front_hits(rays, volume, merge, facing))
     }
 }
 
@@ -1240,7 +1317,7 @@ impl TaskKind for ColourTask {
             }
             _ => None,
         };
-        let held = device.as_ref().map(|rays| HeldRays { rays, env, failure: Mutex::new(None) });
+        let held = device.as_ref().map(|rays| HeldRays::new(rays, env));
         let rays = held.as_ref().map_or(Rays::Cpu, |d| Rays::Device(d));
         // All tiles of the task in one pass: their walks share the rounds, one device call a round
         // for all of them, at most a tile's pixels in a round (pxc-9y7v).
@@ -1248,13 +1325,23 @@ impl TaskKind for ColourTask {
         let rects: Vec<_> =
             tiles.iter().map(|&(tx, ty)| plan.grid.tile_rect(plan.tile_size, tx, ty)).collect();
         let sources = sources_of(&input.params);
+        // With the ghosting filter, the masks of the judges it reads (its inputs after the plan).
+        let masks = ghost::masks_for(env.store(), &plan, input.inputs.get(5..).unwrap_or(&[]))?;
         let geometries: Vec<_> = tracing::info_span!("geometry")
-            .in_scope(|| tiles_geometry_with(&scene, &plan.grid, &rects, rays, ROUND_WALKS, sources))
+            .in_scope(|| {
+                tiles_geometry_with(&scene, &plan.grid, &rects, rays, ROUND_WALKS, sources, masks.as_ref())
+            })
             .map_err(|e| held.as_ref().and_then(HeldRays::failure).unwrap_or_else(|| e.into()))?;
         let geometries: Vec<_> = tiles.into_iter().zip(geometries).collect();
         let queries: u64 = geometries.iter().map(|(_, g)| g.queries).sum();
-        // Every query of a CPU attempt is decided on the CPU; of a GPU attempt, the close ones.
+        // Every query of a CPU attempt is decided on the CPU; of a GPU attempt, the close ones and
+        // those of the rounds that the device was held for (each answered close).
         let cpu_decided = device.as_ref().map_or(queries, |d| d.counts().close);
+        let (cpu_rounds, cpu_round_queries) = held.as_ref().map_or((0, 0), HeldRays::on_cpu);
+        let cpu_decided = cpu_decided + cpu_round_queries;
+        if cpu_rounds > 0 {
+            env.count(STAT_DEVICE_HELD_ROUNDS, cpu_rounds);
+        }
         drop(held);
         drop(device);
         drop(runner);
@@ -1265,12 +1352,31 @@ impl TaskKind for ColourTask {
         let _requests = tracing::info_span!("requests").entered();
         let mut out =
             Geometry { layered: geometries.iter().map(|(_, g)| g.layered).sum(), ..Geometry::default() };
+        for (_, g) in &geometries {
+            if let Some(c) = &g.ghost {
+                out.ghost.get_or_insert_default().join(c);
+            }
+        }
         // Each tile's pass taken apart in tile order: its pixels, and its requests joined per
         // window and photo (their samples moved, held once).
         let mut tiles = Vec::with_capacity(geometries.len());
         let mut windows: BTreeMap<u32, BTreeMap<usize, Request>> = BTreeMap::new();
         for ((tx, ty), g) in geometries {
-            let (px, second, requests) = g.into_requests();
+            // With the seam step, every valid source of each pixel with its score (a stack tile).
+            let (px, second, stack, requests) = match sources {
+                Sources::Seams => {
+                    let (px, stack, requests) = g.into_stack();
+                    (px, None, Some(stack), requests)
+                }
+                Sources::Two => {
+                    let (px, second, requests) = g.into_requests();
+                    (px, Some(second), None, requests)
+                }
+                Sources::One => {
+                    let (px, _, requests) = g.into_requests();
+                    (px, None, None, requests)
+                }
+            };
             for (c, r) in requests {
                 let window =
                     u32::try_from(c / photos as usize).map_err(|_| wrong_input("too many photos"))?;
@@ -1281,7 +1387,7 @@ impl TaskKind for ColourTask {
                     std::collections::btree_map::Entry::Occupied(mut e) => e.get_mut().append(&r),
                 }
             }
-            tiles.push(((tx, ty), px, (sources == Sources::Two).then_some(second)));
+            tiles.push(((tx, ty), px, second, stack));
         }
         let mut packed = Vec::new();
         for (window, requests) in windows {
@@ -1305,7 +1411,10 @@ impl TaskKind for ColourTask {
         let _store = tracing::info_span!("store").entered();
         let encoded: Vec<Encoded> = tiles
             .into_par_iter()
-            .map(|((tx, ty), px, second)| {
+            .map(|((tx, ty), px, second, stack)| {
+                if let Some(stack) = stack {
+                    return content_seams::encoded_stack(tx, ty, &px, stack);
+                }
                 encoded_layers(
                     TileHeader { level: 0, tx, ty, width: px.w, height: px.h },
                     &px,
@@ -1337,7 +1446,13 @@ fn window_photos(params: &BTreeMap<String, String>) -> Result<u32, TaskFailure> 
 /// The sources a colour task's walks look for, and the layers of the merges' tiles: with the blend
 /// (the default) the second valid source too ([`blend`]).
 fn sources_of(params: &BTreeMap<String, String>) -> Sources {
-    if params.get(BLEND).is_some_and(|v| v == BLEND_OFF) { Sources::One } else { Sources::Two }
+    if content_seams::content(params) {
+        Sources::Seams
+    } else if params.get(BLEND).is_some_and(|v| v == BLEND_OFF) {
+        Sources::One
+    } else {
+        Sources::Two
+    }
 }
 
 fn index_param(params: &BTreeMap<String, String>, key: &str) -> Result<u32, TaskFailure> {
@@ -1464,6 +1579,9 @@ impl TaskKind for MergeTask {
             // then its second source's (each photo's colours come in pixel order).
             let (mut px, mut second) = match sources {
                 Sources::One => (read_tile(store, &plan, &e)?, None),
+                Sources::Seams => {
+                    return Err(wrong_input("a merge task of the seam step (a stack task's work)"));
+                }
                 Sources::Two => {
                     let (px, second) = blend::read_unblended(store, &plan, &e)?;
                     (px, Some(second))
@@ -1490,6 +1608,14 @@ impl TaskKind for MergeTask {
         }
         put_tiles(env, &out, packed)
     }
+}
+
+/// The ghosting filter's counts of a colour task's output ([`Geometry::ghost`]).
+fn geometry_ghost(
+    store: &dyn ArtifactStore,
+    name: &ContentHash,
+) -> Result<Option<parallaxcraft_raster::ghost::PixelCounts>, TaskFailure> {
+    Ok(get_json::<Geometry>(store, name, GEOMETRY_KIND)?.ghost)
 }
 
 /// The payload of a tile outcome, if it has one.
@@ -1793,7 +1919,7 @@ impl TaskKind for FillTask {
             entries[k] = e;
             packed.extend(payload);
         }
-        let out = Tiles { tiles: entries, layered, fill: Some(report), enhancement };
+        let out = Tiles { tiles: entries, layered, fill: Some(report), enhancement, seam_changed: None };
         put_tiles(env, &out, packed)
     }
 
@@ -1814,10 +1940,11 @@ impl TaskKind for IndexTask {
     }
 
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
-        let [plan_name, filled] = input.inputs.as_slice() else {
+        let [plan_name, filled, ghosting @ ..] = input.inputs.as_slice() else {
             return Err(wrong_input("the index reads the plan and the fill output"));
         };
         let plan = plan_of(env.store(), plan_name)?;
+        let ghosting = ghost::report(env.store(), &input.params, ghosting)?;
         let t: Tiles = get_json(env.store(), filled, TILES_KIND)?;
         let fill = t.fill.ok_or_else(|| wrong_input("the fill output has no fill report"))?;
         let entries = checked_entries(&plan, t.tiles)?;
@@ -1887,6 +2014,7 @@ impl TaskKind for IndexTask {
             counts,
             fill,
             enhancement: t.enhancement.map(|e| e.record),
+            ghosting,
         };
         manifest.check().map_err(|e| wrong_input(e.to_string()))?;
         let (_, bytes) = encode_manifest(&manifest).map_err(|e| wrong_input(e.to_string()))?;
@@ -1994,7 +2122,9 @@ impl StagePackage for OrthomosaicPackage {
                 .unwrap_or(0);
             (cameras.len(), largest)
         };
-        let memory = GridMemory::of(&plan, scene, photo_pixels);
+        let seam = content_seams::settings_of(inputs.settings).map_err(invalid)?;
+        let sources = if seam.is_some() { Sources::Seams } else { Sources::Two };
+        let memory = GridMemory::of(&plan, scene, photo_pixels, sources);
         let mut geometry = scene_inputs(&b);
         geometry.push(output);
         let occupied = plan.occupied_tiles();
@@ -2009,10 +2139,35 @@ impl StagePackage for OrthomosaicPackage {
         // The blend off goes to the colour and merge tasks only when set (pyramid is the default).
         let blend_off = inputs.settings.get(BLEND).is_some_and(|v| v == BLEND_OFF);
         let blend_param = || blend_off.then(|| (BLEND.to_string(), BLEND_OFF.to_string()));
+        // The ghosting filter before the colour tasks (FV-08): each colour task reads the masks of
+        // the judge of its tiles, and with the blend those of the judges about them.
+        let ghosting = ghost::settings_of(inputs.settings).map_err(invalid)?;
+        let judges = match &ghosting {
+            Some(filter) => {
+                let (more, judges) = ghost::plan_tasks(
+                    &plan,
+                    output,
+                    &geometry,
+                    &order,
+                    &shared,
+                    filter,
+                    (photos, photo_pixels),
+                    scene,
+                );
+                tasks.extend(more);
+                judges
+            }
+            None => Vec::new(),
+        };
+        // The seams moved by image content (FV-01): their settings go to the colour tasks (which
+        // walk every valid source) and to the seam tasks, which take the place of the merges.
+        let seam_params: BTreeMap<String, String> =
+            seam.as_ref().map(content_seams::params_of).unwrap_or_default();
         let per_task = (BLOCK_SIDE * BLOCK_SIDE) as usize;
         for (k, (group, at)) in tiles.chunks(per_task).zip(order.chunks(per_task)).enumerate() {
             let mut params = shared.clone();
             params.extend(blend_param());
+            params.extend(seam_params.clone());
             let sources = sources_of(&params);
             let ring = match sources {
                 Sources::Two => {
@@ -2020,7 +2175,12 @@ impl StagePackage for OrthomosaicPackage {
                         at.iter().map(|&(tx, ty)| plan.grid.tile_rect(plan.tile_size, tx, ty)).collect();
                     parallaxcraft_raster::seams::ring_len(&plan.grid, &rects)
                 }
-                Sources::One => 0,
+                Sources::One | Sources::Seams => 0,
+            };
+            // The tiles about this task's whose selection its ring repeats (none without the blend).
+            let radius = match sources {
+                Sources::Two => parallaxcraft_raster::seams::ring_margin().div_ceil(plan.tile_size.max(1)),
+                Sources::One | Sources::Seams => 0,
             };
             params.insert(
                 PARAM_MEMORY.to_string(),
@@ -2033,12 +2193,13 @@ impl StagePackage for OrthomosaicPackage {
                 items: group.to_vec(),
                 item_specs: vec![],
                 inputs: geometry.clone(),
-                after: vec![],
+                after: ghost::judges_read(&judges, &order, per_task, k, radius),
                 after_items: vec![],
                 params,
             });
         }
-        let colour: Vec<String> = tasks.iter().map(|t| t.name.clone()).collect();
+        let colour: Vec<String> =
+            tasks.iter().filter(|t| t.name.starts_with("colour-")).map(|t| t.name.clone()).collect();
         let windows: Vec<String> =
             (0..photos.div_ceil(WINDOW_PHOTOS as usize)).map(|w| format!("window-{w}")).collect();
         for (w, name) in windows.iter().enumerate() {
@@ -2058,7 +2219,17 @@ impl StagePackage for OrthomosaicPackage {
             });
         }
         let mut merges = Vec::new();
+        if let Some(seam) = &seam {
+            let mut params = seam_params.clone();
+            params.extend(blend_param());
+            let more = content_seams::plan_tasks(&plan, output, &order, seam, &params, &windows);
+            merges.extend(more.iter().filter(|t| t.name.starts_with("merge-")).map(|t| t.name.clone()));
+            tasks.extend(more);
+        }
         for (k, group) in tiles.chunks((BLOCK_SIDE * BLOCK_SIDE) as usize).enumerate() {
+            if seam.is_some() {
+                break;
+            }
             let name = format!("merge-{k}");
             let mut after = vec![format!("colour-{k}")];
             after.extend(windows.iter().cloned());
@@ -2118,15 +2289,24 @@ impl StagePackage for OrthomosaicPackage {
             after_items: vec![],
             params: fill_params,
         });
+        // With the filter the index reads the judges and the colour tasks for its report.
+        let mut index_after = vec!["fill".to_string()];
+        let mut index_params = BTreeMap::new();
+        if let Some((_, texts)) = &ghosting {
+            index_after.extend(judges.iter().cloned());
+            index_after.extend(colour.iter().cloned());
+            index_params = ghost::index_params(judges.len(), texts);
+        }
+        index_params.insert(PARAM_MEMORY.to_string(), memory.index.to_string());
         tasks.push(PlannedTask {
             name: "index".into(),
             kind: &INDEX,
             items: vec![],
             item_specs: vec![],
             inputs: vec![output],
-            after: vec!["fill".into()],
+            after: index_after,
             after_items: vec![],
-            params: BTreeMap::from([(PARAM_MEMORY.to_string(), memory.index.to_string())]),
+            params: index_params,
         });
         Ok(Planned { tasks, complete: true })
     }
@@ -2199,10 +2379,22 @@ impl StagePackage for OrthomosaicPackage {
         usable.insert("width".to_string(), manifest.grid.width.to_string());
         usable.insert("height".to_string(), manifest.grid.height.to_string());
         usable.insert("pixel_size".to_string(), manifest.grid.pixel.to_string());
+        if let Some(g) = &manifest.ghosting {
+            usable.insert("ghosting_changed_pixels".to_string(), g.pixels.changed.to_string());
+            usable.insert("ghosting_uncertain_pixels".to_string(), g.pixels.uncertain.to_string());
+            usable.insert("ghosting_inconsistent_images".to_string(), g.inconsistent.len().to_string());
+        }
         if let Some(e) = &manifest.enhancement {
             usable.insert("enhanced_pixels".to_string(), e.pixels.to_string());
             usable.insert("enhancement_gamut_pixels".to_string(), e.gamut_pixels.to_string());
             usable.insert("enhancement_gain_limited_pixels".to_string(), e.gain_limited_pixels.to_string());
+        }
+        if let Some(seam) = content_seams::settings_of(inputs.settings).map_err(invalid)? {
+            let outputs: Vec<(String, ContentHash)> =
+                inputs.tasks.iter().filter_map(|t| t.output.map(|o| (t.name.clone(), o))).collect();
+            let report = content_seams::report(inputs.store, &seam, &outputs)
+                .map_err(|e| invalid(format!("{e:?}")))?;
+            usable.extend(report);
         }
         let excluded = ExcludedImages::of_settings(inputs.settings).map_err(invalid)?;
         if !excluded.is_empty() {

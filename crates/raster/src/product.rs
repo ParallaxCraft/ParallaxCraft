@@ -327,6 +327,10 @@ pub struct Manifest {
     /// values and what it changed. A product with it is no source of colour measurements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enhancement: Option<crate::enhance::Record>,
+    /// The ghosting filter, when the step had it on (FV-08): its settings, the observed pixels
+    /// by class, the changed ones, and per image its judged and rejected cells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ghosting: Option<crate::ghost::Report>,
 }
 
 /// A manifest or tile that fails its checks.

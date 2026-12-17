@@ -372,6 +372,45 @@ fn c10_orthomosaic_of_a_known_floor() {
         _ => check(false, format!("blend off: no product: {:?}", outcome(&unblended))),
     }
 
+    // The seams moved by image content (FV-01, dense §5.14a): the states are those of the default
+    // seams, the step reports its sums and never raises the sum, and each value of `seams`,
+    // `seam_scale` and `seam_stay` reaches the method and the key (a product of its own).
+    let mut seam_runs = Vec::new();
+    for extra in [
+        &[("seams", "content")][..],
+        &[("seams", "content"), ("seam_scale", "1/2")],
+        &[("seams", "content"), ("seam_stay", "0")],
+    ] {
+        let mut params = vec![("pixel_size", "0.1")];
+        params.extend_from_slice(extra);
+        let run = h.run_with_params("c10", &pins(("c08", holed)), &params).unwrap();
+        match published(&run) {
+            Some(hd) => seam_runs.push(hd),
+            None => check(false, format!("{params:?}: no product: {:?}", outcome(&run))),
+        }
+    }
+    if let (Some(first), Some((default, _))) = (seam_runs.first(), manifests.first()) {
+        let store = h.engine().project().store();
+        let (r_c, r_d) = (open(store, first).unwrap(), open(store, default).unwrap());
+        let (a, b) = (
+            r_c.read_rows(0, r_c.manifest.grid.height).unwrap(),
+            r_d.read_rows(0, r_d.manifest.grid.height).unwrap(),
+        );
+        check(a.state == b.state, "the seams changed a pixel state".into());
+        let u = &r_c.content.usable;
+        let num = |k: &str| u.get(k).and_then(|v| v.parse::<f64>().ok());
+        check(
+            matches!((num("seam_sum_before"), num("seam_sum_after")), (Some(x), Some(y)) if y <= x && x > 0.0)
+                && num("seam_blocks").is_some_and(|b| b >= 1.0),
+            format!("the seam report: {u:?}"),
+        );
+        let mut all = seam_runs.clone();
+        all.push(*default);
+        all.sort();
+        all.dedup();
+        check(all.len() == 4, "a seam setting made the product of another".into());
+    }
+
     // The colour enhancement (FV-09; dense §5.14a, `orthomosaic_colour_enhancement_keeps_states_and_edges`,
     // its stage cases): the states are those of the step without it, a filled pixel takes the
     // fill of the enhanced border, all strengths zero with `keep` give the tiles of `off`, and
@@ -486,6 +525,52 @@ fn c10_orthomosaic_of_a_known_floor() {
             });
             check(ok, format!("{key}: record {r:?}"));
         }
+    }
+
+    // The ghosting filter (FV-08; dense §5.14a, `orthomosaic_ghosting_filter_removes_minority_and_keeps_states`
+    // its method cases): through the task graph the states are those of the step without it, the
+    // report counts every observed pixel, and each setting reaches the method and the key.
+    let mut ghosted = |extra: &[(&'static str, &'static str)]| {
+        let mut params = base.to_vec();
+        params.push(("ghosting_filter", "on"));
+        params.extend_from_slice(extra);
+        let run = h.run_with_params("c10", &pins(("c08", holed)), &params).unwrap();
+        published(&run).ok_or_else(|| format!("{params:?}: no product: {:?}", outcome(&run)))
+    };
+    match (
+        ghosted(&[]),
+        ghosted(&[("ghosting_tolerance", "0.3"), ("ghosting_views", "7"), ("ghosting_size", "1/8")]),
+        manifests.first(),
+    ) {
+        (Ok(on), Ok(other), Some((off, _))) => {
+            let store = h.engine().project().store();
+            let (r_on, r_other, r_off) =
+                (open(store, &on).unwrap(), open(store, &other).unwrap(), open(store, off).unwrap());
+            let rows = |r: &parallaxcraft_pipeline::stages::c10_orthomosaic::Reader<'_>| {
+                r.read_rows(0, r.manifest.grid.height).unwrap()
+            };
+            check(rows(&r_on).state == rows(&r_off).state, "the filter changed a pixel state".into());
+            let g = r_on.manifest.ghosting.clone();
+            check(
+                r_off.manifest.ghosting.is_none()
+                    && g.as_ref().is_some_and(|g| {
+                        let p = &g.pixels;
+                        p.observed == r_on.manifest.counts.observed
+                            && p.consensus + p.uncertain + p.one_window <= p.observed
+                            && p.changed <= p.observed
+                            && (g.size.as_str(), g.tolerance, g.views) == ("1/4", 0.15, 5)
+                            && !g.images.is_empty()
+                    }),
+                format!("the report of the filter: {g:?}"),
+            );
+            let g = r_other.manifest.ghosting;
+            check(
+                other != on
+                    && g.as_ref().is_some_and(|g| (g.size.as_str(), g.tolerance, g.views) == ("1/8", 0.3, 7)),
+                format!("the settings of the filter: {g:?}"),
+            );
+        }
+        (on, other, _) => check(false, format!("ghosting: {on:?} {other:?}")),
     }
 
     // Typed ends, nothing published: a side beyond the pixel indices of a raster, and a surface
@@ -670,7 +755,22 @@ fn orthomosaic_step_binds_one_surface_and_a_pixel_size() {
     assert_eq!(got, [Some("on"), Some("0.5"), Some("0.35"), Some("1"), Some("0")]);
     let p = params("colour_enhancement = \"on\", enhancement_brightness = \"keep\"").unwrap();
     assert_eq!(p.get("enhancement_brightness").map(String::as_str), Some("keep"));
+    // The ghosting filter: the switch with its settings in canonical text.
+    let p = params(
+        "ghosting_filter = \"on\", ghosting_size = \"1/8\", ghosting_tolerance = 0.3, ghosting_views = 7",
+    )
+    .unwrap();
+    let got: Vec<_> = ["ghosting_filter", "ghosting_size", "ghosting_tolerance", "ghosting_views"]
+        .iter()
+        .map(|k| p.get(*k).map(String::as_str))
+        .collect();
+    assert_eq!(got, [Some("on"), Some("1/8"), Some("0.3"), Some("7")]);
     for bad in [
+        "ghosting_views = 5",
+        "ghosting_filter = \"off\", ghosting_size = \"1/2\"",
+        "ghosting_filter = \"on\", ghosting_views = 2",
+        "ghosting_filter = \"on\", ghosting_size = \"1/16\"",
+        "ghosting_filter = \"on\", ghosting_tolerance = 0",
         "long_side = 800, pixel_size = 0.5",
         "long_side = 1",
         "region = [0, 0, 1]",
@@ -706,6 +806,9 @@ fn orthomosaic_step_binds_one_surface_and_a_pixel_size() {
             region: region.map(Into::into),
             fill: None,
             blend: None,
+            seams: None,
+            seam_scale: None,
+            seam_stay: None,
             top_surface: None,
             projection: None,
             view: None,
@@ -714,6 +817,10 @@ fn orthomosaic_step_binds_one_surface_and_a_pixel_size() {
             enhancement_brightness: None,
             enhancement_shadows: None,
             enhancement_saturation: None,
+            ghosting_filter: None,
+            ghosting_size: None,
+            ghosting_tolerance: None,
+            ghosting_views: None,
             request_id: "r".into(),
         });
         assert_eq!(result.status, Status::Refused, "{surface:?} {pixel_size:?} {long_side:?} {region:?}");

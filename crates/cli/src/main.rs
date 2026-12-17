@@ -800,6 +800,8 @@ enum CamerasCommand {
     },
 }
 
+// Parsed once per call: the step settings of `make`, flat for clap, cost nothing worth boxing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 enum OrthomosaicCommand {
     /// Make the plan-view orthomosaic of a surface: looking down the up axis of the model frame,
@@ -831,6 +833,19 @@ enum OrthomosaicCommand {
         /// (each pixel from one photo alone).
         #[arg(long)]
         blend: Option<String>,
+        /// The seams between the photos: `score` (the default: each pixel from its best photo by
+        /// the score) or `content` (the seams moved to where the photos agree, round what differs
+        /// between them).
+        #[arg(long)]
+        seams: Option<String>,
+        /// With `--seams content`: the size of the map the seams move on, `full`, `1/2`, `1/4`
+        /// (the default) or `1/8` of the raster per side.
+        #[arg(long)]
+        seam_scale: Option<String>,
+        /// With `--seams content`: how strongly a pixel stays with its best photo by the score, a
+        /// number of at least 0 (default 1; 0 leaves the choice to the image content).
+        #[arg(long)]
+        seam_stay: Option<String>,
         /// Which face of a vertical line is the surface: `front_facing` (the highest face that
         /// faces up) or `topmost` (the highest face whatever its facing; the default).
         #[arg(long)]
@@ -860,6 +875,22 @@ enum OrthomosaicCommand {
         /// With the enhancement on: how much stronger the colours get, 0 to 1 (default 0.25).
         #[arg(long)]
         enhancement_saturation: Option<String>,
+        /// The ghosting filter: `off` (the default) or `on` (samples that disagree with most of
+        /// the best photos, such as a car in only some photos, are left out of the seams and the
+        /// blend).
+        #[arg(long)]
+        ghosting_filter: Option<String>,
+        /// With the filter on: the size at which the photos are compared, `full`, `1/2`, `1/4`
+        /// (the default) or `1/8` of the output pixel.
+        #[arg(long)]
+        ghosting_size: Option<String>,
+        /// With the filter on: the difference of contrast that is no ghost, 0.01 to 5 (default
+        /// 0.15).
+        #[arg(long)]
+        ghosting_tolerance: Option<String>,
+        /// With the filter on: the photos that vote, at least 3 (default 5).
+        #[arg(long)]
+        ghosting_views: Option<String>,
         #[arg(long)]
         request_id: Option<String>,
     },
@@ -1346,6 +1377,8 @@ fn absolute(path: PathBuf) -> PathBuf {
 }
 
 /// What one call of the program asks of the engine.
+// Made once per call (a [`Command`]'s size: `parallaxcraft_commands::Command`).
+#[allow(clippy::large_enum_variant)]
 enum Request {
     Command(Command),
     Query(Query),
@@ -1631,6 +1664,9 @@ fn request_of(top: Top) -> Result<Request, ExitCode> {
                     region,
                     fill,
                     blend,
+                    seams,
+                    seam_scale,
+                    seam_stay,
                     top_surface,
                     projection,
                     view,
@@ -1639,6 +1675,10 @@ fn request_of(top: Top) -> Result<Request, ExitCode> {
                     enhancement_brightness,
                     enhancement_shadows,
                     enhancement_saturation,
+                    ghosting_filter,
+                    ghosting_size,
+                    ghosting_tolerance,
+                    ghosting_views,
                     request_id,
                 },
         } => Command::OrthomosaicMake {
@@ -1649,6 +1689,9 @@ fn request_of(top: Top) -> Result<Request, ExitCode> {
             region,
             fill,
             blend,
+            seams,
+            seam_scale,
+            seam_stay,
             top_surface,
             projection,
             view,
@@ -1657,6 +1700,10 @@ fn request_of(top: Top) -> Result<Request, ExitCode> {
             enhancement_brightness,
             enhancement_shadows,
             enhancement_saturation,
+            ghosting_filter,
+            ghosting_size,
+            ghosting_tolerance,
+            ghosting_views,
             request_id: request_id.unwrap_or_else(new_request_id),
         },
         Top::Pipeline { command: PipelineCommand::Run { file, request_id } } => Command::PipelineRun {
@@ -2233,25 +2280,27 @@ mod tests {
     fn review_queries_of_the_cli_and_mcp_are_one_query() {
         use clap::Parser;
         use parallaxcraft_commands::Query;
+        // The CLI makes the project path absolute (on Windows "/p" gains a drive); MCP gets it so.
+        let p = super::absolute(std::path::PathBuf::from("/p")).to_string_lossy().into_owned();
         let cases = [
             (
                 "orientation cameras /p ab --component 1 --sort rms_normalised --descending --limit 5",
-                serde_json::json!({"query": "orientation_cameras", "project": "/p", "orientation": "ab",
+                serde_json::json!({"query": "orientation_cameras", "project": p, "orientation": "ab",
                     "component": 1, "sort": "rms_normalised", "descending": true, "limit": 5}),
             ),
             (
                 "orientation quality /p ab --value angle_deg --min 2 --bins 20",
-                serde_json::json!({"query": "orientation_quality", "project": "/p", "orientation": "ab",
+                serde_json::json!({"query": "orientation_quality", "project": p, "orientation": "ab",
                     "value": "angle_deg", "min": "2", "bins": 20}),
             ),
             (
                 "orientation points /p ab --from 0 --limit 9 --colour-by images --max 3",
-                serde_json::json!({"query": "orientation_points", "project": "/p", "orientation": "ab",
+                serde_json::json!({"query": "orientation_points", "project": p, "orientation": "ab",
                     "from": "0", "limit": 9, "colouring": {"value": "images", "max": "3"}}),
             ),
             (
                 "orientation review /p ab",
-                serde_json::json!({"query": "orientation_review", "project": "/p", "orientation": "ab"}),
+                serde_json::json!({"query": "orientation_review", "project": p, "orientation": "ab"}),
             ),
         ];
         for (words, mcp) in cases {

@@ -54,7 +54,7 @@ use parallaxcraft_gpu::runner::{GpuTime, Runner as GpuRunner};
 use parallaxcraft_jobs::{
     Assignment, AttemptEnd, AttemptId, BlockReason, Executor, Finished, JobId, ResourceClass, Usage, Waited,
 };
-use parallaxcraft_pipeline::task::{GpuLease, TaskEnv, TaskFailure, TaskInput};
+use parallaxcraft_pipeline::task::{GpuLease, GpuMemory, TaskEnv, TaskFailure, TaskInput};
 use parallaxcraft_proto::{
     FromRunner, KeptRoot, MAX_LINE, Outcome, RUNNER_PROTOCOL, TaskMessage, ToRunner, read_line, write_line,
 };
@@ -160,6 +160,11 @@ struct Env {
     gpu_lock: Option<PathBuf>,
     /// The device while the task holds it ([`TaskEnv::gpu`]).
     held: Mutex<Weak<Held>>,
+    /// The device's lease memory while the task holds it ([`TaskEnv::gpu_memory`]).
+    memory: Mutex<Weak<MemoryHeld>>,
+    /// The task's kind keeps its device buffers only under the lease
+    /// (`TaskKind::gpu_memory_under_lease`): each lease of the device also holds the lease memory.
+    lease_memory: bool,
     /// The task kind, named on its holds of the device in a trace.
     kind: String,
     /// The task holds one place of the device beside another depth task
@@ -169,21 +174,42 @@ struct Env {
 }
 
 /// The device held by a task: when its last lease drops, the runner's idle buffers go and the
-/// device goes to the next task (in this order: the fields drop after `drop`).
+/// device goes to the next task (in this order: the fields drop after `drop`). Within a hold of
+/// the lease memory the buffers stay for the task's next device part (they are its lease
+/// memory), and go when the memory does.
 struct Held {
     runner: Arc<GpuRunner>,
     /// The task's clock, told the time of the hold when it ends, and when the hold began.
     clock: Arc<GpuClock>,
     since: Instant,
     _device: device::DeviceHold,
+    /// The lease memory the lease holds, for a kind whose device buffers live under the lease.
+    memory: Option<Arc<MemoryHeld>>,
     /// The hold in a trace: a span from the take to the release, never entered.
     _span: tracing::Span,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.runner.trim();
+        if self.memory.is_none() {
+            self.runner.trim();
+        }
         self.clock.device(Duration::ZERO, self.since.elapsed());
+    }
+}
+
+/// The device's lease memory held by a task ([`TaskEnv::gpu_memory`]): when its last holder
+/// drops, the runner's idle buffers go and the next lease-memory task may make its own (in this
+/// order).
+struct MemoryHeld {
+    runner: Arc<GpuRunner>,
+    _memory: device::DeviceHold,
+    _span: tracing::Span,
+}
+
+impl Drop for MemoryHeld {
+    fn drop(&mut self) {
+        self.runner.trim();
     }
 }
 
@@ -366,29 +392,17 @@ impl TaskEnv for Env {
         &self.cancel
     }
     fn gpu(&self) -> Result<GpuLease, TaskFailure> {
-        let mut held = self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(hold) = held.upgrade() {
-            return Ok(GpuLease::new(Arc::clone(&hold.runner), hold));
-        }
-        // The runner first: opening a device (the first time in this process, most of a second)
-        // runs no pass, so the GPU tasks in flight open theirs side by side; then the device.
-        let runner = self.gpu_runner()?;
-        let waiting = Instant::now();
-        let device = {
-            let _wait = tracing::info_span!("gpu.wait").entered();
-            device::DeviceHold::take(self.gpu_lock.as_deref(), &self.cancel, self.shares_device)?
-        };
-        let since = Instant::now();
-        self.gpu_clock.device(since.duration_since(waiting), Duration::ZERO);
-        let hold = Arc::new(Held {
-            runner: Arc::clone(&runner),
-            clock: Arc::clone(&self.gpu_clock),
-            since,
-            _device: device,
-            _span: tracing::info_span!("gpu.hold", kind = self.kind.as_str()),
-        });
-        *held = Arc::downgrade(&hold);
-        Ok(GpuLease::new(runner, hold))
+        self.lease_until(None)?
+            .ok_or_else(|| TaskFailure::DeviceLost("a wait for the device with no end ended".into()))
+    }
+    fn gpu_within(&self, patience: Duration) -> Result<Option<GpuLease>, TaskFailure> {
+        self.lease_until(Some(Instant::now() + patience))
+    }
+    fn gpu_memory(&self) -> Result<GpuMemory, TaskFailure> {
+        let memory = self
+            .memory_until(None)?
+            .ok_or_else(|| TaskFailure::DeviceLost("a wait for the lease memory with no end ended".into()))?;
+        Ok(GpuMemory::new(memory))
     }
     fn gpu_runner(&self) -> Result<Arc<GpuRunner>, TaskFailure> {
         let (runner, opened) = warm_gpu(&self.gpu)?;
@@ -405,6 +419,77 @@ impl TaskEnv for Env {
         let mut stats = self.stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let counter = stats.entry(name.to_string()).or_default();
         *counter = counter.saturating_add(n);
+    }
+}
+
+impl Env {
+    /// The lease of [`TaskEnv::gpu`], waiting for the device until `until` at most (`None`: as
+    /// long as it takes); `None` when another task still held it then.
+    fn lease_until(&self, until: Option<Instant>) -> Result<Option<GpuLease>, TaskFailure> {
+        let mut held = self.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hold) = held.upgrade() {
+            return Ok(Some(GpuLease::new(Arc::clone(&hold.runner), hold)));
+        }
+        // The runner first: opening a device (the first time in this process, most of a second)
+        // runs no pass, so the GPU tasks in flight open theirs side by side; then the lease
+        // memory of a kind that keeps its buffers under the lease, then the device (always in
+        // this order: device::DeviceHold::take_memory_until).
+        let runner = self.gpu_runner()?;
+        let memory = match self.lease_memory {
+            true => match self.memory_until(until)? {
+                Some(m) => Some(m),
+                None => return Ok(None),
+            },
+            false => None,
+        };
+        let waiting = Instant::now();
+        let device = {
+            let _wait = tracing::info_span!("gpu.wait").entered();
+            device::DeviceHold::take_until(self.gpu_lock.as_deref(), &self.cancel, self.shares_device, until)?
+        };
+        let Some(device) = device else {
+            self.gpu_clock.device(waiting.elapsed(), Duration::ZERO);
+            return Ok(None);
+        };
+        let since = Instant::now();
+        self.gpu_clock.device(since.duration_since(waiting), Duration::ZERO);
+        let hold = Arc::new(Held {
+            runner: Arc::clone(&runner),
+            clock: Arc::clone(&self.gpu_clock),
+            since,
+            _device: device,
+            memory,
+            _span: tracing::info_span!("gpu.hold", kind = self.kind.as_str()),
+        });
+        *held = Arc::downgrade(&hold);
+        Ok(Some(GpuLease::new(runner, hold)))
+    }
+}
+
+impl Env {
+    /// The lease memory of the device, held by this task ([`TaskEnv::gpu_memory`]), waiting until
+    /// `until` at most; the same hold while the task holds it. The wait counts as a wait for the
+    /// device.
+    fn memory_until(&self, until: Option<Instant>) -> Result<Option<Arc<MemoryHeld>>, TaskFailure> {
+        let mut memory = self.memory.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hold) = memory.upgrade() {
+            return Ok(Some(hold));
+        }
+        let runner = self.gpu_runner()?;
+        let waiting = Instant::now();
+        let hold = {
+            let _wait = tracing::info_span!("gpu.memory.wait").entered();
+            device::DeviceHold::take_memory_until(self.gpu_lock.as_deref(), &self.cancel, until)?
+        };
+        self.gpu_clock.device(waiting.elapsed(), Duration::ZERO);
+        let Some(hold) = hold else { return Ok(None) };
+        let held = Arc::new(MemoryHeld {
+            runner,
+            _memory: hold,
+            _span: tracing::info_span!("gpu.memory", kind = self.kind.as_str()),
+        });
+        *memory = Arc::downgrade(&held);
+        Ok(Some(held))
     }
 }
 
@@ -537,6 +622,8 @@ fn run_task_with(
         gpu_clock: Arc::clone(gpu_clock),
         gpu_lock: (!message.gpu_lock.is_empty()).then(|| PathBuf::from(&message.gpu_lock)),
         held: Mutex::new(Weak::new()),
+        memory: Mutex::new(Weak::new()),
+        lease_memory: kind.gpu_memory_under_lease(),
         kind: message.kind.clone(),
         shares_device: kind.shares_device()
             && parallaxcraft_pipeline::controls::DepthControls::from_env().tasks_per_gpu == 2,

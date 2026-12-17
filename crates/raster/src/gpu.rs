@@ -141,7 +141,7 @@ pub(crate) fn raster(m: &Made, tile: u32, rays: Rays<'_>) -> Result<Colours, Gpu
         .flat_map(|ty| (0..nx).map(move |tx| (tx, ty)))
         .map(|(tx, ty)| grid.tile_rect(tile, tx, ty))
         .collect();
-    let geometries = tiles_geometry_with(&scene, &grid, &rects, rays, CHECK_WINDOW, Sources::Two)?;
+    let geometries = tiles_geometry_with(&scene, &grid, &rects, rays, CHECK_WINDOW, Sources::Two, None)?;
     for (r, mut g) in rects.iter().zip(geometries) {
         for (p, (top, (image, second))) in g.tops.iter().zip(g.chosen()).enumerate() {
             let at =
@@ -188,7 +188,7 @@ fn crop<'a>(image: &Image<'a>, [x0, y0, x1, y1]: [u32; 4]) -> (Vec<u8>, Image<'a
 }
 
 /// The raster of a check case and what each pixel decided.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Colours {
     pub pixels: Pixels,
     pub faces: Vec<u32>,
@@ -281,14 +281,57 @@ impl KernelCheck for Check {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use parallaxcraft_visibility::rays::Mirror;
+    use parallaxcraft_visibility::rays::{
+        Facing, FirstAnswer, FrontAnswer, Mirror, OrientedBox, Ray, RayService, Segment, SegmentAnswer,
+    };
 
     use super::*;
+
+    /// The mirror, except that every other call it answers with the CPU deciding every query (a
+    /// C10 colour round that the device was held for, pxc-2qe1).
+    struct Mixed {
+        mirror: Mirror,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Mixed {
+        fn close_now(&self) -> bool {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 == 1
+        }
+    }
+
+    impl RayService for Mixed {
+        fn segments(&self, q: &[Segment]) -> Result<Vec<SegmentAnswer>, GpuError> {
+            if self.close_now() { Ok(vec![SegmentAnswer::Close; q.len()]) } else { self.mirror.segments(q) }
+        }
+        fn first_hits(&self, rays: &[Ray]) -> Result<Vec<FirstAnswer>, GpuError> {
+            if self.close_now() {
+                Ok(vec![FirstAnswer::Close; rays.len()])
+            } else {
+                self.mirror.first_hits(rays)
+            }
+        }
+        fn front_hits(
+            &self,
+            rays: &[Ray],
+            volume: &OrientedBox,
+            merge: f64,
+            facing: Facing,
+        ) -> Result<Vec<FrontAnswer>, GpuError> {
+            if self.close_now() {
+                Ok(vec![FrontAnswer::Close; rays.len()])
+            } else {
+                self.mirror.front_hits(rays, volume, merge, facing)
+            }
+        }
+    }
 
     /// Guards the device path's rounds and the face target of its segments: with the kernel's
     /// `f32` mirror as the device, every case gives the CPU raster, the CPU made in one tile and
     /// the device path in small tiles (two tile groupings), with some answers clear (the device
-    /// decides) on every case.
+    /// decides) on every case. So does a device path whose every other round the CPU answers
+    /// (C10's rounds that waited too long for the device, pxc-2qe1): the bytes do not depend on
+    /// which rounds had the device.
     #[test]
     fn device_path_gives_the_cpu_raster() {
         for (k, name) in CASES.iter().enumerate() {
@@ -296,13 +339,24 @@ mod tests {
             let cpu = raster(&m, u32::MAX, Rays::Cpu).unwrap();
             let mirror = Mirror::new(&m.index).unwrap();
             let gpu = raster(&m, CHECK_TILE, Rays::Device(&mirror)).unwrap();
-            for o in outputs(cpu, gpu) {
-                match o.values {
-                    Values::Decision { cpu, gpu } | Values::U32 { cpu, gpu } => {
-                        let wrong = cpu.iter().zip(&gpu).filter(|(a, b)| a != b).count();
-                        assert_eq!(wrong, 0, "{name}: {} differs at {wrong} of {} pixels", o.name, cpu.len());
+            let mixed = Mixed { mirror: mirror.clone(), calls: Default::default() };
+            let half = raster(&m, CHECK_TILE, Rays::Device(&mixed)).unwrap();
+            assert!(mixed.calls.into_inner() > 2, "{name}: too few rounds to mix");
+            for (cpu, gpu) in [(cpu.clone(), gpu), (cpu, half)] {
+                for o in outputs(cpu, gpu) {
+                    match o.values {
+                        Values::Decision { cpu, gpu } | Values::U32 { cpu, gpu } => {
+                            let wrong = cpu.iter().zip(&gpu).filter(|(a, b)| a != b).count();
+                            assert_eq!(
+                                wrong,
+                                0,
+                                "{name}: {} differs at {wrong} of {} pixels",
+                                o.name,
+                                cpu.len()
+                            );
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
@@ -319,7 +373,7 @@ mod tests {
         let extent = plan_extent(&m.kit.internal_positions(&q), &scene.frame, &volume).unwrap();
         let grid = Grid::new(&extent, m.pixel).unwrap();
         let rect = grid.tile_rect(u32::MAX, 0, 0);
-        let g = crate::colour::tile_geometry(&scene, &grid, rect, Sources::Two);
+        let g = crate::colour::tile_geometry(&scene, &grid, rect, Sources::Two, None);
         let c = g.cameras()[0];
         let size = m.kit.cameras[c].size;
         let image = Image { width: size.0, height: size.1, bands: 3, data: &m.photos[c] };
@@ -350,8 +404,10 @@ mod tests {
             .flat_map(|ty| (0..nx).map(move |tx| (tx, ty)))
             .map(|(tx, ty)| grid.tile_rect(side, tx, ty))
             .collect();
-        let geometries: Vec<_> =
-            rects.iter().map(|&r| crate::colour::tile_geometry(&scene, &grid, r, Sources::Two)).collect();
+        let geometries: Vec<_> = rects
+            .iter()
+            .map(|&r| crate::colour::tile_geometry(&scene, &grid, r, Sources::Two, None))
+            .collect();
         let (mut joined, mut alone) = (geometries.clone(), geometries.clone());
         let mut shared = 0;
         for c in 0..m.cameras.len() {

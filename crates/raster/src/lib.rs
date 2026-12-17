@@ -230,8 +230,10 @@
 
 pub mod blend;
 pub mod colour;
+pub mod content_seams;
 pub mod enhance;
 pub mod fill;
+pub mod ghost;
 pub mod gpu;
 pub mod grid;
 pub mod levels;

@@ -12,10 +12,13 @@
 //! whose 8 centres are not all in the work volume makes nothing: every vertex is inside it.
 //!
 //! **Trimming.** A vertex is supported when one of its two leaves lies in a sample cube; its level
-//! is the mean of their levels. The kept state spreads along the triangle edges from the supported
-//! vertices over every vertex whose level is at least `(lowest − 0.1) × (1 − softness)`, with
-//! `lowest` the `trim_quantile` of the supported vertices' levels; triangles with a vertex not
-//! reached are removed. This removes the surfaces the regulariser makes in large cells that no
+//! is the mean of their levels; it is agreed when one of its two leaves has enough maps that agree
+//! with it against those that see through it ([`OctreeParams::agrees`], after the reference's
+//! rule, DP-064). The kept state spreads along the triangle edges from the supported agreed
+//! vertices over every agreed vertex whose level is at least `(lowest − 0.1) × (1 − softness)`,
+//! with `lowest` the `trim_quantile` of the supported vertices' levels; triangles with a vertex
+//! not reached are removed. The agreement removes the lids that the regulariser draws over a
+//! hole the maps see through, where one map's wide coarse band put a sample cube (pxc-g952). This removes the surfaces the regulariser makes in large cells that no
 //! sample reached, and every part with no supported vertex. Last, a part of what stays whose
 //! share of supported vertices is below `trim_part_support` times that of the largest part (by
 //! vertices) is removed: a sheet or a blob the regulariser drew in coarse cells from a few samples
@@ -30,13 +33,23 @@ use super::tree::{Grid, level_of};
 use crate::extract::{CORNERS, EDGES, dedupe, loops, triangulate};
 use crate::{Cancelled, SurfaceError};
 
-/// A vertex of the surface in finest units, with its level and support.
+/// A vertex of the surface in finest units, with its level, support and agreement.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vertex {
     pub id: u128,
     pub at: [f64; 3],
     pub level: f32,
     pub supported: bool,
+    pub agreed: bool,
+}
+
+/// What the extraction reads of each leaf beside its value: the maps in its band, whether it lies
+/// in a sample cube, and whether it holds a vertex the trimming may keep ([`OctreeParams::agreed`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Leaves<'a> {
+    pub band: &'a [u8],
+    pub supported: &'a [bool],
+    pub agreed: &'a [bool],
 }
 
 /// One dual cell's loop: its key, its triangles (a run of the list that holds them), its support.
@@ -109,8 +122,7 @@ pub fn made_only_in(identity: u128, depth: u32, owned: &([u64; 3], [u64; 3])) ->
 pub fn dual(
     grid: &Grid,
     u: &[f32],
-    band: &[u8],
-    supported: &[bool],
+    leaves: &Leaves,
     box_extent: [f64; 3],
     floor: u32,
     owned: Option<([u64; 3], [u64; 3])>,
@@ -127,7 +139,7 @@ pub fn dual(
             }
             let mut part = Part::default();
             for c in ci * CHUNK..((ci + 1) * CHUNK).min(n) {
-                cell_corners(grid, c, depth, u, band, supported, box_extent, floor, owned, &mut part);
+                cell_corners(grid, c, depth, u, leaves, box_extent, floor, owned, &mut part);
             }
             Ok(part)
         })
@@ -254,13 +266,13 @@ fn cell_corners(
     c: usize,
     depth: u32,
     u: &[f32],
-    band: &[u8],
-    supported: &[bool],
+    leaves: &Leaves,
     box_extent: [f64; 3],
     floor: u32,
     owned: Option<([u64; 3], [u64; 3])>,
     part: &mut Part,
 ) {
+    let Leaves { band, supported, agreed } = *leaves;
     let k = grid.keys[c];
     let l = level_of(k);
     let shift = depth - l;
@@ -308,22 +320,28 @@ fn cell_corners(
             for e in lp {
                 let (a, b, _) = EDGES[*e];
                 let (ia, ib) = (leaf[a], leaf[b]);
-                let ((lo, hi), at, lv, sup) = if d[a] == 0.0 {
-                    ((ia, ia), centres[a], level_of(grid.keys[ia]) as f32, supported[ia])
+                let ((lo, hi), at, lv, sup, agr) = if d[a] == 0.0 {
+                    ((ia, ia), centres[a], level_of(grid.keys[ia]) as f32, supported[ia], agreed[ia])
                 } else if d[b] == 0.0 {
-                    ((ib, ib), centres[b], level_of(grid.keys[ib]) as f32, supported[ib])
+                    ((ib, ib), centres[b], level_of(grid.keys[ib]) as f32, supported[ib], agreed[ib])
                 } else {
                     let (s, t) = if grid.keys[ia] < grid.keys[ib] { (a, b) } else { (b, a) };
                     let (ds, dt) = (f64::from(d[s]), f64::from(d[t]));
                     let w = ds / (ds - dt);
                     let at = [0, 1, 2].map(|i| centres[s][i] + w * (centres[t][i] - centres[s][i]));
                     let lv = (level_of(grid.keys[ia]) + level_of(grid.keys[ib])) as f32 / 2.0;
-                    ((ia.min(ib), ia.max(ib)), at, lv, supported[ia] || supported[ib])
+                    (
+                        (ia.min(ib), ia.max(ib)),
+                        at,
+                        lv,
+                        supported[ia] || supported[ib],
+                        agreed[ia] || agreed[ib],
+                    )
                 };
                 let id = vertex_id(grid.keys[lo], grid.keys[hi]);
                 ring.push((id, Vector3::from(at)));
                 part.ends.push((lo as u64) << 32 | hi as u64);
-                part.vertices.push(Vertex { id, at, level: lv, supported: sup });
+                part.vertices.push(Vertex { id, at, level: lv, supported: sup, agreed: agr });
             }
             let ring = dedupe(ring);
             // The place in the part of a vertex of the ring: the crossing that named it first.
@@ -360,8 +378,9 @@ pub struct Trim {
 pub fn trim(dual: &mut Dual, params: &OctreeParams) -> Result<Trim, SurfaceError> {
     let levels: Vec<f32> = dual.vertices.iter().map(|v| v.level).collect();
     let supported: Vec<bool> = dual.vertices.iter().map(|v| v.supported).collect();
-    let (kept, trim) = trim_kept(&levels, &supported, &dual.triangles, params)?;
-    drop((levels, supported));
+    let agreed: Vec<bool> = dual.vertices.iter().map(|v| v.agreed).collect();
+    let (kept, trim) = trim_kept(&levels, &supported, &agreed, &dual.triangles, params)?;
+    drop((levels, supported, agreed));
     *dual = keep_only(std::mem::take(dual), &kept, |_| true);
     Ok(trim)
 }
@@ -456,14 +475,15 @@ impl Corners {
     }
 }
 
-/// The trimming's decision (see the module): which vertices stay, from each vertex's level and
-/// support and the triangles (places into them); and what it did. It holds the triangles, their
+/// The trimming's decision (see the module): which vertices stay, from each vertex's level,
+/// support and agreement and the triangles (places into them); and what it did. It holds the triangles, their
 /// corners at each vertex (4 bytes a corner) and a few bytes a vertex: a surface in blocks is
 /// trimmed by this one decision over the levels, support and triangles of its parts alone
 /// (pxc-hxps), and its parts keep what it keeps ([`keep_only`]).
 pub fn trim_kept(
     levels: &[f32],
     supported: &[bool],
+    agreed: &[bool],
     triangles: &[[u32; 3]],
     params: &OctreeParams,
 ) -> Result<(Vec<bool>, Trim), SurfaceError> {
@@ -480,7 +500,7 @@ pub fn trim_kept(
     // The vertex graph along the triangle sides.
     let corners = Corners::new(n, triangles)?;
     let nbrs = |a: usize| corners.neighbours(a, triangles);
-    let ok: Vec<bool> = levels.iter().map(|l| f64::from(*l) >= threshold).collect();
+    let ok: Vec<bool> = levels.iter().zip(agreed).map(|(l, a)| *a && f64::from(*l) >= threshold).collect();
     let mut kept: Vec<bool> = supported.iter().zip(&ok).map(|(s, ok)| *s && *ok).collect();
     let mut stack: Vec<u32> = (0..n as u32).filter(|i| kept[*i as usize]).collect();
     while let Some(a) = stack.pop() {
@@ -625,23 +645,29 @@ fn drop_weak_parts(supported: &[bool], triangles: &[[u32; 3]], kept: &mut [bool]
 pub struct PartGraph {
     pub levels: Vec<f32>,
     pub supported: Vec<bool>,
+    pub agreed: Vec<bool>,
     pub triangles: Vec<[u32; 3]>,
     pub border: Vec<(u32, u128)>,
 }
 
 impl PartGraph {
     /// The graph of a part of the block `owned` (finest units of a tree `depth` levels deep), from
-    /// its vertices' identities, levels and support and its triangles.
+    /// its vertices' identities, levels, support and agreement and its triangles.
     pub fn new(
         ids: &[u128],
         levels: Vec<f32>,
         supported: Vec<bool>,
+        agreed: Vec<bool>,
         triangles: Vec<[u32; 3]>,
         depth: u32,
         owned: &([u64; 3], [u64; 3]),
     ) -> Result<Self, SurfaceError> {
         let n = ids.len();
-        if levels.len() != n || supported.len() != n || triangles.iter().flatten().any(|v| *v as usize >= n) {
+        if levels.len() != n
+            || supported.len() != n
+            || agreed.len() != n
+            || triangles.iter().flatten().any(|v| *v as usize >= n)
+        {
             return Err(SurfaceError::Input("a part's layers have other lengths".into()));
         }
         let border = ids
@@ -650,7 +676,7 @@ impl PartGraph {
             .filter(|(_, id)| !made_only_in(**id, depth, owned))
             .map(|(i, id)| (i as u32, *id))
             .collect();
-        Ok(Self { levels, supported, triangles, border })
+        Ok(Self { levels, supported, agreed, triangles, border })
     }
 }
 
@@ -664,10 +690,10 @@ pub fn trim_parts(
     parts: Vec<PartGraph>,
     params: &OctreeParams,
 ) -> Result<(Vec<Vec<bool>>, Trim), SurfaceError> {
-    let Joined { levels, supported, triangles, maps, ids } = Joined::of(parts)?;
+    let Joined { levels, supported, agreed, triangles, maps, ids } = Joined::of(parts)?;
     drop(ids);
-    let (kept, trim) = trim_kept(&levels, &supported, &triangles, params)?;
-    drop((levels, supported, triangles));
+    let (kept, trim) = trim_kept(&levels, &supported, &agreed, &triangles, params)?;
+    drop((levels, supported, agreed, triangles));
     let marks = maps.iter().map(|m| m.iter().map(|g| kept[*g as usize]).collect()).collect();
     Ok((marks, trim))
 }
@@ -678,6 +704,7 @@ pub fn trim_parts(
 pub(super) struct Joined {
     pub levels: Vec<f32>,
     pub supported: Vec<bool>,
+    pub agreed: Vec<bool>,
     /// The parts' triangles in order, over the joined vertices.
     pub triangles: Vec<[u32; 3]>,
     /// For each part, the joined vertex of each of its vertices.
@@ -704,7 +731,10 @@ impl Joined {
             if k > 0 && border[k - 1].0 == *id {
                 let (q, j) = first[first.len() - 1];
                 let (a, b) = (&parts[q], &parts[p]);
-                if a.levels[j].to_bits() != b.levels[i].to_bits() || a.supported[j] != b.supported[i] {
+                if a.levels[j].to_bits() != b.levels[i].to_bits()
+                    || a.supported[j] != b.supported[i]
+                    || a.agreed[j] != b.agreed[i]
+                {
                     return Err(SurfaceError::Input(format!("two blocks made vertex {id:x} differently")));
                 }
                 maps[p][i] = first.len() as u32 - 1;
@@ -723,22 +753,25 @@ impl Joined {
         }
         let mut levels: Vec<f32> = first.iter().map(|(p, i)| parts[*p].levels[*i]).collect();
         let mut supported: Vec<bool> = first.iter().map(|(p, i)| parts[*p].supported[*i]).collect();
+        let mut agreed: Vec<bool> = first.iter().map(|(p, i)| parts[*p].agreed[*i]).collect();
         drop(first);
         levels.reserve_exact(own);
         supported.reserve_exact(own);
+        agreed.reserve_exact(own);
         for (g, map) in parts.iter_mut().zip(&mut maps) {
             for (i, m) in map.iter_mut().enumerate().filter(|(_, m)| **m == u32::MAX) {
                 *m = levels.len() as u32;
                 levels.push(g.levels[i]);
                 supported.push(g.supported[i]);
+                agreed.push(g.agreed[i]);
             }
-            (g.levels, g.supported, g.border) = (Vec::new(), Vec::new(), Vec::new());
+            (g.levels, g.supported, g.agreed, g.border) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
         let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(faces);
         for (g, map) in parts.into_iter().zip(&maps) {
             triangles.extend(g.triangles.iter().map(|t| t.map(|v| map[v as usize])));
         }
-        Ok(Self { levels, supported, triangles, maps, ids })
+        Ok(Self { levels, supported, agreed, triangles, maps, ids })
     }
 
     /// The joined vertex of a border identity.
@@ -766,6 +799,7 @@ pub(crate) mod tests {
                     at: [f64::from(x), f64::from(y), 0.0],
                     level: if coarse { 6.0 } else { 12.0 },
                     supported: !coarse,
+                    agreed: true,
                 }
             })
             .collect();
@@ -814,6 +848,26 @@ pub(crate) mod tests {
         assert_eq!(t.faces_after, faces, "{t:?}");
     }
 
+    /// A lid over a hole (gopro-415, pxc-g952: sample cubes of one map's wide coarse band over
+    /// the rock rim) is supported but not agreed: it goes, the spread from the agreed surface
+    /// around it does not reach back over it, and the rings do not close it. With the rule off
+    /// every vertex is agreed and the sheet stays whole.
+    #[test]
+    fn a_supported_lid_the_maps_see_through_is_cut_and_not_spread_over() {
+        let lid = |x: f64| (15.0..25.0).contains(&x);
+        let mut d = sheet(40, 12, 0);
+        for v in &mut d.vertices {
+            v.agreed = !lid(v.at[0]);
+        }
+        let whole = d.triangles.len() as u64;
+        trim(&mut d, &OctreeParams::default()).unwrap();
+        assert_eq!(parts(&d), 2);
+        assert!(d.vertices.iter().all(|v| v.at[0] < 16.0 || v.at[0] >= 24.0), "the lid's middle stayed");
+        let mut off = sheet(40, 12, 0);
+        let t = trim(&mut off, &OctreeParams::default()).unwrap();
+        assert_eq!((parts(&off), t.faces_after), (1, whole));
+    }
+
     /// A sheet the regulariser drew from a few samples (gopro-415, pxc-ty6p: coarse sheets and
     /// blobs a quarter supported, apart from the surface) goes as a whole part; a well-supported
     /// part stays whole, unsupported strip and all. The share is relative to the largest part: a
@@ -852,12 +906,13 @@ pub(crate) mod tests {
 
     /// The parts of [`crate::octree::corner::tests::sphere`] in blocks of `side` (finest units,
     /// a divisor of 64), with their boxes: a coarse belt that no sample reached below the middle;
-    /// the cap above supported, the one below at a few vertices only (a weak part once the belt
-    /// cuts it off).
+    /// the cap above supported but for a patch the maps see through (not agreed), the one below at
+    /// a few vertices only (a weak part once the belt cuts it off).
     pub(crate) fn sphere_parts(side: u64) -> (Vec<Dual>, Vec<UnitBox>) {
         use crate::octree::tree::coords_of;
         let (grid, u, supported) = crate::octree::corner::tests::sphere(true);
         let band = vec![1u8; grid.len()];
+        let agreed = vec![true; grid.len()];
         let (mut parts, mut boxes) = (Vec::new(), Vec::new());
         let per = 64 / side;
         for o in 0..per * per * per {
@@ -872,15 +927,16 @@ pub(crate) mod tests {
             let g = Grid::new(keep.iter().map(|i| grid.keys[*i]).collect(), 6);
             let u: Vec<f32> = keep.iter().map(|i| u[*i]).collect();
             let s: Vec<bool> = keep.iter().map(|i| supported[*i]).collect();
-            let mut part =
-                dual(&g, &u, &band[..keep.len()], &s, [64.0; 3], 1, Some((lo, hi)), &|| false).unwrap();
+            let leaves = Leaves { band: &band[..keep.len()], supported: &s, agreed: &agreed[..keep.len()] };
+            let mut part = dual(&g, &u, &leaves, [64.0; 3], 1, Some((lo, hi)), &|| false).unwrap();
             for v in &mut part.vertices {
-                let [x, _, z] = v.at;
+                let [x, y, z] = v.at;
                 (v.level, v.supported) = match z {
                     z if (z - 28.0).abs() < 8.0 => (2.0, false),
                     z if z > 36.0 => (v.level, true),
                     z => (v.level, z < 15.0 && x < 28.0),
                 };
+                v.agreed = !(z > 40.0 && x > 30.0 && y > 30.0);
             }
             parts.push(part);
             boxes.push((lo, hi));
@@ -897,7 +953,8 @@ pub(crate) mod tests {
                 let ids: Vec<u128> = p.vertices.iter().map(|v| v.id).collect();
                 let levels = p.vertices.iter().map(|v| v.level).collect();
                 let supported = p.vertices.iter().map(|v| v.supported).collect();
-                PartGraph::new(&ids, levels, supported, p.triangles.clone(), 6, b).unwrap()
+                let agreed = p.vertices.iter().map(|v| v.agreed).collect();
+                PartGraph::new(&ids, levels, supported, agreed, p.triangles.clone(), 6, b).unwrap()
             })
             .collect()
     }

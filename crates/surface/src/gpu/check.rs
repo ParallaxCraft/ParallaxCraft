@@ -514,7 +514,7 @@ impl KernelCheck for SupportCheck {
     }
 }
 
-/// The cells of the leaves whose solved value, band count or voted state may differ, as a share
+/// The cells of the leaves whose solved value, counts of maps or voted state may differ, as a share
 /// (the value by more than [`FIELD_BAND`]).
 pub const OCTREE_SHARE: f64 = 0.005;
 /// The difference of a solved value (in −1 to 1 over the band of four sample radii) that counts: a
@@ -580,8 +580,8 @@ impl KernelCheck for OctreeCheck {
     }
 
     fn invariants(&self) -> &'static str {
-        "on at most 0.5 % of the leaves the solved value differs by more than 0.01 or the count of the \
-         maps in the band differs; at most 0.5 % of the vertices of the surface are made by one path \
+        "on at most 0.5 % of the leaves the solved value differs by more than 0.01 or a count of the \
+         maps (in the band, agreeing, seeing through) differs; at most 0.5 % of the vertices of the surface are made by one path \
          only or lie more than 0.02 finest cells apart; the same GPU bytes for one step a pass with \
          chunks of 64 cells and for all steps in one pass with one chunk"
     }
@@ -610,8 +610,13 @@ impl KernelCheck for OctreeCheck {
         let cpu = prepared.solve(&never).map_err(|_| GpuError::Cancelled)?;
         let apart = |d: f32| d.is_nan() || d.abs() > FIELD_BAND;
         let field = cpu.u.iter().zip(&gpu.u).filter(|(a, b)| apart(*a - *b)).count();
-        let bytes = gpu.u.iter().map(|u| u.to_bits()).chain(gpu.band.iter().map(|b| u32::from(*b))).collect();
-        let decision = |s: &Solved| s.band.iter().map(|b| u32::from(*b)).collect::<Vec<u32>>();
+        // The three counts of each leaf in one number: one decision a leaf.
+        let decision = |s: &Solved| -> Vec<u32> {
+            (0..s.band.len())
+                .map(|i| u32::from(s.band[i]) | u32::from(s.agree[i]) << 8 | u32::from(s.through[i]) << 16)
+                .collect()
+        };
+        let bytes = gpu.u.iter().map(|u| u.to_bits()).chain(decision(&gpu)).collect();
         let (cpu_band, gpu_band) = (decision(&cpu), decision(&gpu));
         let (leaves, voted) = (cpu.u.len() as f64, cpu.voted.abs_diff(gpu.voted) as f64);
         let cell = prepared.lattice.cell;
@@ -632,7 +637,7 @@ impl KernelCheck for OctreeCheck {
                     VERTEX_SHARE,
                 ),
                 Output {
-                    name: "maps in the band",
+                    name: "maps in the band, agreeing, seeing through",
                     values: Values::Decision { cpu: cpu_band, gpu: gpu_band },
                     valid: None,
                 },

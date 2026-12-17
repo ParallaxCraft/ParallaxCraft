@@ -1811,11 +1811,31 @@ fn fuse_tile_of<S: FusionSource<Error = TaskFailure> + Sync>(
     let (params, dp) = (*params, *dp);
     let fuse_span = tracing::info_span!("fuse", images = source.images()).entered();
     let mut fused = if on_gpu {
-        // The device only for the steps on it: the samples are gathered before, the points
-        // refined after.
-        let lease = || env.gpu().map_err(|e| GpuFuseError::Fuse(FuseError::Source(e)));
-        match parallaxcraft_fusion::gpu::fuse_leased(
-            lease,
+        // The lease memory for the steps on the device, the device itself only for each of
+        // their device parts (pxc-fssj): the samples are gathered before, the points refined
+        // after, and the map loads, decodes and sorts between the parts leave the device to
+        // other tasks.
+        let runner = env.gpu_runner()?;
+        let memory = || env.gpu_memory().map_err(|e| GpuFuseError::Fuse(FuseError::Source(e)));
+        // A wait for the device that ends other than in a cancel or a lost device (its lock file)
+        // is kept here and is the task's failure.
+        let failed: std::sync::Mutex<Option<TaskFailure>> = std::sync::Mutex::new(None);
+        let turn = || -> Result<parallaxcraft_fusion::gpu::Turn, parallaxcraft_gpu::GpuError> {
+            match env.gpu() {
+                Ok(lease) => Ok(Box::new(lease)),
+                Err(TaskFailure::Cancelled) => Err(parallaxcraft_gpu::GpuError::Cancelled),
+                Err(TaskFailure::DeviceLost(d)) => Err(parallaxcraft_gpu::GpuError::DeviceLost(d)),
+                Err(e) => {
+                    let detail = e.to_string();
+                    *failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+                    Err(parallaxcraft_gpu::GpuError::DeviceLost(detail))
+                }
+            }
+        };
+        let fused = parallaxcraft_fusion::gpu::fuse_leased(
+            &runner,
+            memory,
+            &turn,
             source,
             lattice,
             tile,
@@ -1823,7 +1843,11 @@ fn fuse_tile_of<S: FusionSource<Error = TaskFailure> + Sync>(
             &dp,
             sizes,
             env.cancel(),
-        ) {
+        );
+        if let Some(e) = failed.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            return Err(e);
+        }
+        match fused {
             Ok((fused, report)) => {
                 record(env, &report);
                 fused
@@ -1988,9 +2012,10 @@ impl TaskKind for FuseTask {
         slots_of(params)
     }
 
-    /// `fuse_leased` gathers the samples before it takes the lease and refines the points after
-    /// it drops it; every device buffer of steps 2 to 5 is made and freed under it (pxc-7zr2: a
-    /// fuse tile reserved half the GPU for its whole attempt, and C8's GPU tasks waited for it).
+    /// `fuse_leased` gathers the samples before it takes the lease memory and refines the points
+    /// after it drops it; every device buffer of steps 2 to 5 is made and freed under it (pxc-7zr2:
+    /// a fuse tile reserved half the GPU for its whole attempt, and C8's GPU tasks waited for it),
+    /// and the device is held only for each device part (pxc-fssj).
     fn gpu_memory_under_lease(&self) -> bool {
         true
     }

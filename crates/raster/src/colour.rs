@@ -38,19 +38,24 @@ use rayon::prelude::*;
 
 use crate::MAX_SUBSAMPLES;
 use crate::blend::Second;
+use crate::ghost::{Masks, PixelCounts};
 use crate::grid::{Grid, NO_SOURCE, Pixels, Reason, Rect, State, linear_to_srgb, srgb_to_linear};
 use crate::seams;
 use crate::surface::{Ranked, Scene, Slopes, Top};
 
-/// A pixel that chose a camera: its samples are `samples[first..first + count]`; `second`: the
-/// camera is the pixel's second valid source (the blend's), else its selected one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A pixel that chose a camera: its samples are `samples[first..first + count]`; `rank`: 0 for
+/// the pixel's selected image, 1 for its second valid source (the blend's), and with
+/// [`Sources::Seams`] its further valid sources in score order; `score`: the camera's score at the
+/// pixel (with [`Sources::Seams`] only).
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Assignment {
     pixel: u32,
     camera: u32,
+    image: u32,
     first: u32,
     count: u32,
-    second: bool,
+    rank: u8,
+    score: f64,
 }
 
 /// How many valid sources a pixel's walk looks for: the selected image alone (the blend off: one
@@ -62,6 +67,23 @@ struct Assignment {
 pub enum Sources {
     One,
     Two,
+    /// Up to [`crate::content_seams::SEAM_SOURCES`] valid sources in score order, with their
+    /// scores: the stack of the seams moved by image content ([`TileGeometry::into_stack`]). The
+    /// selection is the same as with the others; the further sources are the candidates after the
+    /// selected one in score order with a valid sample that the ghosting filter did not reject
+    /// (unless the selection kept a rejected sample), no target across a seam.
+    Seams,
+}
+
+impl Sources {
+    /// The valid sources a walk looks for.
+    pub fn count(self) -> usize {
+        match self {
+            Sources::One => 1,
+            Sources::Two => 2,
+            Sources::Seams => usize::from(crate::content_seams::SEAM_SOURCES),
+        }
+    }
 }
 
 /// The geometry pass of a rectangle of the raster.
@@ -78,6 +100,8 @@ pub struct TileGeometry {
     /// The ray queries of the pass (a plan ray per pixel, the segments of each candidate that
     /// reached the visibility test).
     pub queries: u64,
+    /// With the ghosting filter: what it did to the rectangle's pixels.
+    pub ghost: Option<PixelCounts>,
     /// The top face and layer count of each pixel (`None`: no top point).
     pub(crate) tops: Vec<Option<(u32, u32)>>,
     assignments: Vec<Assignment>,
@@ -294,7 +318,7 @@ fn footprint(
 
 /// The candidate cameras of a rectangle: those that its box (plan rectangle by the heights of
 /// its top points) is not wholly behind.
-fn candidates(scene: &Scene<'_>, grid: &Grid, rect: &Rect, tops: &[Option<Top>]) -> Vec<usize> {
+pub(crate) fn candidates(scene: &Scene<'_>, grid: &Grid, rect: &Rect, tops: &[Option<Top>]) -> Vec<usize> {
     let (mut zlo, mut zhi) = (f64::INFINITY, f64::NEG_INFINITY);
     for t in tops.iter().flatten() {
         let z = scene.height(&t.point);
@@ -325,9 +349,33 @@ fn candidates(scene: &Scene<'_>, grid: &Grid, rect: &Rect, tops: &[Option<Top>])
 /// A camera with the visible samples of a pixel.
 type Sampled = (usize, Vec<Vector2<f64>>);
 
+/// A further valid source of a pixel ([`Sources::Seams`]): the camera, its visible samples, and
+/// its score.
+type Scored = (usize, Vec<Vector2<f64>>, f64);
+
+/// With [`Sources::Seams`]: the score of a pixel's selected camera and its further valid sources
+/// in score order.
+type More = (f64, Vec<Scored>);
+
 /// The camera a pixel chose and its visible samples, with its second valid source when one was
 /// asked for and found; or why it has none.
 type Choice = Result<(Sampled, Option<Sampled>), Failed>;
+
+/// What the ghosting filter did to a pixel's selection: it changed the selected image (the plain
+/// rule's is another), or every valid sample was rejected and the plain rule held (kept: "never
+/// empty").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Ghosted {
+    changed: bool,
+    kept: bool,
+}
+
+/// Whether the ghosting filter rejected the sample of camera `c` at pixel (i, j): a rejected
+/// sample is as an invalid one (plans/fv/dense.md §5.14a, "Ghosting filter", Effect), in the
+/// selection and in the second source. With no filter nothing is rejected.
+fn rejected(scene: &Scene<'_>, masks: Option<&Masks>, c: usize, (i, j): (u32, u32)) -> bool {
+    masks.is_some_and(|m| u32::try_from(scene.cameras[c].image).is_ok_and(|image| m.rejects(i, j, image)))
+}
 
 /// The plan position of every pixel of a rectangle, in row order.
 fn centres(grid: &Grid, rect: &Rect) -> Vec<(u32, u32, [f64; 2])> {
@@ -342,14 +390,28 @@ fn centres(grid: &Grid, rect: &Rect) -> Vec<(u32, u32, [f64; 2])> {
 }
 
 /// The geometry pass of a rectangle (crate document, "Colour"), with the CPU operation: its
-/// pixels as [`tiles_geometry_with`] gives them.
-pub fn tile_geometry(scene: &Scene<'_>, grid: &Grid, rect: Rect, sources: Sources) -> TileGeometry {
-    match tiles_geometry_with(scene, grid, std::slice::from_ref(&rect), Rays::Cpu, ROUND_WALKS, sources) {
+/// pixels as [`tiles_geometry_with`] gives them; with `masks`, the samples that the ghosting
+/// filter rejected are skipped ([`crate::ghost`]).
+pub fn tile_geometry(
+    scene: &Scene<'_>,
+    grid: &Grid,
+    rect: Rect,
+    sources: Sources,
+    masks: Option<&Masks>,
+) -> TileGeometry {
+    let rects = std::slice::from_ref(&rect);
+    match tiles_geometry_with(scene, grid, rects, Rays::Cpu, ROUND_WALKS, sources, masks) {
         Ok(mut g) if g.len() == 1 => g.swap_remove(0),
         // Not reached: the CPU operation asks no device.
         _ => {
             let n = rect.w as usize * rect.h as usize;
-            finish(scene, rect, &vec![None; n], vec![None; n], 0)
+            let part = Finished {
+                tops: &vec![None; n],
+                choices: vec![None; n],
+                ghosted: &vec![Ghosted::default(); n],
+                more: vec![None; n],
+            };
+            finish(scene, rect, part, 0, None)
         }
     }
 }
@@ -365,6 +427,10 @@ struct Part {
     slopes: Slopes,
     queries: u64,
     choices: Vec<Option<Choice>>,
+    /// What the ghosting filter did to each pixel's selection.
+    ghosted: Vec<Ghosted>,
+    /// With [`Sources::Seams`]: each selected pixel's further sources.
+    more: Vec<Option<More>>,
 }
 
 impl Part {
@@ -379,7 +445,17 @@ impl Part {
         let cams = candidates(scene, grid, &rect, &tops);
         let slopes = Slopes::new(scene, grid, &rect);
         let n = tops.len();
-        Part { rect, at, tops, cams, slopes, queries: n as u64, choices: vec![None; n] }
+        Part {
+            rect,
+            at,
+            tops,
+            cams,
+            slopes,
+            queries: n as u64,
+            choices: vec![None; n],
+            ghosted: vec![Ghosted::default(); n],
+            more: vec![None; n],
+        }
     }
 
     /// [`Part::new`] with the top points of `rays` (the plan rays' front hits on the device are
@@ -424,39 +500,70 @@ impl Part {
 }
 
 /// The selection with the CPU operation: each pixel of a part with a top point takes its
-/// candidates in score order up to the first with a valid sample.
-fn cpu_select(scene: &Scene<'_>, grid: &Grid, part: &mut Part) {
+/// candidates in score order up to the first with a valid sample that the ghosting filter did not
+/// reject; with none, the first valid sample (the plain rule: never empty).
+fn cpu_select(scene: &Scene<'_>, grid: &Grid, part: &mut Part, masks: Option<&Masks>) {
     let mut queries = 0;
+    let mut ghosted = vec![Ghosted::default(); part.tops.len()];
     let choices = (0..part.tops.len())
         .map(|p| {
             let top = part.tops[p].as_ref()?;
             let (i, j, _) = part.at[p];
             let mut ranked = part.ranked(scene, grid, p, top);
             let mut failed = Failed::NoValidImage;
+            let mut held: Option<Sampled> = None;
             while let Some(c) = ranked.next(scene) {
                 match camera_sample(scene, grid, c, top, (i, j), &mut queries) {
-                    Ok(samples) => return Some(Ok(((c, samples), None))),
+                    Ok(samples) if rejected(scene, masks, c, (i, j)) => {
+                        held.get_or_insert((c, samples));
+                    }
+                    Ok(samples) => {
+                        ghosted[p].changed = held.is_some();
+                        return Some(Ok(((c, samples), None)));
+                    }
                     Err(f) => failed = failed.max(f),
                 }
             }
-            Some(Err(failed))
+            match held {
+                Some(h) => {
+                    ghosted[p].kept = true;
+                    Some(Ok((h, None)))
+                }
+                None => Some(Err(failed)),
+            }
         })
         .collect();
     part.choices = choices;
+    part.ghosted = ghosted;
     part.queries += queries;
 }
 
 /// The second source with the CPU operation: each selected pixel of a part with a target
 /// ([`seams`]) asks the target first, then its candidates in score order after the selected one
 /// (those before it gave no valid sample), up to the first with a valid sample.
-fn cpu_second(scene: &Scene<'_>, grid: &Grid, part: &mut Part, targets: &[seams::Label]) {
+fn cpu_second(
+    scene: &Scene<'_>,
+    grid: &Grid,
+    part: &mut Part,
+    targets: &[seams::Label],
+    masks: Option<&Masks>,
+) {
     let mut queries = 0;
     for (p, target) in targets.iter().enumerate() {
         let (Some(t), Some(top)) = (target.map(|t| t as usize), part.tops[p]) else { continue };
         let Some(Ok(((sel, _), None))) = &part.choices[p] else { continue };
         let sel = *sel;
         let (i, j, _) = part.at[p];
-        let second = match camera_sample(scene, grid, t, &top, (i, j), &mut queries) {
+        // A rejected camera is skipped before its rays are cast, unless the selection kept a
+        // rejected sample (every valid sample was rejected: the plain rule holds).
+        let honour = !part.ghosted[p].kept;
+        let skip = |c: usize| honour && rejected(scene, masks, c, (i, j));
+        let first = if skip(t) {
+            Err(Failed::NoValidImage)
+        } else {
+            camera_sample(scene, grid, t, &top, (i, j), &mut queries)
+        };
+        let second = match first {
             Ok(samples) => Some((t, samples)),
             Err(_) => {
                 let mut ranked = part.ranked(scene, grid, p, &top);
@@ -467,7 +574,7 @@ fn cpu_second(scene: &Scene<'_>, grid: &Grid, part: &mut Part, targets: &[seams:
                         passed = c == sel;
                         continue;
                     }
-                    if c == t {
+                    if c == t || skip(c) {
                         continue;
                     }
                     if let Ok(samples) = camera_sample(scene, grid, c, &top, (i, j), &mut queries) {
@@ -481,6 +588,40 @@ fn cpu_second(scene: &Scene<'_>, grid: &Grid, part: &mut Part, targets: &[seams:
         if let Some(Ok((_, s))) = &mut part.choices[p] {
             *s = second;
         }
+    }
+    part.queries += queries;
+}
+
+/// The further sources with the CPU operation ([`Sources::Seams`]): each selected pixel of a part
+/// takes the score of its selected camera and then its candidates after it in score order, up to
+/// `want` with a valid sample; a camera that the ghosting filter rejected at the pixel is skipped
+/// before its rays are cast, unless the selection kept a rejected sample.
+fn cpu_more(scene: &Scene<'_>, grid: &Grid, part: &mut Part, want: usize, masks: Option<&Masks>) {
+    let mut queries = 0;
+    for p in 0..part.tops.len() {
+        let Some(top) = part.tops[p] else { continue };
+        let Some(Ok(((sel, _), None))) = &part.choices[p] else { continue };
+        let sel = *sel;
+        let (i, j, _) = part.at[p];
+        let honour = !part.ghosted[p].kept;
+        let mut ranked = part.ranked(scene, grid, p, &top);
+        let mut score = None;
+        let mut found: Vec<Scored> = Vec::new();
+        while found.len() < want
+            && let Some((c, s)) = ranked.next_scored(scene)
+        {
+            if score.is_none() {
+                score = (c == sel).then_some(s);
+                continue;
+            }
+            if honour && rejected(scene, masks, c, (i, j)) {
+                continue;
+            }
+            if let Ok(samples) = camera_sample(scene, grid, c, &top, (i, j), &mut queries) {
+                found.push((c, samples, s));
+            }
+        }
+        part.more[p] = Some((score.unwrap_or(f64::INFINITY), found));
     }
     part.queries += queries;
 }
@@ -502,9 +643,18 @@ struct Walk {
     target: Option<usize>,
     passed: Option<usize>,
     skip: Option<usize>,
+    /// The selection's first valid sample that the ghosting filter rejected, and what the filter
+    /// did to the selection; the second's walk skips rejected candidates unless the selection
+    /// kept a rejected sample.
+    held: Option<Sampled>,
+    ghosted: Ghosted,
+    /// With [`Sources::Seams`]: the further sources wanted, the score of the selected camera
+    /// (when passed over), and the sources found.
+    more: Option<(usize, Option<f64>, Vec<Scored>)>,
     /// The candidate whose segments are asked this round: the camera, its footprint, and the
-    /// first of its queries in the round's batch.
+    /// first of its queries in the round's batch; and its score.
     asked: Option<(usize, Footprint, usize)>,
+    asked_score: f64,
     /// The segments of the candidate, until they join the batch.
     segments: Vec<Segment>,
     /// The end of the walk: the pixel's choice.
@@ -522,38 +672,74 @@ impl Walk {
             target: None,
             passed: None,
             skip: None,
+            held: None,
+            ghosted: Ghosted::default(),
+            more: None,
             asked: None,
+            asked_score: f64::INFINITY,
             segments: Vec::new(),
             end: None,
         }
     }
 
-    fn second(rect: u32, pixel: u32, first: Sampled, target: usize) -> Walk {
+    /// The walk of a selected pixel's further sources ([`Sources::Seams`], as [`cpu_more`]).
+    fn more(rect: u32, pixel: u32, first: Sampled, want: usize, ghosted: Ghosted) -> Walk {
+        let passed = Some(first.0);
+        Walk {
+            first: Some(first),
+            passed,
+            ghosted,
+            more: Some((want, None, Vec::new())),
+            ..Walk::select(rect, pixel)
+        }
+    }
+
+    fn second(rect: u32, pixel: u32, first: Sampled, target: usize, ghosted: Ghosted) -> Walk {
         let passed = Some(first.0);
         Walk {
             first: Some(first),
             target: Some(target),
             passed,
             skip: Some(target),
+            ghosted,
             ..Walk::select(rect, pixel)
         }
     }
 
-    /// The next candidate of the walk.
-    fn next_candidate(&mut self, scene: &Scene<'_>, grid: &Grid, part: &Part, top: &Top) -> Option<usize> {
-        if let Some(t) = self.target.take() {
-            return Some(t);
+    /// The next candidate of the walk; the second's walk passes over the cameras that the
+    /// ghosting filter rejected at the pixel (as [`cpu_second`]).
+    fn next_candidate(
+        &mut self,
+        scene: &Scene<'_>,
+        grid: &Grid,
+        part: &Part,
+        top: &Top,
+        masks: Option<&Masks>,
+    ) -> Option<(usize, f64)> {
+        let (i, j, _) = part.at[self.pixel as usize];
+        let honour = self.first.is_some() && !self.ghosted.kept;
+        let skip = |c: usize| honour && rejected(scene, masks, c, (i, j));
+        if let Some(t) = self.target.take()
+            && !skip(t)
+        {
+            return Some((t, f64::INFINITY));
+        }
+        if self.more.as_ref().is_some_and(|m| m.2.len() >= m.0) {
+            return None;
         }
         let order = self.order.get_or_insert_with(|| part.ranked(scene, grid, self.pixel as usize, top));
-        while let Some(c) = order.next(scene) {
+        while let Some((c, score)) = order.next_scored(scene) {
             if let Some(p) = self.passed {
                 if c == p {
                     self.passed = None;
+                    if let Some(m) = &mut self.more {
+                        m.1 = Some(score);
+                    }
                 }
                 continue;
             }
-            if Some(c) != self.skip {
-                return Some(c);
+            if Some(c) != self.skip && !skip(c) {
+                return Some((c, score));
             }
         }
         None
@@ -561,14 +747,15 @@ impl Walk {
 
     /// Takes the candidates through the CPU tests up to the first that passes them and makes its
     /// segments; with no candidate left, the walk ends.
-    fn advance(&mut self, scene: &Scene<'_>, grid: &Grid, part: &Part) {
+    fn advance(&mut self, scene: &Scene<'_>, grid: &Grid, part: &Part, masks: Option<&Masks>) {
         let p = self.pixel as usize;
         let Some(top) = part.tops[p] else {
             self.end = Some(Err(self.failed));
             return;
         };
         let (i, j, _) = part.at[p];
-        while let Some(c) = self.next_candidate(scene, grid, part, &top) {
+        while let Some((c, score)) = self.next_candidate(scene, grid, part, &top, masks) {
+            self.asked_score = score;
             match footprint(scene, grid, c, &top, i, j) {
                 Ok(fp) => {
                     let centre = *scene.cameras[c].centre();
@@ -588,14 +775,19 @@ impl Walk {
                 Err(_) => {}
             }
         }
-        self.end = Some(match self.first.take() {
-            Some(f) => Ok((f, None)),
-            None => Err(self.failed),
+        self.end = Some(match (self.first.take(), self.held.take()) {
+            (Some(f), _) => Ok((f, None)),
+            (None, Some(h)) => {
+                self.ghosted.kept = true;
+                Ok((h, None))
+            }
+            (None, None) => Err(self.failed),
         });
     }
 
-    /// Reads the seen classes of the round's batch for the asked candidate.
-    fn answer(&mut self, seen: &[Seen]) {
+    /// Reads the seen classes of the round's batch for the asked candidate; the selection holds
+    /// a valid sample that the ghosting filter rejected and goes on (as [`cpu_select`]).
+    fn answer(&mut self, seen: &[Seen], scene: &Scene<'_>, part: &Part, masks: Option<&Masks>) {
         let Some((c, fp, first)) = self.asked.take() else { return };
         let result = if seen[first] != Seen::Visible {
             Err(Failed::Occlusion)
@@ -603,9 +795,26 @@ impl Walk {
             let count = if fp.k > 1 { fp.subs.len() } else { 0 };
             Ok(visible(fp, &seen[first + 1..first + 1 + count]))
         };
+        let (i, j, _) = part.at[self.pixel as usize];
         match (result, self.first.take()) {
-            (Ok(samples), None) => self.end = Some(Ok(((c, samples), None))),
-            (Ok(samples), Some(f)) => self.end = Some(Ok((f, Some((c, samples))))),
+            (Ok(samples), None) if rejected(scene, masks, c, (i, j)) => {
+                self.held.get_or_insert((c, samples));
+            }
+            (Ok(samples), None) => {
+                self.ghosted.changed = self.held.is_some();
+                self.end = Some(Ok(((c, samples), None)));
+            }
+            (Ok(samples), Some(f)) => match &mut self.more {
+                Some((want, _, found)) => {
+                    found.push((c, samples, self.asked_score));
+                    if found.len() >= *want {
+                        self.end = Some(Ok((f, None)));
+                    } else {
+                        self.first = Some(f);
+                    }
+                }
+                None => self.end = Some(Ok((f, Some((c, samples))))),
+            },
             (Err(f), None) => self.failed = self.failed.max(f),
             (Err(_), first) => self.first = first,
         }
@@ -624,9 +833,9 @@ fn rounds(
     scene: &Scene<'_>,
     grid: &Grid,
     parts: &mut [Part],
-    service: &dyn RayService,
-    window: usize,
+    (service, window): (&dyn RayService, usize),
     pending: &[(u32, u32)],
+    masks: Option<&Masks>,
     mut start: impl FnMut(&mut [Part], u32, u32) -> Walk,
 ) -> Result<(), GpuError> {
     let window = window.max(1);
@@ -643,7 +852,7 @@ fn rounds(
             break;
         }
         let parts_ref = &*parts;
-        walks.par_iter_mut().for_each(|w| w.advance(scene, grid, &parts_ref[w.rect as usize]));
+        walks.par_iter_mut().for_each(|w| w.advance(scene, grid, &parts_ref[w.rect as usize], masks));
         segments.clear();
         for w in &mut walks {
             if let Some(asked) = &mut w.asked {
@@ -659,11 +868,17 @@ fn rounds(
                 .zip(&segments)
                 .map(|(a, q)| scene.index.confirm_segment(q, a))
                 .collect();
-            walks.par_iter_mut().for_each(|w| w.answer(&seen));
+            let parts_ref = &*parts;
+            walks.par_iter_mut().for_each(|w| w.answer(&seen, scene, &parts_ref[w.rect as usize], masks));
         }
         walks.retain_mut(|w| match w.end.take() {
             Some(end) => {
-                parts[w.rect as usize].choices[w.pixel as usize] = Some(end);
+                let part = &mut parts[w.rect as usize];
+                part.choices[w.pixel as usize] = Some(end);
+                part.ghosted[w.pixel as usize] = w.ghosted;
+                if let Some((_, score, found)) = w.more.take() {
+                    part.more[w.pixel as usize] = Some((score.unwrap_or(f64::INFINITY), found));
+                }
                 false
             }
             None => true,
@@ -679,9 +894,10 @@ fn select(
     parts: &mut [Part],
     rays: Rays<'_>,
     window: usize,
+    masks: Option<&Masks>,
 ) -> Result<(), GpuError> {
     let Rays::Device(service) = rays else {
-        parts.iter_mut().for_each(|p| cpu_select(scene, grid, p));
+        parts.iter_mut().for_each(|p| cpu_select(scene, grid, p, masks));
         return Ok(());
     };
     // The pixels with a top point, in part order then pixel order: each walks once.
@@ -692,7 +908,7 @@ fn select(
             part.tops.iter().enumerate().filter(|(_, t)| t.is_some()).map(move |(p, _)| (r as u32, p as u32))
         })
         .collect();
-    rounds(scene, grid, parts, service, window, &pending, |_, r, p| Walk::select(r, p))
+    rounds(scene, grid, parts, (service, window), &pending, masks, |_, r, p| Walk::select(r, p))
 }
 
 /// The second source of every selected pixel of `parts` with a target.
@@ -703,10 +919,11 @@ fn second(
     targets: &[Vec<seams::Label>],
     rays: Rays<'_>,
     window: usize,
+    masks: Option<&Masks>,
 ) -> Result<(), GpuError> {
     let Rays::Device(service) = rays else {
         for (part, t) in parts.iter_mut().zip(targets) {
-            cpu_second(scene, grid, part, t);
+            cpu_second(scene, grid, part, t, masks);
         }
         return Ok(());
     };
@@ -721,20 +938,60 @@ fn second(
                 .map(move |(p, _)| (r as u32, p as u32))
         })
         .collect();
-    rounds(scene, grid, parts, service, window, &pending, |parts, r, p| {
+    rounds(scene, grid, parts, (service, window), &pending, masks, |parts, r, p| {
         let choice = parts[r as usize].choices[p as usize].take();
+        let ghosted = parts[r as usize].ghosted[p as usize];
         match (choice, targets[r as usize][p as usize]) {
-            (Some(Ok((first, None))), Some(t)) => Walk::second(r, p, first, t as usize),
+            (Some(Ok((first, None))), Some(t)) => Walk::second(r, p, first, t as usize, ghosted),
             // Not reached: the pending pixels are selected, with a target and no second source.
             (other, _) => {
-                Walk { end: Some(other.unwrap_or(Err(Failed::NoValidImage))), ..Walk::select(r, p) }
+                Walk { end: Some(other.unwrap_or(Err(Failed::NoValidImage))), ghosted, ..Walk::select(r, p) }
+            }
+        }
+    })
+}
+
+/// The further sources of every selected pixel of `parts` ([`Sources::Seams`]): up to `want`.
+fn more_sources(
+    scene: &Scene<'_>,
+    grid: &Grid,
+    parts: &mut [Part],
+    want: usize,
+    rays: Rays<'_>,
+    window: usize,
+    masks: Option<&Masks>,
+) -> Result<(), GpuError> {
+    let Rays::Device(service) = rays else {
+        parts.iter_mut().for_each(|part| cpu_more(scene, grid, part, want, masks));
+        return Ok(());
+    };
+    let pending: Vec<(u32, u32)> = parts
+        .iter()
+        .enumerate()
+        .flat_map(|(r, part)| {
+            part.choices
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| matches!(c, Some(Ok((_, None)))))
+                .map(move |(p, _)| (r as u32, p as u32))
+        })
+        .collect();
+    rounds(scene, grid, parts, (service, window), &pending, masks, |parts, r, p| {
+        let choice = parts[r as usize].choices[p as usize].take();
+        let ghosted = parts[r as usize].ghosted[p as usize];
+        match choice {
+            Some(Ok((first, None))) => Walk::more(r, p, first, want, ghosted),
+            // Not reached: the pending pixels are selected.
+            other => {
+                Walk { end: Some(other.unwrap_or(Err(Failed::NoValidImage))), ghosted, ..Walk::select(r, p) }
             }
         }
     })
 }
 
 /// The geometry pass of several rectangles with the ray tests of `rays` (module document, "The ray
-/// tests on the device"): for each rectangle the same result as [`tile_geometry`] of it alone.
+/// tests on the device"): for each rectangle the same result as [`tile_geometry`] of it alone
+/// (with the same `masks`, which cover the rectangles' pixels and the ring's).
 ///
 /// The pass first selects each pixel's camera, with [`Sources::Two`] together with the lattice
 /// points of the ring around the rectangles ([`seams::ring`]); it then finds each pixel's target,
@@ -757,6 +1014,7 @@ pub fn tiles_geometry_with(
     rays: Rays<'_>,
     window: usize,
     sources: Sources,
+    masks: Option<&Masks>,
 ) -> Result<Vec<TileGeometry>, GpuError> {
     let mut parts: Vec<Part> = rects
         .iter()
@@ -769,7 +1027,7 @@ pub fn tiles_geometry_with(
         }
     }
     // One selection of the rectangles' pixels and the ring's lattice points: shared rounds.
-    select(scene, grid, &mut parts, rays, window)?;
+    select(scene, grid, &mut parts, rays, window, masks)?;
     let ring = parts.split_off(rects.len());
     if sources == Sources::Two {
         let labels: BTreeMap<(u32, u32), u32> = ring
@@ -787,25 +1045,47 @@ pub fn tiles_geometry_with(
         let targets =
             seams::targets(grid, rects, |r, p| parts[r].label(p), |x, y| labels.get(&(x, y)).copied());
         drop(labels);
-        second(scene, grid, &mut parts, &targets, rays, window)?;
+        second(scene, grid, &mut parts, &targets, rays, window, masks)?;
     }
-    Ok(parts.into_iter().map(|p| finish(scene, p.rect, &p.tops, p.choices, p.queries)).collect())
+    if sources == Sources::Seams {
+        more_sources(scene, grid, &mut parts, sources.count() - 1, rays, window, masks)?;
+    }
+    Ok(parts
+        .into_iter()
+        .map(|p| {
+            let part = Finished { tops: &p.tops, choices: p.choices, ghosted: &p.ghosted, more: p.more };
+            finish(scene, p.rect, part, p.queries, masks)
+        })
+        .collect())
 }
 
-/// The geometry pass from the top point and the choice of each pixel.
+/// The pixels of a rectangle when its pass ends: the top point, the choice and what the ghosting
+/// filter did, of each.
+struct Finished<'a> {
+    tops: &'a [Option<Top>],
+    choices: Vec<Option<Choice>>,
+    ghosted: &'a [Ghosted],
+    more: Vec<Option<More>>,
+}
+
+/// The geometry pass from the top point and the choice of each pixel; with `masks`, the counts of
+/// the ghosting filter.
 fn finish(
     scene: &Scene<'_>,
     rect: Rect,
-    tops: &[Option<Top>],
-    choices: Vec<Option<Choice>>,
+    part: Finished<'_>,
     queries: u64,
+    masks: Option<&Masks>,
 ) -> TileGeometry {
+    let Finished { tops, choices, ghosted, mut more } = part;
+    let mut ghost = masks.map(|_| PixelCounts::default());
     let mut out = TileGeometry {
         rect,
         pixels: Pixels::empty(rect.w, rect.h, Reason::SurfaceGap),
         second: Second::none(rect.w as usize * rect.h as usize),
         layered: 0,
         queries,
+        ghost: None,
         tops: tops.iter().map(|t| t.map(|t| (t.face, t.layers))).collect(),
         assignments: Vec::new(),
         samples: Vec::new(),
@@ -818,26 +1098,50 @@ fn finish(
         match choice {
             None => {}
             Some(Ok(((c, samples), second))) => {
+                if let (Some(g), Some(m)) = (ghost.as_mut(), masks) {
+                    let (i, j) = (rect.x0 + p as u32 % rect.w, rect.y0 + p as u32 / rect.w);
+                    g.add(m.class_at(i, j), ghosted[p].changed, ghosted[p].kept);
+                }
                 out.pixels.state[p] = State::Observed as u8;
                 out.pixels.reason[p] = Reason::None as u8;
                 out.pixels.source[p] = id(c);
+                let (score, further) = more[p].take().unwrap_or((0.0, Vec::new()));
                 out.assignments.push(Assignment {
                     pixel: p as u32,
                     camera: c as u32,
+                    image: id(c),
                     first: out.samples.len() as u32,
                     count: samples.len() as u32,
-                    second: false,
+                    rank: 0,
+                    score,
                 });
                 out.samples.extend(samples);
+                // The further sources (with seams by content); one whose image id does not fit
+                // is not used.
+                for (c, samples, score) in further.into_iter().filter(|(c, _, _)| id(*c) != NO_SOURCE) {
+                    let rank = out.assignments.last().map_or(0, |a| a.rank) + 1;
+                    out.assignments.push(Assignment {
+                        pixel: p as u32,
+                        camera: c as u32,
+                        image: id(c),
+                        first: out.samples.len() as u32,
+                        count: samples.len() as u32,
+                        rank,
+                        score,
+                    });
+                    out.samples.extend(samples);
+                }
                 // A second source whose image id does not fit is not used (the pixel keeps one).
                 if let Some((c2, samples)) = second.filter(|(c2, _)| id(*c2) != NO_SOURCE) {
                     out.second.source[p] = id(c2);
                     out.assignments.push(Assignment {
                         pixel: p as u32,
                         camera: c2 as u32,
+                        image: id(c2),
                         first: out.samples.len() as u32,
                         count: samples.len() as u32,
-                        second: true,
+                        rank: 1,
+                        score: 0.0,
                     });
                     out.samples.extend(samples);
                 }
@@ -851,6 +1155,7 @@ fn finish(
             }
         }
     }
+    out.ghost = ghost;
     out
 }
 
@@ -869,7 +1174,12 @@ fn linear_table() -> &'static [f64; 256] {
 /// numbers; the border pixels are repeated outside the grid), from `image`: the photo's pixels
 /// from column `origin.0` and row `origin.1` on, which hold the four it reads
 /// ([`TileGeometry::photo_part`]).
-fn bilinear(image: &Image<'_>, size: (u32, u32), origin: (u32, u32), p: &Vector2<f64>) -> [f64; 3] {
+pub(crate) fn bilinear(
+    image: &Image<'_>,
+    size: (u32, u32),
+    origin: (u32, u32),
+    p: &Vector2<f64>,
+) -> [f64; 3] {
     let lin = linear_table();
     let (w, h) = (i64::from(size.0), i64::from(size.1));
     let (x0, y0) = (p.x.floor(), p.y.floor());
@@ -950,7 +1260,11 @@ impl TileGeometry {
         }
         for (a, rgb) in chose.zip(colours) {
             let p = a.pixel as usize;
-            let to = if a.second { &mut self.second.rgb } else { &mut self.pixels.rgb };
+            let to = match a.rank {
+                0 => &mut self.pixels.rgb,
+                1 => &mut self.second.rgb,
+                _ => continue,
+            };
             to[3 * p..3 * p + 3].copy_from_slice(rgb);
         }
         true
@@ -971,15 +1285,36 @@ impl TileGeometry {
         (self.pixels, self.second, out)
     }
 
+    /// The pixels with their states and reasons, every valid source of each pixel in score order
+    /// with its score (no colour yet: [`crate::content_seams::Stack`]), and the request of each
+    /// camera that a pixel found ([`TileGeometry::into_requests`]): the geometry pass of
+    /// [`Sources::Seams`]. The colours of a camera's request come in pixel order, and a pixel
+    /// finds a camera once, so the stack's sources take them in the stack's order.
+    pub fn into_stack(self) -> (Pixels, crate::content_seams::Stack, BTreeMap<usize, Request>) {
+        let n = self.pixels.state.len();
+        let mut per: Vec<Vec<crate::content_seams::Source>> = vec![Vec::new(); n];
+        // The assignments of a pixel come in rank order.
+        for a in &self.assignments {
+            per[a.pixel as usize].push(crate::content_seams::Source {
+                image: a.image,
+                score: a.score,
+                rgb: [0; 3],
+            });
+        }
+        let stack = crate::content_seams::Stack::from_pixels(self.rect.w, self.rect.h, per);
+        let (pixels, _, requests) = self.into_requests();
+        (pixels, stack, requests)
+    }
+
     /// The camera index that each pixel chose and its second valid source, in row order.
     pub fn chosen(&self) -> Vec<(Option<usize>, Option<usize>)> {
         let mut out = vec![(None, None); self.tops.len()];
         for a in &self.assignments {
             let o = &mut out[a.pixel as usize];
-            if a.second {
-                o.1 = Some(a.camera as usize);
-            } else {
-                o.0 = Some(a.camera as usize);
+            match a.rank {
+                0 => o.0 = Some(a.camera as usize),
+                1 => o.1 = Some(a.camera as usize),
+                _ => {}
             }
         }
         out
@@ -1004,19 +1339,21 @@ pub fn colour_rect<'i>(
     rect: Rect,
     photo: impl FnMut(usize) -> Option<Image<'i>>,
 ) -> Option<(Pixels, u64)> {
-    colour_layers(scene, grid, rect, Sources::One, photo).map(|(px, _, layered)| (px, layered))
+    colour_layers(scene, grid, rect, Sources::One, None, photo).map(|(px, _, layered)| (px, layered))
 }
 
 /// [`colour_rect`] with the sources `sources`: the pixels coloured from their selected images,
-/// and with [`Sources::Two`] their second valid sources coloured too (the blend's layers).
+/// and with [`Sources::Two`] their second valid sources coloured too (the blend's layers); with
+/// `masks`, the samples that the ghosting filter rejected are skipped.
 pub fn colour_layers<'i>(
     scene: &Scene<'_>,
     grid: &Grid,
     rect: Rect,
     sources: Sources,
+    masks: Option<&Masks>,
     mut photo: impl FnMut(usize) -> Option<Image<'i>>,
 ) -> Option<(Pixels, Second, u64)> {
-    let mut g = tile_geometry(scene, grid, rect, sources);
+    let mut g = tile_geometry(scene, grid, rect, sources, masks);
     for c in g.cameras() {
         let size = scene.cameras[c].model.size();
         let image = photo(c)?;

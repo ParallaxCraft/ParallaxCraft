@@ -18,6 +18,13 @@
 //! a named device ([`lock_file_of`]) `gpu-<device>.lock` and its `.2`. A hold of both locks them
 //! in that order. A runner with no record has the places of its process only.
 //!
+//! A task whose device buffers live under the lease (`TaskKind::gpu_memory_under_lease`) also
+//! holds the device's lease memory ([`DeviceHold::take_memory_until`], its own lock file) from
+//! before its first device part to after its last, and the device only for each device part:
+//! other tasks' passes run between its parts, and a second such task waits for the memory, so
+//! admission's one count of the largest lease memory stays true (pxc-fssj). The memory is taken
+//! before the device, never while holding it, so the two never wait on each other.
+//!
 //! Each physical GPU has its own lease (plans/fv/jobs.md §4.7 "GPU slots": a node with two GPUs
 //! runs two tasks' device parts at once): the places of this process are counted per lock file,
 //! and each device has its own files.
@@ -27,7 +34,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parallaxcraft_pipeline::task::TaskFailure;
 
@@ -42,6 +49,18 @@ pub fn lock_file_of(device: &str) -> String {
         device.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
     format!("gpu-{name}.lock")
 }
+
+/// The lock file of the lease memory of the device whose place lock is `lock`: `<lock>.memory`
+/// ([`DeviceHold::take_memory_until`]).
+pub fn memory_file_of(lock: &Path) -> PathBuf {
+    let mut name = lock.as_os_str().to_owned();
+    name.push(".memory");
+    PathBuf::from(name)
+}
+
+/// The key of the lease memory among this process's places when there is no lock file (a
+/// device's key is its lock file's absolute path, or empty).
+const MEMORY_KEY: &str = "<lease memory>";
 
 /// The places of the device.
 const PLACES: u32 = 2;
@@ -83,21 +102,71 @@ impl DeviceHold {
     /// wait with [`TaskFailure::Cancelled`]; a lock file that cannot be opened is a storage
     /// failure.
     pub fn take(lock: Option<&Path>, cancel: &AtomicBool, shared: bool) -> Result<Self, TaskFailure> {
+        Self::take_until(lock, cancel, shared, None)?
+            .ok_or_else(|| TaskFailure::DeviceLost("a wait for the device with no end ended".into()))
+    }
+
+    /// [`DeviceHold::take`] that waits until `until` at most: `None` when the device is still held
+    /// by another task then (the places this wait had taken are given back). With no `until`, it
+    /// waits as long as [`DeviceHold::take`].
+    pub fn take_until(
+        lock: Option<&Path>,
+        cancel: &AtomicBool,
+        shared: bool,
+        until: Option<Instant>,
+    ) -> Result<Option<Self>, TaskFailure> {
         let places = if shared { 1 } else { PLACES };
-        let device = lock.map(Path::to_path_buf).unwrap_or_default();
+        let key = lock.map(Path::to_path_buf).unwrap_or_default();
+        Self::take_places(key, lock, PLACES, places, cancel, until)
+    }
+
+    /// The lease memory of the device of `lock` (plans/speed.md §S3 "Who holds the GPU when"):
+    /// held by one task at a time, across the threads of this process and through the lock file
+    /// [`memory_file_of`] across processes, independent of the device's places. A task whose
+    /// device buffers live under the lease (`TaskKind::gpu_memory_under_lease`) holds it while
+    /// it has any, and takes the device only for its device parts, so the device runs other
+    /// tasks' passes between them while no second such task allocates beside its buffers. It
+    /// waits until `until` at most (`None`: as long as it takes), as [`DeviceHold::take_until`].
+    pub fn take_memory_until(
+        lock: Option<&Path>,
+        cancel: &AtomicBool,
+        until: Option<Instant>,
+    ) -> Result<Option<Self>, TaskFailure> {
+        let file = lock.map(memory_file_of);
+        let key = file.clone().unwrap_or_else(|| PathBuf::from(MEMORY_KEY));
+        Self::take_places(key, file.as_deref(), 1, 1, cancel, until)
+    }
+
+    /// Holds `places` of the `total` places of `key` in this process, then the lock files of as
+    /// many of `lock`'s places (`places` < `total`: the first free one; else all, in order).
+    fn take_places(
+        key: PathBuf,
+        lock: Option<&Path>,
+        total: u32,
+        places: u32,
+        cancel: &AtomicBool,
+        until: Option<Instant>,
+    ) -> Result<Option<Self>, TaskFailure> {
+        let past = || until.is_some_and(|u| Instant::now() >= u);
+        let device = key;
         {
             let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
-            while held.get(&device).copied().unwrap_or(0) + places > PLACES {
+            while held.get(&device).copied().unwrap_or(0) + places > total {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(TaskFailure::Cancelled);
                 }
-                held = RELEASED.wait_timeout(held, POLL * 10).unwrap_or_else(PoisonError::into_inner).0;
+                if past() {
+                    return Ok(None);
+                }
+                let wait =
+                    until.map_or(POLL * 10, |u| u.saturating_duration_since(Instant::now()).min(POLL * 10));
+                held = RELEASED.wait_timeout(held, wait).unwrap_or_else(PoisonError::into_inner).0;
             }
             *held.entry(device.clone()).or_default() += places;
         }
         // From here the places are ours: a hold that drops releases them.
         let mut hold = DeviceHold { device, places, files: Vec::new() };
-        let Some(path) = lock else { return Ok(hold) };
+        let Some(path) = lock else { return Ok(Some(hold)) };
         let storage =
             |p: &Path, e: std::io::Error| TaskFailure::Storage(format!("the GPU lock {}: {e}", p.display()));
         if let Some(folder) = path.parent() {
@@ -111,9 +180,10 @@ impl DeviceHold {
                 .open(p)
                 .map_err(|e| storage(p, e))
         };
-        if shared {
+        if places < total {
             // Either place: the first that is free.
-            let mut files = vec![open(&place_file(path, 0))?, open(&place_file(path, 1))?];
+            let mut files =
+                (0..total as usize).map(|k| open(&place_file(path, k))).collect::<Result<Vec<_>, _>>()?;
             loop {
                 let mut free = None;
                 for (k, file) in files.iter().enumerate() {
@@ -126,27 +196,34 @@ impl DeviceHold {
                 }
                 if let Some(k) = free {
                     hold.files.push(files.swap_remove(k));
-                    return Ok(hold);
+                    return Ok(Some(hold));
                 }
                 if cancel.load(Ordering::Relaxed) {
                     return Err(TaskFailure::Cancelled);
                 }
+                if past() {
+                    return Ok(None);
+                }
                 std::thread::sleep(POLL);
             }
         }
-        // Both places, in their order, so two holds that want both never wait on each other.
-        for k in 0..PLACES as usize {
+        // Every place, in their order, so two holds that want all never wait on each other.
+        for k in 0..total as usize {
             let p = place_file(path, k);
             let file = open(&p)?;
             while !craft_atomic_publish::try_lock_exclusive(&file).map_err(|e| storage(&p, e))? {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(TaskFailure::Cancelled);
                 }
+                if past() {
+                    // The place already locked goes back with the hold.
+                    return Ok(None);
+                }
                 std::thread::sleep(POLL);
             }
             hold.files.push(file);
         }
-        Ok(hold)
+        Ok(Some(hold))
     }
 }
 
@@ -221,6 +298,60 @@ mod tests {
         // process lets go.
         drop(other);
         drop(DeviceHold::take(Some(&path), &never, false).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wait with an end (a C10 colour round, pxc-2qe1): while another process holds the second
+    /// place it gives up in time, and gives back the first place it had locked and its places in
+    /// this process, so neither another process nor this one is kept off the device; once the
+    /// device is free it holds it. Catches a give-up that keeps a lock (the device stuck for every
+    /// other task) or waits on past its end.
+    #[test]
+    fn a_wait_with_an_end_gives_up_and_gives_back_what_it_took() {
+        let dir = std::env::temp_dir().join(format!("pxc-device-until-{}", std::process::id()));
+        let path = dir.join(LOCK_FILE);
+        let never = AtomicBool::new(false);
+        drop(DeviceHold::take(Some(&path), &never, false).unwrap());
+        let other = std::fs::OpenOptions::new().write(true).open(place_file(&path, 1)).unwrap();
+        assert!(craft_atomic_publish::try_lock_exclusive(&other).unwrap());
+        let started = Instant::now();
+        let until = Some(started + Duration::from_millis(40));
+        assert!(DeviceHold::take_until(Some(&path), &never, false, until).unwrap().is_none());
+        assert!(started.elapsed() < Duration::from_secs(2), "the wait went on past its end");
+        let first = std::fs::OpenOptions::new().write(true).open(place_file(&path, 0)).unwrap();
+        assert!(craft_atomic_publish::try_lock_exclusive(&first).unwrap(), "the first place stayed locked");
+        drop((first, other));
+        let until = Some(Instant::now() + Duration::from_secs(5));
+        let hold = DeviceHold::take_until(Some(&path), &never, false, until).unwrap();
+        assert!(hold.is_some(), "a free device was not taken");
+        drop(hold);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The lease memory (pxc-fssj): one holder at a time, across threads of one process and
+    /// through its lock file, while the device's places stay free for other tasks' device parts
+    /// beside it. Catches a memory hold that also holds the device (the fuse's CPU work blocks
+    /// every GPU task again) and two lease-memory tasks allocating at once (past admission's one
+    /// count of the largest).
+    #[test]
+    fn the_lease_memory_goes_to_one_task_and_leaves_the_device_free() {
+        let dir = std::env::temp_dir().join(format!("pxc-device-memory-{}", std::process::id()));
+        let path = dir.join(LOCK_FILE);
+        let never = AtomicBool::new(false);
+        let memory = DeviceHold::take_memory_until(Some(&path), &never, None).unwrap().unwrap();
+        // The device beside it, whole, at once.
+        let device = DeviceHold::take_until(Some(&path), &never, false, Some(Instant::now())).unwrap();
+        assert!(device.is_some(), "the lease memory held the device");
+        drop(device);
+        // A second memory hold waits: in this process, and through the file in another.
+        let soon = || Some(Instant::now() + Duration::from_millis(30));
+        assert!(DeviceHold::take_memory_until(Some(&path), &never, soon()).unwrap().is_none());
+        drop(memory);
+        let other = std::fs::OpenOptions::new().write(true).open(memory_file_of(&path)).unwrap();
+        assert!(craft_atomic_publish::try_lock_exclusive(&other).unwrap(), "the memory's file stayed locked");
+        assert!(DeviceHold::take_memory_until(Some(&path), &never, soon()).unwrap().is_none());
+        drop(other);
+        assert!(DeviceHold::take_memory_until(Some(&path), &never, soon()).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

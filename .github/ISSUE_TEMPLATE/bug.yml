@@ -1,0 +1,43 @@
+name: Bug report
+description: Something fails, crashes, or gives a wrong result
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you got instead. Error messages in full.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: The command or pipeline file, the steps in the desktop program, and the photos (how many, which camera; a link if you can share them).
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `parallaxcraft-cli --version`, and where you got it (nightly, a release, brew, scoop, nix, built from source).
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: e.g. Ubuntu 24.04, Windows 11 24H2, macOS 15.2
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver
+      placeholder: e.g. NVIDIA RTX 4070, driver 570.x; Apple M2; none (--gpu off)
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `parallaxcraft-cli doctor`
+      description: It checks the GPUs, folders and versions of this machine.
+      render: text

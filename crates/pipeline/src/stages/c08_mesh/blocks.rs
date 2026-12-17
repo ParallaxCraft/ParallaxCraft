@@ -298,9 +298,9 @@ fn read_cubes(store: &dyn ArtifactStore, name: &ContentHash, kept: bool) -> Resu
     })
 }
 
-/// The header of a `c08.field` artifact (chunks: 10 keys, 11 u, 12 band, 13 supported) and of a
-/// `c08.part` (chunks: 10 vertex identities, 11 positions, 12 levels, 13 supported, 14 patches,
-/// 15 triangles): the block, the tree's depth, its leaves and those with a vote, and the leaves
+/// The header of a `c08.field` artifact (chunks: 10 keys, 11 u, 12 band, 13 supported, 14 the maps
+/// agreeing, 15 the maps seeing through) and of a `c08.part` (chunks: 10 vertex identities, 11
+/// positions, 12 levels, 13 marks: [`SUPPORTED`] and [`AGREED`], 14 patches, 15 triangles): the block, the tree's depth, its leaves and those with a vote, and the leaves
 /// of the whole tree the solve made (the block's padded region).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -316,23 +316,30 @@ pub(super) struct BlockHeader {
     pub tree: u64,
 }
 
+/// The marks of a vertex of a `c08.part` (chunk 13, a byte each): supported, agreed.
+pub(super) const SUPPORTED: u8 = 1;
+pub(super) const AGREED: u8 = 2;
+
 fn read_field(store: &dyn ArtifactStore, name: &ContentHash) -> Result<(BlockHeader, Field), TaskFailure> {
-    let (h, c): (BlockHeader, _) = read_container(store, name, FIELD_KIND, &[10, 11, 12, 13])?;
+    let (h, c): (BlockHeader, _) = read_container(store, name, FIELD_KIND, &[10, 11, 12, 13, 14, 15])?;
     let f = Field {
         keys: read_u64s(&c[0]),
         u: read_f32s(&c[1]),
         band: c[2].clone(),
         supported: c[3].iter().map(|b| *b != 0).collect(),
+        agree: c[4].clone(),
+        through: c[5].clone(),
     };
     let n = f.keys.len();
-    if f.u.len() != n || f.band.len() != n || f.supported.len() != n {
+    let lens = [f.u.len(), f.band.len(), f.supported.len(), f.agree.len(), f.through.len()];
+    if lens.iter().any(|len| *len != n) {
         return Err(wrong_input(format!("the field {name} has layers of other lengths")));
     }
     Ok((h, f))
 }
 
 /// The chunks of a `c08.part`, decoded: 10 the vertex identities, 11 the positions, 14 the
-/// patches, 15 the triangles (12 the levels: [`read_f32s`]; 13 the support: a byte each).
+/// patches, 15 the triangles (12 the levels: [`read_f32s`]; 13 the marks: a byte each).
 pub(super) fn read_ids(b: &[u8]) -> Vec<u128> {
     b.as_chunks::<16>().0.iter().map(|b| u128::from_le_bytes(*b)).collect()
 }
@@ -380,7 +387,13 @@ pub(super) fn read_part(
         return Err(wrong_input(format!("the part {name} has vertex layers of other lengths")));
     }
     let vertices = (0..ids.len())
-        .map(|i| Vertex { id: ids[i], at: at[i], level: levels[i], supported: c[3][i] != 0 })
+        .map(|i| Vertex {
+            id: ids[i],
+            at: at[i],
+            level: levels[i],
+            supported: c[3][i] & SUPPORTED != 0,
+            agreed: c[3][i] & AGREED != 0,
+        })
         .collect();
     let patches = read_patches(&c[4]);
     let triangles = read_triangles(&c[5]);
@@ -390,6 +403,10 @@ pub(super) fn read_part(
         return Err(wrong_input(format!("the part {name} has patches or triangles past its layers")));
     }
     Ok((h, mesh::Dual { vertices, patches, triangles }))
+}
+
+fn mark(on: bool, bit: u8) -> u8 {
+    if on { bit } else { 0 }
 }
 
 pub(super) fn node_name(node: u64) -> String {
@@ -754,6 +771,8 @@ impl TaskKind for SolveTask {
                 (11, n, f32s(&field.u), [4, 1]),
                 (12, n, field.band, [1, 1]),
                 (13, n, field.supported.iter().map(|s| u8::from(*s)).collect(), [1, 1]),
+                (14, n, field.agree, [1, 1]),
+                (15, n, field.through, [1, 1]),
             ],
         )
     }
@@ -822,7 +841,15 @@ impl TaskKind for MeshTask {
                 (10, n, dual.vertices.iter().flat_map(|v| v.id.to_le_bytes()).collect(), [8, 2]),
                 (11, n, at, [8, 3]),
                 (12, n, f32s(&levels), [4, 1]),
-                (13, n, dual.vertices.iter().map(|v| u8::from(v.supported)).collect(), [1, 1]),
+                (
+                    13,
+                    n,
+                    dual.vertices
+                        .iter()
+                        .map(|v| mark(v.supported, SUPPORTED) | mark(v.agreed, AGREED))
+                        .collect(),
+                    [1, 1],
+                ),
                 (14, dual.patches.len() as u64, patches, [4, 5]),
                 (
                     15,

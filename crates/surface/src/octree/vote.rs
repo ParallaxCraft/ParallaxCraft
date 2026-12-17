@@ -12,7 +12,11 @@
 //! over [−1, +1]; behind the band it votes inside (the first bin) down to `inside` cell edges
 //! and 1.5 bands, or not at all (`inside` 0). Weights: `front_weight` down to `front_until`
 //! bands behind the surface, `behind_weight` deeper. Counts saturate. The maps vote in their
-//! stable order, so the sums do not depend on threads. Two rules (`vote_rule`):
+//! stable order, so the sums do not depend on threads. Each cell also counts the maps that agree
+//! with it, whose surface lies within its reach (the band, or the cell's edge where that is more)
+//! of its centre along the ray, and the maps that see through it, whose surface lies further
+//! behind; a map whose pixel is too coarse to vote in the cell (faded out) counts too: the
+//! trimming keeps a vertex by them ([`OctreeParams::agrees`]). Two rules (`vote_rule`):
 //!
 //! - **0**: the pyramid holds the nearest depth of the valid pixels below (a coarse cell is never
 //!   called empty in front of a near surface), read at the nearest pixel at the level whose pixel
@@ -344,6 +348,32 @@ pub struct Votes {
     pub hist: Vec<[f32; BINS]>,
     /// The maps that voted in the band (not free space), saturating.
     pub band: Vec<u8>,
+    /// The maps that agree with the cell and that see through it ([`Seen`]), saturating.
+    pub agree: Vec<u8>,
+    pub through: Vec<u8>,
+}
+
+/// What the maps say of one cell beside its histogram, each a count of maps, saturating: in the
+/// band; agreeing (their surface within the cell's reach, the band or its edge where that is
+/// more, of its centre along the ray); seeing through it (their surface further behind).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Seen {
+    pub band: u8,
+    pub agree: u8,
+    pub through: u8,
+}
+
+impl Seen {
+    /// Counts one map whose surface lies `along` behind the cell's centre on the ray (negative: in
+    /// front), with the band `band` and the cell's edge `edge` (model units).
+    fn count(&mut self, along: f64, band: f64, edge: f64) {
+        let reach = band.max(edge);
+        if along.abs() <= reach {
+            self.agree = self.agree.saturating_add(1);
+        } else if along > reach {
+            self.through = self.through.saturating_add(1);
+        }
+    }
 }
 
 /// The bin centres, evenly over [−1, +1] with both ends.
@@ -376,8 +406,8 @@ pub fn vote_keys(
     const CHUNK: usize = 1 << 14;
     let n = keys.len();
     let mut hist = vec![[0f32; BINS]; n];
-    let mut band = vec![0u8; n];
-    hist.par_chunks_mut(CHUNK).zip(band.par_chunks_mut(CHUNK)).enumerate().try_for_each(|(ci, (h, b))| {
+    let mut seen = vec![Seen::default(); n];
+    hist.par_chunks_mut(CHUNK).zip(seen.par_chunks_mut(CHUNK)).enumerate().try_for_each(|(ci, (h, b))| {
         if cancel() {
             return Err(Cancelled);
         }
@@ -398,7 +428,10 @@ pub fn vote_keys(
         }
         Ok(())
     })?;
-    Ok(Votes { hist, band })
+    let band = seen.iter().map(|s| s.band).collect();
+    let agree = seen.iter().map(|s| s.agree).collect();
+    let through = seen.iter().map(|s| s.through).collect();
+    Ok(Votes { hist, band, agree, through })
 }
 
 /// Adds a vote at `t` (the distance in bands, + in front) of `weight`: the last bin in front of
@@ -428,7 +461,7 @@ fn vote_reference(
     edge: f64,
     params: &OctreeParams,
     hist: &mut [f32; BINS],
-    band_count: &mut u8,
+    seen: &mut Seen,
 ) {
     let view = &map.view;
     let xc = view.pose.scene_to_camera(x);
@@ -447,9 +480,6 @@ fn vote_reference(
     }
     let ratio = s / r;
     let fade = ((params.fade[1] - ratio) / (params.fade[1] - params.fade[0])).clamp(0.0, 1.0);
-    if fade <= 0.0 {
-        return;
-    }
     let scale = f64::from(1u32 << level);
     let Some((d, rho)) = pyr.bilinear(map, level, (u + 0.5) / scale - 0.5, (v + 0.5) / scale - 0.5) else {
         return;
@@ -460,6 +490,11 @@ fn vote_reference(
     }
     let ray = view.ray(u, v).norm();
     let t = (d - xc.z) * ray / band;
+    // A map whose pixel is too coarse to vote in the cell still agrees with it or sees through it.
+    seen.count(t * band, band, edge);
+    if fade <= 0.0 {
+        return;
+    }
     if t < -1.0 && (params.inside <= 0.0 || (t + 1.5) * band < -params.inside * edge) {
         return;
     }
@@ -471,7 +506,7 @@ fn vote_reference(
     } * fade;
     add_vote(hist, t, weight, params.saturation);
     if t.abs() <= 1.0 {
-        *band_count = band_count.saturating_add(1);
+        seen.band = seen.band.saturating_add(1);
     }
 }
 
@@ -484,7 +519,7 @@ fn vote_one(
     rv: f64,
     params: &OctreeParams,
     hist: &mut [f32; BINS],
-    band_count: &mut u8,
+    seen: &mut Seen,
 ) {
     let view = &map.view;
     let xc = view.pose.scene_to_camera(x);
@@ -509,12 +544,14 @@ fn vote_one(
     let pixel = d / focal * s;
     let ratio = 0.71 * pixel / rv;
     let fade = ((params.fade[1] - ratio) / (params.fade[1] - params.fade[0])).clamp(0.0, 1.0);
-    if fade <= 0.0 {
-        return;
-    }
     let radius = if level == 0 { f64::from(map.radius[(py * w + px) as usize]).max(pixel) } else { pixel };
     let ray = view.ray(u, v).norm();
     let t = (d - xc.z) * ray / (params.sigma * radius);
+    // A map whose pixel is too coarse to vote in the cell still agrees with it or sees through it.
+    seen.count((d - xc.z) * ray, params.sigma * radius, edge);
+    if fade <= 0.0 {
+        return;
+    }
     let fade = fade as f32;
     let sat = params.saturation;
     if t > 1.0 {
@@ -532,6 +569,80 @@ fn vote_one(
     let in_band = t >= -1.0;
     add_vote(hist, t, weight, sat);
     if in_band {
-        *band_count = band_count.saturating_add(1);
+        seen.band = seen.band.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use parallaxcraft_artifact::depth::VolumeBox;
+    use parallaxcraft_artifact::surface::CandidatesHeader;
+    use parallaxcraft_mvs::DepthParams;
+
+    use super::*;
+    use crate::octree::Prepared;
+    use crate::tests::{frame, maps, plane};
+
+    /// A map agrees with a cell its surface passes within the cell's reach of (the band, or the
+    /// edge of a coarse cell), sees through a cell its surface lies further behind, and neither
+    /// for a cell behind its surface: the evidence by which the trimming leaves a hole open
+    /// (pxc-g952). Five cameras at z = 0 see a plane at z = 4; the volume reaches far in front of
+    /// it.
+    #[test]
+    fn maps_agree_at_their_surface_and_see_through_the_cells_in_front_of_it() -> Result<(), String> {
+        let mut scene = plane(4.0, 0.0, 5);
+        scene.volume = VolumeBox::axis_aligned([-1.5, -1.0, 1.5], [1.5, 1.0, 4.75]);
+        let truths = maps(&scene, &DepthParams::default())?;
+        let images: Vec<DepthImage> = truths.iter().map(|t| DepthImage::of_samples(&t.map)).collect();
+        let params = OctreeParams::default();
+        let header = CandidatesHeader {
+            frame: frame(),
+            work_volume: scene.volume,
+            resolution: 0.05,
+            kernel: "test".into(),
+            params: BTreeMap::new(),
+            rejected: 0,
+            voxels: None,
+            pieces: None,
+        };
+        let p = Prepared::new(&images, header, &params, &|| false).map_err(|e| e.to_string())?;
+        let pyramids: Vec<Pyramid> = images.iter().map(|m| Pyramid::new(m, params.vote_rule == 1)).collect();
+        let votes =
+            vote(&p.fine, &p.lattice, &images, &pyramids, &params, &|| false).map_err(|_| "cancelled")?;
+        // No band is wider than sigma of the largest sample radius.
+        let band =
+            params.sigma * f64::from(images.iter().flat_map(|m| &m.radius).fold(0f32, |a, r| a.max(*r)));
+        let (mut on, mut on_agreed, mut front, mut front_seen) = (0, 0, 0, 0);
+        for (i, k) in p.fine.keys.iter().enumerate() {
+            let size = 1u32 << (p.fine.depth - level_of(*k));
+            let g = corner(*k, p.fine.depth).map(|c| f64::from(c) + f64::from(size) / 2.0);
+            let z = p.lattice.to_internal(&Vector3::from(g)).z;
+            let edge = p.lattice.cell * f64::from(size);
+            let (agree, through) = (votes.agree[i], votes.through[i]);
+            if (z - 4.0).abs() < 0.05 {
+                on += 1;
+                on_agreed += usize::from(agree >= 3);
+                assert_eq!(through, 0, "a cell on the surface seen through at z {z}");
+            } else if z < 4.0 - band.max(edge) - 0.05 {
+                front += 1;
+                assert_eq!(agree, 0, "a cell {} in front of the surface agreed at z {z}", 4.0 - z);
+                // Every map that votes in it votes free space and sees through it.
+                if votes.hist[i].iter().any(|c| *c > 0.0) {
+                    front_seen += 1;
+                    assert!(
+                        through > 0 && !params.agrees(agree, through),
+                        "z {z}: {through} maps saw through"
+                    );
+                }
+            } else if z > 4.05 {
+                assert_eq!(through, 0, "a cell behind the surface seen through at z {z}");
+            }
+        }
+        assert!(on > 50 && front > 10, "cells on the plane {on}, in front {front}");
+        assert!(on_agreed as f64 > 0.9 * on as f64, "{on_agreed} of {on} cells on the plane agreed");
+        assert!(front_seen > 10, "{front_seen} of {front} cells in front voted in");
+        Ok(())
     }
 }

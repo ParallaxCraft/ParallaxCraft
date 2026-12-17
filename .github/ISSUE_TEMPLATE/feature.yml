@@ -1,0 +1,21 @@
+name: Feature request
+description: A format, a setting, a platform, or a step you need
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you want to do
+      description: The task or the result you are after, and what stops you today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How it could work
+      description: Optional. A command, a setting, a file format (with a link to its specification), or how another program does it.
+  - type: textarea
+    id: data
+    attributes:
+      label: Your data
+      description: Optional. The kind of photos (drone, phone, full-frame, fisheye), how many, and the size of the area or object.

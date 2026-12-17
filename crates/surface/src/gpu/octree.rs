@@ -792,6 +792,8 @@ impl<'r> Solve<'r> {
         let mut out = Solved {
             u: vec![0f32; self.cells],
             band: vec![0u8; self.cells],
+            agree: vec![0u8; self.cells],
+            through: vec![0u8; self.cells],
             voted: 0,
             voted_at: vec![false; self.cells],
         };
@@ -832,8 +834,10 @@ impl<'r> Solve<'r> {
             for (w, i) in words.as_chunks::<2>().0.iter().zip(cells) {
                 out.u[*i as usize] = f32::from_bits(w[0]);
                 out.band[*i as usize] = (w[1] & 255) as u8;
-                out.voted += u64::from(w[1] >> 8);
-                out.voted_at[*i as usize] = w[1] >> 8 != 0;
+                out.agree[*i as usize] = (w[1] >> 16 & 255) as u8;
+                out.through[*i as usize] = (w[1] >> 24) as u8;
+                out.voted += u64::from(w[1] >> 8 & 1);
+                out.voted_at[*i as usize] = w[1] >> 8 & 1 != 0;
             }
         }
         Ok(out)
