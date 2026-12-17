@@ -45,57 +45,68 @@ jobs:
         if: runner.os != 'Windows'
         # pxc-5ugy: a test reads the internal reference run, which snapshots leave out
         run: cargo test --workspace --locked --no-fail-fast -- --skip the_stored_region_is_the_exported_one
-      # pxc-0yxs: the engine's integration tests use unix-only calls; on Windows its library tests
-      # run, its integration tests wait for the fix
       - name: cargo test (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           set -e
           # pxc-5ugy (internal reference run left out), pxc-mjnv (rooted path on Windows)
-          skip="--skip the_stored_region_is_the_exported_one --skip review_queries_of_the_cli_and_mcp_are_one_query"
-          cargo test --workspace --locked --no-fail-fast --exclude parallaxcraft-engine -- $skip
-          cargo test --locked -p parallaxcraft-engine --lib -- $skip
+          cargo test --workspace --locked --no-fail-fast -- --skip the_stored_region_is_the_exported_one --skip review_queries_of_the_cli_and_mcp_are_one_query
 
-  build:
+  # Rolling development build: every snapshot pushed to dev, after lint only (untested).
+  build-dev:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    needs: [lint]
+    uses: ./.github/workflows/build.yml
+    with:
+      label: nightly
+
+  nightly:
+    needs: [build-dev]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: nightly-release
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SNAPSHOT_TITLE: ${{ github.event.head_commit.message }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: nightly-*
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum parallaxcraft-* > SHA256SUMS && cat SHA256SUMS
+      - name: Replace the nightly pre-release
+        run: |
+          snap=$(printf '%s\n' "$SNAPSHOT_TITLE" | head -n1 | sed -E 's/.*\(([0-9a-f]+)\).*/\1/')
+          {
+            echo "Untested development build of the latest snapshot on \`dev\` (snapshot $snap, commit $GITHUB_SHA)."
+            echo "It passed lint only; the tests of this snapshot run in [its CI run]($RUN_URL)."
+            echo
+            echo "Unsigned binaries for Linux x86_64, Windows x86_64 and macOS (Apple silicon); checksums in SHA256SUMS."
+            echo "For tested versions, use the releases tagged vX.Y.Z."
+          } > notes.md
+          gh release delete nightly --yes --cleanup-tag || true
+          gh release create nightly dist/parallaxcraft-* dist/SHA256SUMS \
+            --target "$GITHUB_SHA" --prerelease \
+            --title "Development build $(date -u +%F) ($snap)" --notes-file notes.md
+
+  # Versions: v* tags, after lint and the tests on all three systems.
+  build-release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [lint, test]
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            name: linux-x86_64
-            ext: ''
-          - os: windows-latest
-            name: windows-x86_64
-            ext: '.exe'
-          - os: macos-latest
-            name: macos-aarch64
-            ext: ''
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Rust toolchain (rust-toolchain.toml)
-        run: rustup toolchain install && rustup show active-toolchain
-      - name: Linux build dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libudev-dev mesa-vulkan-drivers libvulkan1
-      - run: cargo build --release --locked -p parallaxcraft-cli -p parallaxcraft
-      - name: Package (unsigned)
-        shell: bash
-        run: |
-          d=parallaxcraft-${GITHUB_REF_NAME}-${{ matrix.name }}
-          mkdir "$d"
-          cp target/release/parallaxcraft-cli${{ matrix.ext }} target/release/parallaxcraft${{ matrix.ext }} "$d/"
-          cp LICENSE-MIT LICENSE-APACHE NOTICE README.md "$d/"
-          if [ "$RUNNER_OS" = Windows ]; then 7z a "$d.zip" "$d" >/dev/null; else tar -czf "$d.tar.gz" "$d"; fi
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.name }}
-          path: parallaxcraft-*.*
+    uses: ./.github/workflows/build.yml
+    with:
+      label: ${{ github.ref_name }}
 
   release:
-    needs: [build]
+    needs: [build-release]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -103,6 +114,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: v*
           merge-multiple: true
       - name: Checksums
         run: cd dist && sha256sum parallaxcraft-* > SHA256SUMS && cat SHA256SUMS

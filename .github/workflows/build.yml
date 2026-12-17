@@ -1,0 +1,51 @@
+name: build
+
+# Release binaries for Linux, Windows and macOS, called by ci.yml for the rolling development build
+# (dev) and for versions (v* tags). Unsigned.
+on:
+  workflow_call:
+    inputs:
+      label:
+        description: "Name part of the archives: the tag (vX.Y.Z) or nightly"
+        required: true
+        type: string
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-x86_64
+            ext: ''
+          - os: windows-latest
+            name: windows-x86_64
+            ext: '.exe'
+          - os: macos-latest
+            name: macos-aarch64
+            ext: ''
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libudev-dev
+      - run: cargo build --release --locked -p parallaxcraft-cli -p parallaxcraft
+      - name: Package (unsigned)
+        shell: bash
+        run: |
+          d=parallaxcraft-${{ inputs.label }}-${{ matrix.name }}
+          mkdir "$d"
+          cp target/release/parallaxcraft-cli${{ matrix.ext }} target/release/parallaxcraft${{ matrix.ext }} "$d/"
+          cp LICENSE-MIT LICENSE-APACHE NOTICE README.md "$d/"
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "$d.zip" "$d" >/dev/null; else tar -czf "$d.tar.gz" "$d"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.label }}-${{ matrix.name }}
+          path: parallaxcraft-*.*
