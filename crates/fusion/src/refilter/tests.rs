@@ -1204,8 +1204,10 @@ fn rows_moved_in_place_land_where_a_copy_puts_them() {
     assert!(moved > 1000 && none > 0, "{moved} moved in place, {none} without an order");
 }
 
-/// The reads of a re-filter hold at most their pace of images at once (the memory bound), give
-/// the results in image order, and stop at the first failure or once cancelled.
+/// The reads of a re-filter hold at most their pace of images at once (the memory bound), each on
+/// one of that many threads of the pool (whose memory arenas reuse what the reads before gave
+/// back, pxc-dhra), give the results in image order, and stop at the first failure or once
+/// cancelled.
 #[test]
 fn images_in_flight_keep_their_bound_and_order() {
     use super::in_flight;
@@ -1214,7 +1216,9 @@ fn images_in_flight_keep_their_bound_and_order() {
     let items: Vec<usize> = (0..60).collect();
     let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
     let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let threads = std::sync::Mutex::new(std::collections::BTreeSet::new());
     let one = |i: usize| {
+        threads.lock().unwrap().insert(rayon::current_thread_index());
         let at = now.fetch_add(1, Ordering::SeqCst) + 1;
         most.fetch_max(at, Ordering::SeqCst);
         // Work of its own on the pool, as a layer's is.
@@ -1225,6 +1229,7 @@ fn images_in_flight_keep_their_bound_and_order() {
     };
     let (done, cancelled) = pool.install(|| in_flight(&items, 3, || false, one));
     assert!(!cancelled && most.load(Ordering::SeqCst) <= 3);
+    assert!(threads.lock().unwrap().len() <= 3);
     let ok: Vec<usize> =
         done.iter().map_while(|r| r.as_ref().and_then(|r| r.as_ref().ok()).copied()).collect();
     assert_eq!(ok, (0..41).collect::<Vec<_>>());

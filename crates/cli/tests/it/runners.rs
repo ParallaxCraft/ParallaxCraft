@@ -22,7 +22,7 @@ fn ingest(
 ) -> Vec<(u64, Option<u64>)> {
     let text = format!(
         "version = 1\n[project]\npath = \"{name}.pxc\"\nmode = \"create\"\n\n[[step]]\nid = \"photos\"\nkind = \
-         \"add_images\"\nfolder = \"{}\"\n\n[[step]]\nid = \"ingest\"\nkind = \"ingest\"\n",
+         \"add_images\"\nfolder = '{}'\n\n[[step]]\nid = \"ingest\"\nkind = \"ingest\"\n",
         photos.display()
     );
     let workflow = parallaxcraft_pipeline::workflow::parse_toml(&text, base).unwrap();
@@ -92,7 +92,7 @@ fn gpu_runners_live_across_jobs_on_phone28() {
     let tmp = tempfile::tempdir().unwrap();
     let write = |name: &str, mode: &str, limit: &str| {
         let add = if mode == "create" {
-            format!("[[step]]\nid = \"photos\"\nkind = \"add_images\"\nfolder = \"{}\"\n\n", photos.display())
+            format!("[[step]]\nid = \"photos\"\nkind = \"add_images\"\nfolder = '{}'\n\n", photos.display())
         } else {
             String::new()
         };

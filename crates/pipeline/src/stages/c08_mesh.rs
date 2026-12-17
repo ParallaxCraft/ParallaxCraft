@@ -143,6 +143,7 @@ use parallaxcraft_texture::colour::{
 };
 use parallaxcraft_texture::gpu::GpuTaps;
 use parallaxcraft_texture::index::HidingIndex;
+use parallaxcraft_types::sensor::CameraModelKind;
 use parallaxcraft_types::{
     CONFIDENCE_THRESHOLD_KEY, ConfidenceThreshold, ContentHash, ContentRef, Pose, Resources, SolutionStatus,
 };
@@ -206,8 +207,10 @@ pub const USABLE_VERTICES: &str = "vertices";
 /// coded (LZ4 after the record filter, pxc-0j5a), 9 since the plan holds each item's samples by
 /// footprint bin (pxc-hxps), 10 since a `c08.cubes` counts the leaves its cubes make per sub-cell
 /// (pxc-ygvv), 11 since `surface.cpu_octree/4`: a field counts the maps that agree with each leaf
-/// and that see through it, a part marks its agreed vertices (pxc-g952).
-pub const KIND_VERSION: u32 = 11;
+/// and that see through it, a part marks its agreed vertices (pxc-g952), 12 since
+/// `surface.cpu_octree/5`: the dual cells' interior test and inner vertices, and the views of a
+/// fisheye or very wide photo read as one image (pxc-gn4q).
+pub const KIND_VERSION: u32 = 12;
 /// The cells along one side of a tile.
 pub const TILE_CELLS: u64 = 128;
 /// The tiles along one side of a block: one `c08.integrate` and one `c08.extract` task per
@@ -282,6 +285,36 @@ pub struct ItemReach {
     pub bins: Vec<[u32; 2]>,
 }
 
+/// The views of a physical image that comes as virtual views (a fisheye or very wide photo): every
+/// planned view, empty ones too, in view order, as its map's header gives it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageViews {
+    pub image: PhysicalImage,
+    pub views: Vec<DepthView>,
+}
+
+/// The owner rule of each item's map among the views of its physical image (method D; dense §5.10
+/// "Virtual views"; [`octree::vote::Owner`]): None for a photo of one view. The cubes of an
+/// image's views carry the number of its first item.
+pub(crate) fn item_owners(plan: &SurfacePlan) -> Result<Vec<Option<octree::vote::Owner>>, TaskFailure> {
+    let mut first = BTreeMap::new();
+    plan.items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| {
+            let image = *first.entry(it.image).or_insert(i as u32);
+            let Some(group) = plan.image_views.iter().find(|g| g.image == it.image) else { return Ok(None) };
+            let id =
+                plan.reach.get(i).ok_or_else(|| wrong_input("the plan has no reach of an item"))?.view.view;
+            let k = group.views.iter().position(|v| v.view == id).ok_or_else(|| {
+                wrong_input(format!("view {id} is not a planned view of image {}", it.image.image))
+            })?;
+            Ok(octree::vote::Owner::of_views(&group.views, k, image))
+        })
+        .collect()
+}
+
 /// A planned tile: the depth items (indices into [`SurfacePlan::items`]) that its integration
 /// and its patch support read.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -304,7 +337,8 @@ pub struct ColourCamera {
     pub pose: Pose,
 }
 
-/// The colour cameras of a surface: the cameras of the orientation it was made from.
+/// The colour cameras of a surface: the cameras of the orientation it was made from, one per
+/// physical image (a photo with virtual views at its own pose).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColourCameras {
@@ -314,6 +348,22 @@ pub struct ColourCameras {
     pub cameras: Vec<ColourCamera>,
     /// Images that the depth stage could not decode: not read.
     pub undecodable: Vec<PhysicalImage>,
+    /// Images whose lens model the colour pass does not read in this version (a fisheye: vertex
+    /// colours read the frame model, M5-07): no colour camera.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_lens: Vec<PhysicalImage>,
+}
+
+/// The limit of a surface with colours whose colour cameras leave images out by their lens
+/// ([`ColourCameras::other_lens`]).
+pub(crate) fn other_lens_limit(cameras: &ColourCameras) -> Option<Limit> {
+    (!cameras.other_lens.is_empty()).then(|| Limit {
+        code: "colours_without_fisheye".into(),
+        detail: format!(
+            "{} fisheye images give no vertex colour in this version (M5-07); the colours come from the others",
+            cameras.other_lens.len()
+        ),
+    })
 }
 
 /// The frozen plan of the stage.
@@ -327,10 +377,15 @@ pub struct SurfacePlan {
     pub size_level: u32,
     /// The depth stage's computation inputs (the lookup and evidence rules).
     pub depth_params: BTreeMap<String, String>,
-    /// Items with valid samples, in the stable physical-image order.
+    /// Items with valid samples, in the stable physical-image order: one per view with samples of
+    /// an image that comes as virtual views (method D), in view order.
     pub items: Vec<DepthItem>,
     /// Method D: what its blocks need of each item, in the order of `items` (empty with method A).
     pub reach: Vec<ItemReach>,
+    /// Method D: every planned view of each image that comes as virtual views, for the owner rule
+    /// of its maps ([`item_owners`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_views: Vec<ImageViews>,
     /// Method D: the bins along each axis of the work volume's box of the items' footprint bins
     /// (`parallaxcraft_mvs::filter::partition`); None with method A.
     pub partition: Option<[u32; 3]>,
@@ -515,6 +570,142 @@ fn map_header(store: &dyn ArtifactStore, map: &ContentHash) -> Result<DepthHeade
     }
     let json = read.chunk(1, &READ_BUDGET)?;
     serde_json::from_slice(&json).map_err(|e| wrong_input(format!("the header of {map}: {e}")))
+}
+
+/// The plan's code for a request that one lattice cannot give at its resolution: the job pauses
+/// (`plan`), where any other refusal ends the stage with no valid solution.
+const TOO_LARGE: &str = "too_large";
+
+/// The plan's code for a depth product with virtual views under option A, which reads one view a
+/// photo (method D reads them).
+const VIRTUAL_VIEWS: &str = "virtual_views";
+
+/// The footprint summary of a physical image from those of its views (dense §5.11 "Footprint
+/// summary": one per physical image, of its owner samples; a view's map holds the places it owns):
+/// per bin the samples of all its views and the median of the views' medians weighted by their
+/// samples. A photo of one view keeps its own.
+fn image_footprint(views: Vec<Vec<FootprintBin>>) -> Vec<FootprintBin> {
+    if views.len() == 1 {
+        return views.into_iter().flatten().collect();
+    }
+    let mut by_bin: BTreeMap<u32, Vec<(f64, u64)>> = BTreeMap::new();
+    for b in views.into_iter().flatten().filter(|b| b.samples > 0 && b.median.is_finite() && b.median > 0.0) {
+        by_bin.entry(b.bin).or_default().push((b.median, b.samples));
+    }
+    by_bin
+        .into_iter()
+        .map(|(bin, mut medians)| {
+            medians.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let samples: u64 = medians.iter().map(|m| m.1).sum();
+            let (mut below, mut median) = (0u64, medians[0].0);
+            for (m, n) in &medians {
+                (below, median) = (below + n, *m);
+                if 2 * below >= samples {
+                    break;
+                }
+            }
+            FootprintBin { bin, samples, median }
+        })
+        .collect()
+}
+
+/// The offers of a request the lattice cannot reach (plans/plan.md §3.5, dense §5.11).
+const SMALLER_REQUEST: &str =
+    "a smaller work volume, or depth maps at a smaller size (a coarser result), each as a new request";
+
+/// The limit code of a surface with regions coarser than their samples ask (dense §5.11, the
+/// report's regions where the requested resolution was not reached).
+pub const RESOLUTION_NOT_REACHED: &str = "resolution_not_reached";
+
+/// Method D on a work volume whose finest octree cell is coarser than the cubes of its median
+/// sample (the footprint's median times the cube factor): the resolution that is possible and
+/// the offers, each a new request (plans/plan.md §3.5). A smaller work volume: the longest side
+/// at which the finest cell is the cube the samples ask for. A coarser result: depth maps at a
+/// smaller size, whose footprints are about twice as large a halving, when the depth step has
+/// that size (1/8 at most).
+fn too_coarse(volume: &VolumeBox, p: &OctreeParams, finest: f64, footprint: f64, size_level: u32) -> String {
+    let need = p.cube_factor * footprint;
+    let side = octree::root_side(volume);
+    let fits = side * need / finest;
+    let halvings = (finest / need).log2().ceil().max(1.0) as u32;
+    let size = |level: u32| if level == 0 { "full".to_string() } else { format!("1/{}", 1u64 << level) };
+    let coarser = match size_level.saturating_add(halvings) {
+        l @ 0..=3 => format!(
+            ", or depth maps at size {} (now {}), about {}× coarser",
+            size(l),
+            size(size_level),
+            1u64 << halvings
+        ),
+        _ => String::new(),
+    };
+    format!(
+        "the octree's finest cell in this work volume is {finest:.4e}, coarser than the cubes its samples ask for \
+         ({need:.4e}): that resolution needs a work volume of at most {fits:.4e} on its longest side (now \
+         {side:.4e}){coarser}; each as a new request"
+    )
+}
+
+/// The regions where the requested resolution is not reached (dense §5.11, the report): the
+/// footprint bins whose median footprint (over the images, as [`footprint_spread`] takes it)
+/// asks for a cube finer than the octree's finest cell in the work volume. There the surface
+/// has the finest cells, coarser than the samples ask: a limit that names how many regions,
+/// their share of the samples and the box that holds them, never a silent coarser surface.
+/// `None` when every region is reached.
+fn unreached_regions(
+    volume: &VolumeBox,
+    partition: Option<[u32; 3]>,
+    items: &[&[FootprintBin]],
+    cube_factor: f64,
+    finest: f64,
+) -> Option<Limit> {
+    let mut bins: BTreeMap<u32, (Vec<f64>, u64)> = BTreeMap::new();
+    for item in items {
+        for b in item.iter().filter(|b| b.samples > 0 && b.median.is_finite() && b.median > 0.0) {
+            let e = bins.entry(b.bin).or_default();
+            e.0.push(b.median);
+            e.1 += b.samples;
+        }
+    }
+    let total: u64 = bins.values().map(|b| b.1).sum();
+    let (mut count, mut samples, mut asked) = (0usize, 0u64, f64::INFINITY);
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for (bin, (mut medians, n)) in bins.clone() {
+        medians.sort_by(f64::total_cmp);
+        let cube = cube_factor * medians[(medians.len() - 1) / 2];
+        if cube >= finest {
+            continue;
+        }
+        count += 1;
+        samples += n;
+        asked = asked.min(cube);
+        if let Some(parts) = partition {
+            let at = [bin % parts[0], bin / parts[0] % parts[1], bin / parts[0] / parts[1]];
+            for a in 0..3 {
+                let step = (volume.max[a] - volume.min[a]) / f64::from(parts[a].max(1));
+                lo[a] = lo[a].min(volume.min[a] + step * f64::from(at[a]));
+                hi[a] = hi[a].max(volume.min[a] + step * f64::from(at[a] + 1));
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let point = |p: [f64; 3]| format!("({:.4}, {:.4}, {:.4})", p[0], p[1], p[2]);
+    let within = if lo[0].is_finite() {
+        format!(" within the box from {} to {} along the work volume's axes", point(lo), point(hi))
+    } else {
+        String::new()
+    };
+    Some(Limit {
+        code: RESOLUTION_NOT_REACHED.into(),
+        detail: format!(
+            "{count} of {} regions of the work volume ({:.1} % of the samples){within} ask for cubes down to \
+             {asked:.4e} and the octree's finest cell is {finest:.4e}: there the surface has the finest cells, \
+             coarser than its samples ask; a smaller work volume reaches them, as a new request",
+            bins.len(),
+            100.0 * samples as f64 / total.max(1) as f64
+        ),
+    })
 }
 
 fn refused(code: &str, detail: impl Into<String>) -> PlanOutcome {
@@ -729,7 +920,9 @@ fn coverage(
 }
 
 /// The colour cameras of a depth plan ([`ColourCameras`], stored): the cameras of the orientation,
-/// less the undecodable images, at the plan's size level.
+/// one per physical image at the pose of the photo (its views of the plan are virtual views of
+/// one camera), less the undecodable images and those of a lens the colour pass does not read, at
+/// the plan's size level.
 pub(crate) fn put_colour_cameras(
     store: &dyn ArtifactStore,
     scope: &TempScope,
@@ -739,17 +932,21 @@ pub(crate) fn put_colour_cameras(
 ) -> Result<ContentHash, TaskFailure> {
     let mut views: Vec<_> = stage_plan.plan.views.iter().collect();
     views.sort_by_key(|v| v.image);
-    let mut cameras = Vec::new();
+    views.dedup_by_key(|v| v.image);
+    let (mut cameras, mut other_lens) = (Vec::new(), Vec::new());
     for v in views.into_iter().filter(|v| !undecodable.contains(&v.image)) {
-        if v.view.from_physical != [1.0, 0.0, 0.0, 0.0] {
-            return Err(wrong_input("a virtual view is not read by the surface in this version (M5-01)"));
-        }
         if !stage_plan.sources.iter().any(|s| s.image == v.image) {
             return Err(wrong_input(format!("the depth plan has no source for image {}", v.image.image)));
         }
-        cameras.push(ColourCamera { image: v.image, camera: v.camera, pose: v.view.pose });
+        if v.camera.model != CameraModelKind::Frame {
+            other_lens.push(v.image);
+            continue;
+        }
+        let pose = parallaxcraft_mvs::view::physical_pose(&v.view);
+        cameras.push(ColourCamera { image: v.image, camera: v.camera, pose });
     }
-    let cameras = ColourCameras { frame, level: stage_plan.plan.size_level, cameras, undecodable };
+    let level = stage_plan.plan.size_level;
+    let cameras = ColourCameras { frame, level, cameras, undecodable, other_lens };
     put_json(store, scope, CAMERAS_KIND, &cameras, &Names::provenance([cameras.frame.payload]))
 }
 
@@ -814,87 +1011,123 @@ pub fn plan_surface(
     let mut depth_params: Option<BTreeMap<String, String>> = None;
     let mut footprints: Vec<Vec<FootprintBin>> = Vec::new();
     let mut reach = Vec::new();
+    let mut image_views = Vec::new();
     // The partitions of the items' footprint bins (one: the maps' depth kernel is one).
     let mut partitions = BTreeSet::new();
     let mut entries: Vec<&ItemEntry> = manifest.items.iter().collect();
     entries.sort_by_key(|e| e.image);
     for entry in entries {
         let image = entry.image;
-        let map = maps.iter().find(|(id, _)| *id == image.image).map(|m| m.1);
-        let map = match (&entry.outcome, map) {
-            (ItemOutcome::Missing { code }, None) => {
+        // The maps of the image's views: one for a photo, one per virtual view of a fisheye or
+        // very wide photo (in view order).
+        let views: Vec<ContentHash> = maps.iter().filter(|(id, _)| *id == image.image).map(|m| m.1).collect();
+        match (&entry.outcome, views.is_empty()) {
+            (ItemOutcome::Missing { code }, true) => {
                 if code == UNDECODABLE {
                     undecodable.push(image);
                 }
                 continue;
             }
-            (ItemOutcome::Missing { .. }, Some(_)) | (_, None) => {
+            (ItemOutcome::Missing { .. }, false) | (_, true) => {
                 return Err(wrong_input(format!(
                     "the item manifest and the maps disagree on image {}",
                     image.image
                 )));
             }
-            (_, Some(m)) => m,
-        };
-        let h = map_header(store, &map)?;
-        if h.frame != frame {
-            return Ok(refused(
-                "frame_mismatch",
-                format!("the map {map} is in frame {:?}, the depth product in {:?}", h.frame, frame),
-            ));
+            _ => {}
         }
-        if h.image != image || h.size_level != size_level {
+        if views.len() != entry.views.len().max(1) {
             return Err(wrong_input(format!(
-                "the map {map} is not the planned map of image {}",
-                image.image
+                "image {} has {} planned views and {} maps",
+                image.image,
+                entry.views.len().max(1),
+                views.len()
             )));
         }
-        if *depth_params.get_or_insert_with(|| h.params.clone()) != h.params {
-            return Err(wrong_input(format!("the map {map} has another depth kernel than the others")));
+        if views.len() > 1 && !octree {
+            return Ok(refused(
+                VIRTUAL_VIEWS,
+                format!(
+                    "image {} comes as {} virtual views (a fisheye or very wide photo): option A of the surface reads none; method d does (M5-01)",
+                    image.image,
+                    views.len()
+                ),
+            ));
         }
-        if h.view.from_physical != [1.0, 0.0, 0.0, 0.0] {
-            return Err(wrong_input("a virtual view is not read by the surface in this version (M5-01)"));
-        }
-        if matches!(entry.outcome, ItemOutcome::Empty { .. }) || h.valid == 0 {
-            empty += 1;
-            continue;
-        }
-        let dp = DepthParams::from_canonical(&h.params).map_err(wrong_input)?;
-        // The map's own summary when it has one of this volume, with the partition it was made
-        // on (its medians hold whatever the partition; the cubes estimate places its bins by it).
-        let (part, bins) = match h.partition {
-            Some(part) if h.work_volume == volume && !h.footprints.is_empty() => (part, h.footprints.clone()),
-            _ => {
-                let bytes = store.get(&map, &READ_BUDGET)?;
-                let full =
-                    DepthMap::decode(&map, &bytes).map_err(|e| wrong_input(format!("the map {map}: {e}")))?;
-                let level =
-                    full.levels.first().ok_or_else(|| wrong_input(format!("the map {map} has no level")))?;
-                footprint_summary(&volume, level, &full.header.view, &dp)
+        // The footprint bins of each view with samples, the views that gave items, and every
+        // view (for the owner rule).
+        let (mut view_bins, mut used, mut planned) = (Vec::new(), 0usize, Vec::new());
+        let several = views.len() > 1;
+        for map in views {
+            let h = map_header(store, &map)?;
+            if several {
+                planned.push(h.view);
             }
-        };
-        let held: Vec<[u32; 2]> = bins
-            .iter()
-            .filter(|b| b.samples > 0)
-            .map(|b| [b.bin, u32::try_from(b.samples).unwrap_or(u32::MAX)])
-            .collect();
-        footprints.push(bins);
-        let Some(cov) = coverage(store, &map, &h, &dp)? else {
-            empty += 1;
-            continue;
-        };
-        if octree {
-            let m = map_head(store, &map)?;
-            let view = m.header.view.at_level(0, m.grid.width, m.grid.height);
-            partitions.insert(part.bins);
-            reach.push(ItemReach { view, coverage: cov.0, valid: h.valid, bins: held });
+            if h.frame != frame {
+                return Ok(refused(
+                    "frame_mismatch",
+                    format!("the map {map} is in frame {:?}, the depth product in {:?}", h.frame, frame),
+                ));
+            }
+            if h.image != image || h.size_level != size_level {
+                return Err(wrong_input(format!(
+                    "the map {map} is not the planned map of image {}",
+                    image.image
+                )));
+            }
+            if *depth_params.get_or_insert_with(|| h.params.clone()) != h.params {
+                return Err(wrong_input(format!("the map {map} has another depth kernel than the others")));
+            }
+            if matches!(entry.outcome, ItemOutcome::Empty { .. }) || h.valid == 0 {
+                continue;
+            }
+            let dp = DepthParams::from_canonical(&h.params).map_err(wrong_input)?;
+            // The map's own summary when it has one of this volume, with the partition it was made
+            // on (its medians hold whatever the partition; the cubes estimate places its bins by
+            // it).
+            let (part, bins) = match h.partition {
+                Some(part) if h.work_volume == volume && !h.footprints.is_empty() => {
+                    (part, h.footprints.clone())
+                }
+                _ => {
+                    let bytes = store.get(&map, &READ_BUDGET)?;
+                    let full = DepthMap::decode(&map, &bytes)
+                        .map_err(|e| wrong_input(format!("the map {map}: {e}")))?;
+                    let level = full
+                        .levels
+                        .first()
+                        .ok_or_else(|| wrong_input(format!("the map {map} has no level")))?;
+                    footprint_summary(&volume, level, &full.header.view, &dp)
+                }
+            };
+            let held: Vec<[u32; 2]> = bins
+                .iter()
+                .filter(|b| b.samples > 0)
+                .map(|b| [b.bin, u32::try_from(b.samples).unwrap_or(u32::MAX)])
+                .collect();
+            view_bins.push(bins);
+            let Some(cov) = coverage(store, &map, &h, &dp)? else { continue };
+            if octree {
+                let m = map_head(store, &map)?;
+                let view = m.header.view.at_level(0, m.grid.width, m.grid.height);
+                partitions.insert(part.bins);
+                reach.push(ItemReach { view, coverage: cov.0, valid: h.valid, bins: held });
+            }
+            bounds.push((cov, h.view.pose.centre()));
+            let view = u64::from(h.view.width) * u64::from(h.view.height);
+            pixels += view;
+            largest = largest.max(view);
+            samples += h.valid;
+            items.push(DepthItem { image, map });
+            used += 1;
         }
-        bounds.push((cov, h.view.pose.centre()));
-        let view = u64::from(h.view.width) * u64::from(h.view.height);
-        pixels += view;
-        largest = largest.max(view);
-        samples += h.valid;
-        items.push(DepthItem { image, map });
+        if !view_bins.is_empty() {
+            footprints.push(image_footprint(view_bins));
+        }
+        empty += u64::from(used == 0);
+        if used > 0 && several {
+            image_views.push(ImageViews { image, views: planned });
+        }
     }
     let Some(depth_params) = depth_params else {
         return Ok(refused("no_depth", "the depth product has no map"));
@@ -903,26 +1136,28 @@ pub fn plan_surface(
     let Some(footprint) = footprint_spread(&slices) else {
         return Ok(refused("no_depth", "no depth item has a valid sample in the work volume"));
     };
+    // The regions of the work volume whose samples ask for cells finer than the lattice gives
+    // (method D: the octree's deepest level), for the report.
+    let mut unreached = None;
     let lattice = if octree {
         // Method D sizes its cells from the samples; the plan's voxel is the median footprint,
         // the unit of the containment check. A work volume whose finest octree cell is coarser
-        // than the median sample's cube would give no surface: refused, as option A refuses.
+        // than the median sample's cube cannot give the requested resolution: the stage pauses
+        // the job with what is possible (`plan`).
         let p = octree_params();
         let finest = octree::finest_cell(&volume, &p);
         if finest > p.cube_factor * footprint[1] {
-            return Ok(refused(
-                "too_large",
-                format!(
-                    "the octree's finest cell in this work volume is {finest:e}, coarser than the samples need ({:e}); the finest voxel that fits is {finest:e} (choose a smaller work volume)",
-                    p.cube_factor * footprint[1]
-                ),
-            ));
+            return Ok(refused(TOO_LARGE, too_coarse(&volume, &p, finest, footprint[1], size_level)));
         }
+        let partition = (partitions.len() == 1).then(|| partitions.first().copied()).flatten();
+        unreached = unreached_regions(&volume, partition, &slices, p.cube_factor, finest);
         Lattice::new(volume, footprint[1], u64::MAX).map_err(|e| wrong_input(e.to_string()))?
     } else {
         match volume_lattice(volume, footprint[1], covered_area(&slices), &vp) {
             Ok(l) => l,
-            Err(FusionError::TooLarge(detail)) => return Ok(refused("too_large", detail)),
+            Err(FusionError::TooLarge(detail)) => {
+                return Ok(refused(TOO_LARGE, format!("{detail}; {SMALLER_REQUEST}")));
+            }
             Err(e) => return Err(wrong_input(e.to_string())),
         }
     };
@@ -991,6 +1226,7 @@ pub fn plan_surface(
             * (parallaxcraft_fusion::volume::VOXEL_SUM_BYTES + 24)
     };
     let mut limits = content.limits.clone();
+    limits.extend(unreached);
     let mut status = content.solution_status;
     if absent_count > 0 {
         status = SolutionStatus::Partial;
@@ -1012,6 +1248,7 @@ pub fn plan_surface(
         depth_params,
         items,
         reach,
+        image_views,
         partition,
         footprint,
         voxel: lattice.cell,
@@ -1798,6 +2035,9 @@ impl TaskKind for OctreeTask {
                 .collect::<Result<_, TaskFailure>>()?;
             images.extend(read);
         }
+        for (m, owner) in images.iter_mut().zip(item_owners(&plan)?) {
+            m.owner = owner;
+        }
         count_us(env, STAT_MAPS_US, start.elapsed());
         let header = CandidatesHeader {
             frame: plan.frame,
@@ -2315,8 +2555,8 @@ const FINISH_MEMORY_PER_TWO_BYTES: u64 = 7;
 /// The bytes C8 publishes per valid depth sample with method D in one task, and in blocks (their
 /// cubes, fields and parts too); pxc-jltt, at or above the measured: phone-28 23.6 and 49.7, the
 /// checker board 17.4.
-const STORAGE_PER_SAMPLE: u64 = 32;
-const BLOCKED_STORAGE_PER_SAMPLE: u64 = 64;
+pub const STORAGE_PER_SAMPLE: u64 = 32;
+pub const BLOCKED_STORAGE_PER_SAMPLE: u64 = 64;
 
 /// The colour round of a surface geometry: one `c08.colour` task per range of at most
 /// [`COLOUR_CHUNK`] vertices (the fewest ranges of equal sizes whose task fits the node with one
@@ -2616,6 +2856,14 @@ impl StagePackage for SurfacePackage {
         let plan_out = output_of(inputs, "plan")?;
         let plan = match get_json::<PlanOutcome>(inputs.store, &plan_out, PLAN_KIND)? {
             PlanOutcome::Plan(p) => p,
+            // A request the lattice cannot reach pauses the job with what is possible and the
+            // offers, each a new request (plans/plan.md §3.5, dense §5.11); any other refusal
+            // ends the stage with no valid solution (`assemble`).
+            PlanOutcome::Refused { code, detail } if code == TOO_LARGE => {
+                return Err(StageError::SmallerProblem(format!(
+                    "the mesh step cannot reach the resolution its depth samples ask for: {detail}"
+                )));
+            }
             PlanOutcome::Refused { .. } => return Ok(Planned { tasks: vec![], complete: true }),
         };
         if plan_is_octree(&plan) {
@@ -2727,9 +2975,12 @@ impl StagePackage for SurfacePackage {
         Ok(Planned { tasks, complete: false })
     }
 
-    /// Method D: from the valid samples of the depth maps (the plan's, else the depth product's
-    /// item counts), what its tasks publish: the blocks' cubes, fields and parts when it runs in
-    /// blocks, the candidates, the surface and its colours.
+    /// Method D: from the valid samples of the depth maps, what its tasks publish: the blocks'
+    /// cubes, fields and parts when it runs in blocks, the candidates, the surface and its
+    /// colours. From the plan once it exists; before it, the valid samples of the bound depth
+    /// product (the plan takes the same maps) at the bytes of one task, the fewer of the two: a
+    /// known floor that the preflight checks (dense §5.11: a request that the disk cannot hold
+    /// is refused before the job; one that needs blocks pauses before them once planned).
     fn storage(&self, inputs: &StageInputs<'_>) -> Option<parallaxcraft_types::DeclaredStorage> {
         if crate::info::height_field(inputs.settings) || !octree_method(inputs.settings).ok()? {
             return None;
@@ -2750,13 +3001,17 @@ impl StagePackage for SurfacePackage {
                     ItemOutcome::Depth { valid, .. } => valid,
                     _ => 0,
                 });
-                (valid.sum::<u64>(), BLOCKED_STORAGE_PER_SAMPLE, true)
+                (valid.sum::<u64>(), STORAGE_PER_SAMPLE, false)
             }
         };
         Some(parallaxcraft_types::DeclaredStorage {
             bytes: per * samples,
             provisional,
             what: format!("the surface of {samples} depth samples (method D, with its blocks)"),
+            offer: Some(format!(
+                "{SMALLER_REQUEST} (about {per} bytes a depth sample; each halving of the size leaves about \
+                 a quarter of the samples)"
+            )),
         })
     }
 
@@ -2820,7 +3075,9 @@ impl StagePackage for SurfacePackage {
             .ok_or_else(|| StageError::Invalid("the surface does not reference its candidates".into()))?;
         check_surface(&plan, &surface, &candidates, colours).map_err(StageError::Invalid)?;
         let absent: u64 = plan.absent.values().filter_map(|v| v.parse::<u64>().ok()).sum();
-        let with_result = plan.items.len() as u64 + plan.empty;
+        // The items of an image's virtual views are one physical image.
+        let images = plan.items.iter().map(|i| i.image).collect::<BTreeSet<_>>().len() as u64;
+        let with_result = images + plan.empty;
         let mut usable = BTreeMap::new();
         usable.insert(USABLE_FACES.to_string(), surface.faces.len().to_string());
         usable.insert(USABLE_VERTICES.to_string(), surface.positions.len().to_string());
@@ -2855,6 +3112,10 @@ impl StagePackage for SurfacePackage {
             },
             limits: plan.limits.clone(),
         };
+        if colours {
+            let cameras = read_cameras(inputs.store, &plan.cameras, &plan.frame)?;
+            content.limits.extend(other_lens_limit(&cameras));
+        }
         content.normalise();
         let (_, bytes) = content.encode().map_err(|e| StageError::Invalid(e.to_string()))?;
         let header = inputs
@@ -2863,5 +3124,38 @@ impl StagePackage for SurfacePackage {
             .map_err(|e| StageError::Unavailable(e.to_string()))?
             .name;
         Ok(Assembled::Product { header, content: Box::new(content) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The regions of the report (dense §5.11): a bin whose median footprint over the images
+    /// (the lower middle of an even count, as the plan's spread takes it) asks for a cube finer
+    /// than the finest cell is unreached; the limit names the count, the share of the samples
+    /// and the box of those bins along the work volume's axes (x fastest). A wrong median or bin
+    /// order names the wrong regions; none unreached gives no limit.
+    #[test]
+    fn the_unreached_regions_are_the_bins_whose_samples_ask_for_finer_cells() {
+        let volume = VolumeBox::axis_aligned([0.0, 0.0, 0.0], [4.0, 1.0, 1.0]);
+        let bin = |bin, samples, median| FootprintBin { bin, samples, median };
+        // Bin 1 (x 1..2): medians 0.1, 0.2, 0.3 -> 0.2; bin 2 (x 2..3): 0.1, 1.0 -> 0.1; bin 3:
+        // 1.0, 2.0 -> 1.0.
+        let a = [bin(1, 10, 0.1), bin(2, 20, 0.1), bin(3, 5, 1.0)];
+        let b = [bin(1, 10, 0.2), bin(2, 30, 1.0), bin(3, 5, 2.0)];
+        let c = [bin(1, 20, 0.3)];
+        let items: [&[FootprintBin]; 3] = [&a, &b, &c];
+        let limit = unreached_regions(&volume, Some([4, 1, 1]), &items, 2.0, 1.0).expect("a limit");
+        assert_eq!(limit.code, RESOLUTION_NOT_REACHED);
+        for part in [
+            "2 of 3 regions",
+            "(90.0 % of the samples)",
+            "from (1.0000, 0.0000, 0.0000) to (3.0000, 1.0000, 1.0000)",
+            "down to 2.0000e-1",
+        ] {
+            assert!(limit.detail.contains(part), "{part}: {}", limit.detail);
+        }
+        assert!(unreached_regions(&volume, Some([4, 1, 1]), &items, 2.0, 0.2).is_none());
     }
 }

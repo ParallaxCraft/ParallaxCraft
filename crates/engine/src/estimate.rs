@@ -45,6 +45,8 @@ pub(crate) struct Context<'a> {
     pub device: Option<String>,
     pub project: PathBuf,
     pub scratch: Option<PathBuf>,
+    /// The free space of the project store, within its stated budget (`None`: not known).
+    pub store_free: Option<u64>,
     /// Capabilities the request needs that are missing.
     pub missing: Vec<String>,
     /// The storage that planned stages declare for their layers, by step (the depth layers).
@@ -561,6 +563,10 @@ pub(crate) fn build(c: &Context<'_>) -> EstimateReport {
         report.options.push(
             "free space on the file system of the project, or a smaller size (size = 1/2, 1/4, 1/8)".into(),
         );
+        // What the declaring steps offer instead (the surface: a smaller work volume).
+        report.options.extend(
+            c.declared.iter().filter_map(|(id, d)| d.offer.as_ref().map(|o| format!("step {id}: {o}"))),
+        );
     }
     report.shortfalls.extend(shortfalls);
     report.warnings.extend(warnings);
@@ -672,6 +678,10 @@ fn storage(
                 },
             )),
         }
+    }
+    // The project store's file system: its free space within the store's stated budget.
+    if let Some((_, project)) = out.first_mut() {
+        project.free_bytes = c.store_free;
     }
     out.into_iter().map(|(_, e)| e).collect()
 }

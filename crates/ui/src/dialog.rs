@@ -20,11 +20,159 @@ use std::path::Path;
 
 use craft_host::PickRequest;
 use egui::Ui;
-use parallaxcraft_client::{Command, ProductRow};
+use parallaxcraft_client::{Command, ProductRow, QueryResult, Status};
+use parallaxcraft_commands::estimate::{Amount, EstimateReport, StepPlan, clock};
 use parallaxcraft_pipeline::info::{ADVANCED, ParamKind, ParamSpec};
 
 use crate::stages::{StageUi, Values};
 use crate::tr::Tr;
+
+/// What a dialog shows before OK (plans/fv/jobs.md §4.12 "Preflight"; app subplan §6.5
+/// "Dialogs for steps"): the engine's estimate of the command, or why there is none. The same
+/// `estimate` query as the CLI's; the UI makes no estimate of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Preflight {
+    Report(Box<EstimateReport>),
+    /// The estimate was refused: the reasons.
+    NotKnown(String),
+}
+
+/// How a preflight line reads: plain, a warning, or a reason the start is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineKind {
+    Plain,
+    Warning,
+    Refused,
+}
+
+impl Preflight {
+    /// The answer to an `estimate` query.
+    pub fn of(result: &QueryResult) -> Self {
+        match (&result.estimate, result.status) {
+            (Some(e), Status::Ok) => Self::Report(e.clone()),
+            _ => Self::NotKnown(result.reasons.join("; ")),
+        }
+    }
+
+    /// The lines of the summary: tasks, time, each storage root against its free space, memory
+    /// and GPU memory per task class against the node, what is missing, the shortfalls with
+    /// what can be done, and the warnings. A value that is not known says so, never 0; a time
+    /// is a range, not a promise.
+    pub fn lines(&self) -> Vec<(LineKind, String)> {
+        let e = match self {
+            Self::Report(e) => e,
+            Self::NotKnown(why) => return vec![(LineKind::Warning, format!("Estimate not known: {why}"))],
+        };
+        let count = |a: &Option<Amount>| a.as_ref().map_or("not known".into(), |a| a.text(|v| v.to_string()));
+        let mut lines = vec![(
+            LineKind::Plain,
+            format!("Tasks: {} to run of {}, {} reused", count(&e.runs), count(&e.tasks), e.hits),
+        )];
+        let time = e.time.as_ref().map_or_else(
+            || "not known".to_string(),
+            |t| [t.left_text()].into_iter().chain(t.notes()).collect::<Vec<_>>().join("; "),
+        );
+        lines.push((LineKind::Plain, format!("Time: {time}")));
+        for s in &e.storage {
+            let more = s.additional_bytes.text(gb);
+            let free = s.free_bytes.map_or("free space not known".into(), |f| format!("{} free", gb(f)));
+            let tight =
+                matches!((s.additional_bytes.bounds(), s.free_bytes), (Some((_, high)), Some(f)) if high > f);
+            let note = s.note.as_deref().map(|n| format!(" ({n})")).unwrap_or_default();
+            let kind = if tight { LineKind::Warning } else { LineKind::Plain };
+            lines.push((kind, format!("Storage {}: {more} more, {free}{note}", s.roots.join(", "))));
+        }
+        for c in &e.classes {
+            let mut line = format!(
+                "{}: {} tasks, memory {} of {}",
+                c.class,
+                c.tasks,
+                gb(c.memory_bytes),
+                gb(c.node_memory_bytes)
+            );
+            if c.gpu_memory_bytes > 0 {
+                line.push_str(&format!(
+                    ", GPU memory {} of {}",
+                    gb(c.gpu_memory_bytes),
+                    gb(c.node_gpu_memory_bytes)
+                ));
+            }
+            let kind = if c.shortfall { LineKind::Refused } else { LineKind::Plain };
+            lines.push((kind, line));
+        }
+        lines.extend(e.missing.iter().map(|m| (LineKind::Refused, format!("Missing: {m}"))));
+        lines.extend(e.shortfalls.iter().map(|s| (LineKind::Refused, format!("Cannot start: {s}"))));
+        lines.extend(e.options.iter().map(|o| (LineKind::Plain, format!("You can: {o}"))));
+        lines.extend(e.warnings.iter().map(|w| (LineKind::Warning, w.clone())));
+        lines
+    }
+
+    /// One line per step: reused (and from where), or the tasks it runs with their time, the
+    /// bytes they write and where they run.
+    pub fn steps(&self) -> Vec<String> {
+        let Self::Report(e) = self else { return Vec::new() };
+        e.steps
+            .iter()
+            .map(|s| {
+                let why = s.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
+                match s.plan {
+                    StepPlan::Reused => format!("{}: reused{why}", s.step),
+                    StepPlan::None => format!("{}: nothing to run{why}", s.step),
+                    StepPlan::Planned | StepPlan::AfterEarlier => {
+                        let on = s.runs_on.as_deref().map(|o| format!(", on {o}")).unwrap_or_default();
+                        format!(
+                            "{}: {} of {} tasks run, time {}, writes {}{on}{why}",
+                            s.step,
+                            s.runs.text(|v| v.to_string()),
+                            s.tasks.text(|v| v.to_string()),
+                            s.time_ms.text(clock),
+                            s.written_bytes.text(gb),
+                        )
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Why the start is refused, when the estimate knows it will be: OK says so.
+    pub fn refusal(&self) -> Option<String> {
+        let Self::Report(e) = self else { return None };
+        let reasons: Vec<&str> = e.missing.iter().chain(&e.shortfalls).map(String::as_str).collect();
+        (!reasons.is_empty()).then(|| format!("cannot start: {}", reasons.join("; ")))
+    }
+}
+
+/// Bytes for a person, in GB.
+fn gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9)
+}
+
+/// Shows a preflight under a dialog's fields: the summary lines, then the steps folded. None
+/// while it is asked: "not known", never 0.
+pub fn show_preflight(ui: &mut Ui, tr: &Tr, preflight: Option<&Preflight>) {
+    ui.label(egui::RichText::new(tr.t("Estimate")).strong());
+    let Some(preflight) = preflight else {
+        ui.label(tr.t("not known yet: the estimate is on its way"));
+        return;
+    };
+    ui.group(|ui| {
+        for (kind, line) in preflight.lines() {
+            match kind {
+                LineKind::Plain => ui.label(line),
+                LineKind::Warning => ui.colored_label(ui.visuals().warn_fg_color, line),
+                LineKind::Refused => ui.colored_label(ui.visuals().error_fg_color, line),
+            };
+        }
+        let steps = preflight.steps();
+        if !steps.is_empty() {
+            egui::CollapsingHeader::new(tr.t("Steps")).id_salt("pxc-preflight-steps").show(ui, |ui| {
+                for line in steps {
+                    ui.label(line);
+                }
+            });
+        }
+    });
+}
 
 /// An open stage dialog.
 #[derive(Clone, Debug)]
@@ -37,9 +185,9 @@ pub struct Dialog {
     pub advanced_open: bool,
     /// The chosen input product (its header), when [`StageUi::input`] has several current ones.
     pub input: Option<String>,
-    /// The preflight estimate line of the job system for [`Dialog::estimated`] (tasks, time,
-    /// disk space; plans/fv/jobs.md §4.12): the UI makes no estimate of its own.
-    pub estimate: Option<String>,
+    /// The preflight of the job system for [`Dialog::estimated`] (plans/fv/jobs.md §4.12): the
+    /// UI makes no estimate of its own. None while it is asked.
+    pub estimate: Option<Preflight>,
     /// The values and input that the estimate was asked for; another value asks again.
     pub estimated: Option<(Values, Option<String>)>,
 }
@@ -209,10 +357,7 @@ impl Dialog {
             });
             self.advanced_open = shown.openness > 0.5;
         }
-        // A value not known says so, never 0; a time is an estimate, not a promise (app
-        // subplan §6.5 "Dialogs for steps").
-        let estimate = self.estimate.as_deref().unwrap_or(tr.t("not known"));
-        ui.label(format!("{} {estimate}", tr.t("Estimate:")));
+        show_preflight(ui, tr, self.estimate.as_ref());
     }
 
     /// Whether the estimate shown is not for the values and input of now.

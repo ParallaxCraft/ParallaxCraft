@@ -353,7 +353,7 @@ mod tests {
         let files = graph_files(&text, photos, &options).unwrap();
         let parsed: Vec<_> = files
             .iter()
-            .map(|f| parse_toml(&toml::to_string(f).unwrap(), Path::new("/work")).unwrap())
+            .map(|f| parse_toml(&toml::to_string(f).unwrap(), std::env::temp_dir().as_path()).unwrap())
             .collect();
         let [first, second] = &parsed[..] else { panic!("{} requests", parsed.len()) };
         let stages = |w: &parallaxcraft_pipeline::workflow::Workflow| {

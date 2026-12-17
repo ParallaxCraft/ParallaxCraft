@@ -1153,7 +1153,7 @@ pub fn decide_with(input: &SfmInput, params: &Params, parts: &[ReconRecord], kee
         })
         .collect();
     let mut tracks = tracks;
-    extend_by_loop_matches(input, &mut tracks, &loop_joins_of_sets, &rep_of);
+    extend_by_loop_matches(&mut tracks, &loop_joins_of_sets, &rep_of);
     let accepted_links: BTreeSet<(u32, u32)> = record
         .decisions
         .iter()
@@ -1386,19 +1386,42 @@ fn add_image(input: &SfmInput, part: &mut ReconRecord, u: u32, pose: Pose) {
 
 /// The matches of the links of joined loops that their solution explains, on the tracks after
 /// the joins: a match with one end in a selected track adds its other end to that track (when
-/// the track has no observation in that image). A match of two locations in no selected track
-/// joins no track: a track of the stage has the id of a track of the match stage.
-fn extend_by_loop_matches(
-    _input: &SfmInput,
-    tracks: &mut [TrackIn],
-    applied: &[LoopApplied],
-    rep_of: &dyn Fn(u32) -> u32,
-) {
+/// the track has no observation in that image). A match of two locations in no selected track is
+/// a new track of its two images ([`crate::input::BUILT_TRACKS`]): the tracks are built again
+/// from the accepted matches (plans/fv/sparse.md §5.5 "Provisional critical links"), and a step
+/// of the loop that only such matches hold would otherwise have no point and leave its length a
+/// null direction of the group's end sequence (pxc-616h: the M1 corridor's step 25|26, 319
+/// matches and no track, lost all 28 photos).
+fn extend_by_loop_matches(tracks: &mut Vec<TrackIn>, applied: &[LoopApplied], rep_of: &dyn Fn(u32) -> u32) {
     let index: BTreeMap<u32, usize> = tracks.iter().enumerate().map(|(k, t)| (t.id, k)).collect();
+    let mut next = crate::input::next_built_track(tracks);
+    let mut built: Vec<TrackIn> = Vec::new();
     for (a, b, m) in applied.iter().flat_map(|j| j.free.iter()) {
         let (track, image, pixel, scale, location) = match (m.track_a, m.track_b) {
             (Some(t), None) => (rep_of(t), *b, m.pixel_b, m.scale_b, m.location_b),
             (None, Some(t)) => (rep_of(t), *a, m.pixel_a, m.scale_a, m.location_a),
+            (None, None) => {
+                let mut obs = vec![
+                    ObsIn {
+                        image: *a,
+                        pixel: m.pixel_a,
+                        scale: m.scale_a,
+                        location: m.location_a,
+                        added: true,
+                    },
+                    ObsIn {
+                        image: *b,
+                        pixel: m.pixel_b,
+                        scale: m.scale_b,
+                        location: m.location_b,
+                        added: true,
+                    },
+                ];
+                obs.sort_by_key(|o| o.image);
+                built.push(TrackIn { id: next, selected: true, obs, stationary: false });
+                next += 1;
+                continue;
+            }
             _ => continue,
         };
         let Some(&k) = index.get(&track) else { continue };
@@ -1409,6 +1432,7 @@ fn extend_by_loop_matches(
         t.obs.push(ObsIn { image, pixel, scale, location, added: true });
         t.obs.sort_by_key(|o| o.image);
     }
+    tracks.extend(built);
 }
 
 /// The reason of a provisional link with an end that no part posed.

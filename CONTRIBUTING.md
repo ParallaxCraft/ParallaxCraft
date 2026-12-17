@@ -4,15 +4,16 @@ Thank you for looking at ParallaxCraft.
 
 ## How this repository works
 
-This repository is a **one-way mirror**: it receives snapshots of the development tree, each one a
-single commit on `dev` and `main`. Nothing is merged here directly.
+This repository is updated **one way** from the development tree, once a day: each update is one
+commit on `dev` and `main` that lists what changed since the one before. Versions (`vX.Y.Z`) are
+tagged when the tests pass on Linux, Windows and macOS. Nothing is merged here directly.
 
 - **Issues are welcome**: bugs, results that look wrong, missing formats, platforms or GPUs that do
   not work. Please use the issue templates; for a bug, the output of `parallaxcraft-cli doctor`
   saves a round trip.
 - **Pull requests** are read, and a change we take is applied to the development tree and comes back
-  in a later snapshot (with credit in the changelog). The pull request is then closed, not merged.
-  For anything larger than a small fix, open an issue first: the code moves fast between snapshots.
+  in a later update (with credit in the changelog). The pull request is then closed, not merged.
+  For anything larger than a small fix, open an issue first: the code moves fast between updates.
 - By contributing you agree that your contribution is licensed under MIT OR Apache-2.0, like the
   rest of the code.
 

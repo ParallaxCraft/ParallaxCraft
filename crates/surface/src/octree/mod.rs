@@ -49,8 +49,11 @@ use rayon::prelude::*;
 use crate::{Cancelled, SurfaceError};
 use tree::{Grid, ancestor};
 
-/// The id and version of the method: raise it when what it computes changes.
-pub const OCTREE_KERNEL: &str = "surface.cpu_octree/4";
+/// The id and version of the method: raise it when what it computes changes (4: the maps agreeing
+/// with each leaf and seeing through it, pxc-g952; 5: the interior test and the inner vertices of
+/// the dual cells, and the views of a fisheye or very wide photo counted as one image by the owner
+/// rule, pxc-gn4q).
+pub const OCTREE_KERNEL: &str = "surface.cpu_octree/5";
 
 /// The finest cell the octree can make in a work volume: its largest side over `2^max_depth`.
 pub fn finest_cell(volume: &VolumeBox, params: &OctreeParams) -> f64 {
@@ -663,11 +666,11 @@ impl<'a> Prepared<'a> {
         let lattice = Lattice::new(volume, cell, 1 << tree::COORD_BITS)
             .map_err(|e| SurfaceError::Input(e.to_string()))?;
         let extent = lattice.cubes.map(|c| c as u32);
-        // The cubes, by the images that made them.
+        // The cubes, by the physical images that made them.
         let mut pairs: Vec<(u64, u32)> = maps
             .par_iter()
             .enumerate()
-            .flat_map_iter(|(i, m)| vote::cubes(m, i as u32, &lattice, depth, root, extent, params))
+            .flat_map_iter(|(i, m)| vote::cubes(m, m.image(i as u32), &lattice, depth, root, extent, params))
             .collect();
         pairs.par_sort_unstable();
         pairs.dedup();

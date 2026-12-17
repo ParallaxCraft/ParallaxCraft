@@ -3,9 +3,9 @@
 //! pyramid", DP-093).
 //!
 //! The input of a window of the raster is, per observed pixel, the colour of its selected image
-//! (the seam selection: the recorded source of [`Pixels`]), which makes the mosaic `M`, and the
-//! colour of its second valid image ([`Second`]: the image across the nearest seam, crate
-//! document "Colour"), or none when the pixel has exactly one valid source. Per image `i`:
+//! (the seam selection: the recorded source of [`Pixels`]) and the colour of its second valid
+//! image ([`Second`]: the image across the nearest seam, crate document "Colour"), or none when
+//! the pixel has exactly one valid source. Per image `i`:
 //!
 //! - its validity weight `V_i` is 1 where it gave one of the two colours, its seam weight `T_i`
 //!   where it is the selected image of a pixel with a second source the fade (below) of the
@@ -13,38 +13,44 @@
 //!   holds, 1 where the pixel has one source, and 1 less the selected image's weight where it is
 //!   the second source (`T_i ≤ V_i`, the seam weights of a pixel sum to 1): near the edge of the
 //!   selected image's validity (its frame edge) the pixel is the second source's at level 0;
-//! - its difference to the mosaic `D_i`: 0 where it is the selected image, its colour less the
-//!   selected colour where it is the second source (linear light);
+//! - its colour `C_i` where `V_i` is 1 (linear light), and its difference to the mosaic `D_i`:
+//!   `C_i` less the selected colour (none where it is the selected image);
 //! - its masked Gaussian pyramid on the common lattice: sample `k` of level `l + 1` sits at sample
 //!   `2k` of level `l` (pixel `2^(l+1) k` of the raster), and a level is the binomial kernel
 //!   `[1 4 6 4 1] / 16` summed over the samples that exist (Burt and Adelson 1983, a = 0.375),
-//!   applied to `V_i · D_i`, to `V_i` and to `T_i`; the value of a level is the first sum over
-//!   the second (normalised convolution);
+//!   applied to `V_i · C_i`, `V_i · D_i`, `V_i` and `T_i`; the value of a level is a weighted
+//!   sum over the summed validity (normalised convolution);
 //! - its band of level `l` is its value there less the expansion of its value of level `l + 1`
 //!   (the same kernel scaled by two, normalised by the expanded weights); the top level is its
-//!   value.
+//!   value: of `C_i` up to the [`FINE_LEVELS`], of `D_i` above them, where each level also adds
+//!   the band of the mosaic `M` of the selected colours (its pyramid over the observed pixels).
 //!
 //! Each level mixes the bands of the images by their seam weights of that level, each faded by
 //! the share of the level's observed pixels that the image's validity holds, normalised
 //! by their sum: an image's band exists wherever its seam weight is above zero (its validity holds
 //! its selection), so a missing band never enters as black, and the empty pixels never enter.
-//! Without the fade and the hand-over of level 0, a seam along a photo's frame edge kept most of
-//! its step (84 % of the excess on the frame edge of the raster tests): the photo's difference
-//! past its edge extrapolates as none, and its bands kept their weight there (pxc-0z1r). The fade of a share is 1 at a share of 1, falls
-//! linearly to a floor of 0.001 at a share of 0.75 and stays there below.
-//! The collapse adds the mixed band of each level to the expansion of the level above normalised
-//! by the observed pixels (the sum of the seam weights). The result is the correction of the
-//! mosaic: the blended colour is `M` plus it, clamped to 0 … 1 and stored as 8-bit sRGB.
+//! The fade of a share is 1 at a share of 1, falls linearly to a floor of 0.001 at a share of
+//! [`FADE_LOW`] and stays there below: an image whose validity holds only part of the kernel
+//! (past its frame edge, or past the band where it is a second source) gives way to an image that
+//! holds all of it, so at a seam along a frame edge the image valid on both sides takes the coarse
+//! bands and the seam is blended on the side where both are valid. The collapse adds the mixed
+//! band of each level to the expansion of the level above normalised by the observed pixels (the
+//! sum of the seam weights): the blended colour, clamped to 0 … 1 and stored as 8-bit sRGB.
+//! Where an image's validity holds the kernel, its colour's bands are those of the mosaic and its
+//! difference's, and the two forms agree.
 //!
-//! Normalised convolution is linear in the values for fixed weights, so the pyramid blend of the
-//! photos' colours is this blend of the differences plus the blend of the mosaic through each
-//! image's validity. Where an image's validity covers the kernel's reach the latter is `M`
-//! exactly, and this blend is the plain one; where it does not (an image is a valid source only
-//! near its own region, so its coarse bands reach past its validity), the plain blend's coarse
-//! bands of the mosaic are extrapolations of the texture, and this one takes `M` itself and
-//! extrapolates only the differences, which are smooth where the photos differ by exposure
-//! (pxc-erho: a floor of four photos that agree, 6 levels, colour error to the pattern 0.066 with
-//! the plain blend, 0.0027 with this one, 0.0025 with no blend). Photos that agree give the mosaic.
+//! Where it does not, the forms differ. The difference is none on the image's own region, so a
+//! difference's band carries the mosaic's step across a seam where the image's validity ends (a
+//! frame edge, a junction: 85 % of `gopro-415`'s seam pixel pairs lack the image across as the
+//! second source on one side or both); on level 0 that step is the sharpest part of the seam,
+//! and the colour's band has none of it (pxc-9p2k: the seam excess of `gopro-415`'s replayed
+//! layers fell from 2.34 grey levels to 1.66). The colour form on the coarser levels would level
+//! the steps further, but there an image's colour is a mean over part of the kernel: photos that
+//! agree differ by the texture between the parts, and an image's colour spreads into the holes
+//! of its validity ([`FINE_LEVELS`]). The difference form spreads only differences, which are
+//! smooth where the photos differ by exposure (pxc-erho: a floor of four photos that agree, 6
+//! levels, colour error to the pattern 0.066 with the colour form on all levels, 0.0027 with
+//! the differences, 0.0025 with no blend). Photos that agree give the mosaic.
 //!
 //! A pixel with exactly one valid source then takes that image's colour, whatever the weights of
 //! the other images on coarser levels; pixel states, reasons and the recorded source do not
@@ -144,21 +150,32 @@ fn grown_window(p: &Plane, n: (u32, u32)) -> (u32, u32, u32, u32) {
     (x0, y0, x1 - x0, y1 - y0)
 }
 
-/// One level of an image's pyramid: its weighted difference to the mosaic (linear light), its validity weight and
-/// its seam weight, on one window.
+/// One level of an image's pyramid: its weighted colour and its weighted difference to the
+/// mosaic (linear light; the colour only up to the level above the [`FINE_LEVELS`]), its validity
+/// weight and its seam weight, on one window.
 struct ImageLevel {
+    colour: Option<[Plane; 3]>,
     diff: [Plane; 3],
     valid: Plane,
     seam: Plane,
 }
 
 impl ImageLevel {
-    /// The level above: every plane summed by the kernel at every sample of the level above that
-    /// the kernel meets (so a window's values do not depend on how far the window reaches).
-    fn reduce(&self, n: (u32, u32)) -> ImageLevel {
+    /// Level `l` (above 0): every plane summed by the kernel at every sample of the level above
+    /// that the kernel meets (so a window's values do not depend on how far the window reaches).
+    fn reduce(&self, n: (u32, u32), l: u32) -> ImageLevel {
         let (x0, y0, w, h) = grown_window(&self.valid, n);
         let r = |p: &Plane| reduce_sum_onto(p, x0, y0, w, h);
-        ImageLevel { diff: self.diff.each_ref().map(r), valid: r(&self.valid), seam: r(&self.seam) }
+        let colour = self.colour.as_ref().filter(|_| l <= FINE_LEVELS + 1).map(|c| c.each_ref().map(r));
+        ImageLevel { colour, diff: self.diff.each_ref().map(r), valid: r(&self.valid), seam: r(&self.seam) }
+    }
+
+    /// The weighted colour on a fine level, else the weighted difference to the mosaic.
+    fn values(&self, fine: bool) -> &[Plane; 3] {
+        match (&self.colour, fine) {
+            (Some(c), true) => c,
+            _ => &self.diff,
+        }
     }
 }
 
@@ -170,6 +187,8 @@ struct Mixed {
     seam: Plane,
     observed: Plane,
     expanded: Option<Plane>,
+    /// The selected colours of the observed pixels summed as `observed` (the mosaic's pyramid).
+    mosaic: [Plane; 3],
 }
 
 /// The box `[x0, y0, x1, y1)` of each image's valid pixels in the window (window pixels), for the
@@ -247,7 +266,8 @@ fn image_level(
     let (pw, ph) = ((x1 - x0) as u32, (y1 - y0) as u32);
     let (gx, gy) = (window.x0 + x0 as u32, window.y0 + y0 as u32);
     let zero = || Plane::zeros(gx, gy, pw, ph);
-    let mut out = ImageLevel { diff: [zero(), zero(), zero()], valid: zero(), seam: zero() };
+    let mut colour = [zero(), zero(), zero()];
+    let mut out = ImageLevel { colour: None, diff: [zero(), zero(), zero()], valid: zero(), seam: zero() };
     for r in 0..ph as usize {
         for c in 0..pw as usize {
             let p = (y0 + r) * w + x0 + c;
@@ -255,31 +275,45 @@ fn image_level(
                 continue;
             }
             let q = r * pw as usize + c;
-            // The image's difference to the mosaic: none where it is the selected image, its
-            // colour less the selected colour where it is the second source.
-            if px.source[p] == id {
-                out.seam.v[q] = selection[p];
+            // The image's colour: the selected one where it is the selected image, the second
+            // source's where it is the second source.
+            let (rgb, seam) = if px.source[p] == id {
+                (&px.rgb, selection[p])
             } else if second.source[p] == id {
-                for k in 0..3 {
-                    let d = srgb_to_linear(second.rgb[3 * p + k]) - srgb_to_linear(px.rgb[3 * p + k]);
-                    out.diff[k].v[q] = d as f32;
-                }
-                out.seam.v[q] = 1.0 - selection[p];
+                (&second.rgb, 1.0 - selection[p])
             } else {
                 continue;
+            };
+            for k in 0..3 {
+                let c = srgb_to_linear(rgb[3 * p + k]);
+                colour[k].v[q] = c as f32;
+                out.diff[k].v[q] = (c - srgb_to_linear(px.rgb[3 * p + k])) as f32;
             }
+            out.seam.v[q] = seam;
             out.valid.v[q] = 1.0;
         }
     }
+    out.colour = Some(colour);
     out
 }
 
 /// The share of the observed pixels under the kernel that an image's validity holds at and below
-/// which its seam weight is faded to [`FADE_FLOOR`] ([`fade`]; ours, pxc-0z1r: on `gopro-415`'s
-/// unblended layers, the seam excess of the whole raster was 3.52 grey levels with no fade, 3.35
-/// with the fade from a share of 0.5 and 3.18 from 0.75, both with the hand-over of level 0,
-/// [`selection_weights`]).
-const FADE_LOW: f32 = 0.75;
+/// which its seam weight is faded to [`FADE_FLOOR`] ([`fade`]; ours, pxc-0z1r and pxc-9p2k: on
+/// `gopro-415`'s unblended layers the seam excess of the whole raster was 2.34 grey levels from a
+/// share of 0.75, 1.98 from 0.95 and 1.86 from 0.99 with the differences on every level, 1.66
+/// from 0.95 and 1.57 from 0.99 with the colours on level 0 ([`FINE_LEVELS`]); with the
+/// differences on the frame edge of the raster tests 3.78, 1.79 and 0.39 of 41.7 unblended, and
+/// the exposure step 3.76, 3.38 and 3.20 of 11.2).
+const FADE_LOW: f32 = 0.99;
+
+/// The levels from level 0 up to which each image's bands are of its own colours; above them they
+/// are of its difference to the mosaic, with the mosaic's bands added (module document). Ours,
+/// pxc-9p2k: on `gopro-415`'s replayed layers the seam excess was 2.34 grey levels with none (the
+/// difference form on every level), 1.66 with level 0, 0.82 with levels 0 to 2, 0.49 to level 4
+/// and 0.44 with all; but from level 1 up an image's own colour spreads into the holes of its
+/// validity, and the colour of an object that the ghosting filter cut from a photo came back
+/// about the object (the error there 0.032 to the pattern at level 1, 0.015 allowed).
+const FINE_LEVELS: u32 = 0;
 
 /// The least factor of the fade: an image's band stays defined wherever its seam weight is.
 const FADE_FLOOR: f32 = 1.0e-3;
@@ -287,26 +321,28 @@ const FADE_FLOOR: f32 = 1.0e-3;
 /// The factor of an image's seam weight at a sample where its validity holds `share` of the
 /// observed pixels under the kernel: [`FADE_FLOOR`] up to [`FADE_LOW`], rising linearly to 1 at a
 /// share of 1. Near the edge of an image's validity (its frame edge, where no other image has it as
-/// the second source) its difference to the mosaic is not known on the other side and extrapolates
-/// as none; the images valid across the edge take the bands there, so the seam is blended on the
-/// image's side.
+/// the second source) its value is a mean over part of the kernel; the images valid across the edge
+/// take the bands there, so the seam is blended on the image's side.
 fn fade(share: f32) -> f32 {
     let ramp = ((share - FADE_LOW) / (1.0 - FADE_LOW)).clamp(0.0, 1.0);
     FADE_FLOOR + (1.0 - FADE_FLOOR) * ramp
 }
 
-/// Adds the mixed bands and the mixing weights of an image's `levels` to `mix`. The mixing
+/// Adds the mixed bands and the mixing weights of an image's `levels` to `mix`: the bands of its
+/// colour up to the [`FINE_LEVELS`], of its difference to the mosaic above them. The mixing
 /// weight of a sample is the image's seam weight there, faded by the share of the kernel's
 /// observed pixels that the image's validity holds ([`fade`]).
 fn add_image(levels: &[ImageLevel], mix: &mut [Mixed]) {
     let top = levels.len() - 1;
     for (l, lv) in levels.iter().enumerate() {
         let (x0, y0, w, h) = (lv.valid.x0, lv.valid.y0, lv.valid.w, lv.valid.h);
-        // The expansion of the level above (its weighted difference and its validity) onto this one.
+        let fine = l as u32 <= FINE_LEVELS;
+        let values = lv.values(fine);
+        // The expansion of the level above (its weighted values and its validity) onto this one.
         let below = (l < top).then(|| {
             let up = &levels[l + 1];
             let e = |p: &Plane| expand_sum(p, x0, y0, w, h);
-            (up.diff.each_ref().map(e), e(&up.valid))
+            (up.values(fine).each_ref().map(e), e(&up.valid))
         });
         let m = &mut mix[l];
         let (dx, dy, mw) = ((x0 - m.seam.x0) as usize, (y0 - m.seam.y0) as usize, m.seam.w as usize);
@@ -335,7 +371,7 @@ fn add_image(levels: &[ImageLevel], mix: &mut [Mixed]) {
                 // validity, by the same sums), and so an expanded validity above zero.
                 let v = lv.valid.v[q];
                 for k in 0..3 {
-                    let g = lv.diff[k].v[q] / v;
+                    let g = values[k].v[q] / v;
                     let band = match &below {
                         Some((ec, ev)) => g - ec[k].v[q] / ev.v[q],
                         None => g,
@@ -375,21 +411,31 @@ pub fn blend(
             let (x0, y0, w, h) = grown_window(&at, dims(size, l));
             at = Plane::zeros(x0, y0, w, h);
         }
-        let observed = match mix.last() {
+        let (observed, mosaic) = match mix.last() {
             None => {
                 let mut o = at.clone();
-                for (v, &s) in o.v.iter_mut().zip(&px.state) {
-                    *v = if s == State::Observed as u8 { 1.0 } else { 0.0 };
+                let mut m = [at.clone(), at.clone(), at.clone()];
+                for (p, &s) in px.state.iter().enumerate() {
+                    if s == State::Observed as u8 {
+                        o.v[p] = 1.0;
+                        for (k, plane) in m.iter_mut().enumerate() {
+                            plane.v[p] = srgb_to_linear(px.rgb[3 * p + k]) as f32;
+                        }
+                    }
                 }
-                o
+                (o, m)
             }
-            Some(m) => reduce_sum_onto(&m.observed, at.x0, at.y0, at.w, at.h),
+            Some(m) => {
+                let r = |p: &Plane| reduce_sum_onto(p, at.x0, at.y0, at.w, at.h);
+                (r(&m.observed), m.mosaic.each_ref().map(r))
+            }
         };
         mix.push(Mixed {
             band: [at.clone(), at.clone(), at.clone()],
             seam: at.clone(),
             observed,
             expanded: None,
+            mosaic,
         });
     }
     for l in 0..levels as usize {
@@ -401,13 +447,36 @@ pub fn blend(
         let mut pyramid = Vec::with_capacity(levels as usize + 1);
         pyramid.push(image_level(window, px, second, &selection, id, bounds));
         for l in 1..=levels {
-            let next = pyramid[l as usize - 1].reduce(dims(size, l));
+            let next = pyramid[l as usize - 1].reduce(dims(size, l), l);
             pyramid.push(next);
         }
         add_image(&pyramid, &mut mix);
     }
+    // Above the fine levels the images' bands are of their differences to the mosaic: each such
+    // level adds the mosaic's band, weighted by the level's summed seam weight.
+    for l in (FINE_LEVELS as usize + 1)..mix.len() {
+        let below = mix.get(l + 1).map(|up| {
+            let (x0, y0, w, h) = (mix[l].seam.x0, mix[l].seam.y0, mix[l].seam.w, mix[l].seam.h);
+            up.mosaic.each_ref().map(|p| expand_sum(p, x0, y0, w, h))
+        });
+        let m = &mut mix[l];
+        for (k, band) in m.band.iter_mut().enumerate() {
+            band.v.par_iter_mut().enumerate().for_each(|(s, o)| {
+                let (t, u) = (m.seam.v[s], m.observed.v[s]);
+                if t <= 0.0 || u <= 0.0 {
+                    return;
+                }
+                let value = m.mosaic[k].v[s] / u;
+                let band = match (&below, &m.expanded) {
+                    (Some(e), Some(eu)) if eu.v[s] > 0.0 => value - e[k].v[s] / eu.v[s],
+                    _ => value,
+                };
+                *o += t * band;
+            });
+        }
+    }
     // The collapse: level l is its mixed band plus the expansion of the level above normalised by
-    // the observed pixels; each level is kept as (observed weight · correction).
+    // the observed pixels; each level is kept as (observed weight · colour).
     let mut above: Option<[Plane; 3]> = None;
     for m in mix.iter().rev() {
         let (x0, y0, w, h) = (m.seam.x0, m.seam.y0, m.seam.w, m.seam.h);
@@ -443,8 +512,7 @@ pub fn blend(
                 continue; // one valid source: its own colour (already in `out`)
             }
             for k in 0..3 {
-                let mosaic = srgb_to_linear(out.rgb[3 * p + k]);
-                out.rgb[3 * p + k] = linear_to_srgb(mosaic + f64::from(colour[k].v[wp] / seam.v[wp]));
+                out.rgb[3 * p + k] = linear_to_srgb(f64::from(colour[k].v[wp] / seam.v[wp]));
             }
         }
     }

@@ -310,16 +310,18 @@ mod tests {
     #[test]
     fn orient_images_sends_matching_and_orientation_as_one_pipeline_run() {
         use parallaxcraft_pipeline::workflow::{PAIR_BUDGET, PAIR_NEIGHBOURS, PAIR_SELECTION, parse_json};
+        let dir = std::env::temp_dir();
+        let project = dir.join("p.pxc");
         let mut d = Dialog::new(&ALIGN);
         d.set(PAIR_SELECTION, "all");
         d.set(MIN_TRACK_LENGTH, "3");
-        let cmd = d.command(Path::new("/w/p.pxc"), &[], "r".into()).unwrap();
+        let cmd = d.command(&project, &[], "r".into()).unwrap();
         let Command::PipelineRun { workflow: WorkflowSource::Json { text, base }, request_id } = cmd else {
             panic!("{cmd:?}")
         };
-        assert_eq!((base.as_path(), request_id.as_str()), (Path::new("/w"), "r"));
+        assert_eq!((base.as_path(), request_id.as_str()), (dir.as_path(), "r"));
         let w = parse_json(&text, &base).unwrap();
-        assert_eq!(w.project.path, Path::new("/w/p.pxc"));
+        assert_eq!(w.project.path, project);
         let steps: Vec<(&str, &str, bool)> =
             w.steps.iter().map(|s| (s.id.as_str(), s.stage.as_str(), s.enabled)).collect();
         assert_eq!(steps, [("ingest", "c01", false), ("match", "c02", true), ("orient", "c03", true)]);
@@ -339,7 +341,7 @@ mod tests {
         assert!(!w.steps[2].params.contains_key(TERMS));
         d.set(TERMS, "f,k1");
         let Ok(Command::PipelineRun { workflow: WorkflowSource::Json { text, base }, .. }) =
-            d.command(Path::new("/w/p.pxc"), &[], "r".into())
+            d.command(&project, &[], "r".into())
         else {
             panic!()
         };

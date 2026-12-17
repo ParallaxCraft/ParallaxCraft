@@ -221,10 +221,12 @@ impl CubeFrame {
     }
 
     /// The `(key, image)` pairs of the samples of one map that lie in the block, and the deepest
-    /// level they ask for (0: none).
+    /// level they ask for (0: none). `image` is the map's number among the maps; the pairs carry
+    /// its physical image's ([`DepthImage::image`]).
     pub fn map_cubes(&self, map: &DepthImage, image: u32, params: &OctreeParams) -> (Vec<(u64, u32)>, u32) {
         let (lo, hi) = self.owned;
         let inside = |c: [u32; 3]| (0..3).all(|a| u64::from(c[a]) >= lo[a] && u64::from(c[a]) < hi[a]);
+        let image = map.image(image);
         vote::cubes_where(map, image, &self.lattice, self.depth, self.root, self.extent, params, &inside)
     }
 

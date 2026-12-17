@@ -647,7 +647,7 @@ mod tests {
         m.folder = "/masks".into();
         let cmd = m.command(Path::new("/p"), "r".into()).unwrap();
         assert!(
-            matches!(&cmd, Command::ImagesMasks { folder: Some(f), pattern: Some(p), clear: false, .. } if f == Path::new("/masks") && p == DEFAULT_MASK_PATTERN),
+            matches!(&cmd, Command::ImagesMasks { folder: Some(f), pattern: Some(p), clear: false, .. } if *f == std::path::absolute("/masks").unwrap() && p == DEFAULT_MASK_PATTERN),
             "{cmd:?}"
         );
         m.pattern = "mask.png".into();

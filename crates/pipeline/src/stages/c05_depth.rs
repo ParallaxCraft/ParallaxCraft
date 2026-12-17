@@ -2828,6 +2828,7 @@ impl StagePackage for DepthPackage {
                 bytes: DepthStorage::of_plan(&plan, plan.variant).total(),
                 provisional: false,
                 what: format!("depth layers ({}) of {} views", layers(plan.variant), plan.plan.views.len()),
+                offer: None,
             });
         }
         let (list, orientation, frame) =
@@ -2853,6 +2854,7 @@ impl StagePackage for DepthPackage {
                 layers(settings.variant),
                 scene.cameras.len()
             ),
+            offer: None,
         })
     }
 

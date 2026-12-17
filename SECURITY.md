@@ -1,6 +1,6 @@
 # Security
 
-ParallaxCraft is work in progress and only the latest snapshot gets fixes.
+ParallaxCraft is work in progress and only the latest update gets fixes.
 
 Please report a vulnerability privately through GitHub: **Security → Report a vulnerability** on
 this repository (private vulnerability reporting). Do not open a public issue for it. We answer as

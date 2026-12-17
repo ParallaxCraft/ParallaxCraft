@@ -317,7 +317,7 @@ pub struct Coordinator {
     /// The free bytes of the project store's file system, for the storage check before the
     /// first grant of a plan generation ([`JobState::storage_shortfall`]); `None`: no check.
     free_space: Option<FreeSpace>,
-    /// The storage each stage declared, by job, step and plan generation (asked once).
+    /// The storage each stage declared, by job, step, plan generation and round (asked once).
     declared: DeclaredLayers,
     /// Told what a running job measured so far, when a stage of it ends, it pauses, or an
     /// attempt of it ended for memory ([`Coordinator::set_checkpoint`]).
@@ -337,8 +337,9 @@ pub type Checkpoint = Box<dyn FnMut(&JobState, &BTreeMap<String, speed::KindUse>
 /// The free bytes of the file system of the project store, read when asked; `None`: not known.
 pub type FreeSpace = Box<dyn Fn() -> Option<u64> + Send>;
 
-/// The storage that each planned stage declared, by job, step, and plan generation.
-type DeclaredLayers = BTreeMap<(JobId, String, u32), Option<DeclaredStorage>>;
+/// The declared layers of a stage by job, stage, plan generation and planned task count (a later
+/// plan round declares again: the surface's blocks once its plan has ended).
+type DeclaredLayers = BTreeMap<(JobId, String, u32, usize), Option<DeclaredStorage>>;
 
 /// A measure of a task on one of its variants.
 type Measure<T> = Box<dyn Fn(&TaskSpec, u32) -> Option<T> + Send>;
@@ -983,7 +984,7 @@ impl Coordinator {
         self.free_space = free;
     }
 
-    /// The check of declared storage before the first grant of a plan generation: a pause
+    /// The check of declared storage before the first grant of a plan round: a pause
     /// record when a stage's layers cannot fit the free space.
     fn storage_check(&mut self, job: JobId, planner: &dyn Planner) -> Result<Option<JobRecord>, CoordError> {
         let state = self.jobs.get(&job).ok_or(CoordError::NoJob(job))?;
@@ -999,11 +1000,31 @@ impl Coordinator {
     ) -> Option<JobRecord> {
         let free = free.and_then(|f| f())?;
         state.storage_shortfall(free, |stage| {
+            // A later round of a generation whose first declared nothing declares nothing either:
+            // the planner is not asked again for each round of a stage with no layers.
+            let first = (state.job, stage.spec.id.clone(), stage.generation, 0);
+            if declared.range(first..).next().is_some_and(|((j, s, g, _), d)| {
+                (*j, s.as_str(), *g) == (state.job, stage.spec.id.as_str(), stage.generation) && d.is_none()
+            }) {
+                return None;
+            }
             declared
-                .entry((state.job, stage.spec.id.clone(), stage.generation))
+                .entry((state.job, stage.spec.id.clone(), stage.generation, stage.tasks.len()))
                 .or_insert_with(|| planner.storage(state, &stage.spec))
                 .clone()
         })
+    }
+
+    /// The stage declared layers in its newest plan generation: a later round of it has its
+    /// storage check before its grants.
+    fn declares_layers(&self, job: JobId, stage: &parallaxcraft_jobs::StageState) -> bool {
+        let first = (job, stage.spec.id.clone(), stage.generation, 0);
+        self.declared
+            .range(first..)
+            .take_while(|((j, s, g, _), _)| {
+                (*j, s.as_str(), *g) == (job, stage.spec.id.as_str(), stage.generation)
+            })
+            .any(|(_, d)| d.is_some())
     }
 
     /// What a running job waits for, when its progress shows it.
@@ -1566,8 +1587,12 @@ impl Coordinator {
         let ready = grants.iter().all(|g| {
             let JobRecord::Grant { task, .. } = g else { return false };
             let Some(t) = after.tasks.get(task) else { return false };
-            // The storage check comes before the first grant of a plan generation.
-            let begun = stored || after.stage(&t.stage).is_some_and(|s| after.generation_begun(s));
+            // The storage check comes before the first grant of a plan generation, and of a later
+            // round of a stage that declares layers (the surface's blocks).
+            let begun = stored
+                || after.stage(&t.stage).is_some_and(|s| {
+                    after.round_begun(s) || (after.generation_begun(s) && !self.declares_layers(after.job, s))
+                });
             let inputs = after.bound_inputs(&t.spec);
             // A task that binds the name of a released layer goes through its lookup, which
             // makes the layer again before it may run.

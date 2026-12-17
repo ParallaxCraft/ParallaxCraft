@@ -250,6 +250,17 @@ fn row(shell: &mut Shell, ui: &mut Ui, columns: &[Column], height: f32, r: &Imag
             shell.ask_path(ask);
             ui.close();
         }
+        // "Use the changed photos" for this photo alone, when its bytes changed.
+        if r.outcome == "source changed" {
+            let enabled = shell.enabled("images.use_changed");
+            let label = format!("{}…", shell.tr.t("Use the changed photo"));
+            let item = ui.add_enabled(enabled.is_ok(), egui::Button::new(label));
+            let item = item.on_disabled_hover_text(enabled.err().unwrap_or_default());
+            if item.clicked() {
+                shell.open_use_changed(vec![r.label.clone()]);
+                ui.close();
+            }
+        }
     });
 }
 

@@ -41,9 +41,10 @@ pub use volume::VOLUME_KERNEL_ID;
 /// The version of both kernels: the methods of `fusion.cpu_volume/4` and `surface.cpu_extract/1`
 /// and the output meaning.
 pub const KERNEL_VERSION: u32 = 4;
-/// The version of `surface.octree`: the method of `surface.cpu_octree/4` (4: the maps agreeing
-/// with each leaf and seeing through it, pxc-g952).
-pub const OCTREE_KERNEL_VERSION: u32 = 4;
+/// The version of `surface.octree`: the votes and solve of `surface.cpu_octree/5` (4: the maps
+/// agreeing with each leaf and seeing through it, pxc-g952; 5: a view of a fisheye or very wide
+/// photo votes only where it owns the ray, pxc-gn4q).
+pub const OCTREE_KERNEL_VERSION: u32 = 5;
 /// The GPU memory each kernel asks for: a batch of maps ([`volume::BATCH_BYTES`]), the state and
 /// outputs of a tile at 128 voxels a side (280 MiB), the staging of the download; rounded up.
 pub const GPU_MEMORY: u64 = 1 << 30;
@@ -247,16 +248,36 @@ mod tests {
         Ok(())
     }
 
+    /// Tier 1, on this node's GPU: every case of the octree row within its band, at both pass
+    /// sizes (the node's self-test runs one case of it), the owner rule of a photo's virtual views
+    /// in f32 among them (pxc-gn4q). `Swarm/jobs.py run --gpu -- cargo test -p
+    /// parallaxcraft-surface --features gpu --lib octree_row -- --ignored --nocapture`
+    #[test]
+    #[ignore = "tier 1: needs a real GPU"]
+    fn the_octree_row_passes_on_this_gpu() -> Result<(), String> {
+        let runner = parallaxcraft_gpu::runner::Runner::open(&parallaxcraft_gpu::GpuSetting::Auto)
+            .map_err(|e| e.to_string())?;
+        eprintln!("device: {}", runner.info().line());
+        let mut ok = true;
+        for r in parallaxcraft_gpu::check::check_row(&super::check::OCTREE_CHECK, &runner) {
+            eprintln!("{}", r.line());
+            ok &= r.passed();
+        }
+        assert!(ok);
+        Ok(())
+    }
+
     /// Tier 0, no GPU: the votes and the solve of method D compile and dispatch on the noop
-    /// device with their bindings valid, for one chunk and for many with exchange lists.
+    /// device with their bindings valid, for one chunk and for many with exchange lists, and with
+    /// the maps of a photo's virtual views (the owner rule's other views in the map's view).
     #[test]
     fn the_octree_kernel_dispatches_on_the_noop_device() -> Result<(), String> {
         let runner = parallaxcraft_gpu::runner::noop().ok_or("wgpu's noop device opens")?;
-        let (maps, header) = super::check::octree_input(&Case::new(0)?)?;
         let params = super::check::octree_params();
-        let prepared =
-            crate::octree::Prepared::new(&maps, header, &params, &|| false).map_err(|e| e.to_string())?;
-        for chunk in [64, 1 << 20] {
+        for (case, chunk) in [(0, 64), (0, 1 << 20), (4, 1 << 20)] {
+            let (maps, header) = super::check::octree_input(case)?;
+            let prepared =
+                crate::octree::Prepared::new(&maps, header, &params, &|| false).map_err(|e| e.to_string())?;
             let job = super::octree::Job::new(&prepared, chunk).map_err(|e| e.to_string())?;
             let (solved, _) =
                 job.run(&runner, &prepared, Some(100), &AtomicBool::new(false)).map_err(|e| e.to_string())?;

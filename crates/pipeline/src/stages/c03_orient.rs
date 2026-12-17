@@ -126,7 +126,7 @@ use crate::workflow::TIE_POINT_LIMIT;
 
 /// The version of the three kinds: the method of `parallaxcraft-sfm`, its parameters, and the
 /// checks. Raise it when any of them changes.
-pub const KERNEL_VERSION: u32 = 40;
+pub const KERNEL_VERSION: u32 = 41;
 /// The reservation of a segment of either chain: its poses, points and solves run side by side,
 /// with the same result on any number of threads, so it declares the whole node
 /// ([`Resources::TASK_PARALLEL`]; plans/fv/platform.md §3.10 rule 4). The chains of a block of

@@ -2328,6 +2328,7 @@ impl StagePackage for OrthomosaicPackage {
                 "orthomosaic tiles of {} × {} pixels and {levels} reduced levels",
                 plan.grid.width, plan.grid.height
             ),
+            offer: None,
         })
     }
 

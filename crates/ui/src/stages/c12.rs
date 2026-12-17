@@ -262,14 +262,15 @@ mod tests {
         d.params.set("mode", "original_photos");
         d.params.set("image_root", "photos");
         assert!(d.blocked(&products).iter().any(|r| r.contains("image_root")), "a relative root");
-        d.params.set("image_root", "/data/photos");
+        let root_dir = std::path::absolute("/data/photos").unwrap();
+        d.params.set("image_root", root_dir.to_str().unwrap());
         d.params.set("component", "3");
         assert!(d.blocked(&products).iter().any(|r| r.contains("component 3")), "{:?}", d.blocked(&products));
         d.params.set("component", "2");
         let cmd = d.command(project, &products, "r".into());
         assert!(
             matches!(&cmd, Ok(Command::CamerasExport { mode: Some(m), image_root: Some(root), shift: Some(s), component: Some(2), output, replace: false, .. })
-                if m == "original_photos" && root == Path::new("/data/photos") && s == "0,0,0" && *output == out),
+                if m == "original_photos" && *root == root_dir && s == "0,0,0" && *output == out),
             "{cmd:?}"
         );
         // `largest` (the default) names none, with one component or several.

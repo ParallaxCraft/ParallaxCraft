@@ -1948,7 +1948,12 @@ mod tests {
     /// and the values match its README.
     #[test]
     fn reference_run_reads_with_every_row_step() {
-        let r = read_reference(&crate::repo_root().join(REFERENCE)).unwrap();
+        let run = crate::repo_root().join(REFERENCE);
+        if !run.exists() {
+            eprintln!("skipped: {} is absent (public snapshots leave it out)", run.display());
+            return;
+        }
+        let r = read_reference(&run).unwrap();
         for unit in UNITS {
             for step in unit.reference {
                 for times in [&r.bar, &r.six] {

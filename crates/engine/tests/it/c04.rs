@@ -421,7 +421,8 @@ fn c04_component_parameter_is_checked_by_the_workflow_model() {
         "#
         )
     };
-    let base = std::path::Path::new("/tmp");
+    let base_dir = std::env::temp_dir();
+    let base = base_dir.as_path();
     let ok = parse_toml(&file("", "params = { component = 3 }"), base).unwrap();
     assert_eq!(ok.steps[3].params.get("component").map(String::as_str), Some("3"));
     assert!(ok.steps[0].params.is_empty());
@@ -450,7 +451,8 @@ fn c04_work_volume_step_is_checked_by_the_workflow_model() {
              [[step]]\nid = \"ingest\"\nkind = \"ingest\"\n[[step]]\nid = \"match\"\nkind = \"match\"\ninputs = [\"ingest\"]\n[[step]]\nid = \"orient\"\nkind = \"orient\"\ninputs = [\"ingest\", \"match\"]\n{frame}"
         )
     };
-    let base = std::path::Path::new("/tmp");
+    let base_dir = std::env::temp_dir();
+    let base = base_dir.as_path();
     let ok =
         parse_toml(&file("component = 1\ncentre = [1, -2.5, 0]\nextents = [6, 4, 2]", ""), base).unwrap();
     assert_eq!(

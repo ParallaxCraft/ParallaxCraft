@@ -43,7 +43,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libudev-dev mesa-vulkan-drivers libvulkan1
       - name: cargo test
         if: runner.os != 'Windows'
-        # pxc-i5aw: a test reads the internal reference run, which snapshots leave out
+        # pxc-i5aw: a test reads the internal reference run, which this repository leaves out
         run: cargo test --workspace --locked --no-fail-fast -- --skip reference_run_reads_with_every_row_step
       - name: cargo test (Windows)
         if: runner.os == 'Windows'
@@ -91,7 +91,7 @@ jobs:
           for t in "${skip[@]}"; do args+=(--skip "$t"); done
           cargo test --workspace --locked --no-fail-fast -- "${args[@]}"
 
-  # Rolling development build: every snapshot pushed to dev, after lint only (untested).
+  # Rolling development build: every update pushed to dev, after lint only (untested).
   build-dev:
     if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
     needs: [lint]
@@ -110,7 +110,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      SNAPSHOT_TITLE: ${{ github.event.head_commit.message }}
+      COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/download-artifact@v4
@@ -119,19 +119,22 @@ jobs:
           pattern: nightly-*
           merge-multiple: true
       - name: Checksums
-        run: cd dist && sha256sum parallaxcraft-* > SHA256SUMS && cat SHA256SUMS
+        run: cd dist && sha256sum parallaxcraft-*.tar.gz parallaxcraft-*.zip > SHA256SUMS && cat SHA256SUMS
       - name: Replace the nightly pre-release
         run: |
-          snap=$(printf '%s\n' "$SNAPSHOT_TITLE" | head -n1 | sed -E 's/.*\(([0-9a-f]+)\).*/\1/')
+          # the source commit: the Source trailer, else the short id in an older title
+          snap=$(printf '%s\n' "$COMMIT_MESSAGE" | sed -n -E 's/^Source: ([0-9a-f]{10}).*/\1/p' | head -n1)
+          [ -n "$snap" ] || snap=$(printf '%s\n' "$COMMIT_MESSAGE" | head -n1 | sed -n -E 's/.*\(([0-9a-f]+)\).*/\1/p')
+          [ -n "$snap" ] || snap=${GITHUB_SHA:0:10}
           {
-            echo "Untested development build of the latest snapshot on \`dev\` (snapshot $snap, commit $GITHUB_SHA)."
-            echo "It passed lint only; the tests of this snapshot run in [its CI run]($RUN_URL)."
+            echo "Untested development build of the latest update on \`dev\` (source $snap, commit $GITHUB_SHA)."
+            echo "It passed lint only; the tests of this update run in [its CI run]($RUN_URL)."
             echo
             echo "Unsigned binaries for Linux x86_64, Windows x86_64 and macOS (Apple silicon); checksums in SHA256SUMS."
             echo "For tested versions, use the releases tagged vX.Y.Z."
           } > notes.md
           gh release delete nightly --yes --cleanup-tag || true
-          gh release create nightly dist/parallaxcraft-* dist/SHA256SUMS \
+          gh release create nightly dist/parallaxcraft-*.tar.gz dist/parallaxcraft-*.zip dist/SHA256SUMS \
             --target "$GITHUB_SHA" --prerelease \
             --title "Development build $(date -u +%F) ($snap)" --notes-file notes.md
 
@@ -155,7 +158,7 @@ jobs:
           pattern: v*
           merge-multiple: true
       - name: Checksums
-        run: cd dist && sha256sum parallaxcraft-* > SHA256SUMS && cat SHA256SUMS
+        run: cd dist && sha256sum parallaxcraft-*.tar.gz parallaxcraft-*.zip > SHA256SUMS && cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           # a full release, so that "latest" (and Scoop's checkver) finds the newest version
@@ -164,5 +167,6 @@ jobs:
             Tested on Linux, Windows and macOS. What changed: [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md).
             Unsigned binaries; check them against `SHA256SUMS`.
           files: |
-            dist/parallaxcraft-*
+            dist/parallaxcraft-*.tar.gz
+            dist/parallaxcraft-*.zip
             dist/SHA256SUMS

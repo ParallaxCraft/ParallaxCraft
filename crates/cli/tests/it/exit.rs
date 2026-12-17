@@ -629,3 +629,161 @@ fn mvp_exit_checks_of_a_kept_run() {
     }
     eprintln!("independent readers: {:#?}", independent_readers_agree(&result, &records));
 }
+
+/// FV-07 from the GUI (pxc-7q75), on a copy of the `phone-28` photos: the example graph run from
+/// "Run pipeline file" (its dialog reads and estimates it first) through C13; the photo folder
+/// moved and found again by "Locate photos", and the graph run again from the dialog with its
+/// `add_images` step switched off: no processing step after ingest computes again; then one
+/// photo changed (other bytes, the same picture), marked by a run of the ingest step alone and
+/// accepted by "Use the changed photos" after its estimate: the next run computes again only
+/// what depends on that photo (the features of the other photos stay).
+///
+/// `cargo test --release -p parallaxcraft-cli --test it fv07_gui -- --ignored --nocapture`,
+/// through the heavy-run gate with the GPU, with `PARALLAXCRAFT_DATA_DIR` as for
+/// [`mvp_exit_phone28_gui`] and `PXC_EXIT_DIR` set. Each part fits one GPU job:
+/// `PXC_FV07_PART=1` makes the project in `PXC_EXIT_DIR` (the first run), `2` continues there with
+/// the relink, `3` with the changed photo. Unset, all three run in one process.
+#[test]
+#[ignore = "tier 1: FV-07 on phone-28, from the GUI"]
+fn fv07_gui_run_pipeline_relink_and_changed_photo() {
+    use parallaxcraft_ui::shell::PathAsk;
+
+    let part = std::env::var("PXC_FV07_PART").unwrap_or_default();
+    let doing = |p: &str| part.is_empty() || part == p;
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let work: PathBuf =
+        std::env::var_os("PXC_EXIT_DIR").map_or_else(|| tmp.path().to_path_buf(), PathBuf::from);
+    let (photos, moved) = (work.join("photos"), work.join("photos-moved"));
+    let started = Instant::now();
+    let mut gui = Gui::new();
+    // The dialog of a pipeline file: checked, estimated, run with `switch` (step id, on) set.
+    let run = |gui: &mut Gui, name: &str, text: &str, switches: &[(&str, bool)]| -> CommandResult {
+        let file = work.join(format!("{name}.toml"));
+        fs::write(&file, text).unwrap();
+        gui.shell.paths_given(PathAsk::RunPipeline, vec![file]);
+        for (id, on) in switches {
+            let dialog = gui.shell.pipeline.as_mut().expect("the pipeline dialog");
+            let at = dialog.steps.iter().position(|s| s.id == *id).unwrap_or_else(|| panic!("no step {id}"));
+            dialog.set_switch(at, *on);
+            gui.shell.refresh_pipeline_estimate();
+        }
+        gui.settle(&format!("{name}: the dialog's estimate"));
+        let dialog = gui.shell.pipeline.as_ref().expect("the pipeline dialog");
+        assert!(dialog.blocked().is_none(), "{name}: {:?}", dialog.blocked());
+        for (_, line) in dialog.preflight.iter().flat_map(|p| p.lines()) {
+            eprintln!("{name} estimate: {line}");
+        }
+        gui.shell.run_pipeline();
+        gui.job(name);
+        gui.jobs.last().cloned().unwrap()
+    };
+    let tasks = |r: &CommandResult| -> Vec<(String, u64, u64, bool)> {
+        r.stages.iter().map(|s| (s.stage.clone(), s.tasks, s.committed, s.reused.is_some())).collect()
+    };
+    // A part in a process of its own opens the project the first part made.
+    let project = work.join("project.pxc");
+    let open = |gui: &mut Gui| {
+        if gui.shell.project.as_deref() != Some(project.as_path()) {
+            gui.shell.paths_given(PathAsk::OpenProject, vec![project.clone()]);
+            gui.settle("project.open");
+        }
+    };
+
+    if doing("1") {
+        let source = Fixture::open(&manifest::load_named(&repo, PHONE28).unwrap(), &repo);
+        let source = source.as_ref().unwrap().pipeline_input().photos;
+        fs::create_dir_all(&photos).unwrap();
+        for entry in fs::read_dir(&source).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                fs::copy(&path, photos.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        // 1. The whole graph from the dialog.
+        let first = run(&mut gui, "fv07-1", &pipeline_file(&repo, &photos, "create", "exports1"), &[]);
+        let steps: Vec<&str> = first.stages.iter().map(|s| s.stage.as_str()).collect();
+        assert_eq!(steps, [&PROCESSING[..], &EXPORTS[..]].concat(), "every job step of the example file");
+        eprintln!("run 1: {:.0} s, tasks {:?}", started.elapsed().as_secs_f64(), tasks(&first));
+    }
+
+    if doing("2") {
+        // 2. The folder moved, found again; the graph again with add_images off.
+        open(&mut gui);
+        fs::rename(&photos, &moved).unwrap();
+        gui.shell.paths_given(PathAsk::LocatePhotos, vec![moved.clone()]);
+        gui.settle("images.relink");
+        let report = gui.shell.relink.clone().expect("the relink report");
+        assert!(report.not_found.is_empty() && !report.found.is_empty(), "{report:?}");
+        let again = Instant::now();
+        let second =
+            run(&mut gui, "fv07-2", &pipeline_file(&repo, &moved, "open", "exports2"), &[("photos", false)]);
+        eprintln!("run 2 after relink: {:.0} s, tasks {:?}", again.elapsed().as_secs_f64(), tasks(&second));
+        let computed: Vec<_> = second
+            .stages
+            .iter()
+            .filter(|s| PROCESSING[1..].contains(&s.stage.as_str()) && s.committed > 0 && s.reused.is_none())
+            .map(|s| (s.stage.clone(), s.committed))
+            .collect();
+        assert!(computed.is_empty(), "after the relink these computed again: {computed:?}");
+    }
+    if !doing("3") {
+        return;
+    }
+    open(&mut gui);
+
+    // 3. One photo with other bytes: the same JPEG with bytes after its end, which no decoder
+    // reads, so the picture is the same and only the content hash differs.
+    let mut names: Vec<PathBuf> = fs::read_dir(&moved).unwrap().map(|e| e.unwrap().path()).collect();
+    names.sort();
+    let changed =
+        names.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg"))).unwrap();
+    let mut bytes = fs::read(changed).unwrap();
+    bytes.extend_from_slice(b"pxc-7q75 changed bytes");
+    fs::write(changed, bytes).unwrap();
+    let label = changed.file_stem().unwrap().to_str().unwrap().to_string();
+    let text = pipeline_file(&repo, &moved, "open", "exports3");
+    let mut only_ingest: Vec<(&str, bool)> = vec![("photos", false)];
+    let file_steps = parallaxcraft_pipeline::workflow::step_switches(&text, false).unwrap();
+    for s in &file_steps {
+        if s.kind != "ingest" && s.id != "photos" {
+            only_ingest.push((s.id.as_str(), false));
+        }
+    }
+    let marked = run(&mut gui, "fv07-3", &text, &only_ingest);
+    eprintln!("ingest alone: {:?}", tasks(&marked));
+    gui.shell.open_use_changed(Vec::new());
+    gui.settle("use changed: its estimate");
+    let dialog = gui.shell.use_changed.clone().expect("the dialog");
+    eprintln!("use changed: {:?}", dialog.notes);
+    for (_, line) in dialog.preflight.iter().flat_map(|p| p.lines()) {
+        eprintln!("use changed estimate: {line}");
+    }
+    assert!(dialog.blocked().is_none(), "{:?}", dialog.blocked());
+    assert!(dialog.notes.iter().any(|n| n.contains(&label)), "it names {label}: {:?}", dialog.notes);
+    gui.shell.run_use_changed();
+    gui.settle("images.use_changed");
+
+    let again = Instant::now();
+    let fourth = run(&mut gui, "fv07-4", &text, &[("photos", false)]);
+    eprintln!(
+        "run after accepting {label}: {:.0} s, tasks {:?}",
+        again.elapsed().as_secs_f64(),
+        tasks(&fourth)
+    );
+    let features = stage(&fourth, "c02");
+    assert!(
+        features.reused.is_none() && features.committed > 0 && features.committed < features.tasks,
+        "only the work of {label} computes again in C2: {features:?}"
+    );
+    for s in &fourth.stages {
+        assert!(
+            matches!(s.outcome.as_str(), "ok" | "partial"),
+            "{} ended {}: {:?}",
+            s.step,
+            s.outcome,
+            s.reason
+        );
+    }
+    eprintln!("FV-07 GUI: {:.0} s in all", started.elapsed().as_secs_f64());
+}

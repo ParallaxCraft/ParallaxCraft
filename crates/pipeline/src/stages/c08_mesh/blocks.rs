@@ -36,7 +36,7 @@ use parallaxcraft_surface::gpu::octree as gpu_octree;
 use parallaxcraft_surface::octree::block::{self, BlockCubes, CubeFrame, Field, UnitBox};
 use parallaxcraft_surface::octree::mesh::{DualPatch, Vertex};
 use parallaxcraft_surface::octree::tree::{self, coords_of, key, level_of};
-use parallaxcraft_surface::octree::vote::DepthImage;
+use parallaxcraft_surface::octree::vote::{DepthImage, Owner};
 use parallaxcraft_surface::octree::{OCTREE_KERNEL, OctreeParams, Prepared, Report, mesh, root_side};
 use parallaxcraft_types::{ContentHash, Resources};
 use rayon::prelude::*;
@@ -44,8 +44,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     PARAM_GPU_MEMORY, PARAM_MEMORY, STAT_GPU_SOLVE_US, STAT_GPU_VOTES_US, STAT_MAPS_US, STAT_OCTREE_US,
-    SurfacePlan, candidate_values, count_us, kind_info, load_plan, map_head, octree_params, plan_is_octree,
-    put, with_ring, wrong_input,
+    SurfacePlan, candidate_values, count_us, item_owners, kind_info, load_plan, map_head, octree_params,
+    plan_is_octree, put, with_ring, wrong_input,
 };
 use crate::stage::{PlannedTask, StageError, StageInputs};
 use crate::task::{KindInfo, TaskEnv, TaskFailure, TaskInput, TaskKind};
@@ -448,10 +448,12 @@ fn window_of(view: &DepthView, lattice: &Lattice, b: UnitBox) -> Option<[u32; 4]
 }
 
 /// Item `i`'s map over the window that sees the box `b` (lattice units of `lattice`), checked
-/// against the plan; `None` when the map does not see the box.
+/// against the plan, with the owner rule of its physical image's views (`owners`, from
+/// [`item_owners`]); `None` when the map does not see the box.
 fn read_window(
     store: &dyn ArtifactStore,
     plan: &SurfacePlan,
+    owners: &[Option<Owner>],
     dp: &DepthParams,
     i: u32,
     lattice: &Lattice,
@@ -475,7 +477,8 @@ fn read_window(
     let chunks: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
     let level = MapChunks::region_depth(h, 0, &m.index, region, &tiles, &chunks).map_err(bad)?;
     let layers = SampleMap::depth_radius(view, level.region, &level.depth, &level.valid, dp, window);
-    Ok(Some(DepthImage::of_layers(&view, layers)))
+    let owner = owners.get(i as usize).cloned().flatten();
+    Ok(Some(DepthImage::of_layers(&view, layers).with_owner(owner)))
 }
 
 /// The maps of `items` over the windows that see box `b`, each as `made` makes it of the map, in
@@ -489,6 +492,7 @@ fn read_windows<T: Send>(
     made: impl Fn(DepthImage) -> Result<T, TaskFailure> + Sync,
 ) -> Result<Vec<T>, TaskFailure> {
     let dp = DepthParams::from_canonical(&plan.depth_params).map_err(wrong_input)?;
+    let owners = item_owners(plan)?;
     // [`READS`] lanes take the next map as each ends, so a lane never waits for the slowest map
     // of a chunk (pxc-q8fv: a whole-map window beside small ones held the other 7 reads); at most
     // [`READS`] maps are read at once, as the memory model has it.
@@ -501,7 +505,7 @@ fn read_windows<T: Send>(
                 let k = next.fetch_add(1, Ordering::Relaxed);
                 let Some(i) = items.get(k) else { return Ok(got) };
                 env.check_cancel()?;
-                if let Some(m) = read_window(env.store(), plan, &dp, *i, lattice, b)? {
+                if let Some(m) = read_window(env.store(), plan, &owners, &dp, *i, lattice, b)? {
                     got.push((k, made(m)?));
                 }
             }
@@ -565,6 +569,7 @@ impl TaskKind for CubesTask {
         let frame = CubeFrame::new(&plan.volume, &op, node).map_err(TaskFailure::from)?;
         let items = items_param(&input.params)?;
         let dp = DepthParams::from_canonical(&plan.depth_params).map_err(wrong_input)?;
+        let owners = item_owners(&plan)?;
         let start = Instant::now();
         let owned = block::node_box(node, frame_depth(&op));
         let mut made = Vec::with_capacity(items.len());
@@ -573,7 +578,7 @@ impl TaskKind for CubesTask {
             let part: Vec<(Vec<(u64, u32)>, u32)> = chunk
                 .par_iter()
                 .map(|i| {
-                    let m = read_window(env.store(), &plan, &dp, *i, &frame.lattice, owned)?;
+                    let m = read_window(env.store(), &plan, &owners, &dp, *i, &frame.lattice, owned)?;
                     Ok(m.map(|m| frame.map_cubes(&m, *i, &op)).unwrap_or_default())
                 })
                 .collect::<Result<_, TaskFailure>>()?;

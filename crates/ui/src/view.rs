@@ -186,8 +186,13 @@ pub(crate) fn show(shell: &mut Shell, ui: &mut Ui) {
 /// unit, and the scale between them.
 fn legends(shell: &Shell, ui: &mut Ui) {
     for legend in shell.layers.iter().filter_map(|l| l.legend()) {
+        // A coordinate takes the digits of the preferences; another scale keeps 3.
+        let number = |v: f64| match legend.unit.as_str() {
+            "units of the frame" => shell.preferences.length_text(v),
+            _ => format!("{v:.3}"),
+        };
         ui.horizontal(|ui| {
-            ui.label(format!("{}: {:.3}", shell.tr.t(&legend.title), legend.low));
+            ui.label(format!("{}: {}", shell.tr.t(&legend.title), number(legend.low)));
             let (rect, _) = ui.allocate_exact_size(egui::vec2(120.0, 12.0), egui::Sense::hover());
             let steps = 24;
             for i in 0..steps {
@@ -198,7 +203,7 @@ fn legends(shell: &Shell, ui: &mut Ui) {
                 let part = egui::Rect::from_min_max(egui::pos2(x0, rect.min.y), egui::pos2(x1, rect.max.y));
                 ui.painter().rect_filled(part, 0.0, egui::Color32::from_rgb(r, g, b));
             }
-            ui.label(format!("{:.3} {}", legend.high, shell.tr.t(&legend.unit)));
+            ui.label(format!("{} {}", number(legend.high), shell.tr.t(&legend.unit)));
         });
     }
 }

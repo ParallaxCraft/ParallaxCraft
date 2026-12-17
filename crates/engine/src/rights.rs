@@ -281,6 +281,8 @@ impl ConfinedClient {
             | Command::ModelFrameOrient { project, .. }
             | Command::ImagesExclude { project, .. }
             | Command::ImagesInclude { project, .. }
+            // The choice reads no photo: the next ingest does, with the rights of its run.
+            | Command::ImagesUseChanged { project, .. }
             | Command::SensorsSplit { project, .. }
             | Command::SensorsMerge { project, .. }
             | Command::SensorsAssign { project, .. }

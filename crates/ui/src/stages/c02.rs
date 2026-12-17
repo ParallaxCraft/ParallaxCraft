@@ -269,7 +269,8 @@ mod tests {
             "{cmd:?}"
         );
         // A setting of another choice has no effect, says why, and is not sent.
-        d.set(PAIRS_FILE, "/p/pairs.txt");
+        let pairs = std::path::absolute("/p/pairs.txt").unwrap();
+        d.set(PAIRS_FILE, pairs.to_str().unwrap());
         assert!(d.inert().iter().any(|(k, _)| *k == PAIRS_FILE));
         assert!(matches!(
             d.command(Path::new("/p/p"), &[], "r".into()),
@@ -278,7 +279,7 @@ mod tests {
         d.set(PAIR_SELECTION, "list");
         let cmd = d.command(Path::new("/p/p"), &[], "r".into());
         assert!(
-            matches!(&cmd, Ok(Command::ImagesMatch { pairs_file: Some(f), .. }) if f == Path::new("/p/pairs.txt")),
+            matches!(&cmd, Ok(Command::ImagesMatch { pairs_file: Some(f), .. }) if *f == pairs),
             "{cmd:?}"
         );
         d.set(PAIR_SELECTION, "all");

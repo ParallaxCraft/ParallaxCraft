@@ -56,7 +56,7 @@
               allowBuiltinFetchGit = true;
             };
             cargoBuildFlags = [ "-p" "parallaxcraft-cli" "-p" "parallaxcraft" ];
-            doCheck = false; # the test suite runs in CI on every snapshot
+            doCheck = false; # the test suite runs in CI on every update
             nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
             buildInputs = lib.optionals pkgs.stdenv.isLinux (with pkgs; [ libxkbcommon wayland udev ]);
             postInstall = lib.optionalString pkgs.stdenv.isLinux ''

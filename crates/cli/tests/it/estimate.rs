@@ -170,7 +170,7 @@ fn a_shortfall_stops_the_start_before_any_edit() {
     parallaxcraft_synth::corner::corner_photos(&photos, 2).unwrap();
     let text = format!(
         "version = 1\n[project]\npath = \"p.pxc\"\nmode = \"open\"\n\n[[step]]\nid = \"photos\"\nkind = \
-         \"add_images\"\nfolder = \"{}\"\n\n[[step]]\nid = \"ingest\"\nkind = \"ingest\"\n",
+         \"add_images\"\nfolder = '{}'\n\n[[step]]\nid = \"ingest\"\nkind = \"ingest\"\n",
         photos.display()
     );
     let workflow = parallaxcraft_pipeline::workflow::parse_toml(&text, tmp.path()).unwrap();
@@ -208,7 +208,7 @@ fn the_preflight_time_is_the_runs_first_estimate() {
     parallaxcraft_synth::corner::corner_photos(&photos, 3).unwrap();
     let text = format!(
         "version = 1\n[project]\npath = \"p.pxc\"\nmode = \"open\"\n\n[[step]]\nid = \"photos\"\nkind = \
-         \"add_images\"\nfolder = \"{}\"\n\n[[step]]\nid = \"ingest\"\nkind = \"ingest\"\n\n[[step]]\nid = \
+         \"add_images\"\nfolder = '{}'\n\n[[step]]\nid = \"ingest\"\nkind = \"ingest\"\n\n[[step]]\nid = \
          \"match\"\nkind = \"match\"\ninputs = [\"ingest\"]\n",
         photos.display()
     );

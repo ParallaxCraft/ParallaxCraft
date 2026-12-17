@@ -144,8 +144,10 @@
 //! of the second sources are mixed by a masked Laplacian pyramid in linear light of
 //! [`BLEND_LEVELS`] levels above the raster (dense §5.14a, DP-093): low frequencies across a wide
 //! band about each seam, fine ones across a narrow one, so a step of exposure between photos is
-//! spread and the detail stays sharp. The pyramid works on each image's difference to the mosaic
-//! of the selected colours, so photos that agree give that mosaic. Near the edge of an image's
+//! spread and the detail stays sharp. Above the finest level the pyramid works on each image's
+//! difference to the mosaic of the selected colours, so photos that agree give that mosaic; the
+//! finest level takes each image's own colours, so the mosaic's step across a seam where an
+//! image's validity ends does not come back in its sharpest band. Near the edge of an image's
 //! validity (a photo's frame edge) its weights fade and the second source takes the pixel at the
 //! finest level, so a seam along a frame edge is blended on the photo's side. A pixel with one
 //! valid source keeps its colour; states, reasons and sources do not change. A blended pixel reads the input

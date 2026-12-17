@@ -1471,63 +1471,43 @@ where
 }
 
 /// `one` of each of `items`, at most `n` at once: each item done starts the next, so none waits
-/// for the slowest of a wave (the work of an item is parallel in itself, and a thread waiting in
-/// it may take another item, never more than one). The results in the order of the items; after a
-/// failure, or once `cancelled` holds before an item starts, no item starts, so the results end
-/// with the first failure or a gap (and true: cancelled).
+/// for the slowest of a wave (the work of an item is parallel in itself). The items run on the
+/// first `n` threads of the pool, each taking the next item as it ends one: an item's large
+/// buffers are made in the memory arena of one of those threads, which reuses what the item before
+/// it gave back. Items on any thread of the pool left a heap of freed buffers in every thread's
+/// arena, out of the task's reservation and growing with each round of reads (pxc-dhra: the 18
+/// rounds of a gopro-415 batch at a 4 GiB node peaked 1.08 times its declared memory). The results
+/// in the order of the items; after a failure, or once `cancelled` holds before an item starts, no
+/// item starts, so the results end with the first failure or a gap (and true: cancelled).
 fn in_flight<T: Send, E: Send>(
     items: &[usize],
     n: usize,
     cancelled: impl Fn() -> bool + Sync,
     one: impl Fn(usize) -> Result<T, E> + Sync,
 ) -> (Vec<Option<Result<T, E>>>, bool) {
-    struct Feed<'a, T, E, C, O> {
-        items: &'a [usize],
-        done: Vec<Mutex<Option<Result<T, E>>>>,
-        next: AtomicUsize,
-        stop: AtomicBool,
-        cancelled: AtomicBool,
-        is_cancelled: C,
-        one: O,
-    }
-    impl<T: Send, E: Send, C: Fn() -> bool + Sync, O: Fn(usize) -> Result<T, E> + Sync> Feed<'_, T, E, C, O> {
-        fn start<'s>(&'s self, s: &rayon::Scope<'s>) {
-            if self.stop.load(Ordering::Relaxed) {
+    let done: Vec<Mutex<Option<Result<T, E>>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    let (next, stop, was_cancelled) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicBool::new(false));
+    rayon::broadcast(|ctx| {
+        if ctx.index() >= n.max(1) {
+            return;
+        }
+        while !stop.load(Ordering::Relaxed) {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(k) else { return };
+            if cancelled() {
+                was_cancelled.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
                 return;
             }
-            let k = self.next.fetch_add(1, Ordering::Relaxed);
-            let Some(item) = self.items.get(k) else { return };
-            s.spawn(move |s| {
-                if (self.is_cancelled)() {
-                    self.cancelled.store(true, Ordering::Relaxed);
-                    self.stop.store(true, Ordering::Relaxed);
-                    return;
-                }
-                let made = (self.one)(*item);
-                if made.is_err() {
-                    self.stop.store(true, Ordering::Relaxed);
-                }
-                *self.done[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
-                self.start(s);
-            });
-        }
-    }
-    let feed = Feed {
-        items,
-        done: items.iter().map(|_| Mutex::new(None)).collect(),
-        next: AtomicUsize::new(0),
-        stop: AtomicBool::new(false),
-        cancelled: AtomicBool::new(false),
-        is_cancelled: cancelled,
-        one,
-    };
-    rayon::scope(|s| {
-        for _ in 0..n.max(1) {
-            feed.start(s);
+            let made = one(*item);
+            if made.is_err() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            *done[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
         }
     });
-    let cancelled = feed.cancelled.load(Ordering::Relaxed);
-    (feed.done.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect(), cancelled)
+    let cancelled = was_cancelled.load(Ordering::Relaxed);
+    (done.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect(), cancelled)
 }
 
 impl<S: FusionSource> FusionSource for Refiltered<'_, S> {

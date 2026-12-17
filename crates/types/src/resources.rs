@@ -63,6 +63,10 @@ pub struct DeclaredStorage {
     pub provisional: bool,
     /// What the bytes are, for a person (`depth layers pass A and filtered of 28 views`).
     pub what: String,
+    /// What a person can ask for instead when the bytes do not fit, each a new request
+    /// (plans/plan.md §3.5: a smaller problem; the surface: a smaller work volume or a coarser
+    /// result). The pause names it with the share of the bytes that fits.
+    pub offer: Option<String>,
 }
 
 fn is_false(v: &bool) -> bool {

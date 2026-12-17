@@ -11,7 +11,7 @@ use std::sync::Arc;
 use craft_host::{PickId, PickRequest};
 use parallaxcraft_client::{
     CloudSpread, Command, CommandResult, ImageRow, ImageSort, JobControl, JobRow, ProductRow, Query,
-    RegionAsk, SensorRow, Status, ThresholdChoice, WorkflowSource,
+    RegionAsk, SensorRow, Status, ThresholdChoice,
 };
 use parallaxcraft_commands::enabled::{EnabledContext, enabled};
 use parallaxcraft_commands::view::{ShownProduct, ViewAction, ViewCamera, ViewState};
@@ -21,7 +21,7 @@ use parallaxcraft_types::project_path::{HEAD_FILE_EXTENSION, ProjectPaths};
 use parallaxcraft_view3d::layer::{Geometry, Layer, Topology};
 
 use crate::backend::{Answer, Backend, Request};
-use crate::dialog::Dialog;
+use crate::dialog::{Dialog, Preflight};
 use crate::images::{FileList, ImageList, PAGE};
 use crate::inventory::{InventoryTab, Thumbnails, files_of};
 use crate::jobs::{CloseRule, JobView};
@@ -107,6 +107,18 @@ enum Pending {
     JobAgain {
         job: String,
     },
+    /// The revision of the image list, for "Use the changed photos".
+    UseChangedRevision {
+        generation: u64,
+    },
+    /// The estimate of "Use the changed photos".
+    UseChangedEstimate {
+        generation: u64,
+    },
+    /// The estimate of the "Run pipeline file" dialog.
+    PipelineEstimate {
+        generation: u64,
+    },
     /// The report of `doctor`.
     Doctor,
     /// The review of the Review pane (`orientation.review`).
@@ -172,6 +184,34 @@ impl CleanupDialog {
             ),
             "Matches and depth maps that a product holds stay.".into(),
         ]
+    }
+}
+
+/// The dialog "Use the changed photos" (plans/plan.md §3.4; app subplan W10 "Photos were moved
+/// or changed"): before OK it shows which photos it takes and how much computes again (the
+/// engine's estimate of `images.use_changed`); OK sends the command at the revision of the image
+/// list that estimate read, so a list changed in between is refused, not taken in silence.
+#[derive(Clone, Debug, Default)]
+pub struct UseChangedDialog {
+    /// The photos to take, by label; empty: every photo marked "source changed".
+    pub images: Vec<String>,
+    /// The revision of the image list (`images.list`), sent as the expected revision.
+    pub revision: Option<String>,
+    /// The engine's notes on the choice: the photos it takes and the products that go out of
+    /// date, or why it takes none.
+    pub notes: Vec<String>,
+    /// The estimate of what runs again; None while it is asked.
+    pub preflight: Option<Preflight>,
+}
+
+impl UseChangedDialog {
+    /// Why OK cannot run yet, if it cannot.
+    pub fn blocked(&self) -> Option<String> {
+        match (&self.revision, &self.preflight) {
+            (None, _) | (_, None) => Some("The project is being read.".into()),
+            (_, Some(Preflight::NotKnown(why))) => Some(why.clone()),
+            (_, Some(p)) => p.refusal(),
+        }
     }
 }
 
@@ -318,6 +358,18 @@ pub struct Shell {
     /// The dialog "Clean up project".
     pub cleanup: Option<CleanupDialog>,
     cleanup_generation: u64,
+    /// The dialog "Use the changed photos".
+    pub use_changed: Option<UseChangedDialog>,
+    use_changed_generation: u64,
+    /// The dialog "Run pipeline file".
+    pub pipeline: Option<crate::pipeline::PipelineDialog>,
+    pipeline_generation: u64,
+    /// The user's own keys (Preferences, Keyboard): the app saves them and gives them to the
+    /// runtime with the command catalog.
+    pub key_overrides: Arc<craft_keymap::Overrides>,
+    /// The keyboard shortcuts dialog (craft-menu) over a copy of the window's keymap, while it is
+    /// open.
+    pub shortcuts: Option<(craft_keymap::Keymap, craft_menu::shortcuts::DialogState)>,
     products_generation: u64,
     pub images: ImageList,
     /// The file report of the inventory.
@@ -460,6 +512,12 @@ impl Shell {
             pinned: Default::default(),
             cleanup: None,
             cleanup_generation: 0,
+            use_changed: None,
+            use_changed_generation: 0,
+            pipeline: None,
+            pipeline_generation: 0,
+            key_overrides: Arc::default(),
+            shortcuts: None,
             products_generation: 0,
             images: ImageList::default(),
             files: FileList::default(),
@@ -597,6 +655,30 @@ impl Shell {
         self.submit(Request::Command(scan), Pending::CleanupScan { generation });
     }
 
+    /// Opens "Use the changed photos" for `images` (labels; empty: every photo marked "source
+    /// changed"): it reads the revision of the image list, then asks the estimate at it.
+    pub fn open_use_changed(&mut self, images: Vec<String>) {
+        let Some(project) = self.project.clone() else { return };
+        self.use_changed = Some(UseChangedDialog { images, ..UseChangedDialog::default() });
+        self.use_changed_generation += 1;
+        let generation = self.use_changed_generation;
+        let query = Query::ImagesList { project, from: None, limit: 1, sort: ImageSort::Id };
+        self.submit(Request::Query(query), Pending::UseChangedRevision { generation });
+    }
+
+    /// Accepts the photos of the "Use the changed photos" dialog at the revision it read.
+    pub fn run_use_changed(&mut self) {
+        let (Some(project), Some(dialog)) = (self.project.clone(), self.use_changed.take()) else { return };
+        let request_id = self.request_id();
+        let command = Command::ImagesUseChanged {
+            project,
+            images: dialog.images,
+            expected_revision: dialog.revision,
+            request_id,
+        };
+        self.send(command, None);
+    }
+
     /// Removes what the clean-up dialog showed (the engine marks again before each batch).
     pub fn run_cleanup(&mut self) {
         let Some(project) = self.project.clone() else { return };
@@ -620,6 +702,7 @@ impl Shell {
         self.project_jobs.clear();
         self.pinned.clear();
         self.cleanup = None;
+        self.use_changed = None;
         self.images.reset();
         self.layers.clear();
         self.layers_generation += 1;
@@ -1052,7 +1135,7 @@ impl Shell {
                     None,
                 );
             }
-            PathAsk::RunPipeline => self.run_pipeline_file(&path),
+            PathAsk::RunPipeline => self.open_pipeline(&path),
             PathAsk::DoctorBundle => self.ask_doctor(Some(path)),
         }
     }
@@ -1073,20 +1156,51 @@ impl Shell {
         }
     }
 
-    /// "Run a pipeline file": the registered command with the request of the CLI, the file by
-    /// its absolute path; the engine reads, parses, and checks it. The shell parses it too, only
-    /// to know which project to show. Opening a file does not run it: this is the run.
-    pub fn run_pipeline_file(&mut self, file: &Path) {
-        let path = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
-        let project = std::fs::read_to_string(&path).ok().and_then(|text| {
-            use parallaxcraft_pipeline::workflow::{parse_json, parse_toml};
-            let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
-            let json = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
-            let parsed = if json { parse_json(&text, &base) } else { parse_toml(&text, &base) };
-            parsed.ok().map(|w| w.project.path)
-        });
-        let request_id = self.request_id();
-        self.send(Command::PipelineRun { workflow: WorkflowSource::File { path }, request_id }, project);
+    /// Opens a pipeline file in the "Run pipeline file" dialog: it reads and checks it and asks
+    /// its estimate.
+    pub fn open_pipeline(&mut self, file: &Path) {
+        self.pipeline = Some(crate::pipeline::PipelineDialog::open(file));
+        self.refresh_pipeline_estimate();
+    }
+
+    /// Asks the estimate of the pipeline dialog's run when its switches changed since the last
+    /// ask; a file that is refused shows why instead.
+    pub fn refresh_pipeline_estimate(&mut self) {
+        let Some(dialog) = self.pipeline.as_mut() else { return };
+        if !dialog.estimate_stale() {
+            return;
+        }
+        dialog.estimated = Some(dialog.switches.clone());
+        dialog.preflight = None;
+        self.pipeline_generation += 1;
+        let generation = self.pipeline_generation;
+        let source = match dialog.invalid.clone().map_or_else(|| dialog.source(), Err) {
+            Ok(source) => source,
+            Err(why) => {
+                dialog.preflight = Some(Preflight::NotKnown(why));
+                return;
+            }
+        };
+        let command = Command::PipelineRun { workflow: source, request_id: "estimate".into() };
+        let query = Query::Estimate { command: Box::new(command) };
+        self.submit(Request::Query(query), Pending::PipelineEstimate { generation });
+    }
+
+    /// Runs the pipeline dialog's file with its switches: `pipeline.run`, the request of the CLI
+    /// (the file by its absolute path when its switches are the file's). The window opens the
+    /// run's project.
+    pub fn run_pipeline(&mut self) {
+        let Some(dialog) = self.pipeline.take() else { return };
+        match dialog.source() {
+            Ok(workflow) => {
+                let request_id = self.request_id();
+                self.send(Command::PipelineRun { workflow, request_id }, dialog.project.clone());
+            }
+            Err(why) => {
+                self.log.push(Level::Error, format!("pipeline.run: {why}"));
+                self.pipeline = Some(dialog);
+            }
+        }
     }
 
     /// Opens the dialog of a stage entry with the values last run in this project (UI-016).
@@ -1137,7 +1251,7 @@ impl Shell {
                 let query = Query::Estimate { command: Box::new(command) };
                 self.submit(Request::Query(query), Pending::Estimate { generation });
             }
-            Err(_) => dialog.estimate = None,
+            Err(reasons) => dialog.estimate = Some(Preflight::NotKnown(reasons.join("; "))),
         }
     }
 
@@ -1873,10 +1987,7 @@ impl Shell {
                     return;
                 }
                 let Some(dialog) = self.dialog.as_mut() else { return };
-                dialog.estimate = Some(match (&result.estimate, result.status) {
-                    (Some(e), Status::Ok) => e.line(),
-                    _ => format!("not known: {}", result.reasons.join("; ")),
-                });
+                dialog.estimate = Some(Preflight::of(&result));
             }
             (Pending::Review { generation }, Answer::Query(result)) => {
                 if generation == self.review.generation {
@@ -1916,6 +2027,46 @@ impl Shell {
                 }
                 if let Some(b) = &d.bundle {
                     self.log.push(Level::Info, format!("doctor: the diagnostic bundle is in {b}"));
+                }
+            }
+            (Pending::UseChangedRevision { generation }, Answer::Query(result)) => {
+                if generation != self.use_changed_generation {
+                    return;
+                }
+                let Some(project) = self.project.clone() else { return };
+                let Some(dialog) = self.use_changed.as_mut() else { return };
+                if result.status != Status::Ok || result.revision.is_none() {
+                    let why = result.reasons.join("; ");
+                    dialog.preflight =
+                        Some(Preflight::NotKnown(format!("the image list could not be read: {why}")));
+                    return;
+                }
+                dialog.revision = result.revision.clone();
+                let command = Command::ImagesUseChanged {
+                    project,
+                    images: dialog.images.clone(),
+                    expected_revision: dialog.revision.clone(),
+                    request_id: "estimate".into(),
+                };
+                let query = Query::Estimate { command: Box::new(command) };
+                self.submit(Request::Query(query), Pending::UseChangedEstimate { generation });
+            }
+            (Pending::UseChangedEstimate { generation }, Answer::Query(result)) => {
+                if generation != self.use_changed_generation {
+                    return;
+                }
+                let Some(dialog) = self.use_changed.as_mut() else { return };
+                if result.status == Status::Ok {
+                    dialog.notes = result.reasons.clone();
+                }
+                dialog.preflight = Some(Preflight::of(&result));
+            }
+            (Pending::PipelineEstimate { generation }, Answer::Query(result)) => {
+                if generation != self.pipeline_generation {
+                    return;
+                }
+                if let Some(dialog) = self.pipeline.as_mut() {
+                    dialog.preflight = Some(Preflight::of(&result));
                 }
             }
             (Pending::JobAgain { job }, Answer::Query(result)) => {
@@ -2025,6 +2176,7 @@ fn runs_job(command: &Command) -> bool {
         | Command::ImagesAdd { .. }
         | Command::ImagesExclude { .. }
         | Command::ImagesInclude { .. }
+        | Command::ImagesUseChanged { .. }
         | Command::ImagesMasks { .. }
         | Command::SensorsSplit { .. }
         | Command::SensorsMerge { .. }

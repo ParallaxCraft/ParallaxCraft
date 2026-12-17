@@ -106,6 +106,9 @@ pub struct StageState {
     pub segments: Vec<TaskId>,
     /// The newest plan generation of the stage that a task of has had a grant (0: none).
     pub granted_generation: u32,
+    /// How many tasks the stage had planned at its last grant: the tasks after them are of a
+    /// plan round that has had no grant yet (its storage check, [`JobState::storage_shortfall`]).
+    pub granted_tasks: usize,
     /// Planning has ended: no task will be added.
     pub complete: bool,
     pub end: Option<StageOutcome>,
@@ -278,6 +281,7 @@ impl JobState {
                     open: BTreeMap::new(),
                     segments: Vec::new(),
                     granted_generation: 0,
+                    granted_tasks: 0,
                     complete: false,
                     end: None,
                     key: None,
@@ -642,6 +646,7 @@ impl JobState {
                 let (budget, of) = (t.budget, t.generation);
                 if let Some(s) = self.stages.iter_mut().find(|s| s.spec.id == t.stage) {
                     s.granted_generation = s.granted_generation.max(of);
+                    s.granted_tasks = s.tasks.len();
                 }
                 self.task_mut(task)?.attempts.push(*attempt);
                 self.attempts.insert(
@@ -1821,6 +1826,12 @@ impl JobState {
         stage.generation > 0 && stage.granted_generation == stage.generation
     }
 
+    /// The newest plan round of the stage has had a grant: its generation has, and no task was
+    /// planned after the stage's last grant.
+    pub fn round_begun(&self, stage: &StageState) -> bool {
+        self.generation_begun(stage) && stage.granted_tasks >= stage.tasks.len()
+    }
+
     /// Every active task of the stage has its end and no chain waits for its next segment:
     /// a later planning round, or the product commit, may run.
     pub fn stage_settled(&self, stage: &StageState) -> bool {
@@ -1917,12 +1928,14 @@ impl JobState {
         Some(JobRecord::Pause { job: self.job, reason: PauseReason::ResourceShortfall, task: None, detail })
     }
 
-    /// The storage check before the first grant of a plan generation (plans/fv/jobs.md §4.12
+    /// The storage check before the first grant of a plan round (plans/fv/jobs.md §4.12
     /// "Preflight": checked again at stage planning, and after a new plan generation): a stage
-    /// that may run, whose newest generation has no attempt yet and whose declared layers
+    /// that may run, whose newest round has no attempt yet and whose declared layers
     /// ([`DeclaredStorage`], from `declared`; a provisional count is no proof) need more than
-    /// `free` bytes, pauses the job with the shortfall. The declared bytes count only the tasks
-    /// of the generation that have no result yet (a cache hit writes nothing).
+    /// `free` bytes, pauses the job with the shortfall. A later round of a generation is checked
+    /// too (dense §5.11: the surface's blocks, whose bytes are known once its plan task has
+    /// ended), with what the stage declares then. The declared bytes count only the tasks of the
+    /// round that have no result yet (a cache hit writes nothing).
     pub fn storage_shortfall(
         &self,
         free: u64,
@@ -1932,22 +1945,35 @@ impl JobState {
             return None;
         }
         for stage in self.stages.iter().filter(|s| s.generation > 0 && self.stage_may_run(s)) {
-            // A generation with a grant has passed its check; then only its open tasks are read,
-            // and its whole count only before its first grant.
-            if self.generation_begun(stage) {
+            // A round with a grant has passed its check: the round is the generation's tasks
+            // planned since the stage's last grant (all of them before its first grant).
+            let from = if self.generation_begun(stage) { stage.granted_tasks } else { 0 };
+            if from >= stage.tasks.len() {
                 continue;
             }
-            let open: Vec<&TaskState> =
-                self.open_tasks(stage).filter(|t| t.generation == stage.generation).collect();
+            let open: Vec<&TaskState> = stage
+                .open
+                .range(from..)
+                .filter_map(|(_, id)| self.task(id))
+                .filter(|t| t.generation == stage.generation)
+                .collect();
             let Some(first) = open.first() else { continue };
             let Some(d) = declared(stage).filter(|d| !d.provisional) else { continue };
-            let newest = self.active_tasks(stage).filter(|t| t.generation == stage.generation).count();
+            let newest = stage.tasks[from..]
+                .iter()
+                .filter_map(|id| self.task(id))
+                .filter(|t| !t.superseded && t.generation == stage.generation)
+                .count();
             let need =
                 u64::try_from(u128::from(d.bytes) * open.len() as u128 / newest as u128).unwrap_or(u64::MAX);
             if need > free {
+                // What fits, and what to ask for instead (each a new request, plans/plan.md §3.5).
+                let offer = d.offer.as_deref().map_or_else(String::new, |o| {
+                    format!("; {:.0} % of it fits: {o}", 100.0 * free as f64 / need as f64)
+                });
                 let detail = format!(
                     "step {} needs {need} bytes in the project store for its {} and the file system has \
-                     {free} free: {} short",
+                     {free} free: {} short{offer}",
                     stage.spec.id,
                     d.what,
                     need - free

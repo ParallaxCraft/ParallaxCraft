@@ -14,8 +14,9 @@
 //! crossing from two of them: the vertex moves by about as much); the weight within
 //! [`WEIGHT_RELATIVE`]; the votes and the patches kept differ on at most [`SUPPORT_SHARE`].
 //!
-//! The row of `surface.octree` (method D) solves the same scenes on both paths from one octree:
-//! its bars are [`OCTREE_SHARE`] of the leaves and [`VERTEX_SHARE`] of the vertices.
+//! The row of `surface.octree` (method D) solves the same scenes on both paths from one octree,
+//! and one more where a photo comes as two overlapping virtual views (the owner rule): its bars
+//! are [`OCTREE_SHARE`] of the leaves and [`VERTEX_SHARE`] of the vertices.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
@@ -32,14 +33,14 @@ use parallaxcraft_mvs::DepthParams;
 use parallaxcraft_mvs::filter::SampleMap;
 use parallaxcraft_mvs::testkit::{TestCamera, TestScene, plane_scene};
 use parallaxcraft_mvs::view::view_geometry;
-use parallaxcraft_types::{ContentHash, ContentRef, LocalId};
+use parallaxcraft_types::{ContentHash, ContentRef, LocalId, Pose};
 
 use super::SUPPORT_KERNEL_ID;
 use super::octree::{CHUNK_CELLS, Job, OCTREE_KERNEL_ID};
 use super::support::{CONTRADICTS, NEITHER, SUPPORTS, add_votes, votes};
 use super::volume::{TileMap, VOLUME_KERNEL_ID, integrate};
 use crate::extract::{Field, extract};
-use crate::octree::vote::DepthImage;
+use crate::octree::vote::{DepthImage, Owner};
 use crate::octree::{OctreeParams, Prepared, Solved};
 use crate::select::patch_samples;
 use crate::support::{ImageVote, PatchSamples, Tally, vote};
@@ -75,6 +76,11 @@ pub struct TruthMap {
 impl TruthMap {
     fn new(scene: &TestScene, cam: &TestCamera) -> Result<Self, String> {
         let view = view_geometry(&cam.physical(), cam.pose, 0).map_err(|e| e.to_string())?;
+        Self::of_view(scene, view)
+    }
+
+    /// The true map of `view`, a photo's or a virtual view of one.
+    fn of_view(scene: &TestScene, view: DepthView) -> Result<Self, String> {
         let rotation = scene.volume.rotation()?;
         let n = view.pixels();
         let (mut depth, mut normal, mut valid) = (vec![0f32; n], vec![[0i16; 2]; n], vec![false; n]);
@@ -538,9 +544,60 @@ pub fn octree_params() -> OctreeParams {
     OctreeParams { coarsest: 2, ..OctreeParams::default() }
 }
 
-/// The maps of a case as method D reads them, and the header of its candidates.
-pub fn octree_input(c: &Case) -> Result<(Vec<DepthImage>, CandidatesHeader), String> {
-    let maps = case_maps(c)?.iter().map(|m| DepthImage::of_samples(&m.sample_map(&c.depth))).collect();
+/// The cases of the octree row: [`CASES`], and a photo seen through virtual views.
+const OCTREE_CASES: &[&str] = &[
+    CASES[0],
+    CASES[1],
+    CASES[2],
+    CASES[3],
+    "true maps of a plane and three photos, the first as two views turned 15 degrees to each side that \
+     overlap (one image by the owner rule of virtual views), voxel 0.15",
+];
+/// The case of the opposed observations: a field but no surface.
+const OPPOSED: usize = 3;
+/// The case of the virtual views.
+const VIEWS: usize = 4;
+
+/// The views of a camera turned by `turns` about its centre, as the virtual views of one photo:
+/// its calibration and raster, its pose turned, view ids from 1.
+fn turned_views(cam: &TestCamera, turns: &[UnitQuaternion<f64>]) -> Result<Vec<DepthView>, String> {
+    let view = view_geometry(&cam.physical(), cam.pose, 0).map_err(|e| e.to_string())?;
+    Ok(turns
+        .iter()
+        .enumerate()
+        .map(|(k, q)| DepthView {
+            view: k as u32 + 1,
+            pose: Pose { rotation: q * view.pose.rotation, translation: q * view.pose.translation },
+            from_physical: [q.w, q.i, q.j, q.k],
+            ..view
+        })
+        .collect())
+}
+
+/// The maps of case `case` of the octree row as method D reads them, and the header of its
+/// candidates.
+pub fn octree_input(case: usize) -> Result<(Vec<DepthImage>, CandidatesHeader), String> {
+    let (c, maps) = if case == VIEWS {
+        // Every view holds the true depth of all its pixels, also where the other view owns them.
+        let mut c = Case::new(0)?;
+        c.scene = plane(4.0, 0.0, 3);
+        let turns =
+            [-15f64, 15.0].map(|a| UnitQuaternion::from_axis_angle(&Vector3::y_axis(), a.to_radians()));
+        let views = turned_views(&c.scene.cameras[0], &turns)?;
+        let mut maps = Vec::new();
+        for (k, v) in views.iter().enumerate() {
+            let m = TruthMap::of_view(&c.scene, *v)?.sample_map(&c.depth);
+            maps.push(DepthImage::of_samples(&m).with_owner(Owner::of_views(&views, k, 0)));
+        }
+        for cam in &c.scene.cameras[1..] {
+            maps.push(DepthImage::of_samples(&TruthMap::new(&c.scene, cam)?.sample_map(&c.depth)));
+        }
+        (c, maps)
+    } else {
+        let c = Case::new(case)?;
+        let maps = case_maps(&c)?.iter().map(|m| DepthImage::of_samples(&m.sample_map(&c.depth))).collect();
+        (c, maps)
+    };
     let header = CandidatesHeader {
         frame: ContentRef { payload: ContentHash::from_bytes([0; 32]), local: LocalId(0) },
         work_volume: c.scene.volume,
@@ -587,7 +644,7 @@ impl KernelCheck for OctreeCheck {
     }
 
     fn cases(&self) -> &'static [&'static str] {
-        CASES
+        OCTREE_CASES
     }
 
     /// Steps of the solve a pass; a pass of one step also splits the cells into small chunks.
@@ -596,8 +653,7 @@ impl KernelCheck for OctreeCheck {
     }
 
     fn run(&self, runner: &Runner, case: usize, pass_items: u64) -> Result<Run, GpuError> {
-        let c = Case::new(case).map_err(kernel_error)?;
-        let (maps, header) = octree_input(&c).map_err(kernel_error)?;
+        let (maps, header) = octree_input(case).map_err(kernel_error)?;
         let never = || false;
         let mut prepared =
             Prepared::new(&maps, header.clone(), &octree_params(), &never).map_err(kernel_error)?;
@@ -624,7 +680,7 @@ impl KernelCheck for OctreeCheck {
         let again = Prepared::new(&maps, header, &octree_params(), &never).map_err(kernel_error)?;
         let (cpu, _) = again.surface(&cpu, &never).map_err(kernel_error)?;
         // Opposed observations (the last case) give a field but no surface.
-        if cpu.identities.is_empty() && case + 1 < CASES.len() {
+        if cpu.identities.is_empty() && case != OPPOSED {
             return Err(kernel_error("a case with no surface"));
         }
         Ok(Run {

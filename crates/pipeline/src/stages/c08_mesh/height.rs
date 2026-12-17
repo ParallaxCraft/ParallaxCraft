@@ -46,8 +46,8 @@ use super::super::c06_dense_cloud::{read_block, read_dense_cloud};
 use super::{
     INFO, PARAM_COMPONENT, PARAM_MEMORY, PARAM_PARTIAL, PARAM_THRESHOLD, PRODUCT, PRODUCT_VERSION,
     ROLE_CAMERAS, ROLE_PLAN, ROLE_SURFACE, UNDECODABLE, USABLE_FACES, USABLE_VERTICES, colour_tasks,
-    colours_on, effective_threshold, output_of, put, put_colour_cameras, read_surface_mesh, step_params,
-    surface_header, wrong_input,
+    colours_on, effective_threshold, other_lens_limit, output_of, put, put_colour_cameras, read_cameras,
+    read_surface_mesh, step_params, surface_header, wrong_input,
 };
 use crate::info::{CELL_RULE, CELL_SIZE};
 use crate::stage::{Assembled, Names, Planned, PlannedTask, StageError, StageInputs, get_json, put_json};
@@ -745,6 +745,10 @@ pub(super) fn assemble(inputs: &StageInputs<'_>, scope: &TempScope) -> Result<As
         items: plan.items.clone(),
         limits: plan.limits.clone(),
     };
+    if colours {
+        let cameras = read_cameras(inputs.store, &plan.cameras, &plan.frame)?;
+        content.limits.extend(other_lens_limit(&cameras));
+    }
     content.normalise();
     let (_, bytes) = content.encode().map_err(|e| StageError::Invalid(e.to_string()))?;
     let header = inputs

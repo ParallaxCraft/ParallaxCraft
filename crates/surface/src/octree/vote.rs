@@ -29,8 +29,16 @@
 //!   pixel half-diagonal s reaches R / 4, read bilinear over the valid pixels; the band is
 //!   `sigma` fine sample radii at every level; the vote fades from s = `fade[0]` R to `fade[1]`
 //!   R; the front weight grows with the level (× min(4, 2^l): a coarse pixel stands for more).
+//!
+//! **Virtual views** (dense §5.10 "Virtual views", D19; pxc-gn4q). A fisheye or very wide photo
+//! comes as the maps of several perspective views of one camera centre. Its views give one
+//! sample, one vote and one count of a place, from the view that owns the place's ray ([`Owner`]:
+//! a view whose raster holds the ray, then the view whose axis is closest to it, then the lower
+//! view id). A map of such a view makes cubes only from the samples it owns and votes only in the
+//! cells whose ray it owns, and its cubes count as its physical image's; so the counts of a cell
+//! (in the band, agreeing, seeing through) and `min_cameras` are counts of physical images.
 
-use nalgebra::Vector3;
+use nalgebra::{Matrix3, Vector3};
 use parallaxcraft_artifact::depth::DepthView;
 use parallaxcraft_fusion::lattice::Lattice;
 use parallaxcraft_mvs::filter::{DepthRadius, SampleMap};
@@ -41,15 +49,93 @@ use super::{BINS, OctreeParams};
 use crate::Cancelled;
 
 /// What method D reads of one filtered map: its view, the depth of each pixel (0: no sample)
-/// and the sample radius (the 3D spacing to the adjacent samples, [`SampleMap::radius`]).
+/// and the sample radius (the 3D spacing to the adjacent samples, [`SampleMap::radius`]); for a
+/// virtual view, the other views of its physical image ([`Owner`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DepthImage {
     pub view: DepthView,
     pub depth: Vec<f32>,
     pub radius: Vec<f32>,
+    /// None: the one view of a photo.
+    pub owner: Option<Owner>,
+}
+
+/// A map's place among the views of its physical image (see the module): the image's number and
+/// its other views, for the owner rule.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Owner {
+    /// The number the cubes of every view of the image carry, so `min_cameras` counts the image
+    /// once: the number its first view has among the maps (a photo of one view has its own).
+    pub image: u32,
+    pub others: Vec<OtherView>,
+}
+
+/// Another view of a map's physical image.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OtherView {
+    /// The rotation from the map's camera frame to the view's (the views share the centre).
+    pub turn: Matrix3<f64>,
+    /// The view at the size of its map: its calibration and its raster (its pose is not read).
+    pub view: DepthView,
+    /// Whether it comes before the map's view in the image's order: it owns a ray of the same
+    /// axis angle.
+    pub before: bool,
+}
+
+impl Owner {
+    /// The owner rule of view `k` of the views of one physical image (`views`, at the size of
+    /// their maps, in view order), whose first view is map number `image`; None for an image of
+    /// one view.
+    pub fn of_views(views: &[DepthView], k: usize, image: u32) -> Option<Self> {
+        if views.len() < 2 {
+            return None;
+        }
+        let back = parallaxcraft_mvs::view::from_physical(views.get(k)?).inverse();
+        let others = views
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != k)
+            .map(|(j, v)| OtherView {
+                turn: (parallaxcraft_mvs::view::from_physical(v) * back).to_rotation_matrix().into_inner(),
+                view: *v,
+                before: j < k,
+            })
+            .collect();
+        Some(Self { image, others })
+    }
+
+    /// Whether the map owns the ray of `p` (in its camera frame, in its raster) among the views
+    /// of its image: no other view whose raster holds the ray has its axis closer to it, or as
+    /// close and comes before it. The rule of `parallaxcraft_mvs::view::owner_view`, whose axis
+    /// `p.z / |p|` compares here by `p.z` (the views turn `p` about the shared centre).
+    pub fn owns(&self, p: &Vector3<f64>) -> bool {
+        self.others.iter().all(|o| {
+            let q = o.turn * p;
+            let Some((u, v)) = o.view.project(&q) else { return true };
+            !o.view.in_raster(u, v) || q.z < p.z || (q.z == p.z && !o.before)
+        })
+    }
 }
 
 impl DepthImage {
+    /// The image number of this map's cubes, map number `index` among the maps: its physical
+    /// image's ([`Owner::image`]), else its own.
+    pub fn image(&self, index: u32) -> u32 {
+        self.owner.as_ref().map_or(index, |o| o.image)
+    }
+
+    /// The map with the owner rule of its physical image's views.
+    pub fn with_owner(self, owner: Option<Owner>) -> Self {
+        Self { owner, ..self }
+    }
+
+    /// Whether the map owns the place of its pixel `i` (see the module): always for a photo of
+    /// one view.
+    fn owns_pixel(&self, i: usize) -> bool {
+        let Some(o) = &self.owner else { return true };
+        let w = self.view.width as usize;
+        o.owns(&self.view.ray((i % w) as f64, (i / w) as f64))
+    }
     /// The layers of a sample map over its whole view (pixels outside its window have none).
     pub fn of_samples(map: &SampleMap) -> Self {
         let (w, h) = (map.view.width as usize, map.view.height as usize);
@@ -63,7 +149,7 @@ impl DepthImage {
                 radius[at] = map.radius[i] as f32;
             }
         }
-        Self { view: map.view, depth, radius }
+        Self { view: map.view, depth, radius, owner: None }
     }
 
     /// The layers of the window `[x0, y0, width, height]` of this image, as a view of the
@@ -83,7 +169,7 @@ impl DepthImage {
                 .flat_map(|y| layer[y * full + x0 as usize..][..w as usize].iter().copied())
                 .collect()
         };
-        Self { view, depth: rows(&self.depth), radius: rows(&self.radius) }
+        Self { view, depth: rows(&self.depth), radius: rows(&self.radius), owner: self.owner.clone() }
     }
 
     /// The layers of a sample map over its window only, as a view of the window's size (its
@@ -108,7 +194,7 @@ impl DepthImage {
             cy: view.cy - f64::from(y0),
             ..*view
         };
-        Self { view, depth: layers.depth, radius: layers.radius }
+        Self { view, depth: layers.depth, radius: layers.radius, owner: None }
     }
 
     /// Whether the 3 × 3 block of pixel `i` lies on a plane: all nine have a depth and the
@@ -194,7 +280,7 @@ pub fn cubes_where(
     let mut out = Vec::new();
     let mut deepest = 0;
     let scale = f64::from(1u32 << depth);
-    for i in (0..map.depth.len()).filter(|i| map.depth[*i] > 0.0) {
+    for i in (0..map.depth.len()).filter(|i| map.depth[*i] > 0.0 && map.owns_pixel(*i)) {
         let g = lattice.to_lattice(&map.point(i));
         if (0..3).any(|a| !(g[a] >= 0.0 && g[a] < f64::from(extent[a]))) {
             continue;
@@ -223,7 +309,7 @@ pub fn cube_level(edge: f64, root: f64, depth: u32) -> u32 {
 /// The deepest level the samples of a map ask for.
 pub fn deepest(map: &DepthImage, lattice: &Lattice, root: f64, cap: u32, params: &OctreeParams) -> u32 {
     let mut deepest = 0;
-    for i in (0..map.depth.len()).filter(|i| map.depth[*i] > 0.0) {
+    for i in (0..map.depth.len()).filter(|i| map.depth[*i] > 0.0 && map.owns_pixel(*i)) {
         if lattice.inside(&map.point(i)) {
             deepest = deepest.max(cube_level(map.cube_edge(i, params), root, cap));
         }
@@ -466,7 +552,7 @@ fn vote_reference(
     let view = &map.view;
     let xc = view.pose.scene_to_camera(x);
     let Some((u, v)) = view.project(&xc) else { return };
-    if !view.in_raster(u, v) || xc.z <= 0.0 {
+    if !view.in_raster(u, v) || xc.z <= 0.0 || map.owner.as_ref().is_some_and(|o| !o.owns(&xc)) {
         return;
     }
     let focal = (view.fx * view.fy).sqrt();
@@ -524,7 +610,7 @@ fn vote_one(
     let view = &map.view;
     let xc = view.pose.scene_to_camera(x);
     let Some((u, v)) = view.project(&xc) else { return };
-    if !view.in_raster(u, v) {
+    if !view.in_raster(u, v) || map.owner.as_ref().is_some_and(|o| !o.owns(&xc)) {
         return;
     }
     let focal = (view.fx * view.fy).sqrt();
@@ -643,6 +729,64 @@ mod tests {
         assert!(on > 50 && front > 10, "cells on the plane {on}, in front {front}");
         assert!(on_agreed as f64 > 0.9 * on as f64, "{on_agreed} of {on} cells on the plane agreed");
         assert!(front_seen > 10, "{front_seen} of {front} cells in front voted in");
+        Ok(())
+    }
+
+    /// The views of one photo count as one image (dense §5.10 "Virtual views"; pxc-gn4q): the
+    /// first of three cameras over a plane comes as two views turned 15° to each side about its
+    /// centre, each with the true depth of all its pixels, so both have depth where they overlap.
+    /// With the owner rule no cell counts more maps in the band, agreeing or seeing through than
+    /// the three photos, and the two views alone keep no cube (`min_cameras` 2); without it the
+    /// overlap counts the photo twice. Catches a view that votes or makes cubes as an image.
+    #[test]
+    fn the_views_of_one_photo_vote_and_make_cubes_as_one_image() -> Result<(), String> {
+        use nalgebra::UnitQuaternion;
+
+        use crate::tests::{truth_of_view, turned_views};
+
+        let scene = plane(4.0, 0.0, 3);
+        let dp = DepthParams::default();
+        let turns =
+            [-15f64, 15.0].map(|a| UnitQuaternion::from_axis_angle(&Vector3::y_axis(), a.to_radians()));
+        let views = turned_views(&scene.cameras[0], &turns)?;
+        let mut plain = Vec::new();
+        for v in &views {
+            plain.push(DepthImage::of_samples(&truth_of_view(&scene, *v, &dp)?.map));
+        }
+        plain.extend(maps(&scene, &dp)?[1..].iter().map(|t| DepthImage::of_samples(&t.map)));
+        let owned: Vec<DepthImage> = plain
+            .iter()
+            .enumerate()
+            .map(|(k, m)| m.clone().with_owner(Owner::of_views(&views, k, 0).filter(|_| k < 2)))
+            .collect();
+        let params = OctreeParams::default();
+        let header = CandidatesHeader {
+            frame: frame(),
+            work_volume: scene.volume,
+            resolution: 0.05,
+            kernel: "test".into(),
+            params: BTreeMap::new(),
+            rejected: 0,
+            voxels: None,
+            pieces: None,
+        };
+        let never = || false;
+        let p = Prepared::new(&plain, header.clone(), &params, &never).map_err(|e| e.to_string())?;
+        let most = |maps: &[DepthImage]| -> Result<[u8; 3], String> {
+            let pyramids: Vec<Pyramid> =
+                maps.iter().map(|m| Pyramid::new(m, params.vote_rule == 1)).collect();
+            let v = vote(&p.fine, &p.lattice, maps, &pyramids, &params, &never).map_err(|_| "cancelled")?;
+            let top = |c: &[u8]| c.iter().copied().max().unwrap_or(0);
+            Ok([top(&v.band), top(&v.agree), top(&v.through)])
+        };
+        assert_eq!(most(&owned)?, [3, 3, 0], "the most maps of a cell, by the owner rule");
+        assert_eq!(most(&plain)?[..2], [4, 4], "the most maps of a cell, each view an image");
+        let kept = |maps: &[DepthImage]| -> Result<u64, String> {
+            let p = Prepared::new(maps, header.clone(), &params, &never).map_err(|e| e.to_string())?;
+            Ok(p.report().cubes_kept)
+        };
+        assert_eq!(kept(&owned[..2])?, 0, "the views of one photo kept cubes");
+        assert!(kept(&plain[..2])? > 0, "two views as two images keep cubes");
         Ok(())
     }
 }

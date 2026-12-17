@@ -1,7 +1,7 @@
 # Changelog
 
 What changed for users, by version. The `nightly` development build always holds the latest
-snapshot; until 1.0 any version may change formats, settings and commands, and older projects may
+update; until 1.0 any version may change formats, settings and commands, and older projects may
 not open (make a new one).
 
 ## v0.1.2

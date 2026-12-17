@@ -231,7 +231,11 @@ impl ScratchCache {
     /// (which is removed).
     pub fn get(&self, key: &ContentHash) -> Option<Vec<u8>> {
         let path = entry_path(key);
-        let got = match io_counts::timed(Op::Read, || self.entries.open(&path)) {
+        // Windows sets a file's time only through a handle with write access, so the use of an
+        // entry (the order of the eviction) would stay the write time with a read-only handle.
+        let mut options = OpenOptions::new();
+        options.read(true).write(cfg!(windows));
+        let got = match io_counts::timed(Op::Read, || self.entries.open_with(&path, &options)) {
             Ok(file) => read_entry(file, key),
             Err(_) => Err(Miss::Absent),
         };

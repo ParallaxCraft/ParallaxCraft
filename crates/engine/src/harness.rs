@@ -92,6 +92,11 @@ impl StageHarness {
         self.engine.set_admission(admission);
     }
 
+    /// Sets a stated disk budget of the project store ([`Engine::set_store_budget`]).
+    pub fn set_store_budget(&mut self, bytes: Option<u64>) {
+        self.engine.set_store_budget(bytes);
+    }
+
     /// The jobs started from now on keep these rights of a client (`None`: the user's).
     pub fn keep_rights(&mut self, rights: Option<crate::rights::JobRights>) {
         self.engine.rights = rights;

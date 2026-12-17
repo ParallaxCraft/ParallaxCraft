@@ -621,6 +621,94 @@ pub fn parse_json(text: &str, base: &Path) -> Result<Workflow, WorkflowError> {
     validate_form(form, base)
 }
 
+/// The switch of one step of a pipeline file, as written (default on).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepSwitch {
+    pub id: String,
+    pub kind: String,
+    pub enabled: bool,
+}
+
+/// The steps of a pipeline file (TOML, or its JSON form when `json`) with their switches, in
+/// file order: setup edits and job steps alike, switched-off ones too. It only reads the steps'
+/// `id`, `kind` and `enabled`; [`parse_toml`] and [`parse_json`] check the file.
+pub fn step_switches(text: &str, json: bool) -> Result<Vec<StepSwitch>, WorkflowError> {
+    let file = FileValue::read(text, json)?;
+    let word = |step: &serde_json::Value, key: &str| {
+        step.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string()
+    };
+    Ok(file
+        .steps()
+        .iter()
+        .map(|step| StepSwitch {
+            id: word(step, "id"),
+            kind: word(step, "kind"),
+            enabled: step.get("enabled").and_then(serde_json::Value::as_bool).unwrap_or(true),
+        })
+        .collect())
+}
+
+/// The text of a pipeline file with the switches of its steps set as `switches` says, by step
+/// id (a run with other switches than the file, from the GUI's "Run pipeline"): the same form,
+/// TOML or JSON, so the engine reads and checks it as it does the file, on the one path of
+/// `pipeline.run`. A step id the file does not have is refused. The comments and the layout of
+/// the file are not kept: the text is a request, not a file to save.
+pub fn set_switches(
+    text: &str,
+    json: bool,
+    switches: &BTreeMap<String, bool>,
+) -> Result<String, WorkflowError> {
+    let mut file = FileValue::read(text, json)?;
+    let mut left: BTreeSet<&String> = switches.keys().collect();
+    for step in file.steps_mut() {
+        let Some(id) = step.get("id").and_then(|v| v.as_str()).map(str::to_string) else { continue };
+        if let (Some(on), Some(object)) = (switches.get(&id), step.as_object_mut()) {
+            object.insert("enabled".into(), serde_json::Value::Bool(*on));
+            left.remove(&id);
+        }
+    }
+    if let Some(id) = left.first() {
+        return Err(refuse("step", format!("the file has no step {id:?}")));
+    }
+    file.write(json)
+}
+
+/// A pipeline file as a tree of values, for [`step_switches`] and [`set_switches`]. Read as
+/// strictly as the file: its size, and in the JSON form a key given twice.
+struct FileValue(serde_json::Value);
+
+impl FileValue {
+    fn read(text: &str, json: bool) -> Result<Self, WorkflowError> {
+        check_size(text)?;
+        let value = if json {
+            check_json_keys(text).map_err(|m| refuse("file", m))?;
+            serde_json::from_str(text).map_err(|e| refuse("file", e.to_string()))?
+        } else {
+            let table: toml::Table =
+                toml::from_str(text).map_err(|e| refuse("file", e.message().to_string()))?;
+            serde_json::to_value(table).map_err(|e| refuse("file", e.to_string()))?
+        };
+        Ok(Self(value))
+    }
+
+    fn steps(&self) -> &[serde_json::Value] {
+        self.0.get("step").and_then(serde_json::Value::as_array).map_or(&[], Vec::as_slice)
+    }
+
+    fn steps_mut(&mut self) -> &mut [serde_json::Value] {
+        self.0.get_mut("step").and_then(serde_json::Value::as_array_mut).map_or(&mut [], Vec::as_mut_slice)
+    }
+
+    fn write(&self, json: bool) -> Result<String, WorkflowError> {
+        if json {
+            return serde_json::to_string_pretty(&self.0).map_err(|e| refuse("file", e.to_string()));
+        }
+        let table: toml::Table =
+            serde_json::from_value(self.0.clone()).map_err(|e| refuse("file", e.to_string()))?;
+        toml::to_string(&table).map_err(|e| refuse("file", e.to_string()))
+    }
+}
+
 fn check_size(text: &str) -> Result<(), WorkflowError> {
     if text.len() > MAX_WORKFLOW_BYTES {
         return Err(refuse("file", format!("longer than {MAX_WORKFLOW_BYTES} bytes")));

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use parallaxcraft_types::{
     CONFIDENCE_MAX_KEY, CONFIDENCE_THRESHOLD_KEY, EXCLUDED_IMAGES_KEY, MASKS_KEY, MODEL_ORIENTATION_KEY,
-    SENSOR_EDITS_KEY, WORK_VOLUME_KEY,
+    SENSOR_EDITS_KEY, USE_CHANGED_KEY, WORK_VOLUME_KEY,
 };
 
 use crate::workflow::{
@@ -1393,8 +1393,9 @@ pub const C01_PARAMS: &[ParamSpec] = &[
         written: false,
     },
 ];
-/// C1 reads the sensor edits and the mask import of the block (M1-01).
-const C01_SETTINGS: &[&str] = &[SENSOR_EDITS_KEY, MASKS_KEY];
+/// C1 reads the sensor edits and the mask import of the block (M1-01), and the changed photos
+/// the user accepted ("Use the changed photos", plans/fv/app.md §2.10 W10).
+const C01_SETTINGS: &[&str] = &[SENSOR_EDITS_KEY, MASKS_KEY, USE_CHANGED_KEY];
 pub static C01: StageInfo =
     info("c01", "ingest", StepKind::Product, &[], "image_list", C01_SETTINGS).with_params(C01_PARAMS);
 /// The optional image quality step (owner, 2026-12-10, pxc-g0zu): the sharpness of the photos, for

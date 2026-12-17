@@ -553,7 +553,8 @@ fn c06_step_parameters_are_checked_by_the_workflow_model() {
         "#
         )
     };
-    let base = Path::new("/tmp");
+    let base_dir = std::env::temp_dir();
+    let base = base_dir.as_path();
     let ok =
         parse_toml(&file("params = { component = 2, density = 50, partial_input = true }"), base).unwrap();
     let params: Vec<(&str, &str)> =

@@ -163,7 +163,8 @@ fn workflow_step_takes_only_a_threshold() {
             "version = 1\n[project]\npath = \"p.pxc\"\nmode = \"create\"\n[[step]]\nid = \"t\"\nkind = \"confidence_threshold\"\nvalue = {value}\nenabled = {enabled}\n"
         )
     };
-    let base = std::path::Path::new("/base");
+    let base_dir = std::env::temp_dir();
+    let base = base_dir.as_path();
     for bad in ["0", "256", "-1", "2.5", "3.0", "\"3\"", "1e2"] {
         for enabled in [true, false] {
             let e = parse_toml(&file(bad, enabled), base).unwrap_err();

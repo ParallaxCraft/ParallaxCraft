@@ -331,6 +331,12 @@ pub enum StageError {
     /// stage (plans/fv/jobs.md §4.12 "Preflight"), never with a task planned over the budget.
     #[error("the stage needs {} MiB of memory for a task: {detail}", need >> 20)]
     Shortfall { need: u64, detail: String },
+    /// The request needs a smaller problem than one lattice gives at the requested resolution
+    /// (the surface: the octree's finest cell in the work volume, plans/fv/dense.md §5.11): the
+    /// job pauses before the stage's tasks with the resolution that is possible and the offers,
+    /// each a new request (plans/plan.md §3.5), never a coarser result under the requested name.
+    #[error("{0}")]
+    SmallerProblem(String),
 }
 
 impl From<TaskFailure> for StageError {

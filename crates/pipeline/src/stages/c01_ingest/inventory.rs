@@ -11,7 +11,7 @@ use parallaxcraft_meta::{CaptureMetadata, PixelLayout, sensor_key};
 use parallaxcraft_types::sensor::{
     CameraModelKind, CaptureMedium, FrameTerm, Sensor, SensorKey, StartSource,
 };
-use parallaxcraft_types::{ContentHash, ExcludedImages, ImageId, SensorEdits, SensorId};
+use parallaxcraft_types::{ContentHash, ExcludedImages, ImageId, SensorEdits, SensorId, UseChanged};
 use serde::{Deserialize, Serialize};
 
 /// What the pixels and the metadata of one file give: a function of its bytes, the decoder,
@@ -433,7 +433,8 @@ fn differing_fields(a: &SensorKey, b: &SensorKey) -> Vec<String> {
     a.iter().filter(|(k, v)| b.get(*k) != Some(*v)).map(|(k, _)| k.clone()).collect()
 }
 
-/// What the C1 settings give the reduce (M1-01): the XMP switches and the sensor edits.
+/// What the C1 settings give the reduce (M1-01): the XMP switches, the sensor edits, and the
+/// changed photos the user accepted.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ReduceSettings {
     /// `xmp_calibration`: a full metadata calibration is a start (and a key value).
@@ -441,6 +442,9 @@ pub(super) struct ReduceSettings {
     /// `xmp_accuracy`: the inventory keeps the position accuracy of the XMP.
     pub accuracy: bool,
     pub edits: SensorEdits,
+    /// "Use the changed photos" ([`UseChanged`]): the new bytes of a changed image that the
+    /// user accepted, found at its path, become its bytes.
+    pub use_changed: UseChanged,
 }
 
 /// The inventory of this run. `region` gives the region artifact and the mask state of an image
@@ -462,6 +466,23 @@ pub(super) fn reduce(
     let mut next_id = previous.images.iter().map(|i| i.id.0).max().unwrap_or(0) + 1;
     let mut labels: BTreeSet<String> = previous.images.iter().map(|i| i.label.clone()).collect();
 
+    // The changed images whose new bytes the user accepted, by the file that holds them exactly:
+    // decided before the files, so the canonical order does not matter. Bytes that are another
+    // known image (moved here) stay that image.
+    let accepted: BTreeMap<(String, String), &ImageRecord> = files
+        .iter()
+        .filter_map(|f| match f {
+            RunFile::Read { root, path, result: Ok(content), .. } => {
+                let known = *by_path.get(&(root.as_str(), path.as_str()))?;
+                let yes = settings.use_changed.accepted(&known.label) == Some(&content.hash)
+                    && !by_hash.contains_key(&content.hash);
+                yes.then(|| ((root.clone(), path.clone()), known))
+            }
+            _ => None,
+        })
+        .collect();
+    let taken: BTreeSet<ImageId> = accepted.values().map(|k| k.id).collect();
+
     // Images of this run by hash, and the report.
     let mut claimed: BTreeMap<ContentHash, ImageId> = BTreeMap::new();
     let mut images: BTreeMap<ImageId, ImageRecord> = BTreeMap::new();
@@ -475,15 +496,26 @@ pub(super) fn reduce(
             RunFile::Read { root, path, bytes, result: Ok(content) } => {
                 let content = *content;
                 let hash = content.hash;
+                // The old bytes of an image whose new bytes were accepted are not that image.
+                let known = accepted
+                    .get(&(root.clone(), path.clone()))
+                    .or_else(|| by_hash.get(&hash).filter(|k| !taken.contains(&k.id)))
+                    .copied();
                 let outcome = if let Some(of) = claimed.get(&hash) {
                     FileOutcome::Duplicate { of: *of }
-                } else if let Some(known) = by_hash.get(&hash) {
-                    // A known image, at its path or moved: it keeps its id and label.
-                    let mut record = (*known).clone();
+                } else if let Some(known) = known {
+                    // A known image, at its path or moved, or with the new bytes the user
+                    // accepted: it keeps its id and label, and is used again (an earlier run
+                    // may have marked it not listed or changed).
+                    let mut record = known.clone();
+                    record.physical = format!("content:{hash}");
                     record.source = SourceLocation { root: root.clone(), path: path.clone() };
                     record.bytes = bytes;
                     record.content = content;
                     record.mask = None;
+                    record.outcome = ImageOutcome::Ok;
+                    record.eligible = true;
+                    record.representative = Some(record.id);
                     claimed.insert(hash, record.id);
                     let id = record.id;
                     images.insert(id, record);

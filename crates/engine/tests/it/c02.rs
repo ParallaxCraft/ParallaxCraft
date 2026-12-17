@@ -375,7 +375,8 @@ fn exclusion_reaches_the_block_from_the_file_and_the_commands() {
     use parallaxcraft_pipeline::workflow::{SetupStep, parse_toml};
 
     let file = |steps: &str| format!("version = 1\n[project]\npath = \"p.pxc\"\nmode = \"create\"\n{steps}");
-    let base = std::path::Path::new("/base");
+    let base_dir = std::env::temp_dir();
+    let base = base_dir.as_path();
     let w = parse_toml(
         &file(
             "[[step]]\nid = \"x\"\nkind = \"exclude_images\"\nimages = [\"b\", \"a\", \"b\"]\n\
@@ -509,7 +510,8 @@ fn match_limits_are_checked_by_the_workflow_model() {
              [[step]]\nid = \"match\"\nkind = \"match\"\ninputs = [\"ingest\"]\n{limits}\n"
         )
     };
-    let base = std::path::Path::new("/tmp");
+    let base_dir = std::env::temp_dir();
+    let base = base_dir.as_path();
     let params = |limits: &str| -> Vec<(String, String)> {
         parse_toml(&file("", limits), base).unwrap().steps[1].params.clone().into_iter().collect()
     };
@@ -569,7 +571,10 @@ fn match_limits_are_checked_by_the_workflow_model() {
     )
     .unwrap()
     .steps[1];
-    assert_eq!(step.params.get("pairs_file").map(String::as_str), Some("/x/pairs.txt"));
+    assert_eq!(
+        step.params.get("pairs_file").map(String::as_str),
+        Some(base.parent().unwrap().join("x").join("pairs.txt").to_str().unwrap()),
+    );
     assert_eq!(step.params.get("feature_limit_per_mpx").map(String::as_str), Some("2500"));
 
     // The command checks its limits before it opens the project: no project is needed.

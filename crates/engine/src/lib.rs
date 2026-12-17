@@ -23,6 +23,7 @@
 //! C7) are in [`cloud`].
 
 mod browse;
+pub mod changed;
 mod clean;
 pub mod cloud;
 mod control;
@@ -138,6 +139,8 @@ pub struct Engine {
     threads_gpu: Option<GpuSetting>,
     /// The scratch cache of its worker (decoded photos, views, the surface index); `None`: none.
     scratch: Option<parallaxcraft_worker::Scratch>,
+    /// A stated disk budget of the project store ([`Engine::set_store_budget`]).
+    store_budget: Option<u64>,
     /// A dry engine ([`Engine::open_dry`]): a job is planned, not run, and its estimate goes
     /// here.
     dry: Option<DrySlot>,
@@ -183,9 +186,19 @@ fn default_scratch(execution: &Execution) -> Option<parallaxcraft_worker::Scratc
 
 /// The environment variable that keeps the estimation layers of a run (`1`): the pass A and pass B
 /// depth maps stay as a cache instead of going when their readers end
-/// ([`Coordinator::set_keep_layers`]). Not a setting: for the tools that replay the depth filter
-/// on the maps of a kept project.
+/// ([`Coordinator::set_keep_layers`]), for the tools that replay the depth filter on the maps of
+/// a kept project. The GUI gives the same as its setting ([`set_keep_intermediate`]).
 pub const KEEP_LAYERS_VARIABLE: &str = "PARALLAXCRAFT_KEEP_LAYERS";
+
+/// "Keep intermediate data" of the GUI's Preferences (app subplan §6.5, "Storage and cache"):
+/// the estimation layers stay as a cache, as [`KEEP_LAYERS_VARIABLE`] keeps them, for the next
+/// engine opened in this process. Off by default: they go when their readers end.
+static KEEP_INTERMEDIATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Gives this process the "keep intermediate data" setting.
+pub fn set_keep_intermediate(keep: bool) {
+    KEEP_INTERMEDIATE.store(keep, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn request_table(request_id: &str, command: &str, hash: &str) -> toml::Table {
     let mut t = toml::Table::new();
@@ -199,7 +212,8 @@ impl Engine {
     fn with(project: Project, node: &str, execution: Execution) -> Result<Self, EngineError> {
         let mut coord = Coordinator::load(Arc::new(project))?;
         coord.set_request_roots(Box::new(clean::request_pins));
-        coord.set_keep_layers(std::env::var(KEEP_LAYERS_VARIABLE).is_ok_and(|v| v.trim() == "1"));
+        let keep = KEEP_INTERMEDIATE.load(std::sync::atomic::Ordering::Relaxed);
+        coord.set_keep_layers(keep || std::env::var(KEEP_LAYERS_VARIABLE).is_ok_and(|v| v.trim() == "1"));
         // A run measures its own time, whether a front end watches it ([`control`]) or not.
         let meter: Arc<std::sync::Mutex<Option<estimate::RunClock>>> = Arc::default();
         let watched = Arc::clone(&meter);
@@ -224,6 +238,7 @@ impl Engine {
             resolved: None,
             threads_gpu: None,
             scratch,
+            store_budget: None,
             dry: None,
             again: None,
             meter,
@@ -311,6 +326,22 @@ impl Engine {
     /// Sets the scratch cache of its worker (`None`: none). It changes no result.
     pub fn set_scratch(&mut self, scratch: Option<parallaxcraft_worker::Scratch>) {
         self.scratch = scratch;
+    }
+
+    /// Sets a stated disk budget of the project store (`None`: the free space of its file
+    /// system alone): the storage checks of the preflight and before a planned stage's grants
+    /// see at most this much free (plans/fv/jobs.md §4.12; a node's disk budget, and tests).
+    pub fn set_store_budget(&mut self, bytes: Option<u64>) {
+        self.store_budget = bytes;
+    }
+
+    /// The free space of the project store that the storage checks see: its file system's,
+    /// within the stated budget.
+    fn store_free(budget: Option<u64>, root: &Path) -> Option<u64> {
+        match (parallaxcraft_worker::admission::free_space(root), budget) {
+            (Some(free), Some(b)) => Some(free.min(b)),
+            (free, b) => free.or(b),
+        }
     }
 
     /// Opens a project. In a second process the project opens read-only.
@@ -796,6 +827,7 @@ impl Engine {
                 device: device.clone(),
                 project: project.path().to_path_buf(),
                 scratch: self.scratch.as_ref().map(|s| PathBuf::from(&s.path)),
+                store_free: Self::store_free(self.store_budget, project.path()),
                 missing,
                 declared: state
                     .stages
@@ -852,7 +884,8 @@ impl Engine {
         // The storage check before the grants of a planned stage reads the free space of the
         // project's file system (plans/fv/jobs.md §4.12).
         let root = project.path().to_path_buf();
-        self.coord.set_free_space(Some(Box::new(move || parallaxcraft_worker::admission::free_space(&root))));
+        let budget = self.store_budget;
+        self.coord.set_free_space(Some(Box::new(move || Self::store_free(budget, &root))));
         {
             // The speed rule: a CPU variant in place of a busy GPU when the measured speeds say
             // it ends first (no deterministic mode exists yet that would keep it off, D24).
@@ -946,6 +979,7 @@ impl Engine {
         twin.rights = self.rights.clone();
         twin.threads_gpu = self.threads_gpu.clone();
         twin.scratch = self.scratch.clone();
+        twin.store_budget = self.store_budget;
         twin.run_workflow(workflow, request_id, hash, &AtomicBool::new(false))?;
         let estimate = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         Ok(estimate.unwrap_or_default())
@@ -2220,6 +2254,50 @@ impl InProcessClient {
                 let found = engine.relink_search(&folder, &images, &control.cancel)?;
                 let committed = engine.relink_commit(&found, &format!("{request_id}/relink"))?;
                 Ok(relink_result(request_id, &found, &committed))
+            }
+            Command::ImagesUseChanged { project, images, expected_revision, request_id } => {
+                let expected = parse_revision(expected_revision)?;
+                let mut engine = open_write(&project, &node, &self.execution, control)?;
+                let key = format!(
+                    "use_changed\n{}\n{}",
+                    expected.map(|e| e.to_hex()).unwrap_or_default(),
+                    images.join("\n")
+                );
+                let hash = parallaxcraft_artifact::plain_hash(key.as_bytes()).to_hex();
+                engine.accept_request(&request_id, "images.use_changed", &hash)?;
+                let used = engine.use_changed(&images, expected.as_ref(), &format!("{request_id}/use"))?;
+                let mut r = CommandResult::new("images.use_changed", Status::Ok);
+                // Its estimate: what the last run with an ingest runs again after the edit.
+                if dry.is_some() {
+                    if let Some(job) = engine.plan_ingest_again()? {
+                        r = engine.report(job);
+                        r.command = "images.use_changed".into();
+                    } else {
+                        r.warnings.push("no run read the photos yet: nothing is known to run again".into());
+                    }
+                }
+                r.request_id = Some(request_id);
+                r.artifacts.push(used.revision.to_hex());
+                r.counts.insert("images".into(), used.images.len() as u64);
+                r.counts.insert("out_of_date".into(), used.out_of_date as u64);
+                if used.images.is_empty() {
+                    r.warnings.push("no photo is marked \"source changed\": nothing to use".into());
+                } else if used.changed {
+                    r.warnings.push(format!(
+                        "{} current products are out of date: the next run reads the new bytes of {}",
+                        used.out_of_date,
+                        used.images.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                r.edits.push(EditReport {
+                    step: "images.use_changed".into(),
+                    kind: "use_changed".into(),
+                    revision: used.revision.to_hex(),
+                    changed: used.changed,
+                    value: None,
+                    max: None,
+                });
+                Ok(r)
             }
             Command::PipelineRun { workflow, request_id } => {
                 let workflow = match rights::read_workflow(&workflow) {

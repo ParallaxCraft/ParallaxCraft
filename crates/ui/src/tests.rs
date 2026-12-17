@@ -180,6 +180,25 @@ fn ui_is_keyboard_reachable() {
             d.advanced_open = true;
             w.shell.dialog = Some(d);
         }),
+        ("the dialog host with its estimate", |w| {
+            let mut d = Dialog::new(&stub::ENTRY);
+            d.estimate = Some(crate::dialog::Preflight::Report(Box::new(preflight_report(1))));
+            w.shell.dialog = Some(d);
+        }),
+        ("the dialog of the changed photos", |w| {
+            w.shell.use_changed = Some(crate::shell::UseChangedDialog {
+                images: vec!["IMG_0001".into()],
+                revision: Some("r1".into()),
+                notes: vec![
+                    "2 current products are out of date: the next run reads the new bytes of IMG_0001".into(),
+                ],
+                preflight: Some(crate::dialog::Preflight::Report(Box::new(preflight_report(1)))),
+            });
+        }),
+        ("the run pipeline dialog", |w| {
+            let file = std::path::Path::new("../../examples/stub-run.toml");
+            w.shell.pipeline = Some(crate::pipeline::PipelineDialog::open(file));
+        }),
         ("the confidence threshold dialog", |w| {
             let mut d = ThresholdDialog::new(Some("ab".repeat(32)));
             d.histogram = Some((0..255u64).map(|i| i % 7).collect());
@@ -473,6 +492,9 @@ fn every_command_has_gui_cli_and_mcp_path() {
         // "Locate photos" (M1-17, pxc-cqah): the Process menu item and the image list's
         // context menu.
         "images.relink",
+        // "Use the changed photos" (pxc-7q75): the Process menu item and the image list's
+        // context menu of a photo marked "source changed".
+        "images.use_changed",
         "pipeline.run",
         "job.status",
         "job.pause",
@@ -573,11 +595,20 @@ fn every_command_has_gui_cli_and_mcp_path() {
     // (a relative one made absolute, as the CLI does), and a request id.
     let recorder = Recorder::default();
     let mut s = Shell::new(Box::new(recorder.clone()), Vec::new());
-    s.run_pipeline_file(std::path::Path::new("run.toml"));
+    let file = "../../examples/stub-run.toml";
+    s.open_pipeline(std::path::Path::new(file));
+    s.run_pipeline();
     let sent = recorder.0.lock().map(|s| s.clone()).unwrap_or_default();
-    let expected = std::path::absolute("run.toml").ok();
+    let commands: Vec<&Command> = sent
+        .iter()
+        .filter_map(|r| match r {
+            Request::Command(c) => Some(c),
+            Request::Query(_) => None,
+        })
+        .collect();
+    let expected = std::path::absolute(file).ok();
     assert!(
-        matches!(&sent[..], [Request::Command(Command::PipelineRun { workflow: WorkflowSource::File { path }, request_id })]
+        matches!(&commands[..], [Command::PipelineRun { workflow: WorkflowSource::File { path }, request_id }]
             if Some(path) == expected.as_ref() && !request_id.is_empty()),
         "{sent:?}"
     );
@@ -821,21 +852,22 @@ fn the_export_dialog_shows_the_saved_threshold_and_runs_the_registered_command()
     shell.open_export();
     shell.poll();
     assert_eq!(shell.export.as_ref().and_then(|d| d.threshold), Some(5));
+    let out = std::path::absolute("/data/out").unwrap();
 
     if let Some(d) = shell.export.as_mut() {
-        d.destination = "/data/out".into();
+        d.destination = out.display().to_string();
     }
     shell.run_export();
     let sent = engine.sent.lock().map(|s| s.clone()).unwrap_or_default();
     assert!(
         matches!(sent.last(), Some(Request::Command(Command::PointsExport {
             cloud: Some(c), output, replace: false, ..
-        })) if *c == "cd".repeat(32) && output == &PathBuf::from("/data/out")),
+        })) if *c == "cd".repeat(32) && output == &out),
         "{:?}",
         sent.last()
     );
     assert_eq!(shell.job.as_ref().map(|j| (j.command.as_str(), j.running)), Some(("points.export", true)));
-    assert_eq!(shell.exported_to, Some(PathBuf::from("/data/out")));
+    assert_eq!(shell.exported_to, Some(out));
 }
 
 /// Answers the inventory queries as an engine would after C1, and records what is sent.
@@ -1434,11 +1466,12 @@ fn host_with(files: &Arc<craft_host::ScriptedFiles>) -> Arc<craft_host::Host> {
 /// Each File and Process menu path action opens the system's picker of its kind (open, several,
 /// folder or save) with its file types, and runs its command on the answer: a new project is its
 /// head file `site.pxc`, an open of its `.files` folder opens its head file, and several photo
-/// files keep every path.
+/// files keep every path. A pipeline file opens its dialog first.
 #[test]
 fn a_path_action_opens_its_picker_and_runs_the_chosen_path() {
     use craft_host::{PickKind, Picked};
-    let p = PathBuf::from;
+    // The shell makes a chosen path absolute (on Windows a drive is added).
+    let p = |text: &str| std::path::absolute(text).unwrap();
     let cases: [(PathAsk, PickKind, &str, Picked); 6] = [
         (
             PathAsk::NewProject,
@@ -1472,6 +1505,12 @@ fn a_path_action_opens_its_picker_and_runs_the_chosen_path() {
         let offered = asked[0].filters.iter().flat_map(|f| f.extensions.iter()).any(|e| e == extension);
         assert!(extension.is_empty() || offered, "{ask:?}: the picker offers .{extension}");
         assert!(w.borrow().shell.path_ask.is_none(), "{ask:?}: the chosen path runs at once");
+        if ask == PathAsk::RunPipeline {
+            // A pipeline file opens in its dialog (switches, estimate) before it runs.
+            let shown = w.borrow().shell.pipeline.as_ref().map(|d| d.path.clone());
+            assert_eq!(shown, Some(p("/d/run.toml")), "{ask:?}");
+            continue;
+        }
         let sent = recorder.0.lock().map(|s| s.clone()).unwrap_or_default();
         let command = sent.iter().find_map(|r| match r {
             Request::Command(c) => Some(c.clone()),
@@ -1486,10 +1525,6 @@ fn a_path_action_opens_its_picker_and_runs_the_chosen_path() {
             (PathAsk::AddPhotoFiles, Some(Command::ImagesAdd { folder, files, .. })) => {
                 folder == p("/d/s") && files.len() == 2
             }
-            (
-                PathAsk::RunPipeline,
-                Some(Command::PipelineRun { workflow: WorkflowSource::File { path }, .. }),
-            ) => path == p("/d/run.toml"),
             (PathAsk::LocatePhotos, Some(Command::ImagesRelink { folder, images, .. })) => {
                 folder == p("/d/moved") && images.is_empty()
             }
@@ -1864,4 +1899,178 @@ fn the_status_area_shows_the_engine_status_and_not_known() {
         assert_eq!(status.solution.as_deref(), Some("partial, 20 of 27 images oriented"));
         assert_eq!((status.component.as_deref(), status.unit.as_deref()), (Some("0"), Some("model units")));
     }
+}
+
+/// Answers like the engine, last asked first (so a stale answer comes after the fresh one):
+/// `images.list` at the revision `r1`, and each estimate with [`preflight_report`] numbered by
+/// its ask. Records what the shell sends.
+#[derive(Clone, Default)]
+struct Preflights {
+    sent: Arc<Mutex<Vec<Request>>>,
+    held: Arc<Mutex<Vec<(u64, Answer)>>>,
+    estimates: Arc<Mutex<u64>>,
+}
+
+impl Backend for Preflights {
+    fn submit(&mut self, ticket: u64, request: Request) {
+        let answer = match &request {
+            Request::Query(Query::ImagesList { .. }) => {
+                let mut r = QueryResult::new("images.list", Status::Ok);
+                r.revision = Some("r1".into());
+                Some(r)
+            }
+            Request::Query(Query::Estimate { .. }) => {
+                let n = self.estimates.lock().map(|mut n| {
+                    *n += 1;
+                    *n
+                });
+                let mut r = QueryResult::new("estimate", Status::Ok);
+                r.estimate = Some(Box::new(preflight_report(n.unwrap_or(0))));
+                Some(r)
+            }
+            _ => None,
+        };
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.push(request);
+        }
+        if let (Some(r), Ok(mut held)) = (answer, self.held.lock()) {
+            held.push((ticket, Answer::Query(r)));
+        }
+    }
+    fn poll(&mut self) -> Vec<(u64, Answer)> {
+        let mut answers = self.held.lock().map(|mut a| std::mem::take(&mut *a)).unwrap_or_default();
+        answers.reverse();
+        answers
+    }
+    fn control(&self) -> Option<Arc<JobControl>> {
+        None
+    }
+}
+
+/// An estimate with a range, values not known and a GPU task class; `hits` tells the asks apart.
+fn preflight_report(hits: u64) -> parallaxcraft_commands::estimate::EstimateReport {
+    use parallaxcraft_commands::estimate::{Amount, EstimateReport, StorageEstimate, TaskClassEstimate};
+    EstimateReport {
+        tasks: Some(Amount::Range { low: 10, high: 14, reason: "after matching".into() }),
+        runs: Some(Amount::not_known("the match decides")),
+        hits,
+        storage: vec![StorageEstimate {
+            roots: vec!["project /data/p".into()],
+            additional_bytes: Amount::not_known("no history"),
+            free_bytes: Some(5_000_000_000),
+            note: None,
+        }],
+        classes: vec![TaskClassEstimate {
+            class: "depth (gpu)".into(),
+            tasks: 3,
+            cpu: 1,
+            memory_bytes: 2_000_000_000,
+            gpu_memory_bytes: 1_000_000_000,
+            scratch_bytes: 0,
+            node_cpu: 8,
+            node_memory_bytes: 16_000_000_000,
+            node_gpu_memory_bytes: 8_000_000_000,
+            shortfall: false,
+        }],
+        ..EstimateReport::default()
+    }
+}
+
+fn hits(p: Option<&crate::dialog::Preflight>) -> Option<u64> {
+    match p {
+        Some(crate::dialog::Preflight::Report(e)) => Some(e.hits),
+        _ => None,
+    }
+}
+
+/// The preflight of a step dialog is the engine's estimate (jobs §4.12; app §6.5): tasks as a
+/// range, a value not known as "not known", never 0, each storage root against its free space
+/// and the GPU memory of a task class against the node; an answer for values no longer shown is
+/// dropped, and a known shortfall disables the start with its reason.
+#[test]
+fn a_step_dialog_shows_the_engine_estimate_and_drops_a_stale_one() {
+    use crate::dialog::{LineKind, Preflight};
+    let engine = Preflights::default();
+    let mut s = Shell::new(Box::new(engine.clone()), vec![&stub::ENTRY]);
+    s.project = Some(PathBuf::from("/data/p"));
+    s.products = window(&Recorder::default()).borrow().shell.products.clone();
+    s.open_dialog(&stub::ENTRY);
+    s.refresh_estimate();
+    if let Some(d) = s.dialog.as_mut() {
+        d.set("density", "50");
+    }
+    s.refresh_estimate();
+    s.poll();
+    let shown = s.dialog.as_ref().and_then(|d| d.estimate.clone());
+    assert_eq!(hits(shown.as_ref()), Some(2), "the answer for the values shown, not the stale one");
+
+    let lines: Vec<String> = shown.iter().flat_map(Preflight::lines).map(|(_, l)| l).collect();
+    let text = lines.join("\n");
+    assert!(
+        text.contains("10 to 14 (after matching)") && text.contains("not known (the match decides)"),
+        "{text}"
+    );
+    assert!(text.contains("Time: not known"), "{text}");
+    assert!(text.contains("not known (no history) more, 5.0 GB free"), "{text}");
+    assert!(text.contains("GPU memory 1.0 GB of 8.0 GB"), "{text}");
+    assert!(!text.contains(" 0 ") && !text.contains("0.0 GB"), "nothing not known reads as zero: {text}");
+
+    let mut short = preflight_report(3);
+    short.shortfalls.push("depth (gpu) needs 9.0 GB of GPU memory, the node has 8.0 GB".into());
+    let short = Preflight::Report(Box::new(short));
+    assert!(short.lines().iter().any(|(k, l)| *k == LineKind::Refused && l.contains("needs 9.0 GB")));
+    assert!(short.refusal().is_some_and(|r| r.contains("needs 9.0 GB")), "OK says why it cannot start");
+}
+
+/// "Use the changed photos" estimates and sends `images.use_changed` at the revision of the image
+/// list it read (plans/plan.md §3.4: a list changed in between is refused, not taken). "Run
+/// pipeline file" with a step switched off estimates and runs the file's text with that switch,
+/// on the one path of `pipeline.run`, and drops the estimate of the switches before.
+#[test]
+fn use_changed_and_a_switched_pipeline_send_their_commands() {
+    let engine = Preflights::default();
+    let mut s = Shell::new(Box::new(engine.clone()), Vec::new());
+    s.project = Some(PathBuf::from("/data/p"));
+    s.open_use_changed(Vec::new());
+    assert!(s.use_changed.as_ref().is_some_and(|d| d.blocked().is_some()), "OK waits for the list");
+    s.poll();
+    s.poll();
+    assert!(s.use_changed.as_ref().is_some_and(|d| d.blocked().is_none()), "read and estimated");
+    s.run_use_changed();
+    let sent = engine.sent.lock().map(|s| s.clone()).unwrap_or_default();
+    let at_r1 = |c: &Command| matches!(c, Command::ImagesUseChanged { images, expected_revision: Some(r), .. } if images.is_empty() && r == "r1");
+    assert!(
+        sent.iter().any(|r| matches!(r, Request::Query(Query::Estimate { command }) if at_r1(command))),
+        "the estimate at the revision read: {sent:?}"
+    );
+    assert!(matches!(sent.last(), Some(Request::Command(c)) if at_r1(c)), "{sent:?}");
+
+    s.open_pipeline(std::path::Path::new("../../examples/stub-run.toml"));
+    let Some(d) = s.pipeline.as_mut() else { panic!("the dialog opens") };
+    assert!(d.invalid.is_none(), "{:?}", d.invalid);
+    let last = d.steps.len() - 1;
+    let id = d.steps[last].id.clone();
+    d.set_switch(last, false);
+    s.refresh_pipeline_estimate();
+    s.poll();
+    let asked = engine.estimates.lock().map(|n| *n).unwrap_or(0);
+    assert_eq!(
+        hits(s.pipeline.as_ref().and_then(|d| d.preflight.as_ref())),
+        Some(asked),
+        "the estimate of the switches shown"
+    );
+    s.run_pipeline();
+    let sent = engine.sent.lock().map(|s| s.clone()).unwrap_or_default();
+    let switched = |c: &Command| match c {
+        Command::PipelineRun { workflow: WorkflowSource::Toml { text, base }, .. } => {
+            parallaxcraft_pipeline::workflow::parse_toml(text, base)
+                .is_ok_and(|w| w.steps.iter().any(|st| st.id == id && !st.enabled))
+        }
+        _ => false,
+    };
+    assert!(
+        sent.iter().any(|r| matches!(r, Request::Query(Query::Estimate { command }) if switched(command))),
+        "the estimate of the switched file: {sent:?}"
+    );
+    assert!(matches!(sent.last(), Some(Request::Command(c)) if switched(c)), "{sent:?}");
 }

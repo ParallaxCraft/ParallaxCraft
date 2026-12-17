@@ -14,8 +14,8 @@ to the usual formats. It is written in Rust, runs the heavy steps on the GPU (an
 there is none) and runs the same way on Linux, Windows and macOS, from a desktop program, a
 command line or a pipeline file.
 
-> **Work in progress.** This repository holds snapshots of a project in active development. Every
-> format, setting and command may change between snapshots, and nothing is compatible before 1.0.
+> **Work in progress.** This repository is updated once a day from a project in active development.
+> Every format, setting and command may change between updates, and nothing is compatible before 1.0.
 > Results are already real; speed and the user interface are moving fast.
 
 ## What it does
@@ -41,7 +41,7 @@ GPUs can share one run. `parallaxcraft-cli doctor` checks a machine.
 
 ## Install
 
-**Development build** (untested, rebuilt on every snapshot): the
+**Development build** (untested, rebuilt on every update): the
 [`nightly` pre-release](https://github.com/ParallaxCraft/ParallaxCraft/releases/tag/nightly).
 
 **Versions** (tested on all three systems): the [releases](https://github.com/ParallaxCraft/ParallaxCraft/releases)
@@ -94,10 +94,12 @@ cargo test --workspace
 On Linux the desktop program needs the development files of xkbcommon, Wayland and udev
 (`libxkbcommon-dev libwayland-dev libudev-dev` on Debian and Ubuntu).
 
-## Contributing
+## How this repository is updated
 
-Issues are welcome. This repository is a one-way mirror of snapshots, so pull requests are applied to
-the development tree and come back in a later snapshot: see [CONTRIBUTING.md](CONTRIBUTING.md).
+This repository is updated one way from the development tree, once a day: each update is one
+commit that lists what changed since the one before. Versions (`vX.Y.Z`) are tagged when the tests
+pass on Linux, Windows and macOS. Issues are welcome; pull requests are applied in the development
+tree and come back in a later update: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
 

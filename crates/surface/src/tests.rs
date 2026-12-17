@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use nalgebra::{UnitQuaternion, Vector3};
-use parallaxcraft_artifact::depth::{VolumeBox, encode_normal};
+use parallaxcraft_artifact::depth::{DepthView, VolumeBox, encode_normal};
 use parallaxcraft_artifact::surface::{Candidates, CandidatesHeader, VoxelState, VoxelTile};
 use parallaxcraft_fusion::lattice::Lattice;
 use parallaxcraft_fusion::volume::{Accumulator, View, VolumeParams, tile_voxels, tile_window, tiles};
@@ -14,7 +14,7 @@ use parallaxcraft_mvs::DepthParams;
 use parallaxcraft_mvs::filter::SampleMap;
 use parallaxcraft_mvs::testkit::{TestCamera, TestScene, plane_scene};
 use parallaxcraft_mvs::view::view_geometry;
-use parallaxcraft_types::{ContentHash, ContentRef, LocalId};
+use parallaxcraft_types::{ContentHash, ContentRef, LocalId, Pose};
 
 use crate::SurfaceError;
 use crate::extract::{Field, extract};
@@ -109,6 +109,31 @@ fn cut<T: Copy>(layer: &[T], width: u32, region: [u32; 4]) -> Vec<T> {
 
 pub(crate) fn truth_map(scene: &TestScene, cam: &TestCamera, dp: &DepthParams) -> Result<Truth, String> {
     let view = view_geometry(&cam.physical(), cam.pose, 0).map_err(|e| e.to_string())?;
+    truth_of_view(scene, view, dp)
+}
+
+/// The views of a camera turned by `turns` about its centre (from its frame to each view's), as
+/// the virtual views of one photo (dense §5.10): its calibration and raster, its pose turned,
+/// view ids from 1.
+pub(crate) fn turned_views(
+    cam: &TestCamera,
+    turns: &[UnitQuaternion<f64>],
+) -> Result<Vec<DepthView>, String> {
+    let view = view_geometry(&cam.physical(), cam.pose, 0).map_err(|e| e.to_string())?;
+    Ok(turns
+        .iter()
+        .enumerate()
+        .map(|(k, q)| DepthView {
+            view: k as u32 + 1,
+            pose: Pose { rotation: q * view.pose.rotation, translation: q * view.pose.translation },
+            from_physical: [q.w, q.i, q.j, q.k],
+            ..view
+        })
+        .collect())
+}
+
+/// The true filtered map of `view` (a photo's, or a virtual view of one), as [`truth_map`].
+pub(crate) fn truth_of_view(scene: &TestScene, view: DepthView, dp: &DepthParams) -> Result<Truth, String> {
     let rotation = scene.volume.rotation()?;
     let n = view.pixels();
     let (mut depth, mut normal, mut valid) = (vec![0f32; n], vec![[0i16; 2]; n], vec![false; n]);

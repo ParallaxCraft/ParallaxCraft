@@ -24,6 +24,18 @@
 //! Whether the CPU may take a GPU step's task in place of a busy GPU is a choice of the page too
 //! (D34.1; on by default: the speed rule decides, plans/fv/jobs.md §4.7); the app gives it to the
 //! engine as the node setting `parallaxcraft_gpu::setting::cpu_in_gpu_steps`.
+//!
+//! **General** (app subplan §6.5 "Preferences", UI-037): the units, which are the units of the
+//! frame while no scale is known (no markers or scale bars yet: metres need one), and the digits
+//! of the coordinates and lengths the window shows.
+//!
+//! **Storage and cache** (UI-038), in a build with local storage (not the web shell): "keep
+//! intermediate data" (the estimation layers stay as a cache, off by default), the folder and
+//! size limit of the scratch cache (empty: the platform cache folder, and a limit that follows
+//! its disk; no result depends on it), and the clean-up of the project.
+//!
+//! **Keyboard**: the shortcuts dialog of craft-menu over the app's command catalog; the app
+//! keeps the user's keys.
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -108,6 +120,20 @@ pub struct Preferences {
     /// saves them and gives them to the engine; the next job runs within them.
     pub memory: Option<u64>,
     pub slots: Option<usize>,
+    /// Digits after the point of the coordinates and lengths shown in the units of the frame
+    /// (General); `None`: 3.
+    pub precision: Option<u8>,
+    /// Keep intermediate data (Storage and cache): the estimation layers stay as a cache. The
+    /// app saves it and gives it to the engine.
+    pub keep_intermediate: bool,
+    /// The folder of the scratch cache and its size limit in bytes (Storage and cache); `None`:
+    /// the platform cache folder, and a limit that follows its disk. The app saves them and gives
+    /// them to the engine.
+    pub cache_folder: Option<std::path::PathBuf>,
+    pub cache_limit: Option<u64>,
+    /// This build stores projects and a cache on this computer (not the web shell): the page
+    /// "Storage and cache" shows.
+    pub local_storage: bool,
     /// How the page gets its report; `None`: this build runs no GPU.
     pub probe: Option<GpuProbe>,
     /// The dialog, while it is open.
@@ -140,6 +166,43 @@ pub struct PrefsDialog {
     /// machine's.
     pub memory: String,
     pub slots: String,
+    /// The digits of coordinates and lengths, as typed; empty or `auto`: 3.
+    pub precision: String,
+    pub keep_intermediate: bool,
+    /// The cache folder and its limit in GiB, as typed; empty: the default.
+    pub cache_folder: String,
+    pub cache_limit: String,
+    /// A dialog to open once OK has put the values in force (the clean-up, the keys).
+    pub next: Option<PrefsNext>,
+}
+
+/// A dialog the Preferences open after OK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefsNext {
+    CleanUp,
+    Shortcuts,
+}
+
+/// The digits of coordinates and lengths as typed: `None` for empty or `auto`, else 0 to 12.
+pub fn parse_precision(text: &str) -> Result<Option<u8>, String> {
+    let text = text.trim();
+    if text.is_empty() || text == "auto" {
+        return Ok(None);
+    }
+    match text.parse::<u8>() {
+        Ok(n) if n <= 12 => Ok(Some(n)),
+        _ => Err(format!("{text}: not a count of digits 0 to 12, or auto")),
+    }
+}
+
+/// The cache folder as typed: `None` for empty, else an absolute folder.
+pub fn parse_cache_folder(text: &str) -> Result<Option<std::path::PathBuf>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let path = std::path::PathBuf::from(text);
+    if path.is_absolute() { Ok(Some(path)) } else { Err(format!("{text}: not an absolute folder")) }
 }
 
 /// A GPU-memory budget as typed: `None` for empty or `auto`, else GiB (a fraction allowed).
@@ -187,6 +250,11 @@ impl Preferences {
             cpu_in_gpu_steps: !self.gpu_only,
             memory: gib_text(self.memory),
             slots: self.slots.map_or(String::new(), |n| n.to_string()),
+            precision: self.precision.map_or(String::new(), |n| n.to_string()),
+            keep_intermediate: self.keep_intermediate,
+            cache_folder: self.cache_folder.as_ref().map_or(String::new(), |f| f.display().to_string()),
+            cache_limit: gib_text(self.cache_limit),
+            next: None,
         });
         if self.report.is_none() {
             let setting = self.gpu.clone();
@@ -204,6 +272,18 @@ impl Preferences {
             self.dialog = Some(dialog);
             return false;
         };
+        let (Ok(precision), Ok(cache_folder), Ok(cache_limit)) = (
+            parse_precision(&dialog.precision),
+            parse_cache_folder(&dialog.cache_folder),
+            parse_gpu_memory(&dialog.cache_limit),
+        ) else {
+            self.dialog = Some(dialog);
+            return false;
+        };
+        self.precision = precision;
+        self.keep_intermediate = dialog.keep_intermediate;
+        self.cache_folder = cache_folder;
+        self.cache_limit = cache_limit;
         let changed = dialog.gpu != self.gpu || memory != self.gpu_memory;
         if !dialog.look.is_empty() || dialog.own_look != self.appearance.is_own() {
             self.appearance.accept(&dialog.look, dialog.own_look);
@@ -224,6 +304,9 @@ impl Preferences {
             .err()
             .or_else(|| parse_memory(&d.memory).err())
             .or_else(|| parse_slots(&d.slots).err())
+            .or_else(|| parse_precision(&d.precision).err())
+            .or_else(|| parse_cache_folder(&d.cache_folder).err())
+            .or_else(|| parse_gpu_memory(&d.cache_limit).err())
     }
 
     /// Whether a report is on its way.
@@ -268,15 +351,30 @@ impl Preferences {
         }
     }
 
-    /// The body of the dialog: the appearance, the GPU page and the 3D view page.
+    /// The body of the dialog: general, the appearance, the GPU, storage and cache (in a build
+    /// with local storage), the 3D view and the keyboard.
     pub fn show(&mut self, ui: &mut Ui, tr: &Tr) {
         let Some(mut dialog) = self.dialog.take() else { return };
+        general_page(&mut dialog, ui, tr);
+        ui.separator();
         self.look_page(&mut dialog, ui, tr);
         ui.separator();
         self.gpu_page(&mut dialog, ui, tr);
         ui.separator();
+        if self.local_storage {
+            storage_page(&mut dialog, ui, tr);
+            ui.separator();
+        }
         view_page(&mut dialog, ui, tr);
+        ui.separator();
+        keyboard_page(&mut dialog, ui, tr);
         self.dialog = Some(dialog);
+    }
+
+    /// The text of a coordinate or a length in the units of the frame, with the digits of
+    /// [`Preferences::precision`].
+    pub fn length_text(&self, value: f64) -> String {
+        format!("{value:.*}", usize::from(self.precision.unwrap_or(3)))
     }
 
     /// The suite's appearance page, this app's own choice, and what the suite could not do.
@@ -452,6 +550,88 @@ fn several(ticked: Vec<String>) -> GpuSetting {
 }
 
 /// The 3D view page: whether the view draws every point while it moves.
+/// A labelled text field of a page, with its error under it.
+fn text_row(
+    ui: &mut Ui,
+    tr: &Tr,
+    name: &str,
+    text: &mut String,
+    hint: &str,
+    help: &str,
+    error: Option<String>,
+) {
+    ui.horizontal(|ui| {
+        let name = tr.t(name);
+        let label = ui.label(name);
+        let field = ui.add(egui::TextEdit::singleline(text).hint_text(tr.t(hint))).on_hover_text(tr.t(help));
+        crate::panes::name_field(field, &label, name);
+    });
+    if let Some(reason) = error {
+        ui.colored_label(ui.visuals().error_fg_color, reason);
+    }
+}
+
+/// General: the units and the digits of coordinates and lengths.
+fn general_page(dialog: &mut PrefsDialog, ui: &mut Ui, tr: &Tr) {
+    ui.heading(tr.t("General"));
+    ui.label(
+        tr.t("Units: the units of the frame. No scale is known yet (markers or scale bars give one), so \
+         coordinates and lengths are not in metres."),
+    );
+    let error = parse_precision(&dialog.precision).err();
+    text_row(
+        ui,
+        tr,
+        "Digits of coordinates and lengths:",
+        &mut dialog.precision,
+        "auto",
+        "Digits after the point, 0 to 12. Empty or auto: 3.",
+        error,
+    );
+}
+
+/// Storage and cache: keep intermediate data, the scratch cache, the clean-up.
+fn storage_page(dialog: &mut PrefsDialog, ui: &mut Ui, tr: &Tr) {
+    ui.heading(tr.t("Storage and cache"));
+    ui.checkbox(&mut dialog.keep_intermediate, tr.t("Keep intermediate data")).on_hover_text(tr.t(
+        "The depth maps of the passes before the filter stay in the project as a cache instead of going \
+         when the steps that read them end: they take disk space, and the clean-up removes them later.",
+    ));
+    let error = parse_cache_folder(&dialog.cache_folder).err();
+    text_row(
+        ui,
+        tr,
+        "Cache folder:",
+        &mut dialog.cache_folder,
+        "the platform cache folder",
+        "Where the tasks keep what they can compute again (the scratch cache). No result depends on it. \
+         It applies to the next job.",
+        error,
+    );
+    let error = parse_gpu_memory(&dialog.cache_limit).err();
+    text_row(
+        ui,
+        tr,
+        "Cache size limit (GiB):",
+        &mut dialog.cache_limit,
+        "auto",
+        "Empty or auto: the cache follows the free space of its disk.",
+        error,
+    );
+    if ui.button(tr.t("OK and clean up project…")).clicked() {
+        dialog.next = Some(PrefsNext::CleanUp);
+    }
+}
+
+/// Keyboard: the shortcuts dialog over the app's commands.
+fn keyboard_page(dialog: &mut PrefsDialog, ui: &mut Ui, tr: &Tr) {
+    ui.heading(tr.t("Keyboard"));
+    ui.label(tr.t("Every menu command can have keys of your own; the 3D view's keys are among them."));
+    if ui.button(tr.t("OK and edit keyboard shortcuts…")).clicked() {
+        dialog.next = Some(PrefsNext::Shortcuts);
+    }
+}
+
 fn view_page(dialog: &mut PrefsDialog, ui: &mut Ui, tr: &Tr) {
     ui.heading(tr.t("3D view"));
     ui.label(
@@ -581,5 +761,38 @@ mod tests {
         (dialog.slots, dialog.memory) = ("8".into(), "12".into());
         p.accept();
         assert_eq!((p.memory, p.slots), (Some(12 << 30), Some(8)));
+    }
+
+    /// General and Storage and cache: a typed value that is not valid keeps OK off; valid ones
+    /// are put in force and the dialog opens on them; empty is the default again.
+    #[test]
+    fn the_general_and_storage_pages_are_checked_settings() {
+        let mut p = Preferences { local_storage: true, ..Preferences::default() };
+        p.open();
+        let d = p.dialog.as_mut().unwrap();
+        (d.precision, d.cache_folder) = ("13".into(), "relative/cache".into());
+        assert!(p.refusal().is_some() && !p.accept());
+        let d = p.dialog.as_mut().unwrap();
+        (d.precision, d.cache_folder, d.cache_limit, d.keep_intermediate) =
+            ("5".into(), "/data/cache".into(), "20".into(), true);
+        p.accept();
+        assert_eq!(p.precision, Some(5));
+        assert_eq!(p.length_text(1.0), "1.00000", "coordinates and lengths take the digits");
+        assert_eq!(
+            (p.cache_folder.as_deref(), p.cache_limit),
+            (Some(std::path::Path::new("/data/cache")), Some(20 << 30))
+        );
+        assert!(p.keep_intermediate);
+        p.open();
+        let d = p.dialog.as_ref().unwrap();
+        assert_eq!(
+            (d.precision.as_str(), d.cache_folder.as_str(), d.cache_limit.as_str()),
+            ("5", "/data/cache", "20")
+        );
+        let d = p.dialog.as_mut().unwrap();
+        (d.precision, d.cache_folder, d.cache_limit) = (String::new(), String::new(), String::new());
+        p.accept();
+        assert_eq!((p.precision, p.cache_folder.clone(), p.cache_limit), (None, None, None));
+        assert_eq!(p.length_text(1.0), "1.000");
     }
 }

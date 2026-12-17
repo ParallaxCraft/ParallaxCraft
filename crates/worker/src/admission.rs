@@ -812,8 +812,22 @@ pub fn file_system_of(path: &Path) -> Option<u64> {
     std::fs::metadata(existing(path)?).ok().map(|m| m.dev())
 }
 
+/// The identity of the file system of `path` on Windows: its drive or share (the prefix of its
+/// full path, case folded), from its nearest existing folder. A folder mounted into a drive
+/// counts with the drive.
+#[cfg(windows)]
+pub fn file_system_of(path: &Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    use std::path::Component;
+    let full = std::fs::canonicalize(existing(path)?).ok()?;
+    let Some(Component::Prefix(prefix)) = full.components().next() else { return None };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    prefix.as_os_str().to_string_lossy().to_lowercase().hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 /// The identity of the file system of `path`: not known on this system.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn file_system_of(_path: &Path) -> Option<u64> {
     None
 }

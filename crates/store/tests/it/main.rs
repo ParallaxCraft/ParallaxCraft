@@ -647,7 +647,10 @@ fn a_source_root_is_reached_only_by_its_stored_identity() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("photos");
     std::fs::create_dir(&path).unwrap();
-    let stored = craft_atomic_publish::stored_identity(std::fs::File::open(&path).unwrap()).unwrap();
+    // A folder opens as a folder (a plain file open of a folder is refused on Windows).
+    let dir = cap_std::fs::Dir::open_ambient_dir(&path, cap_std::ambient_authority()).unwrap();
+    let stored = craft_atomic_publish::stored_identity(&dir).unwrap();
+    drop(dir); // an open folder cannot be renamed on Windows
     assert!(matches!(probe_root(&path, &stored), RootProbe::Reached(_)));
     std::fs::rename(&path, tmp.path().join("moved")).unwrap();
     assert!(matches!(probe_root(&path, &stored), RootProbe::NotReachable(_)));

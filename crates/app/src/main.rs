@@ -72,6 +72,16 @@ struct Prefs {
     /// GPU); absent: the machine's.
     memory: Option<u64>,
     slots: Option<usize>,
+    /// The digits of coordinates and lengths (Tools > Preferences, General); absent: 3.
+    precision: Option<u8>,
+    /// Keep intermediate data (Tools > Preferences, Storage and cache); a file without it: off.
+    keep_intermediate: bool,
+    /// The folder of the scratch cache and its size limit in bytes (Storage and cache); absent:
+    /// the platform cache folder, and a limit that follows its disk.
+    cache_folder: Option<PathBuf>,
+    cache_limit: Option<u64>,
+    /// The user's own keys (Tools > Preferences, Keyboard).
+    keys: craft_keymap::Overrides,
     /// The mode, theme and size for this app only (Tools > Preferences, Appearance); absent:
     /// the Craft suite's selection.
     appearance: Option<AppChoice>,
@@ -82,6 +92,14 @@ struct Prefs {
 impl Settings for Prefs {
     const APP_ID: &'static str = "parallaxcraft";
     const SCHEMA_VERSION: u32 = 1;
+}
+
+/// The scratch cache setting of the preferences, for the engine; `None` when they set neither
+/// its folder nor its limit.
+fn scratch_given(prefs: &Prefs) -> Option<parallaxcraft_worker::ScratchGiven> {
+    (prefs.cache_folder.is_some() || prefs.cache_limit.is_some()).then(|| {
+        parallaxcraft_worker::ScratchGiven { folder: prefs.cache_folder.clone(), limit: prefs.cache_limit }
+    })
 }
 
 /// The window icon: the brand mark rasterized at 256 px. Made once from
@@ -240,7 +258,10 @@ impl eframe::App for App {
             window.run_commands(output.fired.iter().map(|f| &f.command));
             let root = window.shell.preferences.appearance.root_env(system);
             // The toolbar's buttons show the state of their commands as it is after that run.
-            FrameInput::new(root).host(host).commands(commands.states(window.command_states()))
+            let keys = window.shell.key_overrides.clone();
+            FrameInput::new(root)
+                .host(host)
+                .commands(commands.states(window.command_states()).overrides(keys))
         });
     }
 
@@ -308,6 +329,31 @@ impl eframe::App for App {
             parallaxcraft_gpu::setting::set_cpu_in_gpu_steps(gpu_only.then_some(false));
             self.prefs.update(|p| p.gpu_only = gpu_only);
         }
+        let p = &self.window.shell.preferences;
+        if p.precision != self.prefs.get().precision {
+            let precision = p.precision;
+            self.prefs.update(|q| q.precision = precision);
+        }
+        let p = &self.window.shell.preferences;
+        if p.keep_intermediate != self.prefs.get().keep_intermediate {
+            let keep = p.keep_intermediate;
+            parallaxcraft_engine::set_keep_intermediate(keep);
+            self.prefs.update(|q| q.keep_intermediate = keep);
+        }
+        let p = &self.window.shell.preferences;
+        if (&p.cache_folder, p.cache_limit) != (&self.prefs.get().cache_folder, self.prefs.get().cache_limit)
+        {
+            let (folder, limit) = (p.cache_folder.clone(), p.cache_limit);
+            self.prefs.update(|q| {
+                q.cache_folder = folder;
+                q.cache_limit = limit;
+            });
+            parallaxcraft_worker::set_scratch_setting(scratch_given(self.prefs.get()));
+        }
+        if *self.window.shell.key_overrides != self.prefs.get().keys {
+            let keys = (*self.window.shell.key_overrides).clone();
+            self.prefs.update(|q| q.keys = keys);
+        }
         if self.window.shell.preferences.every_point != self.prefs.get().every_point {
             let every_point = self.window.shell.preferences.every_point;
             self.prefs.update(|p| p.every_point = every_point);
@@ -374,6 +420,8 @@ fn main() -> ExitCode {
     // The runners are the machine's cores; each job's budget keeps within the slots setting.
     parallaxcraft_worker::admission::set_memory_setting(start_prefs.get().memory);
     parallaxcraft_worker::admission::set_slots_setting(start_prefs.get().slots);
+    parallaxcraft_engine::set_keep_intermediate(start_prefs.get().keep_intermediate);
+    parallaxcraft_worker::set_scratch_setting(scratch_given(start_prefs.get()));
     drop(start_prefs);
     let commands = WithGpu {
         client: ControlledClient {
@@ -425,6 +473,12 @@ fn main() -> ExitCode {
             window.shell.preferences.gpu_only = prefs.get().gpu_only;
             window.shell.preferences.memory = prefs.get().memory;
             window.shell.preferences.slots = prefs.get().slots;
+            window.shell.preferences.precision = prefs.get().precision;
+            window.shell.preferences.keep_intermediate = prefs.get().keep_intermediate;
+            window.shell.preferences.cache_folder = prefs.get().cache_folder.clone();
+            window.shell.preferences.cache_limit = prefs.get().cache_limit;
+            window.shell.preferences.local_storage = true;
+            window.shell.key_overrides = Arc::new(prefs.get().keys.clone());
             window.shell.view_memory.gpu = prefs.get().gpu_memory.unwrap_or(view_gpu);
             window.shell.preferences.probe = Some(Arc::new(gpu_report));
             window.shell.preferences.appearance = open_appearance(&cc.egui_ctx, prefs.get());
@@ -481,18 +535,29 @@ mod tests {
     }
 
     /// The navigation mode is saved in the settings file and comes back at the next start; a
-    /// new settings folder starts in the classic mode (pxc-l94).
+    /// new settings folder starts in the classic mode (pxc-l94). The other preferences come back
+    /// too.
     #[test]
     fn the_navigation_mode_is_saved_and_restored() {
         let dir = std::env::temp_dir().join(format!("pxc-prefs-nav-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (mut store, _) = SettingsStore::<Prefs>::open(Location::Dir(dir.clone()));
         assert_eq!(store.get().navigation, Mode::Classic, "the default");
-        store.update(|p| p.navigation = Mode::Craft);
+        store.update(|p| {
+            p.navigation = Mode::Craft;
+            // The pages of pxc-7q75: general, storage and cache, the user's keys.
+            p.precision = Some(5);
+            p.keep_intermediate = true;
+            p.cache_folder = Some(PathBuf::from("/data/cache"));
+            p.cache_limit = Some(20 << 30);
+            p.keys.insert("view.front", vec!["Shift+1".into()]);
+        });
+        let saved = store.get().clone();
         store.flush().expect("saved");
         drop(store);
         let (again, _) = SettingsStore::<Prefs>::open(Location::Dir(dir.clone()));
         assert_eq!(again.get().navigation, Mode::Craft);
+        assert_eq!(*again.get(), saved, "every preference comes back");
         drop(again);
         std::fs::remove_dir_all(&dir).expect("cleaned up");
     }

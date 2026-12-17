@@ -545,7 +545,7 @@ fn c11_settings_reach_the_file_and_the_cache_key() {
         path = "out"
         params = { format = "text", shift = [100, -2.5, 0] }
     "#;
-    let parsed = parallaxcraft_pipeline::workflow::parse_toml(file, Path::new("/tmp")).unwrap();
+    let parsed = parallaxcraft_pipeline::workflow::parse_toml(file, std::env::temp_dir().as_path()).unwrap();
     let step = parsed.steps.iter().find(|s| s.id == "points").unwrap();
     assert_eq!(step.params["shift"], "100,-2.5,0");
 }
@@ -639,7 +639,8 @@ fn c11_tie_points_are_the_component_points_unfiltered() {
         "#
         )
     };
-    let parse = |text: String| parallaxcraft_pipeline::workflow::parse_toml(&text, Path::new("/tmp"));
+    let parse =
+        |text: String| parallaxcraft_pipeline::workflow::parse_toml(&text, std::env::temp_dir().as_path());
     assert!(parse(file(r#"params = { source = "tie_points" }"#)).is_ok());
     let refused = parse(file("")).unwrap_err().to_string();
     assert!(refused.contains("source"), "{refused}");

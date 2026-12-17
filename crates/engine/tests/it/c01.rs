@@ -60,7 +60,7 @@ fn set_sensor_without_a_label_sets_the_only_sensor() {
     let file = "version = 1\n[project]\npath = \"p.pxc\"\nmode = \"open\"\n\
                 [[step]]\nid = \"lens\"\nkind = \"set_sensor\"\nsetup = { model = \"fisheye\" }\n\
                 [[step]]\nid = \"ingest\"\nkind = \"ingest\"\n";
-    let w = parse_toml(file, std::path::Path::new("/base")).unwrap();
+    let w = parse_toml(file, std::env::temp_dir().as_path()).unwrap();
     let cancel = std::sync::atomic::AtomicBool::new(false);
     h.engine_mut().run_workflow(&w, "lens-1", "file-1", &cancel).unwrap();
     let (_, after) = ingest(&mut h);

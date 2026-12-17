@@ -86,19 +86,38 @@ pub fn default_slots() -> usize {
 /// `PARALLAXCRAFT_SCRATCH_RESERVE_GIB` the free space it leaves on the disk, in GiB. No result
 /// depends on it.
 pub fn scratch_setting(default_dir: Option<PathBuf>) -> Option<Scratch> {
-    let path = match std::env::var_os("PARALLAXCRAFT_SCRATCH") {
-        Some(v) if v == "off" => return None,
-        Some(v) if !v.is_empty() => PathBuf::from(v),
-        _ => default_dir?,
-    };
+    let given = GIVEN_SCRATCH.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let path =
+        match (given.as_ref().and_then(|g| g.folder.clone()), std::env::var_os("PARALLAXCRAFT_SCRATCH")) {
+            (Some(folder), _) => folder,
+            (None, Some(v)) if v == "off" => return None,
+            (None, Some(v)) if !v.is_empty() => PathBuf::from(v),
+            _ => default_dir?,
+        };
     let gib = |name: &str| {
         std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|g| g.saturating_mul(1 << 30))
     };
     Some(Scratch {
         path: path.to_string_lossy().into_owned(),
-        limit: gib("PARALLAXCRAFT_SCRATCH_GIB"),
+        limit: given.and_then(|g| g.limit).or_else(|| gib("PARALLAXCRAFT_SCRATCH_GIB")),
         reserve: gib("PARALLAXCRAFT_SCRATCH_RESERVE_GIB"),
     })
+}
+
+/// The scratch cache setting a front end gives this process (the GUI's Preferences, "Storage
+/// and cache"): its folder and its size limit in bytes, each holding over its variable of
+/// [`scratch_setting`]; `None` leaves that one to the variable and the default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScratchGiven {
+    pub folder: Option<PathBuf>,
+    pub limit: Option<u64>,
+}
+
+static GIVEN_SCRATCH: Mutex<Option<ScratchGiven>> = Mutex::new(None);
+
+/// Gives this process its scratch cache setting; the next engine opened takes it.
+pub fn set_scratch_setting(given: Option<ScratchGiven>) {
+    *GIVEN_SCRATCH.lock().unwrap_or_else(PoisonError::into_inner) = given;
 }
 
 /// The scratch caches that this process opened, by setting.

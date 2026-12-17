@@ -27,10 +27,12 @@ use craft_menu::{CommandRef, LayoutOptions, MenuBar, MenuBarUi, Target};
 use craft_ui::layout_components::Stack;
 use craft_ui::runtime::commands::{AppCatalog, CommandStates};
 
+use crate::dialog::Preflight;
 use crate::inventory::InventoryTab;
 use crate::jobs::{CloseChoice, CloseState, count_text};
 use crate::log::Level;
 use crate::menus::{Action, HelpPage};
+use crate::prefs::PrefsNext;
 use crate::shell::{PathAsk, PathPick, Shell};
 use crate::stages::StageUi;
 use craft_ui::list::{EventList, EventListLayout, EventLog, EventWords, ListRow};
@@ -256,6 +258,7 @@ impl Window {
             Action::Preferences => shell.preferences.open(),
             Action::Pin => shell.toggle_pin(),
             Action::CleanUp => shell.open_cleanup(),
+            Action::UseChanged => shell.open_use_changed(Vec::new()),
             Action::Doctor => shell.ask_doctor(None),
         }
     }
@@ -314,6 +317,9 @@ impl Window {
             || s.masks_dialog.is_some()
             || s.relink.is_some()
             || s.cleanup.is_some()
+            || s.use_changed.is_some()
+            || s.pipeline.is_some()
+            || s.shortcuts.is_some()
             || s.job.as_ref().is_some_and(|j| j.running && !s.progress_hidden)
             || matches!(s.close.state, CloseState::Asking | CloseState::Pausing | CloseState::Cancelling)
     }
@@ -374,7 +380,10 @@ impl Window {
         file_export_window(&mut self.shell, ui);
         ortho_window(&mut self.shell, ui);
         cleanup_window(&mut self.shell, ui);
+        use_changed_window(&mut self.shell, ui);
+        pipeline_window(&mut self.shell, ui);
         prefs_window(&mut self.shell, ui);
+        shortcuts_window(&mut self.shell, ui);
         crate::progress::window(&mut self.shell, ui);
         relink_window(&mut self.shell, ui);
         if let Some(entry) = help_window(&self.shell, &mut self.help, ui) {
@@ -828,6 +837,9 @@ fn dialog_window(shell: &mut Shell, ui: &mut Ui) {
         run.disabled_reason(tr.t("A value is not valid; the field says why.").to_owned())
     } else if let Some(reason) = blocked.first() {
         run.disabled_reason(reason.clone())
+    } else if let Some(reason) = dialog.estimate.as_ref().and_then(Preflight::refusal) {
+        // The job system would refuse the start (a shortfall, a missing capability).
+        run.disabled_reason(reason)
     } else {
         run
     };
@@ -903,6 +915,79 @@ fn cleanup_window(shell: &mut Shell, ui: &mut Ui) {
     }
 }
 
+/// "Use the changed photos": the photos it takes and the estimate of what computes again, read
+/// before OK; OK is disabled, with its reason, until both are read, and when the engine would
+/// refuse.
+fn use_changed_window(shell: &mut Shell, ui: &mut Ui) {
+    let Some(dialog) = shell.use_changed.take() else { return };
+    if dialog.preflight.is_none() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+    }
+    let mut open = true;
+    let tr = &shell.tr;
+    let ok = FooterButton::new(tr.t("OK").to_owned(), DialogRole::Accept);
+    let ok = match dialog.blocked() {
+        Some(why) => ok.disabled_reason(tr.t(&why).to_owned()),
+        None => ok,
+    };
+    let buttons = [ok, FooterButton::new(tr.t("Cancel").to_owned(), DialogRole::Cancel)];
+    let shown = modal(tr.t("Use the changed photos"), buttons).opened(Bind::bound(&mut open)).show(ui, |ui, _| {
+        ui.label(tr.t(
+            "The photos marked \"source changed\" have other bytes at their path now. OK takes the new bytes: \
+             the next run computes again what came from them. A running job keeps the bytes it read.",
+        ));
+        let which = if dialog.images.is_empty() {
+            tr.t("Photos: every photo marked \"source changed\"").to_string()
+        } else {
+            format!("{} {}", tr.t("Photos:"), dialog.images.join(", "))
+        };
+        ui.label(which);
+        for note in &dialog.notes {
+            ui.label(note);
+        }
+        crate::dialog::show_preflight(ui, tr, dialog.preflight.as_ref());
+    });
+    match (shown.picked, shown.closed.is_some() || !open) {
+        (Some(0), _) => {
+            shell.use_changed = Some(dialog);
+            shell.run_use_changed();
+        }
+        (_, true) => {}
+        (_, false) => shell.use_changed = Some(dialog),
+    }
+}
+
+/// "Run pipeline file": the file's steps with their switches and the estimate of the run; Run is
+/// disabled, with its reason, when the file is refused or the estimate says the start would be.
+fn pipeline_window(shell: &mut Shell, ui: &mut Ui) {
+    let Some(mut dialog) = shell.pipeline.take() else { return };
+    if dialog.preflight.is_none() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+    }
+    let mut open = true;
+    let tr = &shell.tr;
+    let run = FooterButton::new(tr.t("Run").to_owned(), DialogRole::Accept);
+    let run = match dialog.blocked() {
+        Some(why) => run.disabled_reason(why),
+        None => run,
+    };
+    let buttons = [run, FooterButton::new(tr.t("Cancel").to_owned(), DialogRole::Cancel)];
+    let shown = modal(tr.t("Run pipeline file"), buttons)
+        .opened(Bind::bound(&mut open))
+        .show(ui, |ui, _| dialog.show(ui, tr));
+    match (shown.picked, shown.closed.is_some() || !open) {
+        (Some(0), _) => {
+            shell.pipeline = Some(dialog);
+            shell.run_pipeline();
+        }
+        (_, true) => {}
+        (_, false) => {
+            shell.pipeline = Some(dialog);
+            shell.refresh_pipeline_estimate();
+        }
+    }
+}
+
 /// The Preferences dialog: OK puts its values in force (a GPU setting applies to the next job),
 /// Cancel keeps the ones in force. A report on its way is taken also while it is closed.
 fn prefs_window(shell: &mut Shell, ui: &mut Ui) {
@@ -929,25 +1014,51 @@ fn prefs_window(shell: &mut Shell, ui: &mut Ui) {
     let shown = modal(tr.t("Preferences"), buttons)
         .opened(Bind::bound(&mut open))
         .show(ui, |ui, _| preferences.show(ui, tr));
-    match (shown.picked, shown.closed.is_some() || !open) {
-        (Some(0), _) => {
-            if shell.preferences.accept() {
-                let memory = shell.preferences.gpu_memory.map_or_else(
-                    || shell.tr.t("measured").to_string(),
-                    |b| format!("{:.1} GiB", b as f64 / f64::from(1u32 << 30)),
-                );
-                let text = format!(
-                    "{} {}, {} {memory} ({})",
-                    shell.tr.t("GPU setting:"),
-                    shell.preferences.gpu,
-                    shell.tr.t("GPU memory:"),
-                    shell.tr.t("applies to the next job")
-                );
-                shell.log.push(Level::Info, text);
+    // "OK and clean up project…", "OK and edit keyboard shortcuts…": OK, then that dialog.
+    let next = shell.preferences.dialog.as_mut().and_then(|d| d.next.take());
+    if shown.picked == Some(0) || (next.is_some() && shell.preferences.refusal().is_none()) {
+        if shell.preferences.accept() {
+            let memory = shell.preferences.gpu_memory.map_or_else(
+                || shell.tr.t("measured").to_string(),
+                |b| format!("{:.1} GiB", b as f64 / f64::from(1u32 << 30)),
+            );
+            let text = format!(
+                "{} {}, {} {memory} ({})",
+                shell.tr.t("GPU setting:"),
+                shell.preferences.gpu,
+                shell.tr.t("GPU memory:"),
+                shell.tr.t("applies to the next job")
+            );
+            shell.log.push(Level::Info, text);
+        }
+        // A value that is not valid keeps the dialog open, and no other opens.
+        if shell.preferences.dialog.is_none() {
+            match next {
+                Some(PrefsNext::CleanUp) => shell.open_cleanup(),
+                Some(PrefsNext::Shortcuts) => {
+                    if let Some(keymap) = craft_ui::runtime::commands::keymap(ui.ctx()) {
+                        let state = craft_menu::shortcuts::DialogState::new();
+                        shell.shortcuts = Some(((*keymap).clone(), state));
+                    }
+                }
+                None => {}
             }
         }
-        (_, true) => shell.preferences.dialog = None,
-        (_, false) => {}
+    } else if shown.closed.is_some() || !open {
+        shell.preferences.dialog = None;
+    }
+}
+
+/// The keyboard shortcuts dialog (craft-menu) over a copy of the window's keymap: OK keeps the
+/// user's keys, which the app saves and gives the runtime; Cancel keeps those in force.
+fn shortcuts_window(shell: &mut Shell, ui: &mut Ui) {
+    let Some((mut keymap, mut state)) = shell.shortcuts.take() else { return };
+    let shown = craft_menu::shortcuts::ShortcutsDialog::new(&mut keymap).show(ui, &mut state);
+    if matches!(shown.outcome, Some(craft_menu::shortcuts::Outcome::Ok)) {
+        shell.key_overrides = Arc::new(keymap.overrides().clone());
+    }
+    if state.is_open() {
+        shell.shortcuts = Some((keymap, state));
     }
 }
 

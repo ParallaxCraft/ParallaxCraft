@@ -194,7 +194,9 @@ fn failure(e: StageError) -> PlanFailure {
     match e {
         StageError::Unavailable(d) => PlanFailure::Unavailable(d),
         StageError::Invalid(d) => PlanFailure::Invalid(d),
-        e @ StageError::Shortfall { .. } => PlanFailure::Shortfall(e.to_string()),
+        e @ (StageError::Shortfall { .. } | StageError::SmallerProblem(_)) => {
+            PlanFailure::Shortfall(e.to_string())
+        }
     }
 }
 

@@ -21,6 +21,10 @@
 //! whole-number offset of its centre from the camera centre (doubled finest units, so centres
 //! are whole), then one matrix made in `f64` (§S3 rule 1).
 //!
+//! **Virtual views.** A map of a view of a fisheye or very wide photo holds the other views of
+//! its physical image (their turns from its frame, calibrations and rasters): it votes only in the
+//! cells whose ray it owns, as on the CPU ([`crate::octree::vote::Owner`]).
+//!
 //! **Band.** `f32` where the CPU votes in `f64` (the solve is `f32` on both): a sample at a bound
 //! (the raster, a pyramid level) can fall the other way. [`super::check`] holds the share.
 //!
@@ -48,6 +52,12 @@ const FIRST_PASS_CELLS: u64 = 1 << 24;
 const MAPS_AT_ONCE: usize = 8;
 /// The pyramid levels a [`Words`] map view holds.
 const MAX_LEVELS: usize = 32;
+/// The other views of a map's physical image a [`Words`] map view holds (`octree.wgsl`).
+const MAX_OTHERS: usize = 63;
+const _: () = assert!(MAX_OTHERS + 1 >= parallaxcraft_mvs::view::MAX_VIEWS);
+/// The 16-byte rows of a map view: 8 of the view, its levels, the count of the other views and 5
+/// rows each.
+const VIEW_ROWS: usize = 8 + MAX_LEVELS + 1 + 5 * MAX_OTHERS;
 
 const NONE: u32 = u32::MAX;
 const LIST: u32 = 1 << 31;
@@ -288,6 +298,21 @@ impl PackedMap {
         for _ in pyramid.levels.len()..MAX_LEVELS {
             w.u(&[0; 4]);
         }
+        // The other views of its physical image, for the owner rule.
+        let others = map.owner.as_ref().map_or(&[][..], |o| o.others.as_slice());
+        if others.len() > MAX_OTHERS {
+            return Err(GpuError::TooLarge(format!("{OCTREE_KERNEL_ID}: an image of too many views")));
+        }
+        w.u(&[others.len() as u32, 0, 0, 0]);
+        for o in others {
+            for r in 0..3 {
+                w.v4(&o.turn.row(r).transpose(), if r == 0 && o.before { 1.0 } else { 0.0 });
+            }
+            let v = &o.view;
+            w.f(&[v.fx, v.fy, v.skew, 0.0]);
+            w.f(&[v.cx, v.cy, f64::from(v.width), f64::from(v.height)]);
+        }
+        w.0.resize(16 * VIEW_ROWS, 0);
         Ok(Self {
             sizes: [(v.width, v.height), (width, height)],
             layers: [texels(&map.depth, &map.radius), layer],
@@ -406,7 +431,7 @@ impl Job {
         let rules = runner.upload("surface.octree.vote.rules", &w.0, wgpu::BufferUsages::UNIFORM)?;
         let view = runner.buffer(
             "surface.octree.view",
-            16 * (8 + MAX_LEVELS as u64),
+            16 * VIEW_ROWS as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         )?;
         let mut out = Vec::with_capacity(self.cuts.len());

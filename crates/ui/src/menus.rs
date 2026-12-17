@@ -149,6 +149,9 @@ pub enum Action {
     Pin,
     /// The dialog "Clean up project".
     CleanUp,
+    /// The dialog "Use the changed photos" (`images.use_changed`): every photo marked "source
+    /// changed".
+    UseChanged,
     /// "Check this workstation" (`doctor`; its report goes to the log).
     Doctor,
 }
@@ -215,6 +218,7 @@ impl Action {
             Action::Preferences => "tools.preferences",
             Action::Pin => "products.pin",
             Action::CleanUp => "project.clean",
+            Action::UseChanged => "process.use_changed_photos",
             Action::Doctor => "help.doctor",
         };
         CommandRef::new(id)
@@ -265,6 +269,7 @@ impl Action {
             Action::Preferences => "Preferences…".into(),
             Action::Pin => "Pin the selected product".into(),
             Action::CleanUp => "Clean up project…".into(),
+            Action::UseChanged => "Use the changed photos…".into(),
             Action::Doctor => "Check this workstation".into(),
         }
     }
@@ -312,6 +317,7 @@ impl Action {
             Action::Masks => Some("images.masks"),
             Action::Pin => Some("products.pin"),
             Action::CleanUp => Some("project.clean"),
+            Action::UseChanged => Some("images.use_changed"),
             Action::Doctor => Some("doctor"),
             _ => None,
         }
@@ -437,6 +443,7 @@ fn menus(shell: &Shell) -> Vec<(&'static str, Vec<Entry>)> {
         Entry::Do(Action::Path(PathAsk::AddPhotos)),
         Entry::Do(Action::Path(PathAsk::AddPhotoFiles)),
         Entry::Do(Action::Path(PathAsk::LocatePhotos)),
+        Entry::Do(Action::UseChanged),
         Entry::Separator,
     ];
     process.extend(entries(Menu::Process));

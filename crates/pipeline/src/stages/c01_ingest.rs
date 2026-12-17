@@ -69,7 +69,12 @@
 //! - **Second ingest.** Other bytes at the path of a known image: the record keeps its bytes
 //!   and identity, is not eligible, and is reported (`source_changed`); the new bytes are not
 //!   added as a new image. A known image whose bytes are not found: kept, not eligible
-//!   (`not_listed`). Both make the inventory partial.
+//!   (`not_listed`). Both make the inventory partial. A known image whose bytes are found again
+//!   (by their hash, at any path) is used again.
+//! - **Use the changed photos** ([`parallaxcraft_types::UseChanged`], the saved setting
+//!   `images.use_changed`): the bytes that the user accepted for a changed image, found at its
+//!   path, become its bytes; it keeps its id, label and sensor rules. Other bytes there stay
+//!   `source_changed`, and its old bytes found elsewhere are not that image any more.
 //! - **Usable source region.** Its own artifact for each image (`c01.region`, [`UsableRegion`]):
 //!   the whole image, minus the mask of the block's mask import, minus the area outside the
 //!   image circle of its sensor (M1-01). A change of a mask, of a sensor group, or of the
@@ -1028,6 +1033,7 @@ impl TaskKind for Index {
             calibration: input.params.get("xmp_calibration").map(String::as_str) != Some("off"),
             accuracy: input.params.get("xmp_accuracy").map(String::as_str) == Some("on"),
             edits: parallaxcraft_types::SensorEdits::of_settings(&input.params).map_err(|e| bad(&e))?,
+            use_changed: parallaxcraft_types::UseChanged::of_settings(&input.params).map_err(|e| bad(&e))?,
         };
         let import = input
             .params
@@ -1258,6 +1264,7 @@ impl StagePackage for Ingest {
         for key in [
             parallaxcraft_types::SENSOR_EDITS_KEY,
             parallaxcraft_types::MASKS_KEY,
+            parallaxcraft_types::USE_CHANGED_KEY,
             "xmp_calibration",
             "xmp_accuracy",
         ] {

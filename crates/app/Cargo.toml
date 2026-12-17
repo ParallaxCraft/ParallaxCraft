@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 craft-dialogs.workspace = true
 craft-host.workspace = true
+craft-keymap.workspace = true
 craft-menu.workspace = true
 craft-settings.workspace = true
 craft-theme.workspace = true

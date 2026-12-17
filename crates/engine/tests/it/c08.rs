@@ -13,11 +13,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use nalgebra::Vector3;
+use nalgebra::{UnitQuaternion, Vector3};
 use parallaxcraft_artifact::NameRule;
 use parallaxcraft_artifact::depth::{
-    DepthHeader, DepthLevel, DepthMap, FootprintBin, MapOutcome, Partition, PhysicalImage, VolumeBox,
-    encode_normal, level_size,
+    DepthHeader, DepthLevel, DepthMap, DepthView, FootprintBin, MapOutcome, Partition, PhysicalCamera,
+    PhysicalImage, VolumeBox, encode_normal, level_size,
 };
 use parallaxcraft_artifact::product::{ItemTally, ProductContent, RoleHash};
 use parallaxcraft_artifact::surface::SurfaceMesh;
@@ -26,7 +26,7 @@ use parallaxcraft_engine::harness::StageHarness;
 use parallaxcraft_engine::{Admission, EngineError, Execution, InProcessClient};
 use parallaxcraft_jobs::{JobState, StageOutcome};
 use parallaxcraft_mvs::plan::{DepthPlan, ViewPlan};
-use parallaxcraft_mvs::testkit::{Quad, TestCamera, TestScene, plane_scene};
+use parallaxcraft_mvs::testkit::{Quad, TestScene, plane_scene};
 use parallaxcraft_mvs::view::view_geometry;
 use parallaxcraft_mvs::{DepthParams, DepthSize, FilterStrength};
 use parallaxcraft_pipeline::stage::{Names, put_json};
@@ -36,7 +36,8 @@ use parallaxcraft_pipeline::stages::c05_depth::{
 };
 use parallaxcraft_pipeline::stages::c08_mesh::{self, SurfaceProduct, read_surface};
 use parallaxcraft_store::{ArtifactStore, TempScope};
-use parallaxcraft_types::{ContentHash, ContentRef, LocalId, Resources, SolutionStatus};
+use parallaxcraft_types::sensor::CameraModelKind;
+use parallaxcraft_types::{ContentHash, ContentRef, LocalId, Pose, Resources, SolutionStatus};
 
 pub(super) const W: u32 = 40;
 pub(super) const H: u32 = 30;
@@ -101,16 +102,17 @@ pub(super) fn frame(component: u32) -> ContentRef {
     ContentRef { payload: ContentHash::from_bytes([component as u8 + 1; 32]), local: LocalId(component) }
 }
 
-/// The filtered map of a camera with the true depth: level 0 holds every pixel whose surface
-/// point is in the work volume (confidence 3), the reduced levels are empty.
+/// The filtered map of a camera's view (its own, or a virtual view of it) with the true depth:
+/// level 0 holds every pixel whose surface point is in the work volume (confidence 3), the reduced
+/// levels are empty.
 fn truth_map(
     scene: &TestScene,
-    cam: &TestCamera,
+    camera: PhysicalCamera,
+    view: DepthView,
     image: PhysicalImage,
     frame: ContentRef,
     empty: bool,
 ) -> DepthMap {
-    let view = view_geometry(&cam.physical(), cam.pose, 0).unwrap();
     let n = view.pixels();
     let mut level = DepthLevel::empty(W, H);
     let rotation = scene.volume.rotation().unwrap();
@@ -132,7 +134,7 @@ fn truth_map(
         image,
         view,
         frame,
-        camera: cam.physical(),
+        camera,
         size_level: 0,
         neighbours: vec![],
         absent: vec![],
@@ -183,24 +185,60 @@ fn depth_product(
     items: &[Item],
     map_frame: &dyn Fn(usize) -> ContentRef,
 ) -> ContentHash {
+    let own = |i: usize| {
+        let physical = scene.cameras[i].physical();
+        (physical, vec![view_geometry(&physical, scene.cameras[i].pose, 0).unwrap()])
+    };
+    depth_product_of(h, scene, sources, frame, items, map_frame, &own)
+}
+
+/// [`depth_product`] with the calibration and the views of each camera from `views_of(i)`: its
+/// own view, or several virtual views of it (view ids from 1), each with its map
+/// (`map:<image>/<view>`).
+fn depth_product_of(
+    h: &StageHarness,
+    scene: &TestScene,
+    sources: &[PlannedSource],
+    frame: ContentRef,
+    items: &[Item],
+    map_frame: &dyn Fn(usize) -> ContentRef,
+    views_of: &dyn Fn(usize) -> (PhysicalCamera, Vec<DepthView>),
+) -> ContentHash {
     let store = h.engine().project().store();
     let scope = TempScope::new("test", "snapshot").unwrap();
     let mut views = Vec::new();
     let mut manifest = ItemManifest::default();
     let mut payloads = Vec::new();
     let mut missing: BTreeMap<String, String> = BTreeMap::new();
-    for (i, ((cam, source), item)) in scene.cameras.iter().zip(sources).zip(items).enumerate() {
-        let map = truth_map(scene, cam, source.image, map_frame(i), *item == Item::Empty);
-        views.push(ViewPlan {
-            image: source.image,
-            camera: cam.physical(),
-            view: map.header.view,
-            neighbours: vec![],
-            chosen_by: vec![],
-            proposal: None,
-            proposal_source: "none".into(),
-            coverage: None,
-        });
+    for (i, (source, item)) in sources.iter().zip(items).enumerate() {
+        let (camera, own) = views_of(i);
+        let several = own.len() > 1;
+        let (mut valid, mut in_view) = (0, 0);
+        for view in &own {
+            let map = truth_map(scene, camera, *view, source.image, map_frame(i), *item == Item::Empty);
+            views.push(ViewPlan {
+                image: source.image,
+                camera,
+                view: map.header.view,
+                neighbours: vec![],
+                chosen_by: vec![],
+                proposal: None,
+                proposal_source: "none".into(),
+                coverage: None,
+            });
+            valid += map.header.valid;
+            in_view += map.view_mask.iter().filter(|m| **m).count() as u64;
+            if !matches!(item, Item::Missing(_)) {
+                let (_, bytes) = map.encode().unwrap();
+                let hash = store.put(&scope, &bytes, NameRule::Container).unwrap().name;
+                let role = if several {
+                    format!("map:{}/{}", source.image.image, view.view)
+                } else {
+                    format!("map:{}", source.image.image)
+                };
+                payloads.push(RoleHash { role, hash });
+            }
+        }
         let outcome = match item {
             Item::Missing(code) => {
                 let n = missing.entry((*code).to_string()).or_insert_with(|| "0".into());
@@ -208,21 +246,13 @@ fn depth_product(
                 ItemOutcome::Missing { code: (*code).into() }
             }
             Item::Empty => ItemOutcome::Empty { reason: "no_support".into() },
-            Item::Depth => ItemOutcome::Depth {
-                valid: map.header.valid,
-                in_view: map.view_mask.iter().filter(|m| **m).count() as u64,
-            },
+            Item::Depth => ItemOutcome::Depth { valid, in_view },
         };
-        if !matches!(item, Item::Missing(_)) {
-            let (_, bytes) = map.encode().unwrap();
-            let hash = store.put(&scope, &bytes, NameRule::Container).unwrap().name;
-            payloads.push(RoleHash { role: format!("map:{}", source.image.image), hash });
-        }
         manifest.items.push(ItemEntry {
             image: source.image,
             outcome,
             absent: vec![],
-            views: vec![],
+            views: if several { own.iter().map(|v| v.view).collect() } else { vec![] },
             coverage: None,
         });
     }
@@ -588,7 +618,10 @@ fn vertex_colours_match_known_scene() {
 }
 
 /// Plan §8.2 for C8: a surface with no face publishes nothing (the empty surface ends with no
-/// valid solution); a lattice that does not fit is refused with the voxel that would fit.
+/// valid solution). A work volume whose finest octree cell is coarser than its samples ask
+/// publishes nothing either: the job pauses after the plan with the resolution that is possible
+/// and the offers, each a new request (dense §5.11, plans/plan.md §3.5; pxc-gn4q), where it ended
+/// with no valid solution before.
 #[test]
 fn product_is_shown_only_after_checked_commit() {
     let tmp = tempfile::tempdir().unwrap();
@@ -605,8 +638,12 @@ fn product_is_shown_only_after_checked_commit() {
     huge.volume = VolumeBox::axis_aligned([-1.0e6, -3.0, 2.5], [1.0e6, 3.0, 5.5]);
     let depth = depth_product(&h, &huge, &sources, frame(1), &[Item::Depth; 3], &|_| frame(1));
     let state = h.run("c08", &[("c05", depth)]).unwrap();
-    let reason = no_valid_solution(&state);
-    assert!(reason.starts_with("too_large") && reason.contains("finest voxel that fits"), "{reason}");
+    let pause = state.pause.clone().expect("a pause");
+    assert_eq!(pause.reason, parallaxcraft_jobs::PauseReason::ResourceShortfall);
+    for part in ["finest cell in this work volume", "a work volume of at most", "as a new request"] {
+        assert!(pause.detail.contains(part), "{}", pause.detail);
+    }
+    assert!(state.stage("c08").unwrap().end.is_none());
     assert_eq!(h.products().unwrap(), before);
 }
 
@@ -769,6 +806,95 @@ fn method_d_makes_the_surface_through_the_stage() {
     assert_eq!(surface(&h, &state).candidates, d.candidates);
 }
 
+/// Method D reads a photo that comes as virtual views (a fisheye or very wide photo; dense §5.10
+/// "Virtual views", M5-01, pxc-gn4q): the first of three photos over a plane as two views turned
+/// 15° to each side about its centre, each with the true depth of all its pixels, so both measure
+/// where they overlap. The surface is made, in one task and in blocks alike; no patch has more
+/// supporting images than the three photos (each view counted as an image gives 4 where they
+/// overlap); option A refuses the views. A wide frame photo is a colour camera at its own pose;
+/// a fisheye is left out of the colours (the colour pass reads the frame model, M5-07), with the
+/// surface's limit.
+#[test]
+fn method_d_reads_the_virtual_views_of_a_photo_as_one_image() {
+    let s = scene(3, 4.0);
+    let all = [("method", "d"), ("detail_tolerance", "none")];
+    let mut made = Vec::new();
+    let mut memory = None;
+    for run in 0..2 {
+        // The first photo's views; a fisheye in the second run.
+        let views_of = |i: usize| {
+            let physical = s.cameras[i].physical();
+            let view = view_geometry(&physical, s.cameras[i].pose, 0).unwrap();
+            if i > 0 {
+                return (physical, vec![view]);
+            }
+            let views = [-15f64, 15.0]
+                .iter()
+                .enumerate()
+                .map(|(k, a)| {
+                    let q = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), a.to_radians());
+                    let pose =
+                        Pose { rotation: q * view.pose.rotation, translation: q * view.pose.translation };
+                    DepthView { view: k as u32 + 1, pose, from_physical: [q.w, q.i, q.j, q.k], ..view }
+                })
+                .collect();
+            let model = if run == 1 { CameraModelKind::Fisheye } else { physical.model };
+            (PhysicalCamera { model, ..physical }, views)
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let mut h = StageHarness::new(tmp.path()).unwrap();
+        let sources = ingest(&mut h, &photos(tmp.path(), &s));
+        let depth = depth_product_of(&h, &s, &sources, frame(1), &[Item::Depth; 3], &|_| frame(1), &views_of);
+        if let Some(memory) = memory {
+            h.set_admission(Admission {
+                budget: Resources::cpu(4, memory, 1 << 30),
+                record: None,
+                gpus: Vec::new(),
+            });
+        }
+        let state = h.run_with_params("c08", &[("c05", depth)], &all).unwrap();
+        let d = surface(&h, &state);
+        let t = &d.surface.header.topology;
+        assert!(d.surface.faces.len() > 100 && t.parts == 1, "{} faces, {t:?}", d.surface.faces.len());
+        let store = h.engine().project().store();
+        let candidates = c08_mesh::read_whole_candidates(store, &d.candidates.unwrap()).unwrap();
+        let most = candidates.patches.iter().map(|p| p.support).max().unwrap();
+        assert_eq!(most, 3, "the most images that support a patch");
+        if run == 0 {
+            // The colour cameras: one per photo, the first at its own pose (its views turned back).
+            assert_eq!(d.cameras.cameras.len(), 3);
+            let first = d.cameras.cameras.iter().find(|c| c.image == sources[0].image).unwrap();
+            let pose = s.cameras[0].pose;
+            assert!(
+                first.pose.rotation.angle_to(&pose.rotation) < 1e-12
+                    && (first.pose.translation - pose.translation).norm() < 1e-12,
+                "the first photo's colour camera is at {:?}, not at {pose:?}",
+                first.pose
+            );
+            let refused = h.run_with_params("c08", &[("c05", depth)], &[("method", "a")]).unwrap();
+            let reason = no_valid_solution(&refused);
+            assert!(reason.starts_with("virtual_views:"), "option A on virtual views: {reason}");
+            // A node just under the one task's declaration: the blocks.
+            let id = "c08/octree";
+            let t = state.tasks.values().find(|t| t.spec.id.as_str() == id).expect("the octree task");
+            let one = t.spec.resources.iter().map(|r| r.memory).max().unwrap_or(0);
+            memory = Some((one - 1) / 7 * 8);
+        } else {
+            assert_eq!(d.cameras.other_lens, [sources[0].image], "the fisheye left out of the colours");
+            assert_eq!(d.cameras.cameras.len(), 2);
+            assert!(
+                d.content.limits.iter().any(|l| l.code == "colours_without_fisheye"),
+                "{:?}",
+                d.content.limits
+            );
+        }
+        made.push((candidates, task_names(&state)));
+    }
+    let ((one, _), (blocked, names)) = (made.remove(0), made.remove(0));
+    assert!(["cubes", "solve"].iter().all(|k| names.iter().any(|n| n == k)), "{names:?}");
+    assert_eq!(blocked, one, "the blocks' candidates against the one task's");
+}
+
 /// Method D past the node's memory budget (pxc-jltt): the stage plans the blocked tasks (the
 /// cubes, the solve and mesh of each block, the join), each declaring memory within the budget,
 /// and they give the surface of the one octree task. The small node's budget is just under the
@@ -863,6 +989,88 @@ fn method_d_in_blocks_gives_the_surface_of_one_task() {
     assert_eq!(in_parts, joined);
 }
 
+/// The unreached-resolution path of method D (dense §5.11, plans/plan.md §3.5, pxc-gn4q) on a
+/// project store with a small disk budget: a store that cannot hold the surface of the depth
+/// samples at one task's bytes refuses the request before the job (the preflight's estimate has
+/// the shortfall and the surface's offers; at that floor it starts). On a node that needs blocks,
+/// a store that holds the one task's bytes but not the blocks' pauses the job once the plan has
+/// made the blocks, before any of them runs, with the share that fits and the offers (the octree
+/// side: `product_is_shown_only_after_checked_commit`).
+#[test]
+fn a_surface_the_store_or_the_octree_cannot_hold_is_refused_or_paused_with_offers() {
+    use parallaxcraft_engine::{DrySlot, Engine, JobRequest};
+    use parallaxcraft_jobs::{FailurePolicy, PauseReason};
+    use parallaxcraft_pipeline::stages::c08_mesh::{BLOCKED_STORAGE_PER_SAMPLE, STORAGE_PER_SAMPLE};
+    use parallaxcraft_pipeline::workflow::JobStep;
+    let s = scene(3, 4.0);
+    let all = [("method", "d"), ("detail_tolerance", "none")];
+    let made = |parent: &Path| {
+        let mut h = StageHarness::new(parent).unwrap();
+        let sources = ingest(&mut h, &photos(parent, &s));
+        let depth = depth_product(&h, &s, &sources, frame(1), &[Item::Depth; 3], &|_| frame(1));
+        (h, depth, sources)
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut h, depth, _) = made(tmp.path());
+    let product =
+        parallaxcraft_pipeline::stages::c05_depth::read_product(h.engine().project().store(), &depth)
+            .unwrap();
+    let samples: u64 = product
+        .items
+        .items
+        .iter()
+        .map(|e| match e.outcome {
+            ItemOutcome::Depth { valid, .. } => valid,
+            _ => 0,
+        })
+        .sum();
+    let floor = STORAGE_PER_SAMPLE * samples;
+    let preflight = |budget: u64| {
+        let slot = DrySlot::default();
+        let path = h.engine().project().path();
+        let mut dry = Engine::open_dry(path, "test", Execution::Threads { slots: 4 }, slot.clone()).unwrap();
+        dry.set_store_budget(Some(budget));
+        let request = JobRequest {
+            request_id: format!("preflight-{budget}"),
+            steps: vec![JobStep {
+                id: "c08".into(),
+                stage: "c08".into(),
+                enabled: true,
+                inputs: BTreeMap::new(),
+                params: all.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
+                output: None,
+            }],
+            pinned: [("c05".to_string(), depth)].into(),
+        };
+        let job = dry.start_job(&request, FailurePolicy::Stop).unwrap();
+        dry.run_job(job, &AtomicBool::new(false)).unwrap();
+        let estimate = slot.lock().unwrap().take().expect("an estimate");
+        (estimate.shortfalls, estimate.options)
+    };
+    let (shortfalls, options) = preflight(floor - 1);
+    assert!(shortfalls.iter().any(|s| s.contains(&format!("at least {floor} bytes"))), "{shortfalls:?}");
+    assert!(options.iter().any(|o| o.starts_with("step c08: a smaller work volume")), "{options:?}");
+    assert_eq!(preflight(floor).0, Vec::<String>::new());
+
+    // The memory of the one octree task, from a run on the full node; then a node just under it.
+    let state = h.run_with_params("c08", &[("c05", depth)], &all).unwrap();
+    let one = state.tasks.values().find(|t| t.spec.id.as_str() == "c08/octree").expect("one octree task");
+    let memory = (one.spec.resources.iter().map(|r| r.memory).max().unwrap() - 1) / 7 * 8;
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut h, depth, _) = made(tmp.path());
+    h.set_admission(Admission { budget: Resources::cpu(4, memory, 1 << 30), record: None, gpus: Vec::new() });
+    h.set_store_budget(Some((STORAGE_PER_SAMPLE + BLOCKED_STORAGE_PER_SAMPLE) / 2 * samples));
+    let job = h.start_with_params("c08", &[("c05", depth)], None, &all).unwrap();
+    let state = h.finish(job).unwrap();
+    let pause = state.pause.clone().expect("a pause before the blocks");
+    assert_eq!(pause.reason, PauseReason::ResourceShortfall);
+    for part in ["75 % of it fits", "a smaller work volume", "as a new request"] {
+        assert!(pause.detail.contains(part), "{}", pause.detail);
+    }
+    let blocks: Vec<_> = state.tasks.values().filter(|t| t.spec.kind == "c08.cubes").collect();
+    assert!(!blocks.is_empty() && blocks.iter().all(|t| t.commit.is_none()), "no block ran");
+}
+
 /// The step parameters of C8 are typed: a threshold of 1 to 255 or "auto", partial input as
 /// true or false, the colours on or off, the method a or d, the detail tolerance a positive
 /// number or "none", the component; no other.
@@ -903,7 +1111,8 @@ fn c08_step_parameters_are_checked_by_the_workflow_model() {
         "#
         )
     };
-    let base = Path::new("/tmp");
+    let base_dir = std::env::temp_dir();
+    let base = base_dir.as_path();
     let ok = parse_toml(
         &file(
             r#"params = { component = 2, threshold = 5, partial_input = true, colours = "off", method = "d", detail_tolerance = 0.25, specks = "off" }"#,

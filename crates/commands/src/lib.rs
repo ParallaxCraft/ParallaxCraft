@@ -66,6 +66,12 @@ pub static COMMANDS: &[CommandInfo] = &[
         edits: true,
     },
     CommandInfo {
+        id: "images.use_changed",
+        cli: &["images", "use-changed"],
+        summary: "Use the changed photos: accept the other bytes now at the path of photos marked 'source changed'; the next run computes again what came from them",
+        edits: true,
+    },
+    CommandInfo {
         id: "images.ingest",
         cli: &["images", "ingest"],
         summary: "Read the photos of the source folders into the image inventory",
@@ -465,6 +471,21 @@ pub enum Command {
         folder: PathBuf,
         #[serde(default)]
         images: Vec<String>,
+        request_id: String,
+    },
+    /// Uses the changed photos (plans/fv/app.md §2.10 W10; a setup edit): the images named by
+    /// label, or with none named every image that the image list marks "source changed", take
+    /// the bytes that the last ingest found at their path; every current product becomes out of
+    /// date, and the next ingest reads exactly those bytes as the image's (same id and label).
+    /// Other bytes there stay "source changed". A running or paused job keeps its pinned bytes.
+    /// `expected_revision` is the revision the caller saw: an image list that changed since is
+    /// a conflict. Estimated, it plans again the newest run with an ingest after the edit.
+    ImagesUseChanged {
+        project: PathBuf,
+        #[serde(default)]
+        images: Vec<String>,
+        #[serde(default)]
+        expected_revision: Option<String>,
         request_id: String,
     },
     /// Runs the ingest step (C1) on the source folders of the block: a job with one step.
@@ -1179,6 +1200,7 @@ impl Command {
             Command::ProjectOpen { .. } => "project.open",
             Command::ImagesAdd { .. } => "images.add",
             Command::ImagesRelink { .. } => "images.relink",
+            Command::ImagesUseChanged { .. } => "images.use_changed",
             Command::ImagesIngest { .. } => "images.ingest",
             Command::ImagesQuality { .. } => "images.quality",
             Command::ImagesExclude { .. } => "images.exclude",
@@ -2141,7 +2163,8 @@ pub struct QueryResult {
     /// The cloud (the product header) that the query names.
     #[serde(default)]
     pub cloud: Option<String>,
-    /// The revision whose saved threshold was used, when the query asked for it.
+    /// The revision whose saved threshold was used, when the query asked for it; for a page of
+    /// `images.list`, the head revision it was read on (a choice made from it names it).
     #[serde(default)]
     pub revision: Option<String>,
     /// The threshold used.

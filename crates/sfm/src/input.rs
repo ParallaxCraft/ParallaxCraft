@@ -65,6 +65,18 @@ pub struct ObsIn {
     pub added: bool,
 }
 
+/// The first id of a track that the orientation builds of matches that no track of the matches
+/// product holds: a joined loop's link matches with no track at either end ([`crate::link`]).
+/// Their observations are all marked [`ObsIn::added`], so the product states each pixel, as for
+/// the new tracks of the verification again after a calibration change (which take ids after the
+/// matches product's tracks, far below this).
+pub const BUILT_TRACKS: u32 = 0x8000_0000;
+
+/// The id of the next track that the orientation builds after `tracks` ([`BUILT_TRACKS`]).
+pub fn next_built_track(tracks: &[TrackIn]) -> u32 {
+    tracks.iter().map(|t| t.id).filter(|id| *id >= BUILT_TRACKS).max().map_or(BUILT_TRACKS, |m| m + 1)
+}
+
 /// A track: at most one observation per image.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

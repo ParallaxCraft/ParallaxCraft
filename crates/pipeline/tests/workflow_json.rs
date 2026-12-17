@@ -133,7 +133,8 @@ fn valid(value: &Value) -> Result<(), String> {
 
 #[test]
 fn json_form_reads_as_the_file_and_the_schema_accepts_the_examples() {
-    let base = Path::new("/work/runs");
+    let base_dir = std::env::temp_dir();
+    let base = base_dir.as_path();
     for (name, text) in examples() {
         let json = json_form(&text);
         valid(&json).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -148,7 +149,8 @@ fn json_form_reads_as_the_file_and_the_schema_accepts_the_examples() {
 #[test]
 fn json_form_and_schema_are_strict() {
     let (_, text) = examples().remove(0);
-    let base = Path::new("/work/runs");
+    let base_dir = std::env::temp_dir();
+    let base = base_dir.as_path();
     let mut wrong = json_form(&text);
     wrong["step"][2]["colour"] = json!("red");
     assert!(valid(&wrong).is_err());
@@ -186,7 +188,8 @@ fn json_form_and_schema_are_strict() {
 /// refused for a parameter that takes no set, and a word the set does not have is refused.
 #[test]
 fn word_sets_read_as_canonical_text() {
-    let base = Path::new("/work/runs");
+    let base_dir = std::env::temp_dir();
+    let base = base_dir.as_path();
     let (_, text) = examples().into_iter().find(|(n, _)| n.ends_with("stub-run.toml")).unwrap();
     let orient = |params: Value| -> Result<Option<String>, String> {
         let mut json = json_form(&text);
@@ -208,7 +211,8 @@ fn word_sets_read_as_canonical_text() {
 /// accepts; a list that names one device twice is refused.
 #[test]
 fn gpu_takes_a_list_of_devices() {
-    let base = Path::new("/work/runs");
+    let base_dir = std::env::temp_dir();
+    let base = base_dir.as_path();
     let (_, text) = examples().into_iter().find(|(n, _)| n.ends_with("stub-run.toml")).unwrap();
     let gpu = |value: Value| -> Result<String, String> {
         let mut json = json_form(&text);
@@ -221,4 +225,40 @@ fn gpu_takes_a_list_of_devices() {
     assert_eq!(gpu(json!(["pci:0000:01:00.0", "pci:0000:02:00.0"])), Ok(both.clone()));
     assert_eq!(gpu(json!("pci:0000:01:00.0,pci:0000:02:00.0")), Ok(both));
     assert!(gpu(json!(["pci:0000:01:00.0", "pci:0000:01:00.0"])).is_err());
+}
+
+/// "Run pipeline" with other switches than the file (the GUI's dialog): the switched text, TOML
+/// or JSON, reads as the file's workflow with only those switches changed; nothing else of the
+/// file is lost on the way, and a step id the file does not have is refused.
+#[test]
+fn switched_text_reads_as_the_file_with_its_switches() {
+    use parallaxcraft_pipeline::workflow::{set_switches, step_switches};
+    use std::collections::BTreeMap;
+    let base_dir = std::env::temp_dir();
+    let base = base_dir.as_path();
+    for (name, text) in examples() {
+        let json = json_form(&text).to_string();
+        for (form, as_json) in [(&text, false), (&json, true)] {
+            let parse = |t: &str| if as_json { parse_json(t, base) } else { parse_toml(t, base) };
+            let file = parse(form).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let switches = step_switches(form, as_json).unwrap();
+            assert_eq!(
+                switches.len(),
+                file.setup.len() + file.steps.len(),
+                "{name}: every step, switched off too"
+            );
+            let same: BTreeMap<String, bool> = switches.iter().map(|s| (s.id.clone(), s.enabled)).collect();
+            let again = set_switches(form, as_json, &same).unwrap();
+            assert_eq!(parse(&again).unwrap(), file, "{name}: the same switches give the same workflow");
+
+            let last = file.steps.last().unwrap();
+            let off = set_switches(form, as_json, &[(last.id.clone(), false)].into()).unwrap();
+            let mut expected = file.clone();
+            expected.steps.last_mut().unwrap().enabled = false;
+            assert_eq!(parse(&off).unwrap(), expected, "{name}: only the switch changed");
+
+            let unknown = set_switches(form, as_json, &[("no-such-step".to_string(), false)].into());
+            assert!(unknown.is_err(), "{name}: {unknown:?}");
+        }
+    }
 }

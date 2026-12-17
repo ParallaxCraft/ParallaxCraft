@@ -108,11 +108,13 @@ fn run(node: &str, execution: &Execution, query: Query) -> Result<QueryResult, E
             let (start, end) = page_bounds(from.as_deref(), limit)?;
             let mut r = QueryResult::new("images.list", Status::Ok);
             // No inventory yet: the count is not known, not 0.
-            let Some(CurrentInventory { project, head, inventory, missing }) =
+            let Some(CurrentInventory { project, head, head_hash, inventory, missing }) =
                 current_inventory(node, &project)?
             else {
                 return Ok(r);
             };
+            // The revision the page was read on: a choice made from it names it (W10).
+            r.revision = Some(head_hash.to_hex());
             let excluded = head_excluded(&head)?;
             let total = inventory.images.len();
             r.image_total = Some(total as u64);
@@ -600,6 +602,8 @@ pub(crate) struct CurrentInventory {
     /// Opened alone: no job state is loaded.
     pub project: Project,
     pub head: Revision,
+    /// The id of `head`.
+    pub head_hash: ContentHash,
     pub inventory: Inventory,
     /// The images whose source the last ingest or relink did not find ("source not found").
     pub missing: Vec<parallaxcraft_types::ImageId>,
@@ -608,7 +612,7 @@ pub(crate) struct CurrentInventory {
 /// The current inventory of the block, read-only, or none: no ingest has published one.
 pub(crate) fn current_inventory(node: &str, project: &Path) -> Result<Option<CurrentInventory>, EngineError> {
     let project = Project::open(project, OpenMode::ReadOnly, node)?;
-    let (_, revision) = project.current_head()?;
+    let (head_hash, revision) = project.current_head()?;
     let Some(product) =
         revision.block(1).and_then(|b| b.current_product(parallaxcraft_pipeline::info::C01.output, "block"))
     else {
@@ -620,7 +624,7 @@ pub(crate) fn current_inventory(node: &str, project: &Path) -> Result<Option<Cur
         parallaxcraft_pipeline::stages::c01_ingest::read_source_map(project.store(), &product.header)
             .map(|m| m.not_found)
             .unwrap_or_default();
-    Ok(Some(CurrentInventory { project, head: revision, inventory, missing }))
+    Ok(Some(CurrentInventory { project, head: revision, head_hash, inventory, missing }))
 }
 
 /// The excluded images of the head revision `head`.

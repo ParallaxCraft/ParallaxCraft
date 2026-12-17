@@ -966,7 +966,8 @@ fn c05_step_parameters_are_checked_by_the_workflow_model() {
         "#
         )
     };
-    let base = Path::new("/tmp");
+    let base_dir = std::env::temp_dir();
+    let base = base_dir.as_path();
     let ok =
         parse_toml(&file("", r#"params = { size = "1/16", filter = "remove_more", neighbours = 8 }"#), base)
             .unwrap();

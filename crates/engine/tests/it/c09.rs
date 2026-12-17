@@ -160,7 +160,8 @@ fn full_surface(h: &mut StageHarness, dir: &Path, s: &TestScene, status: Solutio
             pose: view_geometry(&c.physical(), c.pose, 0).unwrap().pose,
         })
         .collect();
-    let cameras = ColourCameras { frame: frame(1), level: 0, cameras, undecodable: vec![] };
+    let cameras =
+        ColourCameras { frame: frame(1), level: 0, cameras, undecodable: vec![], other_lens: vec![] };
     let cameras = put_json(store, &scope, CAMERAS_KIND, &cameras, &Names::NONE).unwrap();
     let limits = match status {
         SolutionStatus::Partial => {
@@ -387,12 +388,12 @@ fn c09_command_and_step_parameters() {
              [[step]]\nid = \"mesh\"\nkind = \"mesh\"\ninputs = [\"depth\"]\n[[step]]\nid = \"decimate\"\nkind = \"decimate\"\ninputs = [\"mesh\"]\n{params}\n"
         )
     };
-    let ok = parse_toml(&file("params = { budget = 100000 }"), Path::new("/tmp")).unwrap();
+    let ok = parse_toml(&file("params = { budget = 100000 }"), std::env::temp_dir().as_path()).unwrap();
     assert_eq!(ok.steps[6].params.get("budget").map(String::as_str), Some("100000"));
     for (params, word) in
         [("", "budget"), ("params = { budget = 0 }", "budget"), ("params = { threshold = 3 }", "threshold")]
     {
-        let refused = parse_toml(&file(params), Path::new("/tmp")).unwrap_err().to_string();
+        let refused = parse_toml(&file(params), std::env::temp_dir().as_path()).unwrap_err().to_string();
         assert!(refused.contains(word), "{refused}");
     }
 }

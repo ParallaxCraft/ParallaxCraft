@@ -11,6 +11,22 @@
 //! the two keys, so every dual cell that holds the segment makes the same vertex. A dual cell
 //! whose 8 centres are not all in the work volume makes nothing: every vertex is inside it.
 //!
+//! **Inside a dual cell** (the topology-consistent variant; dense §5.11, the marching-cubes
+//! item; pxc-gn4q). The interior test ([`crate::extract::tunnel`]) finds where the trilinear
+//! interpolation of the 8 values joins two regions of one sign inside the cell that its faces keep
+//! apart: the two loops around them are then one patch, a tube stitched between them, not two
+//! discs. A loop of at least [`CENTRE_LOOP`] vertices (one that winds over several faces of the
+//! cell) is cut into triangles from a vertex at the mean of its vertices, not fanned from its
+//! first: a fan of such a loop folds across the cell. That vertex is named by its cell (the
+//! maker leaf's key, the corner and the loop: [`centre_of`]), never by its position; its level is
+//! the mean of the loop's and it is supported (agreed) when one of them is. A shorter loop gets
+//! one too when its triangulation would join two of its vertices that lie on one face of the cell:
+//! the neighbour across that face can make the same edge, and the edge would have four triangles.
+//! A tube whose chords would do that has every chord cut at its middle by a vertex named the same
+//! way. Each dual cell is made by one block alone, from its 8 values and centres, so the test and
+//! the inner vertices are the same in any cut of the blocks, bit for bit. The other loops are
+//! triangulated as before.
+//!
 //! **Trimming.** A vertex is supported when one of its two leaves lies in a sample cube; its level
 //! is the mean of their levels; it is agreed when one of its two leaves has enough maps that agree
 //! with it against those that see through it ([`OctreeParams::agrees`], after the reference's
@@ -30,7 +46,7 @@ use rayon::prelude::*;
 
 use super::OctreeParams;
 use super::tree::{Grid, level_of};
-use crate::extract::{CORNERS, EDGES, dedupe, loops, triangulate};
+use crate::extract::{CORNERS, EDGES, dedupe, loops, stitch, triangulate, tunnel};
 use crate::{Cancelled, SurfaceError};
 
 /// A vertex of the surface in finest units, with its level, support and agreement.
@@ -78,7 +94,8 @@ pub struct Dual {
 
 /// What a run of leaves makes: the crossings as its loops name them, each with the places of its
 /// two leaves in the grid (the lower in the high half: the keys are sorted, so these pairs are in
-/// the order of the identities), and its patches with their triangles over those crossings.
+/// the order of the identities; a centre vertex has its leaf's place, then [`CENTRE_END`] plus its
+/// number), and its patches with their triangles over those vertices.
 #[derive(Default)]
 struct Part {
     ends: Vec<u64>,
@@ -92,19 +109,58 @@ fn vertex_id(a: u64, b: u64) -> u128 {
     3 << 126 | u128::from(lo) << 63 | u128::from(hi)
 }
 
+/// The loops of a dual cell with at least this many vertices are cut from a vertex at their
+/// centre rather than fanned from their first (see the module).
+const CENTRE_LOOP: usize = 7;
+/// The bit of a centre vertex's identity in the field of a crossing's second leaf, whose keys stay
+/// below it (a key has 3 × 19 coordinate bits and a level of at most 19 above them).
+const CENTRE_BIT: u128 = 1 << 62;
+/// The ends of a vertex inside a dual cell in a run's crossings (see [`dual`]): its leaf's place,
+/// then this plus its number in the leaf ([`centre_id`]), above every place a grid can have.
+const CENTRE_END: u32 = u32::MAX - 0x7ff;
+
+/// The identity of a vertex inside the dual cell that the leaf `maker` makes at its corner
+/// `k >> 8` (a centre of a loop, or a middle of a tube's chord): `k` is `corner << 8 | loop << 5 |
+/// index` (0 for a loop's centre, the chord for a tube's middle). The dual mesher's tag, the leaf's
+/// key where a crossing has its lower leaf, and [`CENTRE_BIT`] with `k` where it has its upper one:
+/// so it follows the crossings of the leaf in identity order, as its ends follow theirs, and a
+/// block makes it from its cell alone.
+fn centre_id(maker: u64, k: u32) -> u128 {
+    3 << 126 | u128::from(maker) << 63 | CENTRE_BIT | u128::from(k)
+}
+
+/// The leaf that made a vertex inside a dual cell of this mesher and the vertex's number in it
+/// ([`centre_id`]), from its identity; `None` for any other vertex.
+pub fn centre_of(identity: u128) -> Option<(u64, u32)> {
+    const KEY: u128 = (1 << 63) - 1;
+    (identity >> 125 == 6 && identity & CENTRE_BIT != 0)
+        .then_some(((identity >> 63 & KEY) as u64, (identity & 0x7ff) as u32))
+}
+
 /// The two leaves (cell keys) that a vertex of this mesher lies between, from its identity;
-/// `None` for a vertex of another mesher.
+/// `None` for a vertex of another mesher, and for a centre vertex ([`centre_of`]).
 pub fn leaves_of(identity: u128) -> Option<(u64, u64)> {
     const KEY: u128 = (1 << 63) - 1;
-    (identity >> 125 == 6).then_some(((identity >> 63 & KEY) as u64, (identity & KEY) as u64))
+    (identity >> 125 == 6 && identity & CENTRE_BIT == 0)
+        .then_some(((identity >> 63 & KEY) as u64, (identity & KEY) as u64))
 }
 
 /// Whether no block but that of the box `owned` (`[lo, hi)`, finest units of a tree `depth`
 /// levels deep) can make the vertex `identity` of this mesher (pxc-hxps): a vertex lies between
 /// two leaves of a dual cell, so the cell's corner is a corner of both leaves, and a block makes
 /// the cells of the corners in its box; when every point that the two leaves' closed boxes share
-/// lies in `owned`, the vertex is the block's alone. `false` for a vertex of another mesher.
+/// lies in `owned`, the vertex is the block's alone. A centre vertex is its cell's: the block of
+/// the cell's corner makes it. `false` for a vertex of another mesher.
 pub fn made_only_in(identity: u128, depth: u32, owned: &([u64; 3], [u64; 3])) -> bool {
+    if let Some((maker, k)) = centre_of(identity) {
+        let Some(s) = depth.checked_sub(level_of(maker)) else { return false };
+        let c = super::tree::coords_of(maker);
+        let corner = CORNERS[(k >> 8) as usize % 8];
+        return (0..3).all(|i| {
+            let p = (u64::from(c[i]) + corner[i]) << s;
+            p >= owned.0[i] && p < owned.1[i]
+        });
+    }
     let Some((a, b)) = leaves_of(identity) else { return false };
     let closed = |k: u64| {
         let s = depth.checked_sub(level_of(k))?;
@@ -131,6 +187,9 @@ pub fn dual(
     const CHUNK: usize = 1 << 12;
     let depth = grid.depth;
     let n = grid.len();
+    if n >= CENTRE_END as usize {
+        return Err(SurfaceError::Input("too many leaves".into()));
+    }
     let parts: Vec<Part> = (0..n.div_ceil(CHUNK))
         .into_par_iter()
         .map(|ci| {
@@ -278,7 +337,7 @@ fn cell_corners(
     let shift = depth - l;
     let x = super::tree::coords_of(k);
     let extent = box_extent.map(|e| e.ceil() as u64);
-    'corner: for corner in CORNERS {
+    'corner: for (ci, corner) in CORNERS.iter().enumerate() {
         let p = [0, 1, 2].map(|a| (u64::from(x[a]) + corner[a]) << shift);
         if (0..3).any(|a| p[a] == 0 || p[a] >= extent[a]) {
             continue;
@@ -314,16 +373,22 @@ fn cell_corners(
         let lps = loops(&d);
         let support = leaf.iter().map(|i| u32::from(band[*i])).max().unwrap_or(0).max(floor);
         let pkey = (p[0] | p[1] << 19 | p[2] << 38) << 3;
-        for (li, lp) in lps.iter().enumerate() {
+        // Each loop's ring (its crossings in order, each once), where its crossings start in the
+        // part, and the faces of the cell each vertex lies on.
+        let mut rings = Vec::with_capacity(lps.len());
+        for lp in &lps {
             let mut ring = Vec::with_capacity(lp.len());
+            let mut on = Vec::with_capacity(lp.len());
             let start = part.ends.len();
             for e in lp {
                 let (a, b, _) = EDGES[*e];
                 let (ia, ib) = (leaf[a], leaf[b]);
-                let ((lo, hi), at, lv, sup, agr) = if d[a] == 0.0 {
-                    ((ia, ia), centres[a], level_of(grid.keys[ia]) as f32, supported[ia], agreed[ia])
+                let ((lo, hi), at, lv, sup, agr, faces) = if d[a] == 0.0 {
+                    let (lv, s, g) = (level_of(grid.keys[ia]) as f32, supported[ia], agreed[ia]);
+                    ((ia, ia), centres[a], lv, s, g, corner_faces(a))
                 } else if d[b] == 0.0 {
-                    ((ib, ib), centres[b], level_of(grid.keys[ib]) as f32, supported[ib], agreed[ib])
+                    let (lv, s, g) = (level_of(grid.keys[ib]) as f32, supported[ib], agreed[ib]);
+                    ((ib, ib), centres[b], lv, s, g, corner_faces(b))
                 } else {
                     let (s, t) = if grid.keys[ia] < grid.keys[ib] { (a, b) } else { (b, a) };
                     let (ds, dt) = (f64::from(d[s]), f64::from(d[t]));
@@ -336,21 +401,86 @@ fn cell_corners(
                         lv,
                         supported[ia] || supported[ib],
                         agreed[ia] || agreed[ib],
+                        edge_faces(*e),
                     )
                 };
                 let id = vertex_id(grid.keys[lo], grid.keys[hi]);
                 ring.push((id, Vector3::from(at)));
+                on.push((id, faces));
                 part.ends.push((lo as u64) << 32 | hi as u64);
                 part.vertices.push(Vertex { id, at, level: lv, supported: sup, agreed: agr });
             }
             let ring = dedupe(ring);
-            // The place in the part of a vertex of the ring: the crossing that named it first.
-            let place = |id: u128| {
-                let k = part.vertices[start..].iter().position(|v| v.id == id).unwrap_or(0);
-                (start + k) as u32
+            let faces: Vec<u8> = ring
+                .iter()
+                .map(|v| on.iter().filter(|(id, _)| *id == v.0).fold(0, |m, (_, f)| m | f))
+                .collect();
+            rings.push((start, ring, faces));
+        }
+        // The tube of the interior test, unless its loops meet at a vertex (a corner of value
+        // zero): then they stay discs.
+        let tube = tunnel(&d, &lps).filter(|[i, j]| {
+            let (a, b) = (&rings[*i].1, &rings[*j].1);
+            !a.iter().any(|v| b.iter().any(|w| w.0 == v.0))
+        });
+        // The place in the part of a vertex of a ring: the crossing that named it first.
+        let place = |part: &Part, start: usize, id: u128| {
+            let k = part.vertices[start..].iter().position(|v| v.id == id).unwrap_or(0);
+            (start + k) as u32
+        };
+        let number = |li: usize, index: usize| (ci as u32) << 8 | (li as u32) << 5 | index as u32;
+        for (li, (start, ring, faces)) in rings.iter().enumerate() {
+            let places: Vec<u32> = ring.iter().map(|v| place(part, *start, v.0)).collect();
+            let tris: Vec<[u32; 3]> = match tube {
+                Some([_, j]) if j == li => continue,
+                Some([i, j]) if i == li => {
+                    // A chord of the strip between vertices on one face of the cell could be a
+                    // triangle's edge of the cell across that face too: then each chord is cut at
+                    // a vertex of this cell.
+                    let (other, b, b_faces) = &rings[j];
+                    let n = ring.len();
+                    let (plain, chords) = stitch(ring, b, false);
+                    let split = chords.iter().any(|[p, q]| faces[*p] & b_faces[q - n] != 0);
+                    let (tris, chords) = if split { stitch(ring, b, true) } else { (plain, chords) };
+                    let mut at: Vec<u32> = places.clone();
+                    at.extend(b.iter().map(|v| place(part, *other, v.0)));
+                    if split {
+                        for (k, [p, q]) in chords.iter().enumerate() {
+                            let middle = (ring[*p].1 + b[q - n].1) / 2.0;
+                            let ends = [at[*p], at[*q]];
+                            at.push(inner_vertex(part, grid.keys[c], c, number(li, k), middle, &ends));
+                        }
+                    }
+                    tris.iter().map(|t| t.map(|v| at[v])).collect()
+                }
+                _ => {
+                    // A loop that winds over the cell, or whose triangles would have an edge
+                    // between two vertices on one face of the cell (that the cell across that face
+                    // could make too): cut from a vertex at its centre.
+                    let tris = triangulate(ring);
+                    let n = ring.len();
+                    let crosses = tris.iter().any(|t| {
+                        (0..3).any(|e| {
+                            let (p, q) = (t[e], t[(e + 1) % 3]);
+                            (p + 1) % n != q && (q + 1) % n != p && faces[p] & faces[q] != 0
+                        })
+                    });
+                    if n >= CENTRE_LOOP || crosses {
+                        let centre = ring.iter().fold(Vector3::zeros(), |s, v| s + v.1) / n as f64;
+                        let cp = inner_vertex(part, grid.keys[c], c, number(li, 0), centre, &places);
+                        let at = |p: u32| Vector3::from(part.vertices[p as usize].at);
+                        (0..n)
+                            .map(|q| [cp, places[q], places[(q + 1) % n]])
+                            .filter(|t| {
+                                let [a, b, c] = t.map(at);
+                                (b - a).cross(&(c - a)).norm() > 0.0
+                            })
+                            .collect()
+                    } else {
+                        tris.iter().map(|t| t.map(|i| places[i])).collect()
+                    }
+                }
             };
-            let tris: Vec<[u32; 3]> =
-                triangulate(&ring).iter().map(|t| t.map(|i| place(ring[i].0))).collect();
             if !tris.is_empty() {
                 let (first, count) = (part.triangles.len() as u32, tris.len() as u32);
                 part.patches.push(DualPatch { key: pkey | li as u64, first, count, support });
@@ -358,6 +488,32 @@ fn cell_corners(
             }
         }
     }
+}
+
+/// The faces of a cell (bit `2 × axis + side`) that hold the edge `e`.
+fn edge_faces(e: usize) -> u8 {
+    let (a, _, axis) = EDGES[e];
+    (0..3).filter(|o| *o != axis).fold(0, |m, o| m | 1 << (2 * o + CORNERS[a][o] as usize))
+}
+
+/// The faces of a cell (bit `2 × axis + side`) that hold the corner `c`.
+fn corner_faces(c: usize) -> u8 {
+    (0..3).fold(0, |m, o| m | 1 << (2 * o + CORNERS[c][o] as usize))
+}
+
+/// Adds a vertex inside a dual cell (a loop's centre, a tube's middle) to the part: named by the
+/// cell ([`centre_id`] of the leaf `maker` at place `c`, number `k`), at `at`, its level the mean
+/// of those of the vertices `from` (places in the part) and supported when one of them is. Its
+/// place.
+fn inner_vertex(part: &mut Part, maker: u64, c: usize, k: u32, at: Vector3<f64>, from: &[u32]) -> u32 {
+    let of = |p: &u32| part.vertices[*p as usize];
+    let level = from.iter().map(|p| f64::from(of(p).level)).sum::<f64>() / from.len().max(1) as f64;
+    let supported = from.iter().any(|p| of(p).supported);
+    let agreed = from.iter().any(|p| of(p).agreed);
+    part.ends.push((c as u64) << 32 | u64::from(CENTRE_END + k));
+    let id = centre_id(maker, k);
+    part.vertices.push(Vertex { id, at: at.into(), level: level as f32, supported, agreed });
+    (part.vertices.len() - 1) as u32
 }
 
 /// What the trimming did.
@@ -986,5 +1142,85 @@ pub(crate) mod tests {
         assert_eq!(joined.vertices, whole.vertices);
         assert_eq!(joined.patches, whole.patches);
         assert_eq!(joined.triangles, whole.triangles);
+    }
+
+    /// A field of random values on 16³ leaves, where cells with tunnels and long loops abound
+    /// (pxc-gn4q): made in 8 blocks it is the surface of the whole, bit for bit, a vertex that a
+    /// block makes alone ([`made_only_in`]) is made by no other, the vertices are in identity
+    /// order, and every edge has one face or two in opposite directions. Catches a tube or a
+    /// centre vertex that two blocks make differently, or that breaks the surface's topology.
+    #[test]
+    fn tubes_and_centre_vertices_join_across_blocks_into_one_manifold() {
+        let keys: Vec<u64> = (0..16u32 * 16 * 16)
+            .map(|i| crate::octree::tree::key(4, [i % 16, i / 16 % 16, i / 256]))
+            .collect();
+        let mut keys = keys;
+        keys.sort_unstable();
+        let grid = Grid::new(keys, 4);
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let u: Vec<f32> = (0..grid.len())
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+            })
+            .collect();
+        let band = vec![1u8; grid.len()];
+        let supported = vec![true; grid.len()];
+        let agreed = vec![true; grid.len()];
+        let leaves = Leaves { band: &band, supported: &supported, agreed: &agreed };
+        let make = |owned| dual(&grid, &u, &leaves, [16.0; 3], 1, owned, &|| false).unwrap();
+        let whole = make(None);
+        let boxes: Vec<UnitBox> = (0..8u64)
+            .map(|o| {
+                let lo = [o & 1, o >> 1 & 1, o >> 2].map(|b| b * 8);
+                (lo, lo.map(|v| v + 8))
+            })
+            .collect();
+        let parts: Vec<Dual> = boxes.iter().map(|b| make(Some(*b))).collect();
+        for (b, p) in parts.iter().enumerate() {
+            for v in p.vertices.iter().filter(|v| made_only_in(v.id, 4, &boxes[b])) {
+                let elsewhere =
+                    parts.iter().enumerate().any(|(o, q)| o != b && q.vertices.iter().any(|w| w.id == v.id));
+                assert!(!elsewhere, "vertex {:x} of block {b} is made elsewhere too", v.id);
+            }
+        }
+        let joined = join_parts(parts).unwrap();
+        assert_eq!(joined.vertices, whole.vertices);
+        assert_eq!(joined.patches, whole.patches);
+        assert_eq!(joined.triangles, whole.triangles);
+        assert!(whole.vertices.windows(2).all(|w| w[0].id < w[1].id), "vertices out of identity order");
+        let mut edges: std::collections::BTreeMap<(u32, u32), Vec<bool>> = std::collections::BTreeMap::new();
+        for t in &whole.triangles {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                edges.entry((a.min(b), a.max(b))).or_default().push(a < b);
+            }
+        }
+        assert!(
+            edges.values().all(|d| d.len() == 1 || (d.len() == 2 && d[0] != d[1])),
+            "an edge of 3 faces or one way"
+        );
+        // The patches that are tubes (vertices less edges plus faces is 0, a disc's is 1).
+        let tubes = whole
+            .patches
+            .iter()
+            .filter(|p| {
+                let tris = &whole.triangles[p.run()];
+                let mut vs: Vec<u32> = tris.iter().flatten().copied().collect();
+                vs.sort_unstable();
+                vs.dedup();
+                let mut es: Vec<(u32, u32)> = tris
+                    .iter()
+                    .flat_map(|t| (0..3).map(move |k| (t[k].min(t[(k + 1) % 3]), t[k].max(t[(k + 1) % 3]))))
+                    .collect();
+                es.sort_unstable();
+                es.dedup();
+                vs.len() + tris.len() == es.len()
+            })
+            .count();
+        let centres = whole.vertices.iter().filter(|v| centre_of(v.id).is_some()).count();
+        assert!(tubes > 0 && centres > 0, "{tubes} tubes, {centres} centre vertices");
     }
 }

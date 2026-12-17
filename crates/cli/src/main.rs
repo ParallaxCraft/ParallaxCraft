@@ -516,6 +516,19 @@ enum ImagesCommand {
         #[arg(long)]
         request_id: Option<String>,
     },
+    /// Use the changed photos: accept the other bytes that the last ingest found at the path of
+    /// the images marked "source changed" (or of the images named). The current products become
+    /// out of date, and the next run computes again what came from them.
+    UseChanged {
+        project: PathBuf,
+        /// Image labels; none: every image marked "source changed".
+        images: Vec<String>,
+        /// The revision the choice was made on: an image list that changed since is refused.
+        #[arg(long)]
+        expected_revision: Option<String>,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
     /// Read the photos of the source folders into the image inventory (the ingest step).
     Ingest {
         project: PathBuf,
@@ -1436,6 +1449,14 @@ fn request_of(top: Top) -> Result<Request, ExitCode> {
                 request_id: request_id.unwrap_or_else(new_request_id),
             }
         }
+        Top::Images {
+            command: ImagesCommand::UseChanged { project, images, expected_revision, request_id },
+        } => Command::ImagesUseChanged {
+            project: absolute(project),
+            images,
+            expected_revision,
+            request_id: request_id.unwrap_or_else(new_request_id),
+        },
         Top::Images { command: ImagesCommand::Exclude { project, images, below_sharpness, request_id } } => {
             Command::ImagesExclude {
                 project: absolute(project),

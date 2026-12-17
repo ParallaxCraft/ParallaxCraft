@@ -343,7 +343,7 @@ fn a_disk_too_small_for_the_depth_layers_stops_before_the_first_grant() {
     use parallaxcraft_types::DeclaredStorage;
     let declared = |bytes: u64, provisional: bool| {
         move |_: &parallaxcraft_jobs::StageState| {
-            Some(DeclaredStorage { bytes, provisional, what: "depth layers".into() })
+            Some(DeclaredStorage { bytes, provisional, what: "depth layers".into(), offer: None })
         }
     };
     let mut run = Run::new(plan(true));

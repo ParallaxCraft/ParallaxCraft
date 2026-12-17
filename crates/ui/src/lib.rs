@@ -69,6 +69,10 @@
 //! | Progress | UI-027 | Only the Jobs pane | A progress window: step bar, whole-job bar, time used and left, newest log lines, Pause, Cancel, "Run in the background" ([`progress`]) |
 //! | 3D view | UI-006, UI-039, UI-067 | No mouse or key input | Trackball (left), pan (right or middle), wheel zoom to the pointer, double click re-centres ([`navigate`]); keys 1, 3, 7 (Ctrl: opposite) and 0 are craft-keymap commands the user can change ([`menus::catalog`]) |
 //! | Image list | UI-001, UI-065 | Thumbnails or text rows | A details table (`pxc-mlr`): a caption per column (id, thumbnail, label, size, sensor, sharpness, blur, use, state, outcome); a click on a caption the engine sorts by (id, sharpness) orders the list; only the visible rows are drawn ([`image_table`]) |
+//! | Preflight | §6.5 "Dialogs for steps"; jobs §4.12 | One estimate line | The engine's whole estimate under every step dialog, "Use the changed photos" and "Run pipeline file" (`pxc-7q75`): the tasks (a range where an earlier step decides), the time, each storage root against its free space, memory and GPU memory per task class against the node, what is missing, the shortfalls with what can be done (OK off with the reason), the warnings, and the steps folded ([`dialog::show_preflight`]) |
+//! | Sources | W10 | "Locate photos" only | "Use the changed photos" (Process menu, and the row menu of a photo marked "source changed"): the photos it takes and what computes again before OK, sent at the revision of the image list it read |
+//! | Run pipeline | §3.5, W7 | The chosen file ran at once | A dialog: the file checked, its steps with their switches, the estimate; Run sends `pipeline.run` with the file, or with its text and the switches set ([`pipeline`]) |
+//! | Preferences | UI-037, UI-038 | Appearance, GPU, 3D view | Also general (the units of the frame while no scale is known; the digits of coordinates and lengths), storage and cache (keep intermediate data, the folder and limit of the scratch cache, the clean-up), and keyboard (craft-menu's shortcuts dialog; the app keeps the user's keys) ([`prefs`]) |
 //!
 //! Still different on purpose: a disabled item says why (UI-013: the reference does not), the
 //! wheel zooms to the pointer (UI-006), there is no depth-map switch inside later steps (UI-014:
@@ -123,6 +127,7 @@ pub mod menus;
 pub mod navigate;
 pub mod panes;
 pub mod paths;
+pub mod pipeline;
 pub mod prefs;
 pub mod progress;
 pub mod raster;

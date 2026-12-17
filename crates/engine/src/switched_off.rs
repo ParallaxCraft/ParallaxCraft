@@ -113,7 +113,6 @@ mod tests {
     use parallaxcraft_pipeline::info::{C01, C08, C09};
     use parallaxcraft_pipeline::workflow::parse_toml;
     use parallaxcraft_project::revision::StateEntry;
-    use std::path::Path;
 
     fn h(n: u8) -> ContentHash {
         ContentHash::from_bytes([n; 32])
@@ -153,7 +152,7 @@ mod tests {
         text.push_str(
             "[[step]]\nid = \"ortho\"\nkind = \"orthomosaic\"\ninputs = [\"ingest\", \"frame\", \"decimate\"]\n",
         );
-        parse_toml(&text, Path::new("/w")).unwrap()
+        parse_toml(&text, std::env::temp_dir().as_path()).unwrap()
     }
 
     /// A revision with a current photo list, model frame and full surface, and `decimated`.

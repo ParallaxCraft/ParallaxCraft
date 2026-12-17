@@ -283,12 +283,13 @@ mod tests {
         assert!(d.command(project, "r".into()).is_err(), "no folder");
         d.destination = "out/pts".into();
         assert!(d.command(project, "r".into()).is_err(), "a relative folder");
-        d.destination = " /data/out ".into();
+        let out = std::path::absolute("/data/out").unwrap();
+        d.destination = format!(" {} ", out.display());
         d.replace = true;
         let cmd = d.command(project, "r".into());
         assert!(
             matches!(&cmd, Ok(Command::PointsExport { cloud: Some(c), output, replace: true, .. })
-                if c == "new" && output == Path::new("/data/out")),
+                if c == "new" && *output == out),
             "{cmd:?}"
         );
         assert!(ExportDialog::new(&[]).command(project, "r".into()).is_err(), "no dense cloud");
@@ -309,7 +310,7 @@ mod tests {
         assert_eq!(sent(&d), all(["text", "", "off", "on", "on", "-1000,2.5,0"]));
         // The tie points: no cloud named (none is needed), no normals or confidence sent.
         let mut t = ExportDialog::new(&[]);
-        t.destination = "/data/out".into();
+        t.destination = out.display().to_string();
         t.values.insert(POINT_SOURCE.into(), TIE_POINTS_SOURCE.into());
         let cmd = t.command(project, "r".into());
         assert!(

@@ -1025,7 +1025,7 @@ fn blend_second_across() {
 /// the best there, a far one sees all of it; their seam is the low photo's frame edge, where that
 /// photo has no sample on the other side. With the low photo a third darker, the blend leaves a
 /// small part of the excess step across the seam (without the fade and the hand-over it left 84 %
-/// of it: the low photo's difference past its edge was taken as none).
+/// of it; the blend of each image's difference to the mosaic left 9 %, pxc-9p2k).
 fn blend_frame_edge() {
     let mut kit = Kit::default();
     kit.floor(0, 10, 0, 8, 0.0, |_, _| false);
@@ -1039,7 +1039,7 @@ fn blend_frame_edge() {
     let flat = seam_excess(&dark.px, &even.px, w);
     let blended = seam_excess(&dark.blended, &even.blended, w);
     assert!(flat > 3.0, "the darker photo makes no step: {flat}");
-    assert!(blended < 0.25 * flat, "excess step {blended} blended, {flat} unblended");
+    assert!(blended < 0.06 * flat, "excess step {blended} blended, {flat} unblended");
 }
 
 /// Guards seams that depend on the order of equal scores: two cameras at the same place see every

@@ -384,15 +384,19 @@ pub fn select_detail(
 
 /// The local sample size at a vertex, for the detail reduction: the edge of the cells the vertex
 /// was made from. Method D names a vertex by its two leaves: the geometric mean of their edges
-/// (`root` is the edge of the octree's root, the longest side of the work volume); the corner
+/// (`root` is the edge of the octree's root, the longest side of the work volume), and a vertex at
+/// the centre of a long loop by its cell: the edge of the leaf that made the cell; the corner
 /// extraction names the real segment, the edge of the finest leaf around it. Option A has
 /// one voxel size, `resolution`.
 pub(crate) fn vertex_size(identity: u128, resolution: f64, root: f64) -> f64 {
     match octree::mesh::leaves_of(identity) {
         Some((a, b)) => root * (-f64::from(tree::level_of(a) + tree::level_of(b)) / 2.0).exp2(),
-        None => {
-            octree::corner::level_of_vertex(identity).map_or(resolution, |l| root * (-f64::from(l)).exp2())
-        }
+        None => match octree::mesh::centre_of(identity) {
+            // A centre vertex of a dual cell: the edge of the finest leaf of the cell.
+            Some((maker, _)) => root * (-f64::from(tree::level_of(maker))).exp2(),
+            None => octree::corner::level_of_vertex(identity)
+                .map_or(resolution, |l| root * (-f64::from(l)).exp2()),
+        },
     }
 }
 

@@ -40,6 +40,7 @@ mod sensor_edits;
 mod similarity;
 mod status;
 mod threshold;
+mod use_changed;
 
 /// The name of the saved setting of the work volumes that the user gave by numbers (MVP-C4;
 /// plans/fv/app.md §6.6 "Work volume editing"), in a revision block and as a stage input. The
@@ -78,6 +79,7 @@ pub use status::{ChainStatus, FrameStatus, SolutionStatus};
 pub use threshold::{
     CONFIDENCE_MAX_KEY, CONFIDENCE_THRESHOLD_KEY, ConfidenceFilter, ConfidenceThreshold, ThresholdError,
 };
+pub use use_changed::{USE_CHANGED_KEY, UseChanged};
 
 /// The `serde` form of a 64-bit count or offset: a decimal string (RFC 8785 cannot hold every
 /// `u64`). Use with `#[serde(with = "parallaxcraft_types::u64_text")]`.

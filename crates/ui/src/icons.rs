@@ -124,6 +124,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("process.add_photos", "pxc_photos_add"),
     ("process.add_photo_files", "pxc_photo_add"),
     ("process.locate_photos", "pxc_photos_locate"),
+    ("process.use_changed_photos", "refresh"),
     ("process.run_pipeline", "pxc_pipeline"),
     ("images.ingest", "pxc_photo"),
     ("images.quality", "pxc_quality"),

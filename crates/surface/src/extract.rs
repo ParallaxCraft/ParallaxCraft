@@ -302,6 +302,180 @@ pub(crate) fn triangulate(lp: &[(u128, Vector3<f64>)]) -> Vec<[usize; 3]> {
         .collect()
 }
 
+/// The regions of each sign on the boundary of a cell as the face decisions of [`loops`] cut it,
+/// by corner (each corner's region is named by one of its corners): two corners of one sign are in
+/// one region when a cell edge joins them (an edge whose ends have one sign has it all along), or a
+/// face with four crossings joins them across its diagonal. Corners of the two signs never share
+/// a region.
+fn boundary_regions(d: &[f32; 8]) -> [usize; 8] {
+    let pos = d.map(|v| v >= 0.0);
+    let mut parent = [0, 1, 2, 3, 4, 5, 6, 7];
+    fn root(parent: &mut [usize; 8], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut join = |a: usize, b: usize| {
+        let (ra, rb) = (root(&mut parent, a), root(&mut parent, b));
+        parent[ra.max(rb)] = ra.min(rb);
+    };
+    for (a, b, _) in EDGES {
+        if pos[a] == pos[b] {
+            join(a, b);
+        }
+    }
+    for c in FACES {
+        if (0..4).filter(|k| pos[c[*k]] != pos[c[(k + 1) % 4]]).count() == 4 {
+            let (p, n) = if pos[c[0]] { ((c[0], c[2]), (c[1], c[3])) } else { ((c[1], c[3]), (c[0], c[2])) };
+            // The rule of `loops`, in the same exact products.
+            if f64::from(d[p.0]) * f64::from(d[p.1]) >= f64::from(d[n.0]) * f64::from(d[n.1]) {
+                join(p.0, p.1);
+            } else {
+                join(n.0, n.1);
+            }
+        }
+    }
+    std::array::from_fn(|i| root(&mut parent, i))
+}
+
+/// The two corners of one sign that the inside of a cell joins, under the trilinear interpolation
+/// of its values, where its boundary may keep them apart (the interior test of the topology-
+/// consistent marching cubes; Chernyaev 1995, Lewiner et al. 2003, in a general form).
+///
+/// The slices of the cell across `z` are bilinear: at height `t` the corner values are
+/// `f_i(t) = d_i + (d_{i+4} − d_i) t` (`i` = 0..3, along the cell's four edges in `z`), and every
+/// region of one sign in a slice holds a corner of it (a bilinear function has no extremum inside).
+/// So the regions of a sign in the whole cell are the edges in `z` joined where they have that sign
+/// at one height: two neighbouring edges through the side face between them (a joining that the
+/// face decisions hold), two diagonal edges inside the slice when the other two have the other
+/// sign and the slice's asymptotic decider joins them, `g(t) = f_0 f_3 − f_1 f_2` against zero.
+/// `g` is quadratic in `t`. At an end of the heights where the diagonal holds that pattern, a
+/// third edge changes sign and joins the two through the side faces (or the end is the bottom or
+/// the top face): only the extremum of `g` inside, at `t* = −b / 2a`, can join what the boundary
+/// keeps apart. So a cell has at most one such joining: positive when `g` has its maximum there and
+/// it is at least zero (a tie joins the positive corners, as on the faces), negative when `g` has
+/// its minimum there and it is below zero. Each edge is named by its corner of that sign.
+fn interior_join(d: &[f32; 8]) -> Option<(usize, usize)> {
+    let f0 = [0, 1, 2, 3].map(|i| f64::from(d[i]));
+    let slope = [0, 1, 2, 3].map(|i| f64::from(d[i + 4]) - f64::from(d[i]));
+    let a = slope[0] * slope[3] - slope[1] * slope[2];
+    let b = f0[0] * slope[3] + slope[0] * f0[3] - f0[1] * slope[2] - slope[1] * f0[2];
+    if a == 0.0 {
+        return None;
+    }
+    let t = -b / (2.0 * a);
+    if !(t > 0.0 && t < 1.0) {
+        return None;
+    }
+    let f = [0, 1, 2, 3].map(|i| f0[i] + slope[i] * t);
+    let g = f[0] * f[3] - f[1] * f[2];
+    let corner = |i: usize, positive: bool| if (d[i] >= 0.0) == positive { i } else { i + 4 };
+    match f.map(|v| v >= 0.0) {
+        // Edges 0 and 3 positive, 1 and 2 negative.
+        [true, false, false, true] if a < 0.0 && g >= 0.0 => Some((corner(0, true), corner(3, true))),
+        [true, false, false, true] if a > 0.0 && g < 0.0 => Some((corner(1, false), corner(2, false))),
+        // Edges 1 and 2 positive: their decider is `−g`.
+        [false, true, true, false] if a > 0.0 && g <= 0.0 => Some((corner(1, true), corner(2, true))),
+        [false, true, true, false] if a < 0.0 && g > 0.0 => Some((corner(0, false), corner(3, false))),
+        _ => None,
+    }
+}
+
+/// The two loops of a cell (places in `lps`, the lower first) that a tube joins: those of the two
+/// boundary regions of one sign that the inside of the cell joins ([`interior_join`]) when the
+/// boundary keeps them apart, around a region of the other sign that both border. `None` when the
+/// inside joins nothing the boundary keeps apart: every loop is then a disc.
+pub(crate) fn tunnel(d: &[f32; 8], lps: &[Vec<usize>]) -> Option<[usize; 2]> {
+    let (p, q) = interior_join(d)?;
+    let region = boundary_regions(d);
+    let (rp, rq) = (region[p], region[q]);
+    if rp == rq {
+        return None;
+    }
+    let sign = d[p] >= 0.0;
+    // Each loop's region of the joining's sign and its region of the other sign.
+    let sides: Vec<(usize, usize)> = lps
+        .iter()
+        .map(|lp| {
+            let (a, b, _) = EDGES[lp[0]];
+            if (d[a] >= 0.0) == sign { (region[a], region[b]) } else { (region[b], region[a]) }
+        })
+        .collect();
+    (0..lps.len()).flat_map(|i| (i + 1..lps.len()).map(move |j| [i, j])).find(|[i, j]| {
+        let ((si, oi), (sj, oj)) = (sides[*i], sides[*j]);
+        oi == oj && ((si, sj) == (rp, rq) || (si, sj) == (rq, rp))
+    })
+}
+
+/// A tube between two loops of a cell ([`tunnel`]): a strip that walks `a` forward and `b`
+/// backward from the vertex of `b` nearest the first of `a`, each step taking the shorter new
+/// chord (a tie steps along `a`). Each edge of both loops is in a triangle in its own direction,
+/// so the tube faces where the loops face (towards positive distance).
+///
+/// Returns the triangles and the chords (`[place in a, place in b]`, one per step, the chord the
+/// step starts from). Places: those of `a`, then those of `b` from `a.len()`; with `split`, each
+/// chord is cut at a vertex in its middle, the place `a.len() + b.len()` plus the chord's number,
+/// and each step's triangle is three: then no edge of the tube joins a vertex of `a` to one of `b`.
+/// Triangles with a repeated vertex or zero area are left out.
+pub(crate) fn stitch(
+    a: &[(u128, Vector3<f64>)],
+    b: &[(u128, Vector3<f64>)],
+    split: bool,
+) -> (Vec<[usize; 3]>, Vec<[usize; 2]>) {
+    let (n, m) = (a.len(), b.len());
+    if n == 0 || m == 0 {
+        return (vec![], vec![]);
+    }
+    let near = |j: usize| (a[0].1 - b[j].1).norm_squared();
+    let j0 = (1..m).fold(0, |best, j| if near(j) < near(best) { j } else { best });
+    let (mut i, mut k) = (0, 0);
+    let mut tris = Vec::with_capacity(3 * (n + m));
+    let mut chords = Vec::with_capacity(n + m);
+    while i < n || k < m {
+        let (ai, an) = (i % n, (i + 1) % n);
+        let (bj, bn) = ((j0 + m - k % m) % m, (j0 + 2 * m - k - 1) % m);
+        let along_a =
+            i < n && (k == m || (a[an].1 - b[bj].1).norm_squared() <= (a[ai].1 - b[bn].1).norm_squared());
+        // The middles of the chord the step starts from and of the one it ends at.
+        let s = chords.len();
+        let (m1, m2) = (n + m + s, n + m + (s + 1) % (n + m));
+        chords.push([ai, n + bj]);
+        if along_a {
+            if split {
+                tris.extend([[ai, an, m2], [ai, m2, m1], [m1, m2, n + bj]]);
+            } else {
+                tris.push([ai, an, n + bj]);
+            }
+            i += 1;
+        } else {
+            if split {
+                tris.extend([[m1, ai, m2], [n + bj, m1, m2], [n + bj, m2, n + bn]]);
+            } else {
+                tris.push([n + bj, ai, n + bn]);
+            }
+            k += 1;
+        }
+    }
+    let at = |v: usize| -> (u128, Vector3<f64>) {
+        match v {
+            v if v < n => a[v],
+            v if v < n + m => b[v - n],
+            // A middle: no identity of the loops.
+            v => {
+                let [p, q] = chords[v - n - m];
+                (u128::MAX - v as u128, (a[p].1 + b[q - n].1) / 2.0)
+            }
+        }
+    };
+    tris.retain(|t| {
+        let [p, q, r] = t.map(at);
+        p.0 != q.0 && q.0 != r.0 && p.0 != r.0 && area2(&p.1, &q.1, &r.1) > 0.0
+    });
+    (tris, chords)
+}
+
 /// Extracts the patches of the cells `lo ≤ cell < hi` (cell = its lowest voxel) from `field`,
 /// clipped at the work volume `[0, bound]`. A cell with an unknown or ambiguous corner gives no
 /// surface.
@@ -549,6 +723,198 @@ mod tests {
             assert_eq!(nl, nr);
             assert_eq!(nl, if joined_pos { 1 } else { 2 }, "{a:?}");
         }
+    }
+
+    /// The regions of each sign of a cell's trilinear interpolation, counted by flood fill on
+    /// `n³` samples of the closed cell (zero counts as positive): `[positive, negative]`.
+    fn regions_by_samples(d: &[f32; 8], n: usize) -> [usize; 2] {
+        let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+        let step = 1.0 / (n - 1) as f64;
+        let d = d.map(f64::from);
+        let mut sign = Vec::with_capacity(n * n * n);
+        for k in 0..n {
+            let z = k as f64 * step;
+            let e = [0, 1, 2, 3].map(|c| lerp(d[c], d[c + 4], z));
+            for j in 0..n {
+                let y = j as f64 * step;
+                let (lo, hi) = (lerp(e[0], e[2], y), lerp(e[1], e[3], y));
+                for i in 0..n {
+                    sign.push(lerp(lo, hi, i as f64 * step) >= 0.0);
+                }
+            }
+        }
+        let idx = |i: usize, j: usize, k: usize| (k * n + j) * n + i;
+        let mut seen = vec![false; n * n * n];
+        let mut count = [0, 0];
+        for p in 0..n * n * n {
+            if seen[p] {
+                continue;
+            }
+            count[usize::from(!sign[p])] += 1;
+            let mut stack = vec![p];
+            seen[p] = true;
+            while let Some(q) = stack.pop() {
+                let (i, j, k) = (q % n, q / n % n, q / (n * n));
+                let mut next = |a: usize, b: usize, c: usize| {
+                    let r = idx(a, b, c);
+                    if !seen[r] && sign[r] == sign[q] {
+                        seen[r] = true;
+                        stack.push(r);
+                    }
+                };
+                if i > 0 {
+                    next(i - 1, j, k);
+                }
+                if i + 1 < n {
+                    next(i + 1, j, k);
+                }
+                if j > 0 {
+                    next(i, j - 1, k);
+                }
+                if j + 1 < n {
+                    next(i, j + 1, k);
+                }
+                if k > 0 {
+                    next(i, j, k - 1);
+                }
+                if k + 1 < n {
+                    next(i, j, k + 1);
+                }
+            }
+        }
+        count
+    }
+
+    /// The interior test against the cell itself: the regions of each sign that a fine sampling
+    /// of the trilinear interpolation finds are the boundary's regions less the one joining that
+    /// the test finds, in every cell whose count two samplings agree on (a narrow neck between
+    /// samples is left out). The cells are random, and drawn near the ambiguous cases too (a
+    /// diagonal pair of each sign on opposite faces). Catches a test that misses a tunnel or
+    /// makes one the cell does not have.
+    #[test]
+    fn the_interior_test_finds_the_regions_of_the_trilinear_cell() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut checked, mut joined) = (0, 0);
+        for case in 0..300 {
+            let d: [f32; 8] = std::array::from_fn(|c| {
+                let v = next() * 2.0 - 1.0;
+                // Every other cell: the body-diagonal pairs 0-7 positive, 3-4 negative, the rest
+                // small, where the inside decides.
+                (match (case % 2, c) {
+                    (1, 0 | 7) => v.abs() + 0.5,
+                    (1, 3 | 4) => -v.abs() - 0.5,
+                    (1, _) => v * 0.4,
+                    _ => v,
+                }) as f32
+            });
+            let (coarse, fine) = (regions_by_samples(&d, 17), regions_by_samples(&d, 33));
+            if coarse != fine {
+                continue;
+            }
+            checked += 1;
+            let region = boundary_regions(&d);
+            let mut on_boundary = [0, 0];
+            for c in 0..8 {
+                if region[c] == c {
+                    on_boundary[usize::from(d[c] < 0.0)] += 1;
+                }
+            }
+            let mut expected = on_boundary;
+            if let Some((p, q)) = interior_join(&d)
+                && region[p] != region[q]
+            {
+                expected[usize::from(d[p] < 0.0)] -= 1;
+                joined += 1;
+            }
+            assert_eq!(expected, fine, "cell {d:?}");
+        }
+        assert!(checked > 200 && joined > 10, "{checked} cells checked, {joined} joined inside");
+    }
+
+    /// A tunnel through a cell: the corners 0 and 7 joined inside. The two loops around them are
+    /// one tube: every edge of the loops in one triangle in the loop's direction, every other edge
+    /// in two in opposite directions (an annulus, so vertices less edges plus faces is 0), each face
+    /// towards positive distance.
+    #[test]
+    fn a_tunnel_through_a_cell_is_a_tube_that_faces_positive() {
+        let d = [2.0f32, -0.3, -0.3, -0.3, -0.3, -0.3, -0.3, 2.0];
+        let lps = loops(&d);
+        assert_eq!(lps.len(), 2);
+        let [i, j] = tunnel(&d, &lps).expect("the inside joins corners 0 and 7");
+        let ring = |lp: &Vec<usize>| -> Vec<(u128, Vector3<f64>)> {
+            dedupe(lp.iter().map(|e| crossing([0, 0, 0], &d, *e)).collect())
+        };
+        let (a, b) = (ring(&lps[i]), ring(&lps[j]));
+        for split in [false, true] {
+            let (tris, chords) = stitch(&a, &b, split);
+            let mut all: Vec<(u128, Vector3<f64>)> = a.iter().chain(&b).copied().collect();
+            if split {
+                let middles: Vec<(u128, Vector3<f64>)> = chords
+                    .iter()
+                    .enumerate()
+                    .map(|(k, [p, q])| (k as u128, (all[*p].1 + all[*q].1) / 2.0))
+                    .collect();
+                all.extend(middles);
+            }
+            let all: Vec<&(u128, Vector3<f64>)> = all.iter().collect();
+            let mut edges: BTreeMap<(u128, u128), Vec<bool>> = BTreeMap::new();
+            for t in &tris {
+                let p = t.map(|v| all[v]);
+                for k in 0..3 {
+                    let (u, w) = (p[k].0, p[(k + 1) % 3].0);
+                    edges.entry((u.min(w), u.max(w))).or_default().push(u < w);
+                }
+                // Towards positive distance: the trilinear gradient at the face's centre.
+                let c = (p[0].1 + p[1].1 + p[2].1) / 3.0;
+                let grad = (0..3)
+                    .map(|ax| {
+                        let mut s = 0.0;
+                        for (k, corner) in CORNERS.iter().enumerate() {
+                            let mut w = 1.0;
+                            for a in 0..3 {
+                                let x = c[a];
+                                w *= if a == ax {
+                                    if corner[a] == 1 { 1.0 } else { -1.0 }
+                                } else if corner[a] == 1 {
+                                    x
+                                } else {
+                                    1.0 - x
+                                };
+                            }
+                            s += f64::from(d[k]) * w;
+                        }
+                        s
+                    })
+                    .collect::<Vec<f64>>();
+                let n = (p[1].1 - p[0].1).cross(&(p[2].1 - p[0].1));
+                assert!(
+                    n.dot(&Vector3::new(grad[0], grad[1], grad[2])) > 0.0,
+                    "a face of the tube faces negative"
+                );
+            }
+            let in_loop = |u: u128, w: u128| {
+                [&a, &b].iter().any(|r| (0..r.len()).any(|k| r[k].0 == u && r[(k + 1) % r.len()].0 == w))
+            };
+            for ((u, w), dirs) in &edges {
+                if in_loop(*u, *w) || in_loop(*w, *u) {
+                    assert_eq!(dirs.len(), 1, "a loop edge in {} triangles", dirs.len());
+                    assert!(in_loop(if dirs[0] { *u } else { *w }, if dirs[0] { *w } else { *u }));
+                } else {
+                    assert!(dirs.len() == 2 && dirs[0] != dirs[1], "an inner edge of the tube: {dirs:?}");
+                }
+            }
+            let middles = if split { chords.len() } else { 0 };
+            assert_eq!(a.len() + b.len() + middles + tris.len(), edges.len(), "not an annulus");
+        }
+        // The boundary keeps the two corners apart: without the inside they are two discs.
+        let far = [2.0f32, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 2.0];
+        assert_eq!(tunnel(&far, &loops(&far)), None);
     }
 
     /// A zero set exactly on a layer of lattice corners: the crossings take the corner

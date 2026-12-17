@@ -33,9 +33,11 @@ use crate::stage::PlannedTask;
 use crate::task::{KindInfo, TaskEnv, TaskFailure, TaskInput, TaskKind};
 
 /// The memory of a blend task per pixel of a block's window: the unblended pixels (16), one
-/// image's pyramid at a time (five planes of `f32`, 4/3 of the pixels), the mixed levels (four
-/// planes) and the collapse with its expansions (eight planes), and the blended block.
-const BLEND_PER_PIXEL: u64 = 16 + 27 + 22 + 43 + 8;
+/// image's pyramid at a time (eight planes of `f32` on levels 0 and 1, the colour's three only
+/// there, and five above: 5/4 and 1/12 of the pixels), the mixed levels (seven planes, the
+/// mosaic's three among them, 4/3 of the pixels) and the collapse with its expansions (eight
+/// planes), and the blended block.
+const BLEND_PER_PIXEL: u64 = 16 + 42 + 38 + 43 + 8;
 
 /// A tile of a block's window as read: its rectangle, its pixels and second sources; none for a
 /// tile with no colour task.

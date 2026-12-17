@@ -211,6 +211,17 @@ fn export_dual(@builtin(global_invocation_id) id: vec3<u32>) {
 
 // ---- The votes ----
 
+// Another view of the map's physical image (vote.rs Owner): the rows of the turn from the map's
+// frame to its frame, the first with 1 in w where the view comes before the map; fx, fy, skew;
+// cx, cy, width, height of its raster.
+struct OtherView {
+    t0: vec4<f32>,
+    t1: vec4<f32>,
+    t2: vec4<f32>,
+    focal: vec4<f32>,
+    centre: vec4<f32>,
+}
+
 struct MapView {
     // Rows of the map from doubled cell offsets to the view frame: x_view = M * (2 c - k - f).
     r0: vec4<f32>,
@@ -223,6 +234,8 @@ struct MapView {
     levels: vec4<u32>,      // the top pyramid level, the tree's depth
     // Per pyramid level: its corner in the layer, width, height (level 0: layer 0, else layer 1).
     level: array<vec4<u32>, 32>,
+    others: vec4<u32>,      // the other views of its physical image
+    other: array<OtherView, 63>,
 }
 
 struct VoteRules {
@@ -288,6 +301,21 @@ fn vote(@builtin(global_invocation_id) id: vec3<u32>) {
     let v = map.centre.y + map.focal.y * n.y;
     if (!(u >= -0.5 && v >= -0.5 && u < map.centre.z - 0.5 && v < map.centre.w - 0.5)) {
         return;
+    }
+    // The cell's ray is another view's when that view's raster holds it and its axis is closer to
+    // it, or as close and the view comes first (vote.rs Owner::owns).
+    for (var j = 0u; j < map.others.x; j++) {
+        let o = map.other[j];
+        let q = vec3<f32>(dot(o.t0.xyz, x), dot(o.t1.xyz, x), dot(o.t2.xyz, x));
+        if (q.z > 0.0) {
+            let m = q.xy / q.z;
+            let ou = o.centre.x + o.focal.x * m.x + o.focal.z * m.y;
+            let ov = o.centre.y + o.focal.y * m.y;
+            let held = ou >= -0.5 && ov >= -0.5 && ou < o.centre.z - 0.5 && ov < o.centre.w - 0.5;
+            if (held && (q.z > x.z || (q.z == x.z && o.t0.w > 0.0))) {
+                return;
+            }
+        }
     }
     let r = votes.half_radius * f32(size);
     var level = 0u;
