@@ -1105,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "craft-atomic-publish"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "cap-std",
  "io-lifetimes 3.0.2",
@@ -1149,7 +1149,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=157b024ae1a16324712da6
 
 [[package]]
 name = "craft-colmap"
-version = "0.1.0"
+version = "0.1.2"
 
 [[package]]
 name = "craft-dds"
@@ -1482,7 +1482,7 @@ dependencies = [
 
 [[package]]
 name = "craft-psx"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "craft-exr",
  "craft-jpeg",
@@ -1582,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "craft-trace-event"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -4554,7 +4554,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "craft-dialogs",
  "craft-host",
@@ -4578,7 +4578,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-artifact"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "lz4_flex",
@@ -4592,7 +4592,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-ba"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "nalgebra",
  "parallaxcraft-camera",
@@ -4607,7 +4607,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-camera"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "nalgebra",
  "parallaxcraft-eval",
@@ -4619,7 +4619,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-cli"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "clap",
  "craft-colmap",
@@ -4658,14 +4658,14 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-client"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "parallaxcraft-commands",
 ]
 
 [[package]]
 name = "parallaxcraft-commands"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "schemars",
  "serde",
@@ -4674,7 +4674,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-coord"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "cap-std",
  "craft-atomic-publish",
@@ -4693,7 +4693,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-engine"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "craft-jpeg",
  "craft-settings",
@@ -4732,7 +4732,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-eval"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "cap-std",
@@ -4774,7 +4774,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-features"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "parallaxcraft-artifact",
  "parallaxcraft-gpu",
@@ -4787,7 +4787,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-formats"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "craft-colmap",
  "craft-jpeg",
@@ -4816,7 +4816,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-frame"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "nalgebra",
  "parallaxcraft-geometry",
@@ -4827,7 +4827,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-fusion"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "bytemuck",
  "nalgebra",
@@ -4847,7 +4847,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-geometry"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "nalgebra",
  "parallaxcraft-types",
@@ -4857,11 +4857,11 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-georef"
-version = "0.1.0"
+version = "0.1.2"
 
 [[package]]
 name = "parallaxcraft-gpu"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "craft-gpu-device",
  "parallaxcraft-types",
@@ -4874,7 +4874,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-image"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "craft-image-codecs",
  "craft-jpeg",
@@ -4891,7 +4891,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-jobs"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "parallaxcraft-types",
  "proptest",
@@ -4902,7 +4902,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-match"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "craft-gpu-device",
  "nalgebra",
@@ -4922,7 +4922,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-meshproc"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "nalgebra",
  "rayon",
@@ -4932,7 +4932,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-meta"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "craft-metadata",
  "craft-tiff",
@@ -4942,7 +4942,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-mvs"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "nalgebra",
  "parallaxcraft-artifact",
@@ -4960,7 +4960,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-pipeline"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "cap-std",
  "nalgebra",
@@ -4998,7 +4998,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-pointcloud"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "parallaxcraft-artifact",
  "parallaxcraft-types",
@@ -5009,7 +5009,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-project"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "cap-std",
  "craft-atomic-publish",
@@ -5025,7 +5025,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-proto"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "cap-std",
  "parallaxcraft-types",
@@ -5035,7 +5035,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-raster"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "nalgebra",
  "parallaxcraft-artifact",
@@ -5052,7 +5052,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-sfm"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "nalgebra",
  "parallaxcraft-ba",
@@ -5067,7 +5067,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-store"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "cap-std",
  "craft-atomic-publish",
@@ -5081,7 +5081,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-surface"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "nalgebra",
  "parallaxcraft-artifact",
@@ -5098,7 +5098,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-synth"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "craft-jpeg",
@@ -5121,7 +5121,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-texture"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "nalgebra",
  "parallaxcraft-camera",
@@ -5135,7 +5135,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-types"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "nalgebra",
  "serde",
@@ -5145,7 +5145,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-ui"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "craft-behavior",
  "craft-host",
@@ -5171,7 +5171,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-view3d"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "craft-gpu-device",
  "craft-png",
@@ -5182,7 +5182,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-visibility"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "nalgebra",
  "parallaxcraft-gpu",
@@ -5193,7 +5193,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-web"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "egui",
  "parallaxcraft-ui",
@@ -5201,7 +5201,7 @@ dependencies = [
 
 [[package]]
 name = "parallaxcraft-worker"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "cap-std",
  "craft-atomic-publish",
@@ -7826,7 +7826,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "clap",
