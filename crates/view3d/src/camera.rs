@@ -20,6 +20,10 @@ pub struct RenderCamera {
     pub eye: [f64; 3],
     /// The view-projection of eye-relative positions.
     pub view_proj: Mat4,
+    /// The direction toward the light of the shaded faces, a unit vector in the frame: fixed to
+    /// the camera, from behind the eye and a little above it, so a face toward the viewer is lit
+    /// and its slopes shade.
+    pub light: [f64; 3],
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -38,6 +42,9 @@ fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
     let n = dot(a, a).sqrt();
     (n.is_finite() && n > 0.0).then(|| [a[0] / n, a[1] / n, a[2] / n])
 }
+
+/// How far above the view direction the light of the shaded faces comes, as a part of it.
+const LIGHT_RISE: f64 = 0.35;
 
 impl RenderCamera {
     /// The render camera of a view camera, for a viewport of `aspect` (width ÷ height), with
@@ -71,7 +78,9 @@ impl RenderCamera {
                 *cell = (0..4).map(|k| proj[k][r] * view[c][k]).sum::<f64>() as f32;
             }
         }
-        Some(Self { eye: camera.eye, view_proj })
+        let toward = |i: usize| -forward[i] + LIGHT_RISE * up[i];
+        let light = unit([toward(0), toward(1), toward(2)])?;
+        Some(Self { eye: camera.eye, view_proj, light })
     }
 
     /// The eye-relative position of a frame position: the subtraction is `f64`, only the

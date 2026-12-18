@@ -45,6 +45,10 @@
 //! | `c10.plan` | one CPU task | required | [`PlanOutcome`]: the plan frame, the pixel size (automatic, given, or from a largest side), the grid and its tiles; or a typed end with no grid |
 //! | `c10.blur` | one CPU task per [`WINDOW_PHOTOS`] photos of the component, in camera order, beside the plan: each photo decoded whole, one at a time ([`focus`]) | required | the blur width of each 64-pixel cell of its photos |
 //! | `c10.focus` | one CPU task after the plan, over the blur tasks' cells: the depth of each cell by a ray, a model of blur against depth per photo | required | the photos' models and the blur that counts as sharp (`parallaxcraft_raster::focus::Focus`), which the colour and ghosting cells tasks read after the plan |
+//! | `c10.sharp_nodes` | one CPU task per four colour tasks, their tiles, after the plan: the nodes centred in its tiles ([`sharp`]) | required | each camera's patch of each node, per window task |
+//! | `c10.sharp_window` | one CPU task per [`WINDOW_PHOTOS`] photos, after every nodes task: each photo decoded once (the part under its patches) | required | per nodes task, the edge energy and grey pixels of its patches in these photos |
+//! | `c10.sharp_shift` | one CPU task per nodes task, after every sharpness window | required | per patch of its nodes, its energy and its plan error against the point where the nodes' rays meet |
+//! | `c10.sharp` | one CPU task after the shift tasks | required | the photos' fields of measured sharpness and plan error (`parallaxcraft_raster::sharp::SharpField`), which the colour and ghosting cells tasks read after the focus |
 //! | `c10.colour` | one task per square block of [`BLOCK_SIDE`] × [`BLOCK_SIDE`] occupied tiles, blocks in row order, the occupied tiles of partly empty blocks joined in that order up to a block's count; a GPU variant (`raster.colour`: the ray queries on the device, the same tiles) | required | the geometry pass of its tiles ([`Geometry`]): each tile with its states, reasons and sources (with the blend, each pixel's second valid source too: an unblended tile) but no colours, and per window the samples its pixels ask of the window's photos ([`encode_requests`]) |
 //! | `c10.window` | one CPU task per [`WINDOW_PHOTOS`] photos of the component, in camera order, after every colour task: each photo decoded once (the part under all its requests) and sampled for every colour task | required | per colour task, the colours of its pixels that chose these photos ([`Window`], [`encode_colours`]) |
 //! | `c10.merge` | one CPU task per colour task, after it and every window: its tiles with their colours | required | the outcome of each owned tile ([`Tiles`]): a payload (with the blend an unblended tile, with both sources' colours), or valid empty |
@@ -175,6 +179,7 @@ mod content_seams;
 mod enhance;
 mod focus;
 mod ghost;
+mod sharp;
 use crate::info::C10 as INFO;
 use crate::info::{
     BLEND, BLEND_OFF, CONTENT, FILL, FRONT_FACING, LONG_SIDE, PROJECTION, REGION, SEAMS, TOP_SURFACE,
@@ -513,8 +518,10 @@ fn load(env: &dyn TaskEnv, input: &TaskInput) -> Result<Loaded, TaskFailure> {
 
 impl Loaded {
     /// The scene with the top surface rule of the task's parameters (absent: the default), and the
-    /// score's height error of their seams (with the seams moved by image content,
-    /// [`parallaxcraft_raster::CONTENT_SCORE_HEIGHT_ERROR`]).
+    /// score's height error and sharpness and plan error weights of their seams (with the seams
+    /// moved by image content, [`parallaxcraft_raster::CONTENT_SCORE_HEIGHT_ERROR`],
+    /// [`parallaxcraft_raster::CONTENT_SHARP_WEIGHT`] and no plan error term: not measured there,
+    /// pxc-1wfi).
     fn scene(&self, input: &TaskInput) -> Result<Scene<'_>, TaskFailure> {
         let top_surface = match input.params.get(TOP_SURFACE).map(String::as_str) {
             None => TopSurface::default(),
@@ -522,14 +529,24 @@ impl Loaded {
             Some(TOPMOST) => TopSurface::Topmost,
             Some(other) => return Err(wrong_input(format!("top surface {other:?}"))),
         };
-        let height_error = if content_seams::content(&input.params) {
-            parallaxcraft_raster::CONTENT_SCORE_HEIGHT_ERROR
+        let (height_error, sharp_weight, shift_weight) = if content_seams::content(&input.params) {
+            (
+                parallaxcraft_raster::CONTENT_SCORE_HEIGHT_ERROR,
+                parallaxcraft_raster::CONTENT_SHARP_WEIGHT,
+                0.0,
+            )
         } else {
-            parallaxcraft_raster::SCORE_HEIGHT_ERROR
+            (
+                parallaxcraft_raster::SCORE_HEIGHT_ERROR,
+                parallaxcraft_raster::SHARP_WEIGHT,
+                parallaxcraft_raster::SHIFT_WEIGHT,
+            )
         };
         Ok(Scene::new(&self.index, self.frame, self.volume, &self.cameras)
             .with_top_surface(top_surface)
-            .with_height_error(height_error))
+            .with_height_error(height_error)
+            .with_sharp_weight(sharp_weight)
+            .with_shift_weight(shift_weight))
     }
 }
 
@@ -746,7 +763,7 @@ static INDEX: IndexTask = IndexTask;
 static STUB_KIND: StubKind = StubKind { id: "stub.c10", per_image: false, export: false };
 static STUB_KINDS: [&dyn TaskKind; 1] = [&STUB_KIND];
 static STUB: StubStage = StubStage { info: &INFO, kinds: &STUB_KINDS, kind: &STUB_KIND };
-static KINDS: [&dyn TaskKind; 21] = [
+static KINDS: [&dyn TaskKind; 25] = [
     &PLAN,
     &COLOUR,
     &WINDOW,
@@ -768,6 +785,10 @@ static KINDS: [&dyn TaskKind; 21] = [
     &content_seams::APPLY,
     &focus::BLUR,
     &focus::FOCUS,
+    &sharp::NODES,
+    &sharp::SHARP_WINDOW,
+    &sharp::SHIFT,
+    &sharp::SHARP,
 ];
 
 /// The version of the stage's own outputs beside the method's (the plan's fields): raised when
@@ -880,7 +901,7 @@ impl GridMemory {
     }
 
     /// A colour task of `tiles` tiles, with the `ring` lattice points of its seams' ring.
-    fn colour(&self, tiles: usize, tile: u32, sources: Sources, ring: u64) -> u64 {
+    fn colour(&self, tiles: usize, tile: u32, sources: Sources, ring: u64, halo: u64) -> u64 {
         let (second, ring) = match sources {
             Sources::Two => (SECOND_PER_PIXEL, ring * RING_PER_POINT),
             Sources::One => (0, 0),
@@ -890,6 +911,7 @@ impl GridMemory {
         };
         self.colour_base
             + ring
+            + halo * GEOMETRY_PER_PIXEL
             + tiles as u64
                 * u64::from(tile)
                 * u64::from(tile)
@@ -1308,7 +1330,8 @@ impl TaskKind for ColourTask {
         };
         let focus = focus::focus_of(env.store(), input)?;
         let focus = focus.for_cameras(&l.cameras);
-        let scene = l.scene(input)?.with_focus(focus.as_ref());
+        let sharpness = sharp::sharp_of(env.store(), input, &l.cameras)?;
+        let scene = l.scene(input)?.with_focus(focus.as_ref()).with_sharp(Some(&sharpness));
         // The GPU variant: the index of the scene on the device (once per scene in a runner; the
         // scratch cache keeps its tree), the ray queries of the geometry pass there, the close
         // ones and the rest on the CPU. The tiles, and so the bytes, are those of the CPU
@@ -1342,9 +1365,10 @@ impl TaskKind for ColourTask {
         let rects: Vec<_> =
             tiles.iter().map(|&(tx, ty)| plan.grid.tile_rect(plan.tile_size, tx, ty)).collect();
         let sources = sources_of(&input.params);
-        // With the ghosting filter, the masks of the judges it reads (its inputs after the plan and
-        // the focus).
-        let masks = ghost::masks_for(env.store(), &plan, input.inputs.get(6..).unwrap_or(&[]))?;
+        // With the ghosting filter, the masks of the judges it reads (its inputs after the plan, the
+        // focus and the sharpness).
+        let after = 7;
+        let masks = ghost::masks_for(env.store(), &plan, input.inputs.get(after..).unwrap_or(&[]))?;
         let geometries: Vec<_> = tracing::info_span!("geometry")
             .in_scope(|| {
                 tiles_geometry_with(&scene, &plan.grid, &rects, rays, ROUND_WALKS, sources, masks.as_ref())
@@ -2175,6 +2199,17 @@ impl StagePackage for OrthomosaicPackage {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut tasks = vec![focus::focus_task(scene_inputs(&b), blurs, &shared, scene)];
+        // The measured sharpness of the photos, which every scoring task reads after the focus
+        // ([`sharp`]).
+        tasks.extend(sharp::plan_tasks(
+            &plan,
+            output,
+            &geometry,
+            &order,
+            &shared,
+            (photos, photo_pixels),
+            scene,
+        ));
         // The blend off goes to the colour and merge tasks only when set (pyramid is the default).
         let blend_off = inputs.settings.get(BLEND).is_some_and(|v| v == BLEND_OFF);
         let blend_param = || blend_off.then(|| (BLEND.to_string(), BLEND_OFF.to_string()));
@@ -2220,14 +2255,21 @@ impl StagePackage for OrthomosaicPackage {
                 }
                 Sources::One | Sources::Seams => 0,
             };
-            // The tiles about this task's whose selection its ring repeats (none without the blend).
-            let radius = match sources {
-                Sources::Two => parallaxcraft_raster::seams::ring_margin().div_ceil(plan.tile_size.max(1)),
-                Sources::One | Sources::Seams => 0,
+            // The tiles about this task's whose selection its halo (the rim rule) and with the blend
+            // its ring repeat.
+            let reach = match sources {
+                Sources::Two => {
+                    parallaxcraft_raster::seams::ring_margin().max(parallaxcraft_raster::colour::rim_reach())
+                }
+                Sources::One | Sources::Seams => parallaxcraft_raster::colour::rim_reach(),
             };
+            let radius = reach.div_ceil(plan.tile_size.max(1));
+            let rects: Vec<_> =
+                at.iter().map(|&(tx, ty)| plan.grid.tile_rect(plan.tile_size, tx, ty)).collect();
+            let halo = parallaxcraft_raster::colour::halo_len(&plan.grid, &rects);
             params.insert(
                 PARAM_MEMORY.to_string(),
-                memory.colour(group.len(), plan.tile_size, sources, ring).to_string(),
+                memory.colour(group.len(), plan.tile_size, sources, ring, halo).to_string(),
             );
             params.insert(PARAM_WINDOW_PHOTOS.to_string(), window_photos.clone());
             tasks.push(PlannedTask {
@@ -2236,7 +2278,9 @@ impl StagePackage for OrthomosaicPackage {
                 items: group.to_vec(),
                 item_specs: vec![],
                 inputs: geometry.clone(),
-                after: std::iter::once(focus::FOCUS_TASK.to_string())
+                after: std::iter::once(focus::FOCUS_TASK)
+                    .chain(std::iter::once(sharp::SHARP_TASK))
+                    .map(String::from)
                     .chain(ghost::judges_read(&judges, &order, per_task, k, radius))
                     .collect(),
                 after_items: vec![],

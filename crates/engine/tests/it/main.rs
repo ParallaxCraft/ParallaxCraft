@@ -531,6 +531,57 @@ fn cancelled_rebuild_keeps_current_product() {
     let p4 = published(&h.finish(j4).unwrap(), "t.read").unwrap();
     assert_ne!(p4, p5);
     assert_eq!(current(&h), [p5]);
+
+    // An explicit choice of the older product makes it current, and a rebuild requested before
+    // the choice publishes as not current: a late job never replaces a newer explicit choice
+    // (plans/plan.md §3.4 "Publication"). A rebuild requested after it is current again.
+    let j6 = h.start("t.read", &[("t.chain", input(&h, 6))], None).unwrap();
+    let head = h.engine_mut().project().current_head().unwrap().0;
+    let chosen = h.engine_mut().make_current(&p4, None, &head, "choose p4").unwrap();
+    assert_ne!(chosen.revision, head, "the choice is an edit: a new revision");
+    assert_eq!(current(&h), [p4]);
+    let p6 = published(&h.finish(j6).unwrap(), "t.read").unwrap();
+    assert_ne!(p6, p4);
+    assert_eq!(current(&h), [p4], "the job requested before the choice does not replace it");
+    let p7 = published(&h.run("t.read", &[("t.chain", input(&h, 7))]).unwrap(), "t.read").unwrap();
+    assert_eq!(current(&h), [p7]);
+}
+
+/// `products.make_current` is refused for a product that is not in the project, one that is out of
+/// date, one of another component, and at a revision after which the products of its kind
+/// changed (a conflict); a refusal writes no revision.
+#[test]
+fn make_current_refusals() {
+    use parallaxcraft_engine::EngineError;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = StageHarness::new(tmp.path()).unwrap();
+    let input = |h: &StageHarness, n: u32| h.put(format!("choice {n}").as_bytes(), NameRule::Plain).unwrap();
+    let head = |h: &mut StageHarness| h.engine_mut().project().current_head().unwrap().0;
+    let p1 = published(&h.run("t.read", &[("t.chain", input(&h, 1))]).unwrap(), "t.read").unwrap();
+    let seen = head(&mut h);
+    let p2 = published(&h.run("t.read", &[("t.chain", input(&h, 2))]).unwrap(), "t.read").unwrap();
+    let now = head(&mut h);
+    let e = h.engine_mut();
+    let refused = |r: Result<_, EngineError>| matches!(r, Err(EngineError::Refused(_)));
+    let unknown = parallaxcraft_artifact::plain_hash(b"no product");
+    assert!(refused(e.make_current(&unknown, None, &now, "a")));
+    assert!(refused(e.make_current(&p1, None, &unknown, "b")), "a revision not in the history");
+    // The test stage's products name no component.
+    assert!(refused(e.make_current(&p1, Some(0), &now, "c")));
+    // p2 was published after the revision the caller saw: the products of the kind changed.
+    assert!(matches!(e.make_current(&p1, None, &seen, "d"), Err(EngineError::Conflict(_))));
+    assert_eq!(head(&mut h), now, "a refusal makes no revision");
+    h.engine_mut()
+        .setup_edit("stale", |b| {
+            for p in b.products.iter_mut().filter(|p| p.header == p1) {
+                p.out_of_date = Some("its inputs changed".into());
+            }
+        })
+        .unwrap();
+    let now = head(&mut h);
+    assert!(refused(h.engine_mut().make_current(&p1, None, &now, "e")));
+    let current: Vec<_> = h.products().unwrap().into_iter().filter(|p| p.2).map(|p| p.1).collect();
+    assert_eq!(current, [p2]);
 }
 
 #[test]

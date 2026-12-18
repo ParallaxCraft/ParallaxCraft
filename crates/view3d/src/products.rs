@@ -155,6 +155,11 @@ static SURFACE_PAGES: Pages = Pages {
     items: ("faces", 3),
 };
 
+/// A product kind drawn as faces: the display modes of a surface apply to it.
+pub fn is_surface(kind: &str) -> bool {
+    kind == SURFACE || kind == DECIMATED_SURFACE
+}
+
 /// How a view reads a product of `kind`; none for a kind it does not draw.
 pub fn pages_of(kind: &str) -> Option<&'static Pages> {
     match kind {
@@ -745,7 +750,8 @@ fn surface_geometry(result: &QueryResult) -> Geometry {
             })
         })
         .collect();
-    Geometry::plain(Topology::Triangles, vertices)
+    // The normals of this page's faces: the shaded mode lights the faces drawn.
+    Geometry::plain(Topology::Triangles, vertices).with_normals()
 }
 
 #[cfg(test)]

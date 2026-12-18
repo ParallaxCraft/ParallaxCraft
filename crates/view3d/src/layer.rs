@@ -34,17 +34,65 @@ pub struct Geometry {
     pub items: Items,
     /// The values its points can be coloured by (a dense cloud's), one per vertex.
     pub values: Option<PointValues>,
+    /// The unit normal of each vertex of a batch of faces, as signed bytes (`x`, `y`, `z` × 127,
+    /// `w` 0), for the shaded mode of a surface ([`Geometry::with_normals`]); empty: none (the
+    /// faces are drawn unlit in every mode).
+    pub normals: Vec<[i8; 4]>,
 }
 
 impl Geometry {
     /// A batch with no items.
     pub fn plain(topology: Topology, vertices: Vec<Vertex>) -> Self {
-        Self { topology, vertices, items: Items::None, values: None }
+        Self { topology, vertices, items: Items::None, values: None, normals: Vec::new() }
     }
 
     /// A batch of items.
     pub fn of_items(topology: Topology, vertices: Vec<Vertex>, items: Items) -> Self {
-        Self { topology, vertices, items, values: None }
+        Self { topology, vertices, items, values: None, normals: Vec::new() }
+    }
+
+    /// The batch with the vertex normals of its faces (app subplan §6.6 "Display modes": the
+    /// shaded mode lights the level drawn, so the normals are those of this batch's faces, not of
+    /// the stored surface). Corners at one position are welded, and each takes the area-weighted
+    /// sum of the normals of the faces around it (craft-mesh-ops), so a smooth surface shades
+    /// smoothly across its faces. The positions go to `f32` as offsets from the first vertex,
+    /// taken in `f64`, so a frame far from its origin keeps them apart. Not faces: no normals.
+    pub fn with_normals(mut self) -> Self {
+        use craft_mesh_ops::glam::Vec3;
+        if self.topology != Topology::Triangles || self.vertices.len() < 3 {
+            return self;
+        }
+        let origin = self.vertices[0].position;
+        let positions: Vec<Vec3> = self
+            .vertices
+            .iter()
+            .map(|v| {
+                let p = v.position;
+                Vec3::new((p[0] - origin[0]) as f32, (p[1] - origin[1]) as f32, (p[2] - origin[2]) as f32)
+            })
+            .collect();
+        let ids = craft_mesh_ops::unwrap::weld_ids(&positions);
+        let welded = ids.iter().copied().max().map_or(0, |m| m as usize + 1);
+        let mut first = vec![Vec3::ZERO; welded];
+        for (p, &id) in positions.iter().zip(&ids) {
+            first[id as usize] = *p;
+        }
+        let whole = ids.len() - ids.len() % 3;
+        let mut mesh = craft_mesh_ops::Mesh {
+            positions: first,
+            indices: ids[..whole].to_vec(),
+            ..craft_mesh_ops::Mesh::default()
+        };
+        mesh.compute_normals();
+        let byte = |v: f32| (v.clamp(-1.0, 1.0) * 127.0).round() as i8;
+        self.normals = ids
+            .iter()
+            .map(|&id| {
+                let n = mesh.normals.get(id as usize).copied().unwrap_or(Vec3::ZERO);
+                [byte(n.x), byte(n.y), byte(n.z), 0]
+            })
+            .collect();
+        self
     }
 }
 

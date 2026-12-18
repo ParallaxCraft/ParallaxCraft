@@ -244,7 +244,10 @@ pub(super) fn plan_tasks(
             items: group.iter().map(|&(tx, ty)| tile_name(tx, ty)).collect(),
             item_specs: vec![],
             inputs: geometry.to_vec(),
-            after: vec![super::focus::FOCUS_TASK.to_string()],
+            after: std::iter::once(super::focus::FOCUS_TASK)
+                .chain(std::iter::once(super::sharp::SHARP_TASK))
+                .map(String::from)
+                .collect(),
             after_items: vec![],
             params,
         });
@@ -594,7 +597,8 @@ impl TaskKind for CellsTask {
         let l = tracing::info_span!("load").in_scope(|| load(env, input))?;
         let focus = super::focus::focus_of(env.store(), input)?;
         let focus = focus.for_cameras(&l.cameras);
-        let scene = l.scene(input)?.with_focus(focus.as_ref());
+        let sharpness = super::sharp::sharp_of(env.store(), input, &l.cameras)?;
+        let scene = l.scene(input)?.with_focus(focus.as_ref()).with_sharp(Some(&sharpness));
         let mut lists = Vec::with_capacity(input.items.len());
         let mut per_camera: BTreeMap<usize, Vec<Footprint>> = BTreeMap::new();
         let mut queries = 0;

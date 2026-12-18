@@ -163,6 +163,20 @@ pub struct StateEntry {
     pub job: u64,
 }
 
+/// An explicit user choice of the current product of a kind (`products.make_current`; plans/plan.md
+/// §3.4 "Publication"): the chosen product and the edit that chose it. A job whose pinned
+/// revision holds another choice of the kind (or none) was requested before this choice: its
+/// product of that kind does not become current.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChosenProduct {
+    /// The product id ([`ProductEntry::id`]).
+    #[serde(with = "parallaxcraft_types::u64_text")]
+    pub product: u64,
+    /// The operation of the edit that chose it: two choices of one product are two choices.
+    pub op: String,
+}
+
 /// A block of a revision.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -182,6 +196,9 @@ pub struct Block {
     /// Products, in the order they were published.
     #[serde(default)]
     pub products: Vec<ProductEntry>,
+    /// The explicit user choices of a current product, by product kind.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chosen: BTreeMap<String, ChosenProduct>,
 }
 
 impl Block {
@@ -322,6 +339,7 @@ impl Revision {
                 settings: BTreeMap::new(),
                 state: BTreeMap::new(),
                 products: Vec::new(),
+                chosen: BTreeMap::new(),
             }],
         }
     }

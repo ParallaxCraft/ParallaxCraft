@@ -62,6 +62,8 @@ fn run(node: &str, execution: &Execution, query: Query) -> Result<QueryResult, E
             let (head, revision) = engine.project().current_head()?;
             let mut r = QueryResult::new("products.list", Status::Ok);
             r.read_only = refusal.map(|reason| reason.to_string());
+            // The revision the list was read on: `products.make_current` names it.
+            r.revision = Some(head.to_hex());
             if let Some(block) = revision.block(1) {
                 let store = engine.project().store();
                 r.products = block
@@ -301,6 +303,27 @@ fn first_named(named: &[String]) -> String {
     text
 }
 
+/// The component of a product as its row states it (`settings.component`): none for a product
+/// that names no one component (an orientation, a header that cannot be read).
+pub(crate) fn product_component(
+    store: &dyn parallaxcraft_store::ArtifactStore,
+    header: &ContentHash,
+) -> Option<u32> {
+    let mut row = ProductRow {
+        header: header.to_hex(),
+        kind: String::new(),
+        scope: "block".into(),
+        current: false,
+        out_of_date: None,
+        job: String::new(),
+        counts: Default::default(),
+        limits: Vec::new(),
+        settings: Default::default(),
+    };
+    content_of(store, header, &mut row);
+    row.settings.get("component")?.parse().ok()
+}
+
 /// Fills the usable counts and the limits of a product row from its header. A header that
 /// cannot be read leaves them empty (not known), and says so as a limit. The limit of a C2
 /// product below its tie-point limit names the images (from the selection alone), and that of a
@@ -387,6 +410,10 @@ fn orientation_settings(
                 .map(|c| format!("{}: {} images, {} tie points", c.id.0, c.cameras.len(), c.points.len()))
                 .collect();
             row.settings.insert("component_list".into(), list.join("; "));
+            // The same in a form the app reads: its project tree lists the components to choose.
+            let images: Vec<String> =
+                components.iter().map(|c| format!("{}:{}", c.id.0, c.cameras.len())).collect();
+            row.settings.insert("component_images".into(), images.join(","));
             if let Some(c) = crate::orientation_view::shown(&components) {
                 row.settings.insert("shown_component".into(), c.id.0.to_string());
                 frame_settings(row, &header.to_hex(), c.id.0);

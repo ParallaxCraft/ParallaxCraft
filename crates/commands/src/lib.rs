@@ -295,6 +295,12 @@ pub static COMMANDS: &[CommandInfo] = &[
         edits: true,
     },
     CommandInfo {
+        id: "products.make_current",
+        cli: &["products", "make-current"],
+        summary: "Make a product current for its kind (for example the full or the decimated surface), so that later steps read it",
+        edits: true,
+    },
+    CommandInfo {
         id: "project.clean",
         cli: &["project", "clean"],
         summary: "Remove the stored data that nothing needs any more, and show the size it frees",
@@ -1154,6 +1160,21 @@ pub enum Command {
         #[serde(default)]
         unpin: bool,
     },
+    /// Makes a product current for its kind (`product`: the id of its header, as `products.list`
+    /// shows it): later steps that take the current product of the kind read it, and a job
+    /// requested before this choice publishes its product of the kind as not current. An edit
+    /// with the revision the caller saw (`expected_revision`): refused when the products of the
+    /// kind changed since. `component`, when given, is the component the caller works on: a
+    /// product of another component is refused. An out-of-date product is refused. Showing a
+    /// product in a view never does this.
+    ProductsMakeCurrent {
+        project: PathBuf,
+        product: String,
+        expected_revision: String,
+        #[serde(default)]
+        component: Option<u32>,
+        request_id: String,
+    },
     /// Removes the stored data of the project that nothing needs any more: what no retained
     /// revision, unfinished job, open export, or pin reaches (plans/fv/jobs.md §4.5 "Lifetime and
     /// clean-up"). Matches and depth maps that a product holds stay. An unneeded artifact goes
@@ -1241,6 +1262,7 @@ impl Command {
             Command::JobPause { .. } => "job.pause",
             Command::JobResume { .. } => "job.resume",
             Command::ProductsPin { .. } => "products.pin",
+            Command::ProductsMakeCurrent { .. } => "products.make_current",
             Command::ProjectClean { .. } => "project.clean",
             Command::ConfidenceThresholdSave { .. } => "threshold.save",
         }
@@ -2005,7 +2027,8 @@ pub struct EditReport {
     /// The step id (a pipeline file) or the command id.
     pub step: String,
     /// `add_images`, `exclude_images`, `include_images`, `confidence_threshold`, `work_volume`,
-    /// `import_masks`, `split_sensor`, `merge_sensors`, `assign_images`, or `set_sensor`.
+    /// `import_masks`, `split_sensor`, `merge_sensors`, `assign_images`, `set_sensor`, or
+    /// `current_product`.
     pub kind: String,
     /// The revision that holds the edit: the new one, or the head when nothing changed.
     pub revision: String,

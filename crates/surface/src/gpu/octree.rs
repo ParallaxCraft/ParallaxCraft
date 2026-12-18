@@ -28,8 +28,9 @@
 //! **Band.** `f32` where the CPU votes in `f64` (the solve is `f32` on both): a sample at a bound
 //! (the raster, a pyramid level) can fall the other way. [`super::check`] holds the share.
 //!
-//! **Memory.** [`gpu_memory`]: 52 bytes a cell of every cut (its key, votes and band count), and
-//! about 130 bytes a cell of the cut being solved.
+//! **Memory.** [`gpu_memory`]: 52 bytes a cell of every cut (its key, votes and band count; 56
+//! with the slot of the deeper inside votes, `inside_seen`), and about 130 bytes a cell of the cut
+//! being solved.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -427,13 +428,16 @@ impl Job {
         let mut w = Words::default();
         w.f(&[p.vote_radius * prepared.lattice.cell / 2.0, prepared.lattice.cell, p.sigma, p.inside]);
         w.f(&[f64::from(p.front_weight), f64::from(p.behind_weight), p.front_until, f64::from(p.saturation)]);
-        w.f(&[p.fade[0], p.fade[1], 0.0, 0.0]);
+        w.f(&[p.fade[0], p.fade[1], p.inside_seen, 0.0]);
         let rules = runner.upload("surface.octree.vote.rules", &w.0, wgpu::BufferUsages::UNIFORM)?;
         let view = runner.buffer(
             "surface.octree.view",
             16 * VIEW_ROWS as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         )?;
+        // Deeper inside votes wait in one more slot a cell until every map voted ([`fold`]).
+        let deep = p.inside > 0.0 && p.inside_seen > p.inside;
+        let slots = BINS as u64 + u64::from(deep);
         let mut out = Vec::with_capacity(self.cuts.len());
         let mut keys = Vec::new();
         for (cut, host) in prepared.cuts.iter().zip(&self.cuts) {
@@ -452,7 +456,7 @@ impl Job {
                         &bytes_of(&words),
                         wgpu::BufferUsages::UNIFORM,
                     )?,
-                    counts: zeroed(runner, "surface.octree.counts", u64::from(cells) * 4 * BINS as u64)?,
+                    counts: zeroed(runner, "surface.octree.counts", u64::from(cells) * 4 * slots)?,
                     band: zeroed(runner, "surface.octree.band", u64::from(cells) * 4)?,
                 });
             }
@@ -595,8 +599,50 @@ impl Job {
                 }
             }
         }
+        if deep {
+            stats = stats + fold(runner, &all, &rules, cancel)?;
+        }
         Ok((out, stats))
     }
+}
+
+/// The deeper inside votes of every chunk's cells into their first bin where a map sees through
+/// the cell (the `fold` entry), after every map voted.
+fn fold(runner: &Runner, all: &[&Votes], rules: &Buffer, cancel: &AtomicBool) -> Result<PassStats, GpuError> {
+    let pipeline = runner.pipeline("surface.octree.fold", WGSL, "fold")?;
+    let groups: Vec<wgpu::BindGroup> = all
+        .iter()
+        .map(|v| {
+            bind_group(
+                runner,
+                "surface.octree.fold",
+                &pipeline,
+                0,
+                &[
+                    (1, v.chunk.binding()),
+                    (12, rules.binding()),
+                    (14, v.counts.binding()),
+                    (15, v.band.binding()),
+                ],
+            )
+        })
+        .collect::<Result<_, _>>()?;
+    runner.run_paced_passes(
+        "surface.octree.fold",
+        all.len() as u64,
+        (4, 1 << 10),
+        cancel,
+        |encoder, items| {
+            let mut cp = compute(encoder, "surface.octree.fold");
+            cp.set_pipeline(&pipeline);
+            for i in items {
+                cp.set_bind_group(0, &groups[i as usize], &[]);
+                cp.dispatch_workgroups(all[i as usize].cells.div_ceil(64), 1, 1);
+            }
+            Ok(())
+        },
+        |_, _| {},
+    )
 }
 
 fn compute<'e>(encoder: &'e mut wgpu::CommandEncoder, label: &str) -> wgpu::ComputePass<'e> {

@@ -82,6 +82,15 @@ pub struct SavedThreshold {
     pub max: Option<ConfidenceThreshold>,
 }
 
+/// What `products.make_current` did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MadeCurrent {
+    /// The revision that holds the choice.
+    pub revision: ContentHash,
+    /// The product kind.
+    pub kind: String,
+}
+
 /// What a workflow run did: its job and its setup edits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkflowRun {
@@ -533,6 +542,112 @@ impl Engine {
             };
         })?;
         Ok(SavedThreshold { revision, changed: true, value, max })
+    }
+
+    /// Makes a product current for its kind (`products.make_current`; app subplan §3.5, plans/plan.md
+    /// §3.4 "Publication"): an edit, never a view action. `header` names the product; `component`,
+    /// when given, is the component the caller works on, and a product of another one is refused.
+    /// An out-of-date product is refused. `expected` is the revision the caller saw: a head that
+    /// has moved is fine when the products of the kind are as they were there; else the edit is
+    /// a [`EngineError::Conflict`] and nothing is written. The choice is recorded in the block, so
+    /// a job requested before it publishes its product of the kind as not current. A retry of
+    /// the same `op` gives the revision that it made.
+    ///
+    /// The full and the decimated surface are one choice of "the current surface" (app subplan
+    /// §3.5): a step that takes the current surface reads the decimated one when one is current,
+    /// so making a full surface current also makes no decimated surface current (and records the
+    /// choice for both kinds); making a decimated surface current keeps its full surface current,
+    /// which a decimation reads.
+    pub fn make_current(
+        &mut self,
+        header: &ContentHash,
+        component: Option<u32>,
+        expected: &ContentHash,
+        op: &str,
+    ) -> Result<MadeCurrent, EngineError> {
+        self.writable()?;
+        let replay = self.project().replay_of(&[Stream::Heads])?;
+        let (head_hash, head) = self.project().current_revision(&replay)?;
+        let block = head.block(1).ok_or_else(|| EngineError::Refused("the project has no block 1".into()))?;
+        // A product listed in several records (a step run again with the same result) is its
+        // newest record.
+        let entry = block.products.iter().rev().find(|p| p.header == *header).cloned().ok_or_else(|| {
+            EngineError::Refused(format!("product: {header} is not a product of this project"))
+        })?;
+        if let Some(made) = Self::head_of_op(&replay, op) {
+            return Ok(MadeCurrent { revision: made.unwrap_or(head_hash), kind: entry.kind });
+        }
+        if let Some(why) = &entry.out_of_date {
+            return Err(EngineError::Refused(format!(
+                "the product is out of date ({why}): a later step would read stale data; run its step again"
+            )));
+        }
+        if let Some(wanted) = component {
+            match browse::product_component(self.project().store(), header) {
+                Some(c) if c == wanted => {}
+                Some(c) => {
+                    return Err(EngineError::Refused(format!(
+                        "the product belongs to component {c}, not to component {wanted}"
+                    )));
+                }
+                None => {
+                    return Err(EngineError::Refused(format!(
+                        "the product names no component, so it cannot be the product of component {wanted}"
+                    )));
+                }
+            }
+        }
+        let full = parallaxcraft_pipeline::info::C08.output;
+        let family: Vec<String> = if entry.kind == full {
+            vec![full.to_string(), parallaxcraft_pipeline::info::C09.output.to_string()]
+        } else {
+            vec![entry.kind.clone()]
+        };
+        // What the caller saw of the kinds: the products, which is current, which out of date.
+        let of_kind = |b: Option<&parallaxcraft_project::revision::Block>| -> Vec<(u64, bool, bool)> {
+            b.map(|b| {
+                b.products
+                    .iter()
+                    .filter(|p| family.contains(&p.kind))
+                    .map(|p| (p.id, p.current, p.out_of_date.is_some()))
+                    .collect()
+            })
+            .unwrap_or_default()
+        };
+        if *expected != head_hash {
+            let mut at = head.parent;
+            let seen = loop {
+                let Some(hash) = at else {
+                    return Err(EngineError::Refused(format!(
+                        "revision {expected} is not in the history of this project"
+                    )));
+                };
+                let revision = self.project().read_revision(&hash)?;
+                if hash == *expected {
+                    break revision;
+                }
+                at = revision.parent;
+            };
+            if of_kind(seen.block(1)) != of_kind(Some(block)) {
+                return Err(EngineError::Conflict(format!(
+                    "the products of kind {} changed after revision {expected}: look again and choose",
+                    entry.kind
+                )));
+            }
+        }
+        let id = entry.id;
+        let revision = self.setup_edit(op, |block| {
+            for p in block.products.iter_mut().filter(|p| family.contains(&p.kind)) {
+                p.current = p.id == id;
+            }
+            for kind in &family {
+                block.chosen.insert(
+                    kind.clone(),
+                    parallaxcraft_project::revision::ChosenProduct { product: id, op: op.to_string() },
+                );
+            }
+        })?;
+        Ok(MadeCurrent { revision, kind: entry.kind })
     }
 
     /// Excludes images of the block by label, or includes them again (a setup edit; MVP-C1
@@ -3353,6 +3468,33 @@ impl InProcessClient {
                 engine.cancel_job(job)?;
                 let mut r = engine.report(job);
                 r.command = "job.cancel".into();
+                Ok(r)
+            }
+            Command::ProductsMakeCurrent { project, product, expected_revision, component, request_id } => {
+                // The ids are checked before the project is opened: a refusal makes no edit.
+                let hash = |text: &str, what: &str| {
+                    text.parse::<ContentHash>()
+                        .map_err(|_| EngineError::Refused(format!("{what}: {text:?} is not an artifact id")))
+                };
+                let (header, expected) =
+                    (hash(&product, "product")?, hash(&expected_revision, "expected_revision")?);
+                let mut engine = open_write(&project, &node, &self.execution, control)?;
+                let key = format!("{header}/{expected}/{component:?}");
+                let digest = parallaxcraft_artifact::plain_hash(key.as_bytes()).to_hex();
+                engine.accept_request(&request_id, "products.make_current", &digest)?;
+                let made =
+                    engine.make_current(&header, component, &expected, &format!("{request_id}/current"))?;
+                let mut r = CommandResult::new("products.make_current", Status::Ok);
+                r.request_id = Some(request_id);
+                r.artifacts.push(made.revision.to_hex());
+                r.edits.push(EditReport {
+                    step: "products.make_current".into(),
+                    kind: "current_product".into(),
+                    revision: made.revision.to_hex(),
+                    changed: true,
+                    value: Some(format!("{} {header}", made.kind)),
+                    max: None,
+                });
                 Ok(r)
             }
             Command::ProductsPin { project, product, unpin } => {

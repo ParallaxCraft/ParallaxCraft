@@ -718,6 +718,14 @@ pub struct SolveRecord {
     pub inner_iterations: u64,
     pub inner_limited: u64,
     pub inner_failed: u64,
+    /// The segments of the adjustment chain that ended inside this solve (plans/fv/jobs.md §4.3:
+    /// a segment ends after a fixed number of attempted steps; pxc-zxvj); omitted when none did.
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub cuts: u64,
+}
+
+fn is_zero_count(n: &u64) -> bool {
+    *n == 0
 }
 
 /// The calibration review of a sensor of a group.

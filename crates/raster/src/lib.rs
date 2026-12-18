@@ -104,7 +104,16 @@
 //! on a rough surface; `t` takes it on a coarser lattice of [`NORMAL_STEP`] pixels. With the focus
 //! of the photos ([`focus`]) `r` is multiplied by how much more the photo is blurred at the point's
 //! depth than a sharp photo of the set: a close photo focused on an object in front no longer wins
-//! the ground behind it, which it shows a few pixels soft (pxc-mzeu). The start
+//! the ground behind it, which it shows a few pixels soft (pxc-mzeu). The score adds, at
+//! [`SHARP_WEIGHT`] ([`CONTENT_SHARP_WEIGHT`] with the seams moved by image content, pxc-susb),
+//! each photo's measured sharpness term ([`sharp`]): where photos see the same
+//! textured ground, a photo with less edge energy than the sharpest (a shake, a soft lens corner)
+//! counts as coarser, by regions of the photo so that the choice does not break into pieces
+//! (pxc-6pcj). On the same patches each photo's plan error against the point where the photos'
+//! rays meet is measured, and the score adds it at [`SHIFT_WEIGHT`] by the same regions: a photo
+//! whose ray misses the ground by a few output pixels (its lens model at the frame's edge, its
+//! pose) gives way to one whose ray meets it, so the pieces of an edge line up across a seam
+//! (`gopro-415`'s scale card, pxc-1wfi). The start
 //! score, the plan distance to the nadir point, took a low camera near in plan that saw the floor
 //! at a grazing angle, and the pieces of a flat board did not line up across its seams
 //! (`phone-42-checker`, pxc-fol5); the angle from up alone then took a camera above the globe there
@@ -127,6 +136,21 @@
 //! a colour task selects the lattice points of a ring of the blend's reach around its tiles as
 //! well, the same choices as the tasks that hold them, so the targets do not depend on the split.
 //! A pixel with no seam within the reach has no second source: its blend is its own colour.
+//!
+//! The rim rule ([`colour::rim_reach`]): a pit is a pixel with a top point and no valid sample
+//! (occlusion or no valid image). A selected pixel within [`RIM_RADIUS`] output pixels of a pit
+//! takes, of its candidates in score order before its selected one, the first that a pixel outside
+//! the rims within [`RIM_AROUND`] of it (a square) selected, that the ghosting filter did not
+//! reject, and whose footprint is in the valid region and unmasked: with no facing and no
+//! visibility test, all its sub-samples as seen. On rough ground the fine relief at a pit's rim
+//! hides the photo of the patch around from a pixel or two, and those pixels took the next photo
+//! as slivers on one side of the rim; the reference keeps its patch photo across the rim and the
+//! pit (on `gopro-415`, of the small filled pits of 1 to 10 pixels, it takes one photo over the pit
+//! and the 3 pixels about it at 71 %, we took one at 18 %; where its photo differs from ours at
+//! those rims, our visibility says that photo is occluded or faces away at 44 %, against 1 % far
+//! from holes; pxc-p4wm). The rule reads the selection of a halo of [`colour::rim_reach`] pixels
+//! about a task's tiles, selected as the tasks that hold them select, so it does not depend on the
+//! split; the lattice's labels and the targets of the second source are the selection before it.
 //!
 //! A sample is valid when the camera sees the front of the top face; the footprint of the
 //! output pixel (its four corners and a k × k pattern of sub-samples, all on the plane of the
@@ -159,11 +183,14 @@
 //! pixels into that image's region, where the image across has data, so the blend has both images
 //! on both sides; there the pixel takes its second source, which takes its selected image (on
 //! `gopro-415` the specks of other photos along ridges and rims, each a ring of such steps, grow
-//! into patches whose seams blend). Above the two finest levels the pyramid works on each image's
-//! difference to the mosaic of the selected colours, so photos that agree give that mosaic; the
+//! into patches whose seams blend). Then a speck of one photo within another where the photo
+//! around is valid too (a few pixels where the two scored about the same, whose textures do not
+//! line up at that scale) takes the photo around, its second source ([`blend::specks`]). Above the
+//! two finest levels the pyramid works on each image's difference to the mosaic of the selected
+//! colours, so photos that agree give that mosaic; the
 //! two finest levels take each image's own colours, so the mosaic's step across a seam where an
 //! image's validity ends does not come back in its sharpest bands, and at the finest level a seam
-//! is soft over three pixels on each side. Past its validity, at a pixel
+//! is soft over seven pixels on each side. Past its validity, at a pixel
 //! with two sources, an image takes the colour of a source at its gain over that source, low-passed
 //! where both are sources, so a photo's exposure carries past its frame edge and the coarse bands
 //! blend the seam there too. Near the edge of an image's validity its weights fade and the second
@@ -172,9 +199,9 @@
 //! other weights per level, are not a convex mix) takes each channel within the span of the
 //! pixel's two sources. A pixel with one
 //! valid source keeps its colour; states and reasons do not change, and the recorded source is the
-//! selected image after the ramp. A blended pixel reads the input less than [`blend::reach`] pixels away on one lattice for
-//! the whole raster, so a window of tiles with that ring gives the bytes of the whole raster
-//! blended at once.
+//! selected image after the ramp and the specks. A blended pixel reads the input less than
+//! [`blend::reach`] pixels away on one lattice for the whole raster, so a window of tiles with
+//! that ring gives the bytes of the whole raster blended at once.
 //!
 //! # The ray tests on the device ([`gpu`])
 //!
@@ -266,6 +293,7 @@ pub mod pixel_size;
 pub mod product;
 pub mod pyramid;
 pub mod seams;
+pub mod sharp;
 pub mod surface;
 /// Always built: the check row of [`gpu`] runs its scenes on a node.
 pub mod testkit;
@@ -284,8 +312,15 @@ mod tests;
 /// default seams move off the edges of the images' data before the blend (the ramp, pxc-01kg). 13:
 /// the score's resolution takes the blur of each photo at the point's depth, and the height error
 /// is 6 (pxc-mzeu). 14: with the seams moved by image content the score's height error is
-/// [`CONTENT_SCORE_HEIGHT_ERROR`] (pxc-mnxv).
-pub const KERNEL_VERSION: u32 = 14;
+/// [`CONTENT_SCORE_HEIGHT_ERROR`] (pxc-mnxv). 15: the specks of the default seams move to their
+/// second sources before the blend, and the soft seam at level 0 has a radius of 7 (pxc-zmjq). 16:
+/// with the default seams the score takes the measured sharpness of each photo where it sees the
+/// ground of other photos ([`sharp`], pxc-6pcj). 17: with the seams moved by image content the
+/// score takes it too, at [`CONTENT_SHARP_WEIGHT`] (pxc-susb). 18: with the default seams the score
+/// takes each photo's measured plan error against the point where the rays of the photos of its
+/// ground meet ([`sharp`], pxc-1wfi). 19: the rims of a pit take the photo about them with no
+/// visibility test (the rim rule, pxc-p4wm).
+pub const KERNEL_VERSION: u32 = 19;
 /// The height error of the surface that the source score weighs against the resolution of the
 /// photo, in output pixels (ours; measured on `phone-42-checker`: in pxc-dce2 at 4 or less the
 /// board's pieces no longer line up across seams, at 16 the globe's text smears again; in pxc-mzeu,
@@ -294,6 +329,31 @@ pub const KERNEL_VERSION: u32 = 14;
 /// that is a few pixels off there broke the board's lines at some norms of the focus and not at
 /// others: 6 keeps a margin).
 pub const SCORE_HEIGHT_ERROR: f64 = 6.0;
+/// The weight of a photo's measured sharpness term in the source score ([`sharp`]; ours,
+/// pxc-6pcj, on `phone-42-checker` with the default seams: the tiles under 0.7 of the reference's
+/// sharpness 9.3 % at 1.5 (the board's worst line 0.308 mm, 0.31 allowed), 8.7 % at 2 (0.194 mm);
+/// at 3 the board's affine rms was 0.239 mm, 0.21 allowed).
+pub const SHARP_WEIGHT: f64 = 2.0;
+/// The weight of the sharpness term with the seams moved by image content (`seams` = `content`),
+/// in place of [`SHARP_WEIGHT`] (ours, pxc-susb). Their height error
+/// ([`CONTENT_SCORE_HEIGHT_ERROR`]) already trades further toward resolution, and the term, which
+/// compares the photos' edge energy at the output's pixel, adds to that trade: at 2 a photo a few
+/// pixels off took 89 % of the board of `phone-42-checker`. Measured there (one fixed frame for
+/// the judge; without the term 14.4 % of the tiles under 0.7 of the reference's sharpness, the
+/// board's affine rms 0.203 mm, worst line 0.154 mm, 144,202 seam pixels): at 0.75 13.5 %, at 1
+/// 10.5 %, at 1.25 9.9 % (rms 0.200 mm, worst line 0.299 mm with the board split between two
+/// photos, 143,089 seam pixels), at 1.5 8.7 % and at 2 8.4 % with the board's rms 0.224 and
+/// 0.237 mm (0.21 allowed); at 2 neither a height error of 6, a dead zone of 0.3 of the term nor
+/// a cap of 1 kept it.
+pub const CONTENT_SHARP_WEIGHT: f64 = 1.25;
+/// The weight of a photo's measured plan error against the point where the rays of the photos of
+/// its ground meet in the source score with the default seams, per output pixel of error ([`sharp`]; ours, pxc-1wfi: at 1 `gopro-415`'s
+/// scale card went from +1.00 % scale, 10.0 % spread and 0.48 mm after-shift rms to −0.17 %,
+/// 6.4 % and 0.38 mm (the reference: −0.07 %, 5.0 %, 0.36 mm), `phone-42-checker`'s board from
+/// 0.200 to 0.197 mm affine rms and 0.194 to 0.179 mm worst line, its tiles under 0.7 of the
+/// reference's sharpness the same 30; at 2 the card was −0.11 %, 8.6 %, 0.31 mm but 13.8 % of the
+/// checker's tiles under 0.7).
+pub const SHIFT_WEIGHT: f64 = 1.0;
 /// The height error of the score with the seams moved by image content (`seams` = `content`,
 /// [`content_seams`]), in output pixels, in place of [`SCORE_HEIGHT_ERROR`] (ours, pxc-mnxv). The
 /// cut puts a seam where the images at its sides agree and pays for its length, so a small patch
@@ -315,15 +375,15 @@ pub const NORMAL_STEP: u32 = 64;
 /// The side of a tile, pixels.
 pub const TILE_SIZE: u32 = 256;
 /// The pixels between two points of the lattice on which the seams of the second sources are taken
-/// ([`seams`]; ours: a target is one of the images across a seam within the blend's reach of 252
+/// ([`seams`]; ours: a target is one of the images across a seam within the pyramid's reach of 259
 /// pixels, so the lattice only has to find the nearest seam; the selection of the ring of lattice
 /// points around a colour task's 4 × 4 tiles is 8 % of its pixels).
 pub const SEAM_LATTICE: u32 = 4;
 /// The levels of the blend's pyramid above level 0 ([`blend`]; Proposal: the depth of the
 /// reference's push–pull fill, DP-094; its blend's band count is not known, DP-093). The
-/// pyramid's reach, `4 · 2^6 − 4` = 252 pixels, stays within one tile; with the colours of the
-/// images past their validity ([`blend::reach`], pxc-3a6d) a window reads 282 pixels about its
-/// tiles, into a second ring of tiles.
+/// pyramid's reach, `4 · 2^6 − 4` = 252 pixels and the soft seam's 7, stays within one tile; with
+/// the colours of the images past their validity (pxc-3a6d), the specks and the ramp
+/// ([`blend::reach`]) a window reads 323 pixels about its tiles, into a second ring of tiles.
 pub const BLEND_LEVELS: u32 = 6;
 /// The sample places of the automatic pixel size per side of the plan extent, on the first
 /// lattice (Proposal).
@@ -336,6 +396,13 @@ pub const PIXEL_SIZE_MAX_PLACES: u32 = 512;
 pub const PIXEL_SIZE_MIN_VALUES: usize = 256;
 /// The most sub-samples per side of the footprint of an output pixel (pre-filter; Proposal).
 pub const MAX_SUBSAMPLES: u32 = 4;
+/// The radius of the rims, output pixels: a pixel within it of a pit (a pixel with a top point
+/// that no photo sees) takes its best photo of those about it with no visibility test (crate
+/// document, "Colour", the rim rule; measured on `gopro-415`, pxc-p4wm).
+pub const RIM_RADIUS: f64 = 3.0;
+/// How far about a rim pixel, output pixels (a square of side `2 a + 1`), the photos that it may
+/// take are selected by the pixels outside the rims (the rim rule; pxc-p4wm).
+pub const RIM_AROUND: u32 = 6;
 /// The widest gap that is filled, output pixels (Proposal of dense §5.14a: 64).
 pub const FILL_WIDTH_LIMIT: f64 = 64.0;
 /// The largest root-mean-square distance of the border points from the fitted plane, in output

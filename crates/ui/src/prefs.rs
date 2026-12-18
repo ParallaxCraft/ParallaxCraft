@@ -767,6 +767,9 @@ mod tests {
     /// are put in force and the dialog opens on them; empty is the default again.
     #[test]
     fn the_general_and_storage_pages_are_checked_settings() {
+        // Absolute on every platform (`/data/cache` is not absolute on Windows).
+        let cache = std::env::temp_dir().join("cache");
+        let cache_text = cache.to_string_lossy().into_owned();
         let mut p = Preferences { local_storage: true, ..Preferences::default() };
         p.open();
         let d = p.dialog.as_mut().unwrap();
@@ -774,20 +777,17 @@ mod tests {
         assert!(p.refusal().is_some() && !p.accept());
         let d = p.dialog.as_mut().unwrap();
         (d.precision, d.cache_folder, d.cache_limit, d.keep_intermediate) =
-            ("5".into(), "/data/cache".into(), "20".into(), true);
+            ("5".into(), cache_text.clone(), "20".into(), true);
         p.accept();
         assert_eq!(p.precision, Some(5));
         assert_eq!(p.length_text(1.0), "1.00000", "coordinates and lengths take the digits");
-        assert_eq!(
-            (p.cache_folder.as_deref(), p.cache_limit),
-            (Some(std::path::Path::new("/data/cache")), Some(20 << 30))
-        );
+        assert_eq!((p.cache_folder.as_deref(), p.cache_limit), (Some(cache.as_path()), Some(20 << 30)));
         assert!(p.keep_intermediate);
         p.open();
         let d = p.dialog.as_ref().unwrap();
         assert_eq!(
             (d.precision.as_str(), d.cache_folder.as_str(), d.cache_limit.as_str()),
-            ("5", "/data/cache", "20")
+            ("5", cache_text.as_str(), "20")
         );
         let d = p.dialog.as_mut().unwrap();
         (d.precision, d.cache_folder, d.cache_limit) = (String::new(), String::new(), String::new());

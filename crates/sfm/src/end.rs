@@ -23,11 +23,13 @@ use rayon::prelude::*;
 
 use parallaxcraft_ba::StopReason;
 use parallaxcraft_ba::analysis::{
-    CheckSystem, CovarianceDatum, HoldReason, Observability, camera_covariance, observability,
+    CheckSystem, CovarianceDatum, HoldReason, Observability, camera_covariance, null_bodies, observability,
     point_uncertainty, rank_check, variance_factor,
 };
 use parallaxcraft_ba::lm::{self, residuals, robust_spread};
-use parallaxcraft_ba::{Loss, LossKind, Problem, Progress, SolveError, SolveOptions, SolveReport};
+use parallaxcraft_ba::{
+    Loss, LossKind, Problem, Progress, ReducedMethod, SolveError, SolveOptions, SolveReport, SolveState,
+};
 use parallaxcraft_camera::Camera;
 use parallaxcraft_types::sensor::{EffectiveTermState, FrameTerm, FrameTermStates, FrameTerms, TermState};
 use parallaxcraft_types::{ChainStatus, Pose};
@@ -351,6 +353,14 @@ pub struct SolveRecord {
     pub inner_iterations: u64,
     pub inner_limited: u64,
     pub inner_failed: u64,
+    /// The segments of the adjustment chain that ended inside this solve (plans/fv/jobs.md §4.3:
+    /// a segment ends after a fixed number of attempted steps; pxc-zxvj); omitted when none did.
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub cuts: u64,
+}
+
+fn is_zero_count(n: &u64) -> bool {
+    *n == 0
 }
 
 /// The outcome of one adjustment group.
@@ -788,8 +798,9 @@ enum RankFail {
     /// Points whose own support observations do not determine them (by key): the system
     /// itself was not checked.
     Points(Vec<PointKey>, String),
-    /// The components to blame.
-    Components(Vec<usize>, String),
+    /// The components to blame, each with the parts that its null directions leave rigid
+    /// ([`null_parts`]; empty: the whole component fails).
+    Components(Vec<(usize, Vec<BTreeSet<u32>>)>, String),
 }
 
 /// The rank check of the group's support set with the free terms of the last solve, one gauge
@@ -797,7 +808,8 @@ enum RankFail {
 /// effective free variables of the last solve). `Ok` gives the eigenvalue ratio and the record
 /// of the method. When it is not established, `Err` names the points that their observations do
 /// not determine, else the components to blame: those whose own geometry has the defect with the
-/// sensor terms fixed, else every component (the defect is in shared terms).
+/// sensor terms fixed, each with the parts that its null directions leave rigid, else every
+/// component whole (the defect is in shared terms).
 fn group_rank(
     ctx: &Ctx<'_>,
     support: &Recon,
@@ -833,11 +845,38 @@ fn group_rank(
         single.component_of.retain(|_, k| *k == c);
         single.points.retain(|k, _| k.1 == c);
         single.prune_short(ctx.params.min_track_length);
-        if check(&build(ctx, &single, None, &BTreeMap::new()), None).is_err() {
-            own.push(c);
+        let alone = build(ctx, &single, None, &BTreeMap::new());
+        if check(&alone, None).is_err() {
+            own.push((c, null_parts(ctx, &alone)));
         }
     }
-    Err(RankFail::Components(if own.is_empty() { comps } else { own }, reason))
+    Err(RankFail::Components(
+        if own.is_empty() { comps.into_iter().map(|c| (c, Vec::new())).collect() } else { own },
+        reason,
+    ))
+}
+
+/// The rigid parts of one component whose own system has a null direction (`alone`: the
+/// component with its sensor terms fixed; [`null_bodies`]), in the order of their smallest
+/// image, so that it splits into them and loses only the images that no part of two holds, not
+/// every image (pxc-62b2: a loop of two parts and a chain, each joined to the next by two-view
+/// tracks alone, lost all 28 images to the relative scale of the three). Empty, the whole
+/// component, when nothing splits: no direction found, one part, no part of two images; under a
+/// kept base (a kept camera is never moved, and this run's images leave as before); and when
+/// the checks are matrix-free (the stage chose that for a reduced system too large to form, and
+/// the search forms and factors it).
+fn null_parts(ctx: &Ctx<'_>, alone: &Built) -> Vec<BTreeSet<u32>> {
+    if ctx.params.checks.reduced == ReducedMethod::MatrixFree || alone.images.iter().any(|i| ctx.held(*i)) {
+        return Vec::new();
+    }
+    let Ok(bodies) = null_bodies(&alone.problem, &ctx.params.checks) else { return Vec::new() };
+    let mut parts: Vec<BTreeSet<u32>> =
+        bodies.iter().map(|b| b.iter().map(|&j| alone.images[j]).collect()).collect();
+    if parts.len() < 2 || parts.iter().all(|p| p.len() < 2) {
+        return Vec::new();
+    }
+    parts.sort_by_key(|p| p.first().copied());
+    parts
 }
 
 /// The work of the end sequence of a group between two rounds, in memory.
@@ -855,6 +894,10 @@ struct Work {
     /// Under a kept base: why the scoped solve failed, once the rounds go on with the kept part
     /// alone ([`Work::fail`]).
     fallback: Option<String>,
+    /// The segment of the chain that reads this work, from 1.
+    segment: u32,
+    /// The solve of round `round`, when a segment ended inside it ([`SolveCut`]).
+    cut: Option<Box<SolveCut>>,
 }
 
 /// The state of the end sequence of a group between two rounds, in the stored form (the
@@ -887,6 +930,136 @@ pub struct EndState {
     /// Under a kept base: why the scoped solve failed, when the rounds go on with the kept part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
+    /// The segment of the chain that reads this state, from 1: a round whose solve is cut
+    /// takes more than one, and under a kept base the rounds may begin again.
+    pub segment: u32,
+    /// The solve of round `round`, when the segment before ended inside it: the values above
+    /// are those the round's filter left for the solve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<Box<SolveCut>>,
+}
+
+/// A solve of an end round cut between two of its steps: the segment of the adjustment chain
+/// ended inside it (plans/fv/jobs.md §4.3 "Long sequential work is a chain of segments": a
+/// segment ends at a fixed number of attempted solver iterations; pxc-zxvj). With the values of
+/// its state, which are those the round's filter left for the solve, it holds what the rest of
+/// the round reads: the problem built from them again takes the values that the solve reached,
+/// and the solve goes on from its state ([`lm::solve_segment`]) to the same bits as a solve that
+/// was never cut.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SolveCut {
+    /// The terms the checks of the round look at, per sensor.
+    pub candidates: Vec<(usize, Vec<FrameTerm>)>,
+    /// The terms the solve frees, per sensor.
+    pub free: Vec<(usize, Vec<FrameTerm>)>,
+    /// What the observability test before the solve held; none: it was not established.
+    pub held: Option<HeldRecord>,
+    /// The observations the filter before the solve rejected.
+    pub rejected_before: u64,
+    /// (Track id, image) of the observations that passed the check of the round before,
+    /// sorted (an array of the stored state).
+    pub passed: Vec<(u32, u32)>,
+    /// The values of the solve: the terms of each sensor of the problem, in its order.
+    pub sensors: Vec<FrameTerms>,
+    /// The pose (by its bits), principal-point offset and focal-length offset of each camera of
+    /// the problem, in its order.
+    pub cameras: Vec<(PoseBits, [f64; 2], f64)>,
+    /// Each point of the problem, in its order, with its track and component (an array of the
+    /// stored state; no active images).
+    pub points: Vec<PointRecord>,
+    /// The state of the solve between its steps.
+    pub solver: SolveState,
+    /// The segments that ended inside this solve so far, this one included.
+    pub cuts: u64,
+}
+
+/// The terms that the observability test held, per sensor, in the stored form.
+pub type HeldRecord = Vec<(usize, Vec<(FrameTerm, HoldReason)>)>;
+
+/// What the solve of a round needs from the work before it, and what the checks after it read.
+struct Before {
+    candidates: BTreeMap<usize, Vec<FrameTerm>>,
+    free: BTreeMap<usize, Vec<FrameTerm>>,
+    held: Option<Held>,
+    passed: Vec<(u32, u32)>,
+    rejected_before: u64,
+    /// The segments that ended inside the solve before this one.
+    cuts: u64,
+}
+
+impl SolveCut {
+    fn new(before: Before, solved: &Built, solver: SolveState) -> Self {
+        let p = &solved.problem;
+        SolveCut {
+            candidates: before.candidates.into_iter().collect(),
+            free: before.free.into_iter().collect(),
+            held: before.held.map(|h| h.into_iter().collect()),
+            rejected_before: before.rejected_before,
+            passed: before.passed,
+            sensors: p.sensors.iter().map(|s| *s.camera.terms()).collect(),
+            cameras: p
+                .cameras
+                .iter()
+                .map(|c| (pose_bits(&c.pose), [c.principal.x, c.principal.y], c.focal))
+                .collect(),
+            points: (solved.tracks.iter().zip(&p.points))
+                .map(|(key, x)| PointRecord {
+                    track: key.0,
+                    component: key.1,
+                    x: [x.x, x.y, x.z],
+                    active: vec![],
+                    on: true,
+                })
+                .collect(),
+            solver,
+            cuts: before.cuts + 1,
+        }
+    }
+
+    /// The work before the solve, the problem at the values the solve reached, and its state.
+    fn resume(self, ctx: &Ctx<'_>, recon: &Recon) -> Result<(Before, Built, SolveState), String> {
+        let before = Before {
+            candidates: self.candidates.into_iter().collect(),
+            free: self.free.into_iter().collect(),
+            held: self.held.map(|h| h.into_iter().collect()),
+            passed: self.passed,
+            rejected_before: self.rejected_before,
+            cuts: self.cuts,
+        };
+        let mut solved = build(ctx, recon, None, &before.free);
+        let p = &mut solved.problem;
+        let sizes = (p.sensors.len(), p.cameras.len(), p.points.len());
+        if sizes != (self.sensors.len(), self.cameras.len(), self.points.len()) {
+            return Err(format!(
+                "the cut solve has {} sensors, {} cameras and {} points; its state builds {sizes:?}",
+                self.sensors.len(),
+                self.cameras.len(),
+                self.points.len()
+            ));
+        }
+        for (s, terms) in p.sensors.iter_mut().zip(&self.sensors) {
+            // The region the solve held: that of the terms before it, with the terms it reached.
+            if s.camera.terms() != terms {
+                s.camera = s.camera.with_terms(*terms).map_err(|e| e.to_string())?;
+            }
+        }
+        for (c, (pose, principal, focal)) in p.cameras.iter_mut().zip(&self.cameras) {
+            c.pose = pose_from_bits(pose)?;
+            c.principal = nalgebra::Vector2::from(*principal);
+            c.focal = *focal;
+        }
+        for ((x, key), v) in p.points.iter_mut().zip(&solved.tracks).zip(&self.points) {
+            if (v.track, v.component) != (key.0, key.1) {
+                return Err(format!(
+                    "the cut solve has the point of track {} where its state builds {}",
+                    v.track, key.0
+                ));
+            }
+            *x = nalgebra::Vector3::from(v.x);
+        }
+        Ok((before, solved, self.solver))
+    }
 }
 
 impl Work {
@@ -916,6 +1089,8 @@ impl Work {
             solves: self.solves.clone(),
             kept_out: self.kept_out.iter().copied().collect(),
             fallback: self.fallback.clone(),
+            segment: self.segment,
+            cut: self.cut.clone(),
         }
     }
 
@@ -959,6 +1134,8 @@ impl Work {
             round: state.round as usize,
             kept_out: state.kept_out.iter().copied().collect(),
             fallback: state.fallback.clone(),
+            segment: state.segment,
+            cut: state.cut.clone(),
         })
     }
 
@@ -1031,21 +1208,23 @@ fn chain_status(stop: StopReason) -> ChainStatus {
     }
 }
 
-/// The solve of an end round: with `flat_ends` a solve whose cost no longer moves ends there
-/// ([`StopReason::Flat`]), for the round's check to look at what holds it.
+/// The solve of an end round, from the start or from the state of a cut (`resume`): with
+/// `flat_ends` a solve whose cost no longer moves ends there ([`StopReason::Flat`]), for the
+/// round's check to look at what holds it. With `steps` it pauses after that many attempted
+/// steps of this segment ([`Progress::Paused`]); `None` runs it to its end.
 fn solve_round(
     problem: &mut Problem,
     options: &SolveOptions,
     flat_ends: bool,
-) -> Result<SolveReport, SolveError> {
-    if !flat_ends {
-        return lm::solve(problem, options);
-    }
-    let mut state = None;
+    mut resume: Option<SolveState>,
+    steps: Option<usize>,
+) -> Result<Progress, SolveError> {
+    let options = if flat_ends { *options } else { SolveOptions { flat_window: 0, ..*options } };
     loop {
-        match lm::solve_segment(problem, options, state.as_ref(), None)? {
-            Progress::Done(report) | Progress::Flat(report) => return Ok(report),
-            Progress::Paused(s) => state = Some(*s),
+        let pause_at = steps.map(|n| resume.as_ref().map_or(0, |s| s.iterations) + n.max(1));
+        match lm::solve_segment(problem, &options, resume.as_ref(), pause_at)? {
+            Progress::Paused(s) if steps.is_none() => resume = Some(*s),
+            end => return Ok(end),
         }
     }
 }
@@ -1087,15 +1266,23 @@ fn begin(ctx: &Ctx<'_>, parts: &[Recon]) -> Work {
         round: 1,
         kept_out: BTreeSet::new(),
         fallback: None,
+        segment: 1,
+        cut: None,
     }
 }
 
-/// One round of the end sequence from its stored state: one segment of the adjustment chain.
-pub fn end_round(ctx: &Ctx<'_>, state: &EndState) -> Result<RoundEnd, String> {
+/// One segment of the adjustment chain from its stored state: one round of the end sequence,
+/// or with `steps` the part of it up to that many attempted steps of its solve, which the next
+/// segment continues ([`SolveCut`]). A chain cut inside its solves ends with the result of one
+/// that never was.
+pub fn end_round(ctx: &Ctx<'_>, state: &EndState, steps: Option<usize>) -> Result<RoundEnd, String> {
     let mut work = Work::from_state(ctx, state)?;
-    Ok(match round(ctx, &mut work) {
+    Ok(match round(ctx, &mut work, steps)? {
         Some((result, status)) => RoundEnd::Done(result, status),
-        None => RoundEnd::Continue(work.state()),
+        None => {
+            work.segment += 1;
+            RoundEnd::Continue(work.state())
+        }
     })
 }
 
@@ -1103,8 +1290,11 @@ pub fn end_round(ctx: &Ctx<'_>, state: &EndState) -> Result<RoundEnd, String> {
 pub fn adjust_group(ctx: &Ctx<'_>, parts: &[Recon]) -> GroupResult {
     let mut work = begin(ctx, parts);
     loop {
-        if let Some((result, _)) = round(ctx, &mut work) {
-            return result;
+        // Never cut, so never a stored cut to read.
+        match round(ctx, &mut work, None) {
+            Ok(Some((result, _))) => return result,
+            Ok(None) => {}
+            Err(e) => return work.fail_all(e),
         }
     }
 }
@@ -1234,11 +1424,60 @@ fn held_cameras(ctx: &Ctx<'_>, result: &GroupResult) -> Option<Recon> {
 }
 
 /// One round of the end sequence: `None` when another round follows.
-fn round(ctx: &Ctx<'_>, w: &mut Work) -> Option<(GroupResult, ChainStatus)> {
+/// One round of the end sequence, or with `steps` the part of it up to that many attempted
+/// steps of its solve: `None` when the work goes on (`w.cut` set when the solve was cut, else
+/// the next round), else the group's end. An error only for a stored cut that does not fit.
+fn round(
+    ctx: &Ctx<'_>,
+    w: &mut Work,
+    steps: Option<usize>,
+) -> Result<Option<(GroupResult, ChainStatus)>, String> {
+    let p = ctx.params;
+    let round = w.round;
+    let (before, mut solved, resume) = match w.cut.take() {
+        Some(cut) => {
+            let (before, solved, state) = cut.resume(ctx, &w.recon)?;
+            (before, solved, Some(state))
+        }
+        None => match before_solve(ctx, w) {
+            Ok(before) => {
+                let solved = build(ctx, &w.recon, None, &before.free);
+                (before, solved, None)
+            }
+            Err(end) => return Ok(*end),
+        },
+    };
+    let report = match solve_round(&mut solved.problem, &p.solve, round < p.end_rounds, resume, steps) {
+        Ok(Progress::Done(r) | Progress::Flat(r)) => r,
+        Ok(Progress::Paused(state)) => {
+            w.cut = Some(Box::new(SolveCut::new(before, &solved, *state)));
+            return Ok(None);
+        }
+        Err(e) => return Ok(w.fail(ctx, format!("adjustment_failed: {e}"), ChainStatus::Stalled)),
+    };
+    Ok(after_solve(ctx, w, before, solved, report))
+}
+
+/// The work of a round before its solve: the filter, the splits, the valid regions and the
+/// observability test. `Err` with the round's end where it ends the round.
+fn before_solve(ctx: &Ctx<'_>, w: &mut Work) -> Result<Before, Box<Option<(GroupResult, ChainStatus)>>> {
     let p = ctx.params;
     let round = w.round;
     if round == 0 || round > p.end_rounds {
-        return w.fail(ctx, "no_checked_solve".into(), ChainStatus::Stalled);
+        return Err(Box::new(w.fail(ctx, "no_checked_solve".into(), ChainStatus::Stalled)));
+    }
+    // The valid regions again, before anything of the round reads a calibration: the stored
+    // state of a chain holds the terms alone, so a round of a chain reads them so, and the
+    // group adjusted in one call has to read them the same way. They were computed after the
+    // filter, which judged the points of the round after a region update by the region the
+    // solve had held: the one-call path and the chain then gave other results under a robust
+    // loss (pxc-zxvj, the three-image scene of `region_edge_is_a_region_update`).
+    if let Err(e) = regions_again(ctx, &mut w.recon) {
+        return Err(Box::new(w.fail(
+            ctx,
+            format!("calibration_has_no_valid_region: {e}"),
+            ChainStatus::Stalled,
+        )));
     }
     // The review mode holds the one calibration it chose ([`crate::merge::hold_calibration`]).
     let candidates: BTreeMap<usize, Vec<FrameTerm>> = w
@@ -1282,16 +1521,11 @@ fn round(ctx: &Ctx<'_>, w: &mut Work) -> Option<(GroupResult, ChainStatus)> {
         }
     }
     if w.recon.poses.is_empty() {
-        return w.fail(ctx, "no_component_left".into(), ChainStatus::Stalled);
-    }
-    // The valid regions again.
-    if let Err(e) = regions_again(ctx, &mut w.recon) {
-        return w.fail(ctx, format!("calibration_has_no_valid_region: {e}"), ChainStatus::Stalled);
+        return Err(Box::new(w.fail(ctx, "no_component_left".into(), ChainStatus::Stalled)));
     }
     let probe = build(ctx, &w.recon, None, &candidates);
     let (held, _) = observe(ctx, &probe);
     let mut free = candidates.clone();
-    let established = held.is_some();
     match &held {
         Some(h) => {
             for (s, list) in h {
@@ -1302,11 +1536,21 @@ fn round(ctx: &Ctx<'_>, w: &mut Work) -> Option<(GroupResult, ChainStatus)> {
         }
         None => free.values_mut().for_each(Vec::clear),
     }
-    let mut solved = build(ctx, &w.recon, None, &free);
-    let report = match solve_round(&mut solved.problem, &p.solve, round < p.end_rounds) {
-        Ok(r) => r,
-        Err(e) => return w.fail(ctx, format!("adjustment_failed: {e}"), ChainStatus::Stalled),
-    };
+    Ok(Before { candidates, free, held, passed, rejected_before, cuts: 0 })
+}
+
+/// The work of a round after its solve: the checks, then the next round or the group's end.
+fn after_solve(
+    ctx: &Ctx<'_>,
+    w: &mut Work,
+    before: Before,
+    solved: Built,
+    report: SolveReport,
+) -> Option<(GroupResult, ChainStatus)> {
+    let p = ctx.params;
+    let round = w.round;
+    let Before { candidates, free, held, passed, rejected_before, cuts } = before;
+    let established = held.is_some();
     let earlier = w.solves.iter().any(|r| r.rejected_before + r.rejected_normalised + r.rejected_cap > 0);
     let robust = report.loss.kind != LossKind::LeastSquares;
     let keep_out = robust || round >= p.rejections_final_from;
@@ -1336,6 +1580,7 @@ fn round(ctx: &Ctx<'_>, w: &mut Work) -> Option<(GroupResult, ChainStatus)> {
         inner_iterations: report.inner.iterations as u64,
         inner_limited: report.inner.limited as u64,
         inner_failed: report.inner.failed as u64,
+        cuts,
     });
     // A solve held at the edge of the valid region it used is the region update of the end
     // sequence (sparse §5.1 "Life cycle"): its last accepted values keep every observation
@@ -1391,10 +1636,11 @@ fn round(ctx: &Ctx<'_>, w: &mut Work) -> Option<(GroupResult, ChainStatus)> {
     rejected.extend(flat);
     support.prune_short(ctx.params.min_track_length);
     // The hard checks per component.
-    let mut failed: Vec<(usize, String)> = Vec::new();
+    // The failed components, each with its reason and the parts it splits into (empty: none).
+    let mut failed: Vec<(usize, String, Vec<BTreeSet<u32>>)> = Vec::new();
     for &c in members(&support).keys() {
         if let Err(e) = hard_checks(ctx, &support, c) {
-            failed.push((c, e));
+            failed.push((c, e, Vec::new()));
         }
     }
     let mut ratios = BTreeMap::new();
@@ -1429,26 +1675,33 @@ fn round(ctx: &Ctx<'_>, w: &mut Work) -> Option<(GroupResult, ChainStatus)> {
             }
             Err(RankFail::Points(keys, e)) => {
                 let blamed: BTreeSet<usize> = keys.iter().map(|k| k.1).collect();
-                failed.extend(blamed.into_iter().map(|c| (c, e.clone())));
+                failed.extend(blamed.into_iter().map(|c| (c, e.clone(), Vec::new())));
             }
-            Err(RankFail::Components(blamed, e)) => failed.extend(blamed.into_iter().map(|c| (c, e.clone()))),
+            Err(RankFail::Components(blamed, e)) => {
+                failed.extend(blamed.into_iter().map(|(c, parts)| (c, e.clone(), parts)));
+            }
         }
     }
     if !failed.is_empty() {
         if round == p.end_rounds {
-            let what: Vec<String> = failed.iter().map(|(c, e)| format!("component {c}: {e}")).collect();
+            let what: Vec<String> = failed.iter().map(|(c, e, _)| format!("component {c}: {e}")).collect();
             return w.fail(ctx, format!("hard_check_failed: {}", what.join("; ")), ChainStatus::Stalled);
         }
         reject(&mut w.recon, &rejected);
         if keep_out {
             w.kept_out.extend(rejected.iter().copied());
         }
-        for (c, e) in failed {
+        for (c, e, parts) in failed {
             let images: Vec<u32> =
                 w.recon.component_of.iter().filter(|(_, k)| **k == c).map(|(i, _)| *i).collect();
             let kept = images.iter().any(|i| ctx.held(*i));
             if e == "component_separates" {
                 split(ctx, &mut w.recon, &support, c, &mut w.not_oriented);
+            } else if !parts.is_empty() {
+                // The null directions of the component's own system move rigid parts against
+                // each other: each part goes on as a component of its own, and the next round
+                // checks them again (pxc-62b2).
+                split_into(&mut w.recon, c, parts, &format!("hard_check_failed: {e}"), &mut w.not_oriented);
             } else if kept && images.iter().any(|i| !ctx.held(*i)) {
                 // A kept camera is never dropped for a check of the joint system: this run's
                 // images of the component leave it.
@@ -1572,11 +1825,24 @@ fn split(
     not_oriented: &mut BTreeMap<u32, String>,
 ) {
     let parts = parts_of(ctx, support, comp);
+    split_into(recon, comp, parts, "separated_in_end_sequence", not_oriented);
+}
+
+/// Splits component `comp` into `parts` (its images, in the order of their smallest image): the
+/// first keeps the component, each other part of two or more images becomes a component of its
+/// own, and the images of a part of one leave with `alone` as their reason.
+fn split_into(
+    recon: &mut Recon,
+    comp: usize,
+    parts: Vec<BTreeSet<u32>>,
+    alone: &str,
+    not_oriented: &mut BTreeMap<u32, String>,
+) {
     for (k, part) in parts.into_iter().enumerate() {
         if part.len() < 2 {
             for i in part {
                 recon.remove_image(i);
-                not_oriented.insert(i, "separated_in_end_sequence".into());
+                not_oriented.insert(i, alone.into());
             }
             continue;
         }

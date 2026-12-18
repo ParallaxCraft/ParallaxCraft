@@ -595,6 +595,25 @@ pub static STAGES: &[StageKinds] = &[
                 ..cpu("c10.blur", |s, _| s.get(Fact::Pixels), 1.3e-5)
             },
             cpu("c10.focus", |s, _| s.get(Fact::Faces), 5.0e-4),
+            // The measured sharpness of the photos (pxc-6pcj, phone-42-checker on a busy host, 57.1 M
+            // pixels: the nodes tasks 98 task-s of which 45 loading the scene, now a quarter as many
+            // tasks; the windows 61 task-s against the colour windows' 42; the field 0.2 s).
+            KindInfo {
+                tasks: |s| (s.get(Fact::RasterPixels) / 1.6e6).ceil(),
+                ..cpu("c10.sharp_nodes", |s, _| s.get(Fact::RasterPixels), 1.1e-3)
+            },
+            KindInfo {
+                tasks: |s| (s.get(Fact::Photos) / 4.0).ceil(),
+                ..cpu("c10.sharp_window", |s, _| s.get(Fact::Pixels), 2.2e-5)
+            },
+            // The plan errors of the patches, one task per nodes task (pxc-1wfi, gopro-415's scale
+            // card region on a busy host, 2.6 M pixels and about 100 photos a node: 5.5 task-s
+            // against the colour tasks' 128).
+            KindInfo {
+                tasks: |s| (s.get(Fact::RasterPixels) / 1.6e6).ceil(),
+                ..cpu("c10.sharp_shift", |s, _| s.get(Fact::RasterPixels), 2.5e-6)
+            },
+            cpu("c10.sharp", |s, _| s.get(Fact::RasterPixels), 4.0e-6),
             // The ghosting filter, only with `ghosting_filter` on (off by default), at the default
             // cells of 1/4: on the checker set (pxc-qu0x, 55.2 M pixels, CPU) its task time was
             // 0.37 (cells) and 0.30 (judges) of the colour tasks' and 1.47 of the windows'.

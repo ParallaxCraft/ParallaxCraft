@@ -25,6 +25,7 @@
 //!   before the elimination; when it fails, observability is not established.
 //! - [`variance_factor`]: the residual components kept minus the free parameters.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use nalgebra::{DMatrix, DVector, Matrix3, SymmetricEigen, Vector2, Vector3};
@@ -562,6 +563,274 @@ pub fn rank_check(problem: &Problem, limits: &CheckLimits) -> Result<RankCheck, 
     CheckSystem::new(problem, limits)?.rank_check(problem, limits)
 }
 
+/// The start vectors of the search for near-null directions ([`null_bodies`]): at most this
+/// many directions are found in one call. Not tunable: a caller that splits by what they show
+/// checks the rank again and calls again for the rest.
+const NULL_BLOCK: usize = 8;
+
+/// The inverse iterations of that search. Not tunable: a null direction of the shifted system
+/// gains `λ/σ` (at least `1/τ`, `τ` = [`CheckLimits::system_rank`]) over a direction above the
+/// limit each iteration, so a few leave the rest at rounding.
+const NULL_ITERATIONS: usize = 4;
+
+/// Three cameras move as one body in a near-null direction when their motions differ from one
+/// similarity motion by at most this part of the direction's largest camera motion
+/// ([`null_bodies`]). Measured (pxc-62b2, the corridor ring of the sfm link cases at 0.5 px,
+/// two three-view tracks a triple, 586 paths): the paths within a body differ by 1e-13 to 1e-10
+/// of it, those across a joint of two bodies by 0.1 to 1; any limit between holds.
+const NULL_BODY_TOLERANCE: f64 = 1e-6;
+
+/// The rigid bodies of the near-null directions of the camera block of `problem` (its sensor
+/// nodes held): the cameras, in camera order, grouped so that in every such direction each
+/// group moves by one similarity motion (sparse §5.5 "End": a component whose rank is not
+/// established keeps what is determined, pxc-62b2). Two parts joined only by two-view tracks
+/// know the direction between their joined cameras, not its length: their relative scale is
+/// such a direction, and each part is a body. Empty when no near-null direction is found: a
+/// component with no gauge, points that their observations do not determine (the rank check
+/// names them), a block that does not factor even shifted.
+///
+/// The directions: those whose Rayleigh quotient on the scaled reduced system is below
+/// [`CheckLimits::system_rank`] times its largest eigenvalue (where the rank check refuses),
+/// found by subspace iteration with the factor of the block shifted by `τ` times its Gershgorin
+/// bound ([`NULL_BLOCK`] directions at most, [`NULL_ITERATIONS`] iterations), then Rayleigh-Ritz
+/// on that subspace. Each gives every camera a motion in the scene: a rotation `ω` and a centre
+/// motion `δc` (zero for a held camera and the gauge's reference). The bodies: three cameras
+/// along a path of shared points `a–b–c` are of one body when, in every direction, their
+/// rotations agree and each edge's relative motion `δc_b − δc_a − ω × (c_b − c_a)` is
+/// `s (c_b − c_a)` with one `s` for both edges (one similarity), to
+/// [`NULL_BODY_TOLERANCE`]; such paths join. A camera whose own calibration offsets move in a
+/// direction is a body of its own. Formed and factored once, so for the failure path of a
+/// check only.
+pub fn null_bodies(problem: &Problem, limits: &CheckLimits) -> Result<Vec<Vec<usize>>, SolveError> {
+    let checks = CheckSystem::new(problem, limits)?;
+    let Some(f) = &checks.formed else { return Ok(Vec::new()) };
+    let (nrm, inverses) =
+        f.normal.as_ref().map_err(|&observation| SolveError::InvalidStart { observation })?;
+    let Ok(inverses) = inverses else { return Ok(Vec::new()) };
+    let red = reduce(problem, &f.layout, nrm, inverses);
+    let st = &red.system.st;
+    let count = red.system.cameras();
+    let n: usize = st.width[..count].iter().sum();
+    let gershgorin = sparse::row_sum_bound(st, &red.rows, count);
+    if n == 0 || !(gershgorin.is_finite() && gershgorin > 0.0) {
+        return Ok(Vec::new());
+    }
+    let tau = limits.system_rank;
+    // The shift: rounding can leave an exact null direction of the reduced system a little
+    // negative, so a shift that does not factor is raised.
+    let mut factored = None;
+    for k in 0..4 {
+        let shift = tau * gershgorin * 100f64.powi(k);
+        let mut rows: Vec<Vec<f64>> = (0..st.len())
+            .map(|i| {
+                if i >= count {
+                    return Vec::new();
+                }
+                let mut ri = red.rows[i].clone();
+                let (w, d) = (st.width[i], st.block(i, i).unwrap_or(0));
+                for r in 0..w {
+                    ri[d + r * w + r] += shift;
+                }
+                ri
+            })
+            .collect();
+        if sparse::factor_prefix(st, &mut rows, count) {
+            factored = Some(rows);
+            break;
+        }
+    }
+    let Some(factored) = factored else { return Ok(Vec::new()) };
+    let apply = |x: &[f64]| flatten(&sparse::multiply_prefix(st, &red.rows, count, &split(st, count, x)));
+    let Some(largest) = spectrum::largest(n, |x, y| y.copy_from_slice(&apply(x))) else {
+        return Ok(Vec::new());
+    };
+    let orthonormal = |basis: Vec<Vec<f64>>| {
+        let mut out: Vec<Vec<f64>> = Vec::with_capacity(basis.len());
+        for mut v in basis {
+            for _ in 0..2 {
+                for q in &out {
+                    let c = dot(q, &v);
+                    v.iter_mut().zip(q).for_each(|(x, y)| *x -= c * y);
+                }
+            }
+            let norm = dot(&v, &v).sqrt();
+            if norm.is_finite() && norm > 1e-12 {
+                v.iter_mut().for_each(|x| *x /= norm);
+                out.push(v);
+            }
+        }
+        out
+    };
+    let mut basis = orthonormal(
+        (0..n.min(NULL_BLOCK) as u64)
+            .map(|k| spectrum::random_start(n, limits.rank_seed.wrapping_add(k)))
+            .collect(),
+    );
+    for _ in 0..NULL_ITERATIONS {
+        let solved = basis
+            .iter()
+            .map(|v| {
+                let mut parts = split(st, count, v);
+                sparse::solve_prefix(st, &factored, count, &mut parts);
+                flatten(&parts)
+            })
+            .collect();
+        basis = orthonormal(solved);
+    }
+    let applied: Vec<Vec<f64>> = basis.iter().map(|v| apply(v)).collect();
+    let m = basis.len();
+    let h = DMatrix::from_fn(m, m, |i, j| 0.5 * (dot(&basis[i], &applied[j]) + dot(&basis[j], &applied[i])));
+    let Some(eigen) = SymmetricEigen::try_new(h, 1e-15, 1000) else { return Ok(Vec::new()) };
+    // The node position of each camera with unknowns.
+    let node_of: std::collections::HashMap<usize, usize> = (0..count).map(|i| (st.offset[i], i)).collect();
+    let cameras = problem.cameras.len();
+    let centres: Vec<Vector3<f64>> = problem.cameras.iter().map(|c| c.pose.centre()).collect();
+    // Per direction, per camera: the rotation and the centre motion in the scene.
+    let mut motions: Vec<Vec<(Vector3<f64>, Vector3<f64>)>> = Vec::new();
+    // Cameras whose calibration offsets move in a direction.
+    let mut own = vec![false; cameras];
+    for (theta, z) in eigen.eigenvalues.iter().zip(eigen.eigenvectors.column_iter()) {
+        if theta.is_nan() || *theta >= tau * largest.value {
+            continue;
+        }
+        let mut v = vec![0.0; n];
+        for (q, c) in basis.iter().zip(z.iter()) {
+            v.iter_mut().zip(q).for_each(|(x, y)| *x += c * y);
+        }
+        let parts = split(st, count, &v);
+        let top = parts.iter().map(|p| dot(p, p)).fold(0.0, f64::max);
+        let mut motion = vec![(Vector3::zeros(), Vector3::zeros()); cameras];
+        for (j, slot) in motion.iter_mut().enumerate() {
+            let Some(&i) =
+                (f.layout.camera_width[j] > 0).then(|| node_of.get(&f.layout.camera_offset[j])).flatten()
+            else {
+                continue;
+            };
+            let pose = f.layout.pose_width[j];
+            let offsets: f64 = parts[i][pose..].iter().map(|x| x * x).sum();
+            own[j] |= offsets > NULL_BODY_TOLERANCE * NULL_BODY_TOLERANCE * top;
+            if pose == 0 {
+                continue;
+            }
+            // Unscaled; the solver's update turns `R` into `exp(δθ) R` (camera frame), a
+            // rotation `ω = −Rᵀ δθ` of the scene.
+            let x: Vec<f64> = parts[i].iter().zip(&red.scale[i]).map(|(a, b)| a * b).collect();
+            let rotation = -(problem.cameras[j].pose.rotation.inverse() * Vector3::new(x[0], x[1], x[2]));
+            let centre = match f.layout.roles[j] {
+                CameraRole::Scale { basis, .. } => basis * Vector2::new(x[3], x[4]),
+                _ => Vector3::new(x[3], x[4], x[5]),
+            };
+            *slot = (rotation, centre);
+        }
+        motions.push(motion);
+    }
+    if motions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mean = centres.iter().sum::<Vector3<f64>>() / cameras as f64;
+    let extent = centres.iter().map(|c| (c - mean).norm()).fold(0.0, f64::max);
+    let size: Vec<f64> = motions
+        .iter()
+        .map(|m| m.iter().map(|(w, d)| d.norm() + w.norm() * extent).fold(0.0, f64::max))
+        .collect();
+    // The cameras that see a point with each other.
+    let mut seen: Vec<Vec<usize>> = vec![Vec::new(); problem.points.len()];
+    for o in &problem.observations {
+        seen[o.point].push(o.camera);
+    }
+    let mut near: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); cameras];
+    for mut list in seen {
+        list.sort_unstable();
+        list.dedup();
+        for (k, &a) in list.iter().enumerate() {
+            for &b in &list[k + 1..] {
+                near[a].insert(b);
+                near[b].insert(a);
+            }
+        }
+    }
+    let one_body = |path: [usize; 3]| {
+        motions.iter().zip(&size).all(|(m, &size)| {
+            let limit = NULL_BODY_TOLERANCE * size;
+            let w = (m[path[0]].0 + m[path[1]].0 + m[path[2]].0) / 3.0;
+            if path.iter().any(|&j| (m[j].0 - w).norm() * extent > limit) {
+                return false;
+            }
+            let rate = |a: usize, b: usize| {
+                let d = centres[b] - centres[a];
+                let r = m[b].1 - m[a].1 - w.cross(&d);
+                let s = r.dot(&d) / d.norm_squared();
+                (d.norm() > 0.0 && (r - s * d).norm() <= limit).then_some((s, d.norm()))
+            };
+            match (rate(path[0], path[1]), rate(path[1], path[2])) {
+                (Some((s1, l1)), Some((s2, l2))) => (s1 - s2).abs() * l1.max(l2) <= limit,
+                _ => false,
+            }
+        })
+    };
+    // Paths that pass join by the edges they share: two bodies may share a camera (a chain that
+    // scales about the camera where it meets a part), never two (their orientations fix the
+    // similarity that keeps two centres).
+    let edges: BTreeMap<(usize, usize), usize> = near
+        .iter()
+        .enumerate()
+        .flat_map(|(a, list)| list.iter().filter(move |&&b| a < b).map(move |&b| (a, b)))
+        .enumerate()
+        .map(|(k, e)| (e, k))
+        .collect();
+    let edge = |a: usize, b: usize| edges.get(&(a.min(b), a.max(b))).copied();
+    let mut parent: Vec<usize> = (0..edges.len()).collect();
+    let mut rigid = vec![false; edges.len()];
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for b in (0..cameras).filter(|&b| !own[b]) {
+        let list: Vec<usize> = near[b].iter().copied().filter(|&a| !own[a]).collect();
+        for (k, &a) in list.iter().enumerate() {
+            for &c in &list[k + 1..] {
+                if let (Some(x), Some(y)) = (edge(a, b), edge(b, c))
+                    && one_body([a, b, c])
+                {
+                    rigid[x] = true;
+                    rigid[y] = true;
+                    let (rx, ry) = (root(&mut parent, x), root(&mut parent, y));
+                    parent[rx.max(ry)] = rx.min(ry);
+                }
+            }
+        }
+    }
+    let mut classes: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (&(a, b), &k) in &edges {
+        if rigid[k] {
+            let r = root(&mut parent, k);
+            classes.entry(r).or_default().extend([a, b]);
+        }
+    }
+    // Each camera to the largest body that holds it (the first of equal ones by its cameras),
+    // a camera of none alone.
+    let mut classes: Vec<BTreeSet<usize>> = classes.into_values().collect();
+    classes.sort_by(|x, y| y.len().cmp(&x.len()).then_with(|| x.cmp(y)));
+    let mut body = vec![usize::MAX; cameras];
+    for (k, class) in classes.iter().enumerate() {
+        for &j in class {
+            if body[j] == usize::MAX {
+                body[j] = k;
+            }
+        }
+    }
+    let mut bodies: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (j, &k) in body.iter().enumerate() {
+        bodies.entry(if k == usize::MAX { (classes.len(), j) } else { (k, 0) }).or_default().push(j);
+    }
+    let mut bodies: Vec<Vec<usize>> = bodies.into_values().collect();
+    bodies.sort();
+    Ok(bodies)
+}
+
 /// The point inverses of a problem ([`point_inverses`]), or its weak points.
 type Inverses = Result<Vec<Option<Matrix3<f64>>>, Vec<usize>>;
 
@@ -750,7 +1019,8 @@ pub enum Observability {
 }
 
 /// Why a term is held.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HoldReason {
     /// Step 1: a share of a near-null direction.
     NullDirection,

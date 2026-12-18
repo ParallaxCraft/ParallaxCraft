@@ -288,9 +288,12 @@ fn key_lock(key: &ContentHash) -> Arc<Mutex<()>> {
 /// A view that a stage makes from the decoded pixels of a photo with `make`, kept in the cache
 /// under `parts` (the name of the view, then every other input of `make`, with its kernel
 /// version) together with the photo's own key. `encode` and `decode` give and read the entry;
-/// `decode` gives `None` for bytes that are not an entry of this view. A miss keeps the view and
-/// the decoded photo, which other views of the photo are made from: only for a reader that reads
-/// each view more than once before the cache's room is used (C5). A caller that reads more photos
+/// `decode` gives `None` for bytes that are not an entry of this view. A miss keeps the view, and
+/// the decoded photo when `keep_photo` (the caller makes other views of the photo from it): only
+/// for a reader that reads each view more than once before the cache's room is used (C5). A photo
+/// of one view at one level is not kept: no reader reads it whole again, and on gopro-415 its
+/// puts wrote 34 GB inside the view loads of C5 and slowed every flush of the coordinator
+/// (pxc-fyhg). A caller that reads more photos
 /// in a cycle than the cache holds would push out each entry before its next read (pxc-d09j,
 /// pxc-xj72: the colour of a fusion tile wrote two entries of 80 MB for each of 400 photos, and
 /// found none), so the colour levels are never kept ([`linear_colour`]).
@@ -303,6 +306,7 @@ pub fn derived<T, E>(
     encode: impl FnOnce(&T) -> Vec<u8>,
     decode: impl FnOnce(Vec<u8>) -> Option<T>,
     make: impl FnOnce(&DecodedImage) -> Result<T, E>,
+    keep_photo: bool,
 ) -> Result<Result<T, E>, PhotoError> {
     let dir = tracing::info_span!("view.open").in_scope(|| open(env, photo))?;
     let key = view_key(photo, parts);
@@ -321,7 +325,7 @@ pub fn derived<T, E>(
     if let Some(view) = hit {
         return Ok(Ok(view));
     }
-    let image = decoded_in(env, &dir, photo, limits, true)?;
+    let image = decoded_in(env, &dir, photo, limits, keep_photo)?;
     let made = {
         let _make = tracing::info_span!("view.make").entered();
         make(&image)
@@ -349,7 +353,8 @@ fn view_key(photo: &Pinned<'_>, parts: &[&[u8]]) -> ContentHash {
 /// (pxc-qvx0). Under `mask` (the name of its valid-pixel artifact and one value per photo pixel)
 /// when there is one. The pixels do not depend on the pose, so the key has the
 /// camera, the level, the mask's name and, for any view but the one view of a photo, the view's
-/// intrinsics and its rotation from the physical camera; a hit gets `view` itself.
+/// intrinsics and its rotation from the physical camera; a hit gets `view` itself. The decoded
+/// photo is kept only when `keep_photo` ([`derived`]).
 #[allow(clippy::too_many_arguments)]
 pub fn packed_view(
     env: &dyn TaskEnv,
@@ -359,6 +364,7 @@ pub fn packed_view(
     view: &DepthView,
     level: u32,
     mask: Option<(&ContentHash, &[bool])>,
+    keep_photo: bool,
 ) -> Result<Result<PackedView, ViewError>, PhotoError> {
     let camera_key = serde_json::to_vec(camera).unwrap_or_default();
     let mut view_key = Vec::new();
@@ -407,6 +413,7 @@ pub fn packed_view(
             let grey = resample(image, mask.map(|(_, valid)| valid), camera, view, level)?;
             Ok(PackedView::of(&grey.stepped()))
         },
+        keep_photo,
     )
 }
 

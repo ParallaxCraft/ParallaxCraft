@@ -750,7 +750,7 @@ fn nonconverged_adjustment_is_never_complete() {
     let mut state = stored(&end_begin(&ctx, &[turned(s.state(&input, &all(6)))]));
     let mut segments = 1;
     let (chained, status) = loop {
-        match end_round(&ctx, &state).unwrap() {
+        match end_round(&ctx, &state, None).unwrap() {
             RoundEnd::Continue(next) => state = stored(&next),
             RoundEnd::Done(result, status) => break (result, status),
         }
@@ -758,6 +758,26 @@ fn nonconverged_adjustment_is_never_complete() {
     };
     assert_eq!(segments, r.solves.len());
     assert_eq!((chained, status), (r, ChainStatus::Converged));
+}
+
+/// The adjustment of a group as a chain whose segments end after `steps` attempted steps of a
+/// solve or at the end of a round, each from the stored state of the one before: its end, and
+/// the number of segments.
+fn cut_chain(
+    ctx: &Ctx<'_>,
+    parts: &[parallaxcraft_sfm::Recon],
+    steps: usize,
+) -> (parallaxcraft_sfm::GroupResult, ChainStatus, usize) {
+    let mut state = stored(&end_begin(ctx, parts));
+    let mut segments = 1;
+    loop {
+        assert_eq!(state.segment as usize, segments);
+        match end_round(ctx, &state, Some(steps)).unwrap() {
+            RoundEnd::Continue(next) => state = stored(&next),
+            RoundEnd::Done(result, status) => return (result, status, segments),
+        }
+        segments += 1;
+    }
 }
 
 /// A solve held at the edge of the valid region it used is a region update, not a failed group
@@ -788,6 +808,23 @@ fn region_edge_is_a_region_update() {
     assert_eq!((r.failure.as_deref(), r.solves.last().map(|x| x.stop.as_str())), (None, Some("converged")));
     let f = r.sensors[0].terms.f;
     assert!((f - s.truth.f).abs() < 5.0, "f {f}");
+    // A chain cut inside its solves (pxc-zxvj), after every attempted step under least squares
+    // (a loss of infinite scale in the stored solve state) and after every second under Cauchy
+    // (a scale from the start residuals, which a resumed solve keeps): a calibration that moves
+    // while the solve holds the region of its start, and a solve that ends at that region's
+    // edge, give the result of the group adjusted in one call.
+    let mut cauchy = Params::default();
+    cauchy.solve.loss = parallaxcraft_ba::LossKind::Cauchy;
+    for (params, steps) in [(Params::default(), 1), (cauchy, 2)] {
+        let ctx = Ctx::new(&input, &params);
+        let whole = adjust_group(&ctx, std::slice::from_ref(&state));
+        let (mut cut, status, segments) = cut_chain(&ctx, std::slice::from_ref(&state), steps);
+        // The review counts the cuts of each solve: one fewer than its segments.
+        let cuts: u64 = cut.solves.iter().map(|r| r.cuts).sum();
+        assert_eq!(cuts as usize + whole.solves.len(), segments, "{steps}: {:?}", cut.solves);
+        cut.solves.iter_mut().for_each(|r| r.cuts = 0);
+        assert_eq!((&cut, status), (&whole, ChainStatus::Converged), "cut after {steps} steps");
+    }
 
     // With no round left for the region update, the group names the cause.
     let one_round = Params { end_rounds: 1, ..Params::default() };
@@ -1432,7 +1469,7 @@ fn rejections_settle_within_the_end_rounds() {
         let mut state = end_begin(&ctx, &[s.state(&input, &all)]);
         let (mut rejected, mut before) = (0, 0);
         let r = loop {
-            match end_round(&ctx, &state).unwrap() {
+            match end_round(&ctx, &state, None).unwrap() {
                 RoundEnd::Continue(next) => state = next,
                 RoundEnd::Done(r, _) => break r,
             }

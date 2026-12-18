@@ -1368,6 +1368,22 @@ enum ProductsCommand {
         #[arg(long)]
         unpin: bool,
     },
+    /// Make a product current for its kind (by its id, as `products list` shows it), for
+    /// example the full or the decimated surface: later steps that take the current product of
+    /// the kind read it. Showing a product never makes it current.
+    MakeCurrent {
+        project: PathBuf,
+        product: String,
+        /// The revision that you saw (`products list`): refused when the products of the kind
+        /// changed since.
+        #[arg(long)]
+        expected_revision: String,
+        /// The component you work on: a product of another component is refused.
+        #[arg(long)]
+        component: Option<u32>,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
 }
 
 /// A request id when the user gives none: a retry of this call is then a new request.
@@ -1459,6 +1475,16 @@ fn request_of(top: Top) -> Result<Request, ExitCode> {
         Top::Products { command: ProductsCommand::Pin { project, product, unpin } } => {
             Command::ProductsPin { project: absolute(project), product, unpin }
         }
+        Top::Products {
+            command:
+                ProductsCommand::MakeCurrent { project, product, expected_revision, component, request_id },
+        } => Command::ProductsMakeCurrent {
+            project: absolute(project),
+            product,
+            expected_revision,
+            component,
+            request_id: request_id.unwrap_or_else(new_request_id),
+        },
         Top::Images { command: ImagesCommand::Add { project, folder, files, request_id } } => {
             Command::ImagesAdd {
                 project: absolute(project),

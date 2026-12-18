@@ -375,6 +375,9 @@ pub struct Shell {
     pub read_only: Option<String>,
     /// The finished products of the block (durable records only).
     pub products: Vec<ProductRow>,
+    /// The revision the products were read on: "Make current" sends it as the expected
+    /// revision.
+    pub revision: Option<String>,
     /// The status of the head revision, as the engine gives it with the products: the status
     /// area shows it.
     pub status: Option<parallaxcraft_client::StatusView>,
@@ -505,6 +508,9 @@ pub struct Shell {
     pub orient_dialog: Option<crate::stages::c04::OrientDialog>,
     /// The product selected in the project tree (its header); the Properties pane shows it.
     pub selected: Option<String>,
+    /// The component the user works on (chosen in the project tree): the next step dialogs take
+    /// it as their `component`, and the status area names it. View state, never a revision.
+    pub component: Option<u32>,
     /// The open groups and the open context menu of the project tree.
     pub tree: crate::tree::TreeState,
     /// The dialog values last run, by project folder and command (UI-016): a dialog opens with
@@ -542,6 +548,7 @@ impl Shell {
             project: None,
             read_only: None,
             products: Vec::new(),
+            revision: None,
             status: None,
             project_jobs: Vec::new(),
             pinned: Default::default(),
@@ -610,6 +617,7 @@ impl Shell {
             frame_drag: None,
             orient_dialog: None,
             selected: None,
+            component: None,
             tree: crate::tree::TreeState::default(),
             remembered: Remembered::new(),
             progress_hidden: false,
@@ -732,11 +740,47 @@ impl Shell {
         self.send(Command::ProductsPin { project, product, unpin }, None);
     }
 
+    /// Makes the product selected in the project tree current for its kind: the registered edit
+    /// `products.make_current` at the revision the tree was read on (app subplan §3.5: never a
+    /// view action; showing a product does not do this). The chosen component goes with it for
+    /// a product that names one, so a product of another component is refused.
+    pub fn make_current(&mut self) {
+        let (Some(project), Some(product)) = (self.project.clone(), self.selected.clone()) else { return };
+        let Some(expected_revision) = self.revision.clone() else { return };
+        let names_component =
+            self.products.iter().any(|p| p.header == product && p.settings.contains_key("component"));
+        let component = self.component.filter(|_| names_component);
+        let request_id = self.request_id();
+        let command =
+            Command::ProductsMakeCurrent { project, product, expected_revision, component, request_id };
+        self.send(command, None);
+    }
+
+    /// Why the product selected in the project tree cannot be made current, or none.
+    pub fn make_current_refusal(&self) -> Option<String> {
+        let Some(row) = self.selected.as_ref().and_then(|h| self.products.iter().find(|p| &p.header == h))
+        else {
+            return Some("Select a product in the project tree.".into());
+        };
+        if let Some(why) = &row.out_of_date {
+            return Some(format!("The product is out of date ({why}): run its step again."));
+        }
+        if row.current {
+            return Some("The product is current already.".into());
+        }
+        if self.revision.is_none() {
+            return Some("The products are not read yet.".into());
+        }
+        None
+    }
+
     /// Opens a project: the shell forgets what it showed and asks the engine again.
     pub fn open_project(&mut self, path: PathBuf) {
         self.project = Some(path);
         self.read_only = None;
         self.products.clear();
+        self.revision = None;
+        self.component = None;
         self.status = None;
         self.project_jobs.clear();
         self.pinned.clear();
@@ -1252,7 +1296,32 @@ impl Shell {
             .as_ref()
             .and_then(|p| self.remembered.get(&p.display().to_string()))
             .and_then(|by_command| by_command.get(entry.command));
-        self.dialog = Some(Dialog::with_values(entry, last));
+        let mut dialog = Dialog::with_values(entry, last);
+        // The component chosen in the project tree is the component of the step (W10).
+        if let Some(c) = self.component
+            && entry.param("component").is_some()
+        {
+            dialog.set("component", &c.to_string());
+        }
+        self.dialog = Some(dialog);
+    }
+
+    /// The components of the current orientation with their oriented images, as the engine
+    /// gives them (`component_images` of the orientation row: `id:images`, by commas).
+    pub fn components(&self) -> Vec<(u32, u64)> {
+        let row = self.products.iter().find(|p| p.kind == crate::stages::c03::KIND && p.current);
+        let Some(list) = row.and_then(|r| r.settings.get("component_images")) else { return Vec::new() };
+        list.split(',')
+            .filter_map(|pair| {
+                let (id, n) = pair.split_once(':')?;
+                Some((id.trim().parse().ok()?, n.trim().parse().ok()?))
+            })
+            .collect()
+    }
+
+    /// Chooses the component to work on, or none (the steps choose): view state, no revision.
+    pub fn choose_component(&mut self, component: Option<u32>) {
+        self.component = component;
     }
 
     /// Runs the open stage dialog; the values it runs with are remembered for this project.
@@ -1544,6 +1613,18 @@ impl Shell {
     pub fn set_point_colour(&mut self, by: parallaxcraft_commands::view::PointColour) {
         self.view.apply(ViewAction::PointColour { by });
         self.colour_layers();
+    }
+
+    /// Why the faces of the view cannot be drawn in a mode: none shown.
+    pub fn surface_mode_refusal(&self) -> Option<String> {
+        let shows = self.layers.iter().any(|l| parallaxcraft_view3d::products::is_surface(&l.product().kind));
+        (!shows).then(|| "No surface is shown in the 3D view.".into())
+    }
+
+    /// Draws the faces of the shown surfaces as `by` (the view action of `view.mode`): no
+    /// revision, no undo, no product read again.
+    pub fn set_surface_display(&mut self, by: parallaxcraft_commands::view::SurfaceDisplay) {
+        self.view.apply(ViewAction::SurfaceDisplay { by });
     }
 
     /// Colours every layer's points by the view's display mode (a layer already coloured so
@@ -2126,6 +2207,7 @@ impl Shell {
                     self.read_only = result.read_only;
                 }
                 self.products = crate::tree::one_row_per_product(result.products);
+                self.revision = result.revision;
                 self.status = result.head_status.map(|s| *s);
                 self.project_jobs = result.jobs;
                 self.pinned = result.pinned.into_iter().collect();
@@ -2370,6 +2452,7 @@ fn runs_job(command: &Command) -> bool {
         | Command::JobCancel { .. }
         | Command::JobPause { .. }
         | Command::ProductsPin { .. }
+        | Command::ProductsMakeCurrent { .. }
         | Command::ProjectClean { .. }
         | Command::ConfidenceThresholdSave { .. } => false,
     }

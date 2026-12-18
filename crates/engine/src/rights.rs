@@ -289,6 +289,7 @@ impl ConfinedClient {
             | Command::SensorsSet { project, .. }
             // Pins and clean-up change only the project's own store and records.
             | Command::ProductsPin { project, .. }
+            | Command::ProductsMakeCurrent { project, .. }
             | Command::ProjectClean { project, .. } => self.allow_project(project),
             // The next ingest reads the mask folder: the caller needs the right to read it.
             Command::ImagesMasks { project, folder, .. } => {

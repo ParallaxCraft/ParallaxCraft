@@ -2292,8 +2292,13 @@ impl Coordinator {
             let changed = match (&result, target) {
                 (StageResult::Product { kind, header, .. }, Some(block)) => {
                     // The result of the newest request is current; an older job's product is
-                    // kept, not current.
-                    let newer = block.products.iter().any(|p| p.kind == *kind && p.current && p.job > job.0);
+                    // kept, not current. So is the product of a job requested before an
+                    // explicit user choice of the current product of its kind: the head then
+                    // holds another choice than the job's pinned revision (plans/plan.md §3.4).
+                    let chosen_since =
+                        pinned.block(1).and_then(|b| b.chosen.get(kind)) != block.chosen.get(kind);
+                    let newer = chosen_since
+                        || block.products.iter().any(|p| p.kind == *kind && p.current && p.job > job.0);
                     for p in block.products.iter_mut().filter(|p| p.kind == *kind && p.current && !newer) {
                         p.current = false;
                     }

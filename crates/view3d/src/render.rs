@@ -25,25 +25,43 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use parallaxcraft_commands::view::CutPlane;
+use parallaxcraft_commands::view::{CutPlane, SurfaceDisplay};
 
 use crate::camera::RenderCamera;
 use crate::layer::{Geometry, Layer, Topology};
 
-/// The bytes of one vertex: position (3 × f32) and colour (4 × u8).
+/// The bytes of one vertex of points and lines: position (3 × f32) and colour (4 × u8).
 pub const VERTEX_BYTES: u64 = 16;
+
+/// The bytes of one vertex of faces: position (3 × f32), colour (4 × u8) and normal (4 × i8,
+/// [`Geometry::normals`]; zero for faces with none, which stay unlit). The most bytes of a
+/// vertex: the memory budget counts every vertex at this size.
+pub const FACE_VERTEX_BYTES: u64 = 20;
+
+/// The bytes of one vertex of `topology`.
+pub fn stride(topology: Topology) -> u64 {
+    match topology {
+        Topology::Triangles => FACE_VERTEX_BYTES,
+        Topology::Points | Topology::Lines => VERTEX_BYTES,
+    }
+}
 
 /// The most bytes of one vertex buffer of a product layer (the device's `max_buffer_size` when
 /// that is lower): 4 M vertices, so a page touches one buffer and a cloud of 12 M points is four.
 pub const CHUNK_BYTES: u64 = 64 << 20;
 
 /// The bytes of the uniform: the view-projection, then the section cut (its point as an offset
-/// from the anchor, and its normal with `w` 1 when the cut is on).
-const UNIFORM_BYTES: u64 = 96;
+/// from the anchor, and its normal with `w` 1 when the cut is on), then the light of the faces
+/// (its direction, toward the light, with the surface display mode in `w`: 0 plain, 1 shaded,
+/// 2 wire).
+const UNIFORM_BYTES: u64 = 112;
 
 const SHADER: &str = r"
-struct Camera { view_proj: mat4x4<f32>, cut_point: vec4<f32>, cut_normal: vec4<f32> };
+struct Camera { view_proj: mat4x4<f32>, cut_point: vec4<f32>, cut_normal: vec4<f32>, light: vec4<f32> };
 @group(0) @binding(0) var<uniform> camera: Camera;
+fn cut_away(local: vec3<f32>) -> bool {
+    return camera.cut_normal.w > 0.5 && dot(local - camera.cut_point.xyz, camera.cut_normal.xyz) < 0.0;
+}
 struct Out {
     @builtin(position) clip: vec4<f32>,
     @location(0) colour: vec4<f32>,
@@ -57,15 +75,79 @@ struct Out {
     return out;
 }
 @fragment fn fs(input: Out) -> @location(0) vec4<f32> {
-    if camera.cut_normal.w > 0.5 && dot(input.local - camera.cut_point.xyz, camera.cut_normal.xyz) < 0.0 {
+    if cut_away(input.local) {
         discard;
     }
     return input.colour;
 }
+struct FaceOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) colour: vec4<f32>,
+    @location(1) local: vec3<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) corner: vec3<f32>,
+};
+// The faces are lists of three vertices each, every list starting at a whole face: the vertex
+// index modulo 3 is the corner, whose barycentric weights give the distance to the edges.
+@vertex fn vs_face(
+    @builtin(vertex_index) index: u32,
+    @location(0) position: vec3<f32>,
+    @location(1) colour: vec4<f32>,
+    @location(2) normal: vec4<f32>,
+) -> FaceOut {
+    var out: FaceOut;
+    out.clip = camera.view_proj * vec4<f32>(position, 1.0);
+    out.colour = colour;
+    out.local = position;
+    out.normal = normal.xyz;
+    let c = index % 3u;
+    out.corner = vec3<f32>(select(0.0, 1.0, c == 0u), select(0.0, 1.0, c == 1u), select(0.0, 1.0, c == 2u));
+    return out;
+}
+@fragment fn fs_face(input: FaceOut) -> @location(0) vec4<f32> {
+    // Derivatives first, in uniform control flow: the width of a pixel in corner weights.
+    let pixel = fwidth(input.corner);
+    if cut_away(input.local) {
+        discard;
+    }
+    var rgb = input.colour.rgb;
+    let mode = camera.light.w;
+    if mode > 0.5 && mode < 1.5 {
+        // Shaded: both sides lit alike, so a face seen from behind is not dark.
+        let n = input.normal;
+        if length(n) > 0.25 {
+            let lambert = abs(dot(normalize(n), camera.light.xyz));
+            rgb = rgb * (0.25 + 0.75 * lambert);
+        }
+    } else if mode > 1.5 {
+        // Wire: about one pixel on each edge, dark over the face colour.
+        let near = smoothstep(vec3<f32>(0.0), pixel * 1.25, input.corner);
+        let edge = 1.0 - min(min(near.x, near.y), near.z);
+        rgb = mix(rgb, vec3<f32>(0.06, 0.06, 0.07), edge * 0.85);
+    }
+    return vec4<f32>(rgb, input.colour.a);
+}
 ";
 
-/// The uniform bytes of a camera's view-projection from `anchor` and of the cut (none: off).
-fn uniform_bytes(view_proj: &crate::camera::Mat4, anchor: [f64; 3], cut: Option<&CutPlane>) -> Vec<u8> {
+/// The light of the faces in the uniform: its direction (toward it) and the mode of `surface`.
+fn light_of(camera: &RenderCamera, surface: SurfaceDisplay) -> [f32; 4] {
+    let mode = match surface {
+        SurfaceDisplay::Plain => 0.0,
+        SurfaceDisplay::Shaded => 1.0,
+        SurfaceDisplay::Wire => 2.0,
+    };
+    let l = camera.light;
+    [l[0] as f32, l[1] as f32, l[2] as f32, mode]
+}
+
+/// The uniform bytes of a camera's view-projection from `anchor`, of the cut (none: off) and of
+/// the light of the faces.
+fn uniform_bytes(
+    view_proj: &crate::camera::Mat4,
+    anchor: [f64; 3],
+    cut: Option<&CutPlane>,
+    light: [f32; 4],
+) -> Vec<u8> {
     let mut bytes: Vec<u8> = view_proj.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
     let (point, normal) = match cut {
         Some(c) => (
@@ -76,6 +158,9 @@ fn uniform_bytes(view_proj: &crate::camera::Mat4, anchor: [f64; 3], cut: Option<
     };
     for v in point.into_iter().chain(normal) {
         bytes.extend_from_slice(&(v as f32).to_le_bytes());
+    }
+    for v in light {
+        bytes.extend_from_slice(&v.to_le_bytes());
     }
     bytes
 }
@@ -107,8 +192,9 @@ pub fn anchor_of(layers: &[&dyn Layer]) -> [f64; 3] {
 }
 
 /// Appends the whole primitives of `g` to `bytes` as offsets from `anchor` (the subtraction in
-/// `f64`, only the offset in `f32`), in the order `order` gives.
+/// `f64`, only the offset in `f32`), in the order `order` gives; a face vertex with its normal.
 fn push_vertices(bytes: &mut Vec<u8>, g: &Geometry, anchor: [f64; 3], order: impl Iterator<Item = usize>) {
+    let faces = g.topology == Topology::Triangles;
     for i in order {
         let v = &g.vertices[i];
         let p = v.position;
@@ -116,6 +202,10 @@ fn push_vertices(bytes: &mut Vec<u8>, g: &Geometry, anchor: [f64; 3], order: imp
             bytes.extend_from_slice(&(c as f32).to_le_bytes());
         }
         bytes.extend_from_slice(&v.colour);
+        if faces {
+            let n = g.normals.get(i).copied().unwrap_or([0; 4]);
+            bytes.extend_from_slice(&n.map(|c| c.to_le_bytes()[0]));
+        }
     }
 }
 
@@ -135,7 +225,7 @@ pub fn vertex_bytes(key: u64, anchor: [f64; 3], layers: &[&dyn Layer]) -> Vertex
             Topology::Triangles => &mut out.triangles,
         };
         let n = whole(g);
-        bytes.reserve(n * VERTEX_BYTES as usize);
+        bytes.reserve(n * stride(g.topology) as usize);
         push_vertices(bytes, g, anchor, 0..n);
     }
     out
@@ -156,7 +246,7 @@ pub fn spread_order(n: usize) -> impl Iterator<Item = usize> {
 /// points in [`spread_order`] (lines and faces in their order).
 pub fn batch_bytes(g: &Geometry, anchor: [f64; 3]) -> Vec<u8> {
     let n = whole(g);
-    let mut bytes = Vec::with_capacity(n * VERTEX_BYTES as usize);
+    let mut bytes = Vec::with_capacity(n * stride(g.topology) as usize);
     match g.topology {
         Topology::Points => push_vertices(&mut bytes, g, anchor, spread_order(n)),
         Topology::Lines | Topology::Triangles => push_vertices(&mut bytes, g, anchor, 0..n),
@@ -185,14 +275,16 @@ pub struct LayerDraw {
     pub tiled: bool,
 }
 
-/// What a view draws: the product layers batch by batch and the small geometry, and the
-/// section cut of the product layers (the small geometry, a box and its handles, is never cut).
+/// What a view draws: the product layers batch by batch and the small geometry, the section
+/// cut of the product layers (the small geometry, a box and its handles, is never cut), and how
+/// the faces of the product layers are drawn (the small geometry's are plain).
 #[derive(Clone, Debug, Default)]
 pub struct DrawList {
     pub anchor: [f64; 3],
     pub layers: Vec<LayerDraw>,
     pub small: Arc<VertexBytes>,
     pub cut: Option<CutPlane>,
+    pub surface: SurfaceDisplay,
 }
 
 impl DrawList {
@@ -260,7 +352,7 @@ pub fn draw_list(
             LayerDraw { id, batches, tiled }
         })
         .collect();
-    DrawList { anchor, layers, small, cut: None }
+    DrawList { anchor, layers, small, cut: None, surface: SurfaceDisplay::default() }
 }
 
 /// A part of a batch placed in a chunk: the chunk (an index past the chunks a layer has: a new
@@ -358,8 +450,9 @@ pub struct Renderer {
     /// The uniform of the small geometry: the same camera, no cut.
     small_uniform: wgpu::Buffer,
     small_bind: wgpu::BindGroup,
-    /// The buffer and the vertex counts of the small geometry's points, lines and triangles.
-    small: Option<(wgpu::Buffer, [u32; 3])>,
+    /// The buffer of the small geometry and its points, lines and triangles: the byte offset
+    /// of each part and its vertex count.
+    small: Option<(wgpu::Buffer, [(u64, u32); 3])>,
     /// The key of the small geometry uploaded.
     small_key: Option<u64>,
     /// The product layers held, in the order of the last draw list.
@@ -419,19 +512,26 @@ impl Renderer {
         let attributes = [
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Unorm8x4, offset: 12, shader_location: 1 },
+            wgpu::VertexAttribute { format: wgpu::VertexFormat::Snorm8x4, offset: 16, shader_location: 2 },
         ];
         let pipeline = |topology| {
+            let faces = topology == wgpu::PrimitiveTopology::TriangleList;
+            let (vs, fs, stride, attributes) = if faces {
+                ("vs_face", "fs_face", FACE_VERTEX_BYTES, &attributes[..])
+            } else {
+                ("vs", "fs", VERTEX_BYTES, &attributes[..2])
+            };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("view3d"),
                 layout: Some(&pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &module,
-                    entry_point: Some("vs"),
+                    entry_point: Some(vs),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: VERTEX_BYTES,
+                        array_stride: stride,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &attributes,
+                        attributes,
                     })],
                 },
                 primitive: wgpu::PrimitiveState { topology, ..wgpu::PrimitiveState::default() },
@@ -445,7 +545,7 @@ impl Renderer {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
-                    entry_point: Some("fs"),
+                    entry_point: Some(fs),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &[Some(format.into())],
                 }),
@@ -494,8 +594,14 @@ impl Renderer {
         list: &DrawList,
     ) {
         let view_proj = camera.view_proj_from(list.anchor);
-        queue.write_buffer(&self.uniform, 0, &uniform_bytes(&view_proj, list.anchor, list.cut.as_ref()));
-        queue.write_buffer(&self.small_uniform, 0, &uniform_bytes(&view_proj, list.anchor, None));
+        let light = light_of(camera, list.surface);
+        queue.write_buffer(
+            &self.uniform,
+            0,
+            &uniform_bytes(&view_proj, list.anchor, list.cut.as_ref(), light),
+        );
+        let plain = light_of(camera, SurfaceDisplay::Plain);
+        queue.write_buffer(&self.small_uniform, 0, &uniform_bytes(&view_proj, list.anchor, None, plain));
         if self.small_key != Some(list.small.key) {
             self.small_key = Some(list.small.key);
             self.small = upload_small(device, queue, &list.small);
@@ -559,17 +665,20 @@ impl Renderer {
                     pass.draw(0..chunk.used, 0..1);
                 }
             }
-            if let Some((buffer, counts)) = &self.small {
+            if let Some((buffer, parts)) = &self.small {
                 pass.set_bind_group(0, &self.small_bind, &[]);
                 let i = match topology {
                     Topology::Points => 0,
                     Topology::Lines => 1,
                     Topology::Triangles => 2,
                 };
-                let at: u32 = counts[..i].iter().sum();
-                if counts[i] > 0 {
-                    pass.set_vertex_buffer(0, buffer.slice(..));
-                    pass.draw(at..at + counts[i], 0..1);
+                let (offset, count) = parts[i];
+                if count > 0 {
+                    pass.set_vertex_buffer(
+                        0,
+                        buffer.slice(offset..offset + u64::from(count) * stride(topology)),
+                    );
+                    pass.draw(0..count, 0..1);
                 }
             }
         }
@@ -598,18 +707,18 @@ fn tiled_layer(
                 (chunk, count)
             }
             (None, Some(bytes)) => {
-                let count =
-                    batch.vertices.min(u32::try_from(bytes.len() as u64 / VERTEX_BYTES).unwrap_or(u32::MAX));
+                let size = stride(batch.topology);
+                let count = batch.vertices.min(u32::try_from(bytes.len() as u64 / size).unwrap_or(u32::MAX));
                 if count == 0 {
                     continue;
                 }
                 let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("view3d tile vertices"),
-                    size: u64::from(count) * VERTEX_BYTES,
+                    size: u64::from(count) * size,
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                queue.write_buffer(&buffer, 0, &bytes[..count as usize * VERTEX_BYTES as usize]);
+                queue.write_buffer(&buffer, 0, &bytes[..(u64::from(count) * size) as usize]);
                 (Chunk { topology: batch.topology, buffer, capacity: count, used: count }, count)
             }
             (None, None) => continue,
@@ -625,22 +734,29 @@ fn tiled_layer(
     layer
 }
 
-/// The vertices of a chunk of at most `bytes`: whole lines and faces (a multiple of 6).
+/// The vertices of a chunk of at most `bytes` at the largest vertex size: whole lines and faces
+/// (a multiple of 6).
 fn chunk_vertices(bytes: u64) -> u32 {
-    let n = (bytes / VERTEX_BYTES) / 6 * 6;
+    let n = (bytes / FACE_VERTEX_BYTES) / 6 * 6;
     u32::try_from(n).unwrap_or(u32::MAX / 6 * 6).max(6)
 }
 
-/// The buffer of the small geometry and its counts of points, lines and triangles; none when it
-/// has no vertex.
+/// The buffer of the small geometry and its points, lines and triangles (the byte offset and
+/// the vertex count of each); none when it has no vertex.
 fn upload_small(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     bytes: &VertexBytes,
-) -> Option<(wgpu::Buffer, [u32; 3])> {
+) -> Option<(wgpu::Buffer, [(u64, u32); 3])> {
     let parts = [&bytes.points, &bytes.lines, &bytes.triangles];
-    let counts = parts.map(|b| u32::try_from(b.len() as u64 / VERTEX_BYTES).unwrap_or(u32::MAX));
-    if counts.iter().all(|n| *n == 0) {
+    let strides = [Topology::Points, Topology::Lines, Topology::Triangles].map(stride);
+    let mut at = 0u64;
+    let mut placed = [(0u64, 0u32); 3];
+    for (i, part) in parts.iter().enumerate() {
+        placed[i] = (at, u32::try_from(part.len() as u64 / strides[i]).unwrap_or(u32::MAX));
+        at += part.len() as u64;
+    }
+    if placed.iter().all(|(_, n)| *n == 0) {
         return None;
     }
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -656,7 +772,7 @@ fn upload_small(
         }
         offset += part.len() as u64;
     }
-    Some((buffer, counts))
+    Some((buffer, placed))
 }
 
 /// Uploads a batch after those `layer` holds, in the pieces [`place`] gives.
@@ -673,22 +789,23 @@ fn upload_batch(
         .iter()
         .map(|c| ChunkRoom { topology: c.topology, capacity: c.capacity, used: c.used })
         .collect();
-    let vertices = batch.vertices.min(u32::try_from(bytes.len() as u64 / VERTEX_BYTES).unwrap_or(u32::MAX));
+    let size = stride(batch.topology);
+    let vertices = batch.vertices.min(u32::try_from(bytes.len() as u64 / size).unwrap_or(u32::MAX));
     let mut held = HeldBatch { key: batch.key, topology: batch.topology, pieces: Vec::new() };
     let mut from = 0usize;
     for piece in place(&rooms, batch.topology, vertices, max) {
         if let Some(capacity) = piece.new_capacity {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("view3d product vertices"),
-                size: u64::from(capacity) * VERTEX_BYTES,
+                size: u64::from(capacity) * size,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             layer.chunks.push(Chunk { topology: batch.topology, buffer, capacity, used: 0 });
         }
-        let to = from + piece.count as usize * VERTEX_BYTES as usize;
+        let to = from + (u64::from(piece.count) * size) as usize;
         let chunk = &mut layer.chunks[piece.chunk];
-        queue.write_buffer(&chunk.buffer, u64::from(piece.start) * VERTEX_BYTES, &bytes[from..to]);
+        queue.write_buffer(&chunk.buffer, u64::from(piece.start) * size, &bytes[from..to]);
         chunk.used = piece.start + piece.count;
         held.pieces.push((piece.chunk, piece.start, piece.count));
         from = to;

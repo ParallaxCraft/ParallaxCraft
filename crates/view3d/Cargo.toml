@@ -12,6 +12,9 @@ workspace = true
 [dependencies]
 parallaxcraft-commands.workspace = true
 wgpu.workspace = true
+# The vertex normals of a drawn surface level for its shaded mode: welding and area-weighted
+# smooth normals (app subplan §6.6 "Display modes").
+craft-mesh-ops = { git = "https://github.com/storytold/craft-libs", rev = "6ed339bcb8d39c588227073c6c4901ff0d227b34" }
 
 # The offscreen device of a view with no window (the CLI and MCP; never the web build): the GPU,
 # else a software adapter; and the PNG file of its image.

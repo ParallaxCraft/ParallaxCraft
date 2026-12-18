@@ -83,6 +83,36 @@ impl PointColour {
     }
 }
 
+/// How the faces of a surface are drawn (app subplan §6.6 "Display modes"). Every mode keeps the
+/// colour of each vertex, and the mark of a vertex with no observed colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceDisplay {
+    /// The vertex colours alone, unlit.
+    #[default]
+    Plain,
+    /// Lit by a light fixed to the camera, with the vertex colour as albedo, by the vertex
+    /// normals of the level drawn.
+    Shaded,
+    /// The edges of the faces drawn over the faces (hidden edges stay hidden).
+    Wire,
+}
+
+impl SurfaceDisplay {
+    /// Every mode, in the order of the menu.
+    pub const ALL: [SurfaceDisplay; 3] =
+        [SurfaceDisplay::Plain, SurfaceDisplay::Shaded, SurfaceDisplay::Wire];
+
+    /// The name of the mode in text (`plain`, `shaded`, `wire`).
+    pub fn word(self) -> &'static str {
+        match self {
+            SurfaceDisplay::Plain => "plain",
+            SurfaceDisplay::Shaded => "shaded",
+            SurfaceDisplay::Wire => "wire",
+        }
+    }
+}
+
 /// A section cut: the plane through `point` with the normal `normal`. The view hides what lies
 /// on the side the normal points away from, so a cut facing the view (the normal along the view
 /// direction) hides what is between the eye and the plane, and picks take the first surface
@@ -138,6 +168,9 @@ pub struct ViewState {
     /// What the points of a dense cloud are coloured by.
     #[serde(default)]
     pub point_colour: PointColour,
+    /// How the faces of a surface are drawn.
+    #[serde(default)]
+    pub surface: SurfaceDisplay,
     /// The section cut, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut: Option<CutPlane>,
@@ -175,6 +208,8 @@ pub enum ViewAction {
     Select { keys: Vec<String> },
     /// Colour the points of a dense cloud by `by`.
     PointColour { by: PointColour },
+    /// Draw the faces of a surface in the mode `by`.
+    SurfaceDisplay { by: SurfaceDisplay },
     /// Set the section cut (none: no cut). A cut that is not valid leaves the view.
     Cut { cut: Option<CutPlane> },
     /// Turn the inside view on or off: on, the eye steps to the target looking the same way;
@@ -220,6 +255,7 @@ impl ViewState {
             ViewAction::Axis { axis } => self.camera = moves::axis_view(&self.camera, axis, None),
             ViewAction::Select { keys } => self.selection = keys,
             ViewAction::PointColour { by } => self.point_colour = by,
+            ViewAction::SurfaceDisplay { by } => self.surface = by,
             ViewAction::Cut { cut: None } => self.cut = None,
             ViewAction::Cut { cut: Some(cut) } => {
                 if let Some(cut) = cut.checked() {
@@ -315,10 +351,15 @@ pub enum ViewCommand {
         state: Option<ViewState>,
     },
     /// Colour the points of the dense clouds of the view by `points` (`colour`, `confidence`,
-    /// `height`). A mode whose data a shown cloud does not have is refused with the reason.
+    /// `height`), and draw the faces of its surfaces as `surface` (`plain`, `shaded`, `wire`); at
+    /// least one of the two. A mode whose data a shown product does not have is refused with
+    /// the reason.
     ViewMode {
         project: PathBuf,
-        points: PointColour,
+        #[serde(default)]
+        points: Option<PointColour>,
+        #[serde(default)]
+        surface: Option<SurfaceDisplay>,
         #[serde(default)]
         state: Option<ViewState>,
     },

@@ -41,9 +41,10 @@
 //!   ([`Recon::refit`]), so the observation set it gives is the one the next solve keeps;
 //! - the reconstruction of a component is a chain of segments of growth steps, each up to
 //!   [`Params::growth_work_per_segment`] of work ([`reconstruct_segment`]), the
-//!   adjustment of a group a chain of one segment per round of the end sequence ([`end_begin`],
-//!   [`end_round`]); each segment state holds what an equal continuation needs, so a chain cut
-//!   anywhere gives the result of the one-call functions.
+//!   adjustment of a group a chain of segments of the end sequence, each one round or the part
+//!   of a round's solve up to a stated number of its attempted steps ([`end_begin`],
+//!   [`end_round`], [`SolveCut`]); each segment state holds what an equal continuation needs, so
+//!   a chain cut anywhere gives the result of the one-call functions.
 
 pub mod again;
 pub mod attach;
@@ -69,7 +70,8 @@ use parallaxcraft_types::sensor::FrameTerms;
 use serde::{Deserialize, Serialize};
 
 pub use end::{
-    AfterRecord, EndState, GroupResult, RoundEnd, adjust_group, end_begin, end_round, triangulate_after,
+    AfterRecord, EndState, GroupResult, RoundEnd, SolveCut, adjust_group, end_begin, end_round,
+    triangulate_after,
 };
 pub use grow::{
     GrowthState, Reconstruction, SegmentEnd, StartInfo, global_adjust, growth_adjust, reconstruct,

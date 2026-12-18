@@ -356,6 +356,19 @@ fn cancelled_rebuild_keeps_current_product() {
     assert_eq!(h.finish(job).unwrap().status(), JobStatus::Cancelled);
     assert_eq!(current(&h, "decimated_surface"), [first]);
     assert_eq!(current(&h, "surface"), [full]);
+
+    // The full and the decimated surface are one choice of the current surface: making the full
+    // surface current leaves no decimated surface current (a step that takes the current surface
+    // then reads the full one), and making the decimated one current again keeps the full one,
+    // which a decimation reads.
+    let head = |h: &mut StageHarness| h.engine_mut().project().current_head().unwrap().0;
+    let at = head(&mut h);
+    h.engine_mut().make_current(&full, None, &at, "full").unwrap();
+    assert_eq!(current(&h, "decimated_surface"), []);
+    assert_eq!(current(&h, "surface"), [full]);
+    let at = head(&mut h);
+    h.engine_mut().make_current(&first, None, &at, "decimated").unwrap();
+    assert_eq!((current(&h, "decimated_surface"), current(&h, "surface")), (vec![first], vec![full]));
 }
 
 /// The command `surface.decimate` is the step: the budget is required and checked before any

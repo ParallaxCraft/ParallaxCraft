@@ -12,16 +12,17 @@
 //!
 //! A blend task takes its tiles a block of [`BLOCK_SIDE`] × [`BLOCK_SIDE`] at a time: the box of
 //! the block's tiles widened by the blend's reach ([`reach`] of [`BLEND_LEVELS`]: the pyramid's,
-//! the estimates of the images' colours past their validity and the ramp's, two rings of tiles)
-//! is its window. With the default seams the window's seams first move off the edges of the
-//! images' data ([`ramp`]; its task parameter `seams` = `content` keeps the seams moved by image
-//! content), so each value is the whole raster's ([`parallaxcraft_raster::blend`], "The window and
-//! the split") and the bytes do not depend on the split or the task order.
+//! the estimates of the images' colours past their validity, the specks' and the ramp's, two
+//! rings of tiles) is its window. With the default seams the window's seams first move off the
+//! edges of the images' data ([`ramp`]), then the specks of one photo within another move to their
+//! second sources ([`specks`]; the task parameter `seams` = `content` keeps the seams moved by
+//! image content), so each value is the whole raster's ([`parallaxcraft_raster::blend`], "The
+//! window and the split") and the bytes do not depend on the split or the task order.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use parallaxcraft_raster::BLEND_LEVELS;
-use parallaxcraft_raster::blend::{Second, blend, ramp, reach};
+use parallaxcraft_raster::blend::{Second, blend, ramp, reach, specks};
 use parallaxcraft_raster::grid::{Pixels, Reason, Rect};
 use parallaxcraft_raster::product::{TileEntry, TileHeader, TileOutcome, decode_unblended_tile};
 use parallaxcraft_store::{ArtifactStore, READ_BUDGET};
@@ -242,9 +243,11 @@ impl TaskKind for BlendTask {
                 h: last.y0 + last.h - first.y0,
             };
             // With the default seams the seams move off the edges of the images' data before the
-            // blend (the ramp); the seams moved by image content keep their own.
+            // blend (the ramp), then the specks of one photo within another move to their second
+            // sources; the seams moved by image content keep their own.
             if ramp_on {
                 ramp(&window, &mut px, &mut second);
+                specks(&window, &mut px, &mut second);
             }
             let blended = blend(&window, &px, &second, size, BLEND_LEVELS, &target);
             drop((px, second));

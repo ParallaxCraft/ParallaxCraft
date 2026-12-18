@@ -10,7 +10,9 @@ use std::process::ExitCode;
 use clap::Subcommand;
 use parallaxcraft_client::EngineClient;
 use parallaxcraft_commands::moves::AxisView;
-use parallaxcraft_commands::view::{PointColour, ViewCamera, ViewCommand, ViewResult, ViewState};
+use parallaxcraft_commands::view::{
+    PointColour, SurfaceDisplay, ViewCamera, ViewCommand, ViewResult, ViewState,
+};
 use parallaxcraft_view3d::scene::{self, Scene};
 
 /// The view to start from: a view state, or the result of an earlier call, in a JSON file.
@@ -96,11 +98,15 @@ pub enum ViewCli {
         #[command(flatten)]
         from: Start,
     },
-    /// Colour the points of the shown dense clouds by colour, confidence or height.
+    /// Colour the points of the shown dense clouds by colour, confidence or height, and draw the
+    /// faces of the shown surfaces plain, shaded or wire (`--surface`); at least one of the two.
     Mode {
         project: PathBuf,
         #[arg(value_parser = point_colour)]
-        points: PointColour,
+        points: Option<PointColour>,
+        /// How the faces of the shown surfaces are drawn: plain, shaded or wire.
+        #[arg(long, value_parser = surface_display)]
+        surface: Option<SurfaceDisplay>,
         #[command(flatten)]
         from: Start,
     },
@@ -162,6 +168,11 @@ fn point_colour(text: &str) -> Result<PointColour, String> {
         .map_err(|_| format!("colour, confidence or height, not {text}"))
 }
 
+fn surface_display(text: &str) -> Result<SurfaceDisplay, String> {
+    serde_json::from_value(serde_json::Value::String(text.to_string()))
+        .map_err(|_| format!("plain, shaded or wire, not {text}"))
+}
+
 fn on_off(text: &str) -> Result<bool, String> {
     match text {
         "on" => Ok(true),
@@ -216,8 +227,8 @@ pub fn command_of(cli: ViewCli) -> Result<ViewCommand, String> {
         ViewCli::Select { project, keys, from } => {
             ViewCommand::ViewSelect { project: abs(project), keys, state: state(from)? }
         }
-        ViewCli::Mode { project, points, from } => {
-            ViewCommand::ViewMode { project: abs(project), points, state: state(from)? }
+        ViewCli::Mode { project, points, surface, from } => {
+            ViewCommand::ViewMode { project: abs(project), points, surface, state: state(from)? }
         }
         ViewCli::Cut { project, point, normal, off, from } => {
             ViewCommand::ViewCut { project: abs(project), point, normal, off, state: state(from)? }

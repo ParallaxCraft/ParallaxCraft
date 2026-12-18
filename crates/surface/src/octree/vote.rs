@@ -10,7 +10,8 @@
 //! depth is divided by the band. A cell between the camera and the band votes free space (the
 //! last bin, +1); in the band the vote is split between the two nearest of [`BINS`] bin centres
 //! over [−1, +1]; behind the band it votes inside (the first bin) down to `inside` cell edges
-//! and 1.5 bands, or not at all (`inside` 0). Weights: `front_weight` down to `front_until`
+//! and 1.5 bands, or not at all (`inside` 0), and down to `inside_seen` edges in a cell that a map
+//! sees through (the deeper votes held apart until every map voted). Weights: `front_weight` down to `front_until`
 //! bands behind the surface, `behind_weight` deeper. Counts saturate. The maps vote in their
 //! stable order, so the sums do not depend on threads. Each cell also counts the maps that agree
 //! with it, whose surface lies within its reach (the band, or the cell's edge where that is more)
@@ -504,12 +505,17 @@ pub fn vote_keys(
             let g = corner(key, depth).map(|v| f64::from(v) + half);
             let x = lattice.to_internal(&Vector3::from(g));
             let edge = lattice.cell * f64::from(size);
+            let mut deep = 0f32;
             for (map, pyr) in maps.iter().zip(pyramids) {
                 if params.vote_rule == 1 {
-                    vote_reference(map, pyr, &x, edge, params, hc, bc);
+                    vote_reference(map, pyr, &x, edge, params, hc, bc, &mut deep);
                 } else {
-                    vote_one(map, pyr, &x, edge, edge * 3f64.sqrt() / 2.0, params, hc, bc);
+                    vote_one(map, pyr, &x, edge, edge * 3f64.sqrt() / 2.0, params, hc, bc, &mut deep);
                 }
+            }
+            // The deeper inside votes count where a map sees through the cell.
+            if deep > 0.0 && bc.through > 0 {
+                hc[0] = (hc[0] + deep).min(params.saturation);
             }
         }
         Ok(())
@@ -539,7 +545,9 @@ fn add_vote(hist: &mut [f32; BINS], t: f64, weight: f32, sat: f32) {
 /// `sigma` fine sample radii at every level; no vote when s passes `fade[1]` × R, a full vote up
 /// to `fade[0]` × R; the front weight holds down to `front_until` bands behind the surface and
 /// grows with the level (× min(4, 2^l)); behind the band the cell votes inside down to `inside`
-/// cell edges and 1.5 bands.
+/// cell edges and 1.5 bands, and to `inside_seen` edges into `deep` (counted when a map sees
+/// through the cell).
+#[allow(clippy::too_many_arguments)]
 fn vote_reference(
     map: &DepthImage,
     pyr: &Pyramid,
@@ -548,6 +556,7 @@ fn vote_reference(
     params: &OctreeParams,
     hist: &mut [f32; BINS],
     seen: &mut Seen,
+    deep: &mut f32,
 ) {
     let view = &map.view;
     let xc = view.pose.scene_to_camera(x);
@@ -581,10 +590,15 @@ fn vote_reference(
     if fade <= 0.0 {
         return;
     }
-    if t < -1.0 && (params.inside <= 0.0 || (t + 1.5) * band < -params.inside * edge) {
+    let behind = Behind::of(params, t, band, edge);
+    if behind == Behind::Out {
         return;
     }
     let fade = fade as f32;
+    if behind == Behind::Deep {
+        *deep += params.behind_weight * fade;
+        return;
+    }
     let weight = if t > -params.front_until {
         params.front_weight * (1u32 << level.min(2)) as f32
     } else {
@@ -593,6 +607,36 @@ fn vote_reference(
     add_vote(hist, t, weight, params.saturation);
     if t.abs() <= 1.0 {
         seen.band = seen.band.saturating_add(1);
+    }
+}
+
+/// Where a cell lies for a map's inside vote, at `t` bands of `band` in front of the map's surface:
+/// in front of the surface or within `inside` edges and 1.5 bands behind it (`Near`), down to
+/// `inside_seen` edges and 1.5 bands (`Deep`: counted only where a map sees through the cell), or
+/// further (`Out`: no vote).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Behind {
+    Near,
+    Deep,
+    Out,
+}
+
+impl Behind {
+    fn of(params: &OctreeParams, t: f64, band: f64, edge: f64) -> Self {
+        if t >= -1.0 {
+            return Self::Near;
+        }
+        if params.inside <= 0.0 {
+            return Self::Out;
+        }
+        let depth = -(t + 1.5) * band;
+        if depth <= params.inside * edge {
+            Self::Near
+        } else if depth <= params.inside_seen * edge {
+            Self::Deep
+        } else {
+            Self::Out
+        }
     }
 }
 
@@ -606,6 +650,7 @@ fn vote_one(
     params: &OctreeParams,
     hist: &mut [f32; BINS],
     seen: &mut Seen,
+    deep: &mut f32,
 ) {
     let view = &map.view;
     let xc = view.pose.scene_to_camera(x);
@@ -645,11 +690,14 @@ fn vote_one(
         *last = (*last + params.front_weight * fade).min(sat);
         return;
     }
-    if t < -1.0 {
-        // Behind the band: inside, down to `inside` cell edges and 1.5 bands (none when 0).
-        if params.inside <= 0.0 || (t + 1.5) * params.sigma * radius < -params.inside * edge {
+    // Behind the band: inside, down to `inside` cell edges and 1.5 bands (none when 0).
+    match Behind::of(params, t, params.sigma * radius, edge) {
+        Behind::Near => {}
+        Behind::Deep => {
+            *deep += params.behind_weight * fade;
             return;
         }
+        Behind::Out => return,
     }
     let weight = if t >= -params.front_until { params.front_weight } else { params.behind_weight } * fade;
     let in_band = t >= -1.0;
@@ -787,6 +835,58 @@ mod tests {
         };
         assert_eq!(kept(&owned[..2])?, 0, "the views of one photo kept cubes");
         assert!(kept(&plain[..2])? > 0, "two views as two images keep cubes");
+        Ok(())
+    }
+
+    /// The inside votes deeper than `inside` edges (down to `inside_seen`) count only in a cell that
+    /// a map sees through (pxc-j862): behind a plane that every map sees they change nothing; with
+    /// one more map whose surface lies far behind (seeing through the space behind the plane) they
+    /// add to the first bin of cells it sees through, and of no other cell.
+    #[test]
+    fn deeper_inside_votes_count_only_where_a_map_sees_through() -> Result<(), String> {
+        let mut near = plane(4.0, 0.0, 5);
+        near.volume = VolumeBox::axis_aligned([-1.5, -1.0, 3.25], [1.5, 1.0, 5.75]);
+        let mut images: Vec<DepthImage> =
+            maps(&near, &DepthParams::default())?.iter().map(|t| DepthImage::of_samples(&t.map)).collect();
+        // Half an edge of plain inside votes, so the deeper ones start within the volume's coarse cells.
+        let base = OctreeParams { inside: 0.5, inside_seen: 0.0, ..OctreeParams::default() };
+        let deeper = OctreeParams { inside_seen: 8.0, ..base };
+        let header = CandidatesHeader {
+            frame: frame(),
+            work_volume: near.volume,
+            resolution: 0.05,
+            kernel: "test".into(),
+            params: BTreeMap::new(),
+            rejected: 0,
+            voxels: None,
+            pieces: None,
+        };
+        let votes_of = |images: &[DepthImage], params: &OctreeParams| -> Result<(Votes, usize), String> {
+            let p = Prepared::new(images, header.clone(), params, &|| false).map_err(|e| e.to_string())?;
+            let pyramids: Vec<Pyramid> = images.iter().map(|m| Pyramid::new(m, true)).collect();
+            let v =
+                vote(&p.fine, &p.lattice, images, &pyramids, params, &|| false).map_err(|_| "cancelled")?;
+            Ok((v, p.fine.len()))
+        };
+        let (a, _) = votes_of(&images, &base)?;
+        let (b, _) = votes_of(&images, &deeper)?;
+        assert_eq!(a.hist, b.hist, "deeper inside votes counted behind a plane no map sees through");
+        let far = plane(9.0, 0.0, 1);
+        images.extend(maps(&far, &DepthParams::default())?.iter().map(|t| DepthImage::of_samples(&t.map)));
+        let (a, n) = votes_of(&images, &base)?;
+        let (b, _) = votes_of(&images, &deeper)?;
+        let mut more = 0;
+        for i in 0..n {
+            if a.hist[i] != b.hist[i] {
+                assert!(b.through[i] > 0, "cell {i}: deeper inside votes where no map sees through");
+                assert!(
+                    b.hist[i][0] > a.hist[i][0] && b.hist[i][1..] == a.hist[i][1..],
+                    "cell {i}: not the first bin"
+                );
+                more += 1;
+            }
+        }
+        assert!(more > 0, "no cell seen through took the deeper inside votes");
         Ok(())
     }
 }

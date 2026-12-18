@@ -9,7 +9,14 @@
 //! the product alone in its view. The context menu of a node (UI-004) has only actions that are
 //! also in a main menu: Show (View, "Show the selected product"), Add (View, "Add the selected
 //! product to the view": beside the products shown), the export of its kind (File, Export), and
-//! its pin (Tools, "Pin the selected product": no clean-up removes a pinned product).
+//! its pin (Tools, "Pin the selected product": no clean-up removes a pinned product) and, for a
+//! product that is not current, "Make the selected product current" (Tools too: an edit with the
+//! revision the tree was read on, never a view action).
+//!
+//! When the orientation has several components, the block lists them first, each with its
+//! oriented images (W10 "The result has several components"). Selecting one chooses the
+//! component to work on: the next step dialogs take it as their `component`, and the status area
+//! names it. It is view state, not a revision; selecting it again clears the choice.
 
 use std::borrow::Cow;
 
@@ -180,6 +187,8 @@ pub enum TreeKey {
     Block,
     /// A product, by its header.
     Product(String),
+    /// A component of the current orientation, by its local id.
+    Component(u32),
     /// The line that says the block has no product yet.
     Empty,
 }
@@ -267,6 +276,24 @@ fn nodes(shell: &Shell, name: &str, rows: &[ProductRow]) -> Vec<Node> {
     if !open(TreeKey::Block) {
         return out;
     }
+    let components = shell.components();
+    if components.len() > 1 {
+        out.extend(components.into_iter().map(|(id, images)| {
+            let mut label = format!("{} {id} ({} {})", t("Component"), count_text(Some(images)), t("images"));
+            if shell.component == Some(id) {
+                label.push_str(&format!(", {}", t("chosen")));
+            }
+            Node {
+                key: TreeKey::Component(id),
+                label,
+                depth: 2,
+                group: false,
+                open: false,
+                icon: Some(crate::icons::COMPONENT),
+                state: None,
+            }
+        }));
+    }
     if rows.is_empty() {
         out.push(Node {
             key: TreeKey::Empty,
@@ -305,6 +332,7 @@ pub fn project_tree(shell: &mut Shell, ui: &mut Ui) {
     let groups = [TreeKey::Project, TreeKey::Block];
     let mut selection =
         shell.selected.clone().map(|h| Selection::single(TreeKey::Product(h))).unwrap_or_default();
+    let before = selection.clone();
     let listed = List::<TreeKey>::new(shell.tr.t("Project tree").to_owned())
         .select(SelectMode::Single)
         .tree(true)
@@ -325,13 +353,26 @@ pub fn project_tree(shell: &mut Shell, ui: &mut Ui) {
             match key {
                 TreeKey::Project | TreeKey::Block => row.group(node.open),
                 TreeKey::Empty => row.ink(RowInk::Dimmed),
-                TreeKey::Product(_) => row,
+                TreeKey::Product(_) | TreeKey::Component(_) => row,
             }
         });
-    shell.selected = selection.items.iter().find_map(|k| match k {
-        TreeKey::Product(h) => Some(h.clone()),
+    // A component row selected (a click, or the keys) chooses it, or clears a choice of it;
+    // the product selection stays as it was.
+    let component = selection.items.iter().find_map(|k| match k {
+        TreeKey::Component(c) => Some(*c),
         _ => None,
     });
+    if let Some(c) = component {
+        if selection != before {
+            let chosen = if shell.component == Some(c) { None } else { Some(c) };
+            shell.choose_component(chosen);
+        }
+    } else {
+        shell.selected = selection.items.iter().find_map(|k| match k {
+            TreeKey::Product(h) => Some(h.clone()),
+            _ => None,
+        });
+    }
     let product = |shell: &Shell, h: &str| shell.products.iter().find(|p| p.header == h).cloned();
     for event in listed.events {
         match event {
@@ -381,6 +422,9 @@ fn actions_of(shell: &Shell, row: &ProductRow) -> Vec<Action> {
         }
     }
     actions.extend(export_of(&row.kind));
+    if !row.current {
+        actions.push(Action::MakeCurrent);
+    }
     actions.push(Action::Pin);
     actions
 }

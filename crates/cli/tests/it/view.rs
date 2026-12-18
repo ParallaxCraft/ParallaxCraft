@@ -307,7 +307,7 @@ fn frame_loop(project: &std::path::Path, surface: &str, label: &str) -> LoopRepo
                 r.leaves,
                 r.depths,
                 r.held_vertices,
-                (r.drawn_vertices * parallaxcraft_view3d::render::VERTEX_BYTES) >> 20,
+                (r.drawn_vertices * parallaxcraft_view3d::render::FACE_VERTEX_BYTES) >> 20,
                 layer.shows_less()
             );
             assert!(r.drawn_vertices <= budget && r.held_vertices <= budget, "{label} {name} {view}: {r:?}");
@@ -328,7 +328,14 @@ fn frame_loop(project: &std::path::Path, surface: &str, label: &str) -> LoopRepo
                 read_view(&mut fresh, project, &sight, budget, &mut ask);
                 let layers: Vec<Box<dyn Layer>> = vec![Box::new(fresh)];
                 let composition = parallaxcraft_view3d::layer::compose(&layers, |a, b| a == b);
-                match parallaxcraft_view3d::offscreen::render(&composition, camera, None, 800, 500, false) {
+                match parallaxcraft_view3d::offscreen::render(
+                    &composition,
+                    camera,
+                    (None, Default::default()),
+                    800,
+                    500,
+                    false,
+                ) {
                     Ok(image) => {
                         eprintln!(
                             "{label}: first frame (tree read, tiles read, drawn) in {:.3} s on {}: {} pixels",
@@ -341,6 +348,32 @@ fn frame_loop(project: &std::path::Path, surface: &str, label: &str) -> LoopRepo
                     Err(e) => eprintln!("{label}: no adapter draws here: {e}"),
                 }
                 first_frame = Some(t.elapsed().as_secs_f64());
+                // The same frame in each display mode of the surface (pxc-2fno): each draws, and
+                // shaded and wire are not plain.
+                let mut images = Vec::new();
+                for mode in parallaxcraft_commands::view::SurfaceDisplay::ALL {
+                    let t = Instant::now();
+                    let drawn = parallaxcraft_view3d::offscreen::render(
+                        &composition,
+                        camera,
+                        (None, mode),
+                        800,
+                        500,
+                        false,
+                    );
+                    let Ok(image) = drawn else { break };
+                    eprintln!(
+                        "{label}: {} frame in {:.3} s, {} pixels",
+                        mode.word(),
+                        t.elapsed().as_secs_f64(),
+                        image.drawn_pixels()
+                    );
+                    assert!(image.drawn_pixels() > 0, "{label}: {} draws", mode.word());
+                    images.push(image.rgba);
+                }
+                if let [plain, shaded, wire] = &images[..] {
+                    assert!(plain != shaded && plain != wire, "{label}: the modes differ");
+                }
             }
         }
     }
@@ -394,7 +427,11 @@ fn surface_tiles_generated() {
 }
 
 /// M5-08 tier 1 on phone-28: the C8 surface of a kept project (`PXC_VIEW_PROJECT`), else of a
-/// run of phone-28 through C8 here (the example file up to its mesh step, GPU `PXC_EXIT_GPU`).
+/// run of phone-28 through C9 here (the example file up to its orthomosaic step, GPU
+/// `PXC_EXIT_GPU`), drawn plain, shaded and wire. Then the current surface chosen by hand
+/// (pxc-2fno, `products make-current`): with the full surface made current, `orthomosaic make`
+/// with no surface named reads the full one; with the decimated one made current again, it
+/// reads the decimated one.
 /// `cargo test --release -p parallaxcraft-cli --test it surface_tiles_phone28 -- --ignored --nocapture`.
 #[test]
 #[ignore = "tier 1: phone-28 C1 to C8, then its surface in a headless view by levels of detail (M5-08)"]
@@ -404,11 +441,74 @@ fn surface_tiles_phone28() {
     let tmp = tempfile::tempdir().unwrap();
     let project = match std::env::var_os("PXC_VIEW_PROJECT") {
         Some(p) => PathBuf::from(p),
-        None => super::exit::phone28_through(tmp.path(), "decimate"),
+        None => super::exit::phone28_through(tmp.path(), "ortho"),
     };
     let mut client = InProcessClient { node: "test".into(), execution: Execution::Threads { slots: 1 } };
     let list = client.query(Query::ProductsList { project: project.clone() });
     let row = list.products.iter().find(|p| p.kind == "surface" && p.current).expect("a current surface");
     let r = frame_loop(&project, &row.header, "phone-28");
     assert!(r.stored_faces > 0 && r.nodes > 1, "{r:?}");
+    if std::env::var_os("PXC_VIEW_PROJECT").is_none() {
+        current_surface_by_hand(&project);
+    }
+}
+
+/// `products make-current` on a project with a full and a decimated surface: the orthomosaic with
+/// no surface named reads the surface made current.
+fn current_surface_by_hand(project: &std::path::Path) {
+    use parallaxcraft_pipeline::stages::c10_orthomosaic::open;
+    use parallaxcraft_project::OpenMode;
+    use parallaxcraft_types::ContentHash;
+    let p = project_arg(project);
+    let list = || {
+        let (code, r) = cli(&["products", "list", p]);
+        assert_eq!(code, 0, "{r:#}");
+        r
+    };
+    let header_of = |r: &serde_json::Value, kind: &str| -> String {
+        let rows = r["products"].as_array().unwrap();
+        let row = rows.iter().find(|p| p["kind"] == kind);
+        assert!(row.is_some(), "a {kind}: {r:#}");
+        row.and_then(|p| p["header"].as_str()).unwrap_or_default().to_owned()
+    };
+    let current = |r: &serde_json::Value, kind: &str| -> Vec<String> {
+        let rows = r["products"].as_array().unwrap();
+        rows.iter()
+            .filter(|p| p["kind"] == kind && p["current"] == true)
+            .map(|p| p["header"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let r = list();
+    let (full, decimated) = (header_of(&r, "surface"), header_of(&r, "decimated_surface"));
+    let ortho = |id: &str| -> ContentHash {
+        let (code, r) = cli(&["orthomosaic", "make", p, "--request-id", id]);
+        assert_eq!(code, 0, "{r:#}");
+        let stage = r["stages"].as_array().unwrap().iter().find(|s| s["stage"] == "c10").cloned().unwrap();
+        stage["published"].as_str().unwrap().parse().unwrap()
+    };
+    let read_by = |header: &ContentHash| -> Vec<String> {
+        let opened = parallaxcraft_project::Project::open(project, OpenMode::ReadOnly, "test").unwrap();
+        let reader = open(opened.store(), header).unwrap();
+        reader.content.inputs.iter().map(|i| i.hash.to_hex()).collect()
+    };
+    for (chosen, id) in [(&full, "full"), (&decimated, "decimated")] {
+        let at = list()["revision"].as_str().unwrap().to_owned();
+        let args = ["products", "make-current", p, chosen, "--expected-revision", &at, "--request-id", id];
+        let (code, made) = cli(&args);
+        assert_eq!((code, made["status"].as_str()), (0, Some("ok")), "{made:#}");
+        let after = list();
+        let shown = (current(&after, "surface"), current(&after, "decimated_surface"));
+        let want = if chosen == &full {
+            (vec![full.clone()], vec![])
+        } else {
+            (vec![full.clone()], vec![decimated.clone()])
+        };
+        assert_eq!(shown, want, "{id}");
+        let header = ortho(&format!("ortho-{id}"));
+        let inputs = read_by(&header);
+        assert!(inputs.contains(chosen), "{id}: the orthomosaic reads {inputs:?}");
+        let other = if chosen == &full { &decimated } else { &full };
+        assert!(!inputs.contains(other), "{id}: and not the other surface");
+        eprintln!("phone-28: {id} surface made current; the orthomosaic {header} reads it");
+    }
 }

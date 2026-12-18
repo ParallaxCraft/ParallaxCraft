@@ -1059,12 +1059,30 @@ fn load_view(
     let undecodable = |e: &dyn std::fmt::Display| Load::Undecodable(format!("{}/{}: {e}", at.root, at.path));
     let valid = source_mask(env, source, (camera.width, camera.height)).map_err(Load::Failure)?;
     let mask = source.mask.as_ref().zip(valid.as_deref());
-    match packed_view(env, &photo, &DECODE_LIMITS, &camera, view, level, mask) {
+    match packed_view(
+        env,
+        &photo,
+        &DECODE_LIMITS,
+        &camera,
+        view,
+        level,
+        mask,
+        rereads_photo(plan, image, view),
+    ) {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(undecodable(&e)),
         Err(PhotoError::Decode(e)) => Err(undecodable(&e)),
         Err(PhotoError::Failure(f)) => Err(Load::Failure(f)),
     }
+}
+
+/// Whether the stage makes another view of `image`'s photo than `view` (so the decoded photo is
+/// worth keeping in the scratch cache, [`crate::photo::derived`]): a photo with virtual views or
+/// read through views directed at footprints, or a sweep with pass B, which reads the photos at a
+/// finer level than pass A. A photo's one view at one level is made once (pxc-fyhg).
+fn rereads_photo(plan: &StagePlan, image: ImageId, view: &DepthView) -> bool {
+    let one_view = plan.plan.views_of(image).count() == 1 && is_photo_view(view);
+    !one_view || (plan.method.is_sweep() && plan.variant == DepthVariant::AB)
 }
 
 /// The images of a task: the reference view, its planned neighbours in the plan's order (None:

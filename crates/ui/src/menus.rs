@@ -40,7 +40,7 @@ use crate::panes::Pane;
 use crate::shell::{PathAsk, Shell};
 use crate::stages::StageUi;
 use crate::stages::c13::Export;
-use parallaxcraft_commands::view::PointColour;
+use parallaxcraft_commands::view::{PointColour, SurfaceDisplay};
 
 /// The commands of stage entries that go in the Tools menu: they change a product that exists.
 /// A new stage entry of that kind adds its command here.
@@ -121,6 +121,8 @@ pub enum Action {
     TurnFrame,
     /// Colour the points of the shown dense clouds by a display mode (a choice).
     PointColour(PointColour),
+    /// Draw the faces of the shown surfaces in a display mode (a choice).
+    SurfaceDisplay(SurfaceDisplay),
     /// The section cut of the 3D view, through its target facing the view (a switch).
     Cut,
     /// Move the section cut to the target, facing the view as it is now.
@@ -147,6 +149,9 @@ pub enum Action {
     Preferences,
     /// Pin the product selected in the project tree, or take its pin away (a switch).
     Pin,
+    /// Make the product selected in the project tree current for its kind
+    /// (`products.make_current`, an edit).
+    MakeCurrent,
     /// The dialog "Clean up project".
     CleanUp,
     /// The dialog "Use the changed photos" (`images.use_changed`): every photo marked "source
@@ -195,6 +200,9 @@ impl Action {
             Action::PointColour(PointColour::Colour) => "view.points_by_colour",
             Action::PointColour(PointColour::Confidence) => "view.points_by_confidence",
             Action::PointColour(PointColour::Height) => "view.points_by_height",
+            Action::SurfaceDisplay(SurfaceDisplay::Plain) => "view.surface_plain",
+            Action::SurfaceDisplay(SurfaceDisplay::Shaded) => "view.surface_shaded",
+            Action::SurfaceDisplay(SurfaceDisplay::Wire) => "view.surface_wire",
             Action::Cut => "view.section_cut",
             Action::CutToView => "view.section_cut_to_view",
             Action::Inside => "view.inside",
@@ -217,6 +225,7 @@ impl Action {
             Action::Help(HelpPage::Commands) => "help.commands",
             Action::Preferences => "tools.preferences",
             Action::Pin => "products.pin",
+            Action::MakeCurrent => "products.make_current",
             Action::CleanUp => "project.clean",
             Action::UseChanged => "process.use_changed_photos",
             Action::Doctor => "help.doctor",
@@ -249,6 +258,9 @@ impl Action {
             Action::PointColour(PointColour::Colour) => "Colour".into(),
             Action::PointColour(PointColour::Confidence) => "Confidence".into(),
             Action::PointColour(PointColour::Height) => "Height".into(),
+            Action::SurfaceDisplay(SurfaceDisplay::Plain) => "Plain".into(),
+            Action::SurfaceDisplay(SurfaceDisplay::Shaded) => "Shaded".into(),
+            Action::SurfaceDisplay(SurfaceDisplay::Wire) => "Wire".into(),
             Action::Cut => "Section cut".into(),
             Action::CutToView => "Move section cut to the view".into(),
             Action::Inside => "Inside view".into(),
@@ -268,6 +280,7 @@ impl Action {
             Action::Help(HelpPage::Commands) => "Commands…".into(),
             Action::Preferences => "Preferences…".into(),
             Action::Pin => "Pin the selected product".into(),
+            Action::MakeCurrent => "Make the selected product current".into(),
             Action::CleanUp => "Clean up project…".into(),
             Action::UseChanged => "Use the changed photos…".into(),
             Action::Doctor => "Check this workstation".into(),
@@ -316,6 +329,7 @@ impl Action {
             Action::Sensors => Some("sensors.set"),
             Action::Masks => Some("images.masks"),
             Action::Pin => Some("products.pin"),
+            Action::MakeCurrent => Some("products.make_current"),
             Action::CleanUp => Some("project.clean"),
             Action::UseChanged => Some("images.use_changed"),
             Action::Doctor => Some("doctor"),
@@ -330,6 +344,11 @@ impl Action {
             if matches!(self, Action::Pin) && shell.selected.is_none() {
                 return Err("Select a product in the project tree.".into());
             }
+            if matches!(self, Action::MakeCurrent)
+                && let Some(why) = shell.make_current_refusal()
+            {
+                return Err(why);
+            }
             return Ok(());
         }
         match self {
@@ -338,6 +357,7 @@ impl Action {
             }
             Action::CutToView if shell.view.cut.is_none() => Err("The view has no section cut.".into()),
             Action::PointColour(by) => shell.point_mode_refusal(by).map_or(Ok(()), Err),
+            Action::SurfaceDisplay(_) => shell.surface_mode_refusal().map_or(Ok(()), Err),
             Action::OrientFrame | Action::FrameFromView(_) | Action::TurnFrame => {
                 shell.orient_refusal().map_or(Ok(()), Err)
             }
@@ -364,6 +384,7 @@ impl Action {
             Action::EditBox => shell.box_edit,
             Action::TurnFrame => shell.frame_turn,
             Action::PointColour(by) => shell.view.point_colour == by,
+            Action::SurfaceDisplay(by) => shell.view.surface == by,
             Action::Cut => shell.view.cut.is_some(),
             Action::Inside => shell.view.inside,
             Action::Navigation(mode) => shell.navigation == mode,
@@ -431,6 +452,10 @@ fn menus(shell: &Shell) -> Vec<(&'static str, Vec<Entry>)> {
         "Colour points by",
         PointColour::ALL.into_iter().map(|m| Entry::Do(Action::PointColour(m))).collect(),
     ));
+    view.push(Entry::Submenu(
+        "Surface display",
+        SurfaceDisplay::ALL.into_iter().map(|m| Entry::Do(Action::SurfaceDisplay(m))).collect(),
+    ));
     view.push(Entry::Do(Action::Cut));
     view.push(Entry::Do(Action::CutToView));
     view.push(Entry::Do(Action::Inside));
@@ -466,6 +491,7 @@ fn menus(shell: &Shell) -> Vec<(&'static str, Vec<Entry>)> {
     tools.extend(entries(Menu::Tools));
     // What the store keeps: the pin of a product, and the clean-up of what nothing needs.
     tools.push(Entry::Separator);
+    tools.push(Entry::Do(Action::MakeCurrent));
     tools.push(Entry::Do(Action::Pin));
     tools.push(Entry::Do(Action::CleanUp));
     // The reference keeps its preferences at the end of Tools.
@@ -685,6 +711,11 @@ const TOOLBAR: &[&[Action]] = &[
         Action::PointColour(PointColour::Colour),
         Action::PointColour(PointColour::Confidence),
         Action::PointColour(PointColour::Height),
+    ],
+    &[
+        Action::SurfaceDisplay(SurfaceDisplay::Plain),
+        Action::SurfaceDisplay(SurfaceDisplay::Shaded),
+        Action::SurfaceDisplay(SurfaceDisplay::Wire),
     ],
     &[Action::Cut, Action::Inside],
     &[Action::VolumeBox, Action::EditBox, Action::TurnFrame, Action::WorkVolume],

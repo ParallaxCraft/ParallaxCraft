@@ -192,6 +192,7 @@ pub(crate) fn show(shell: &mut Shell, ui: &mut Ui) {
         let (products, small) = composition.drawn.split_at(products);
         let mut list = draw_of(ui, &held, products, small, &shell.view.selection);
         list.cut = shell.view.cut;
+        list.surface = shell.view.surface;
         let fraction = pace(ui, moved.is_some(), shell.preferences.every_point, &list);
         paint(ui, rect, camera, Arc::new(list), fraction);
     }

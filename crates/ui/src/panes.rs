@@ -231,6 +231,7 @@ impl Window {
             Action::FrameFromView(view) => shell.frame_from_view(view),
             Action::TurnFrame => shell.toggle_frame_turn(),
             Action::PointColour(by) => shell.set_point_colour(by),
+            Action::SurfaceDisplay(by) => shell.set_surface_display(by),
             Action::Cut => shell.toggle_cut(),
             Action::CutToView => shell.cut_to_view(),
             Action::Inside => shell.toggle_inside(),
@@ -257,6 +258,7 @@ impl Window {
             Action::Help(page) => self.help = Some(page),
             Action::Preferences => shell.preferences.open(),
             Action::Pin => shell.toggle_pin(),
+            Action::MakeCurrent => shell.make_current(),
             Action::CleanUp => shell.open_cleanup(),
             Action::UseChanged => shell.open_use_changed(Vec::new()),
             Action::Doctor => shell.ask_doctor(None),
@@ -479,6 +481,10 @@ fn status_area(shell: &Shell, ui: &mut Ui) {
         ] {
             ui.separator();
             ui.label(format!("{} {}", t(name), value.unwrap_or(t("not known"))));
+        }
+        if let Some(c) = shell.component {
+            ui.separator();
+            ui.label(format!("{} {c}", t("Working on component")));
         }
         if shell.job_running() {
             ui.separator();

@@ -12,7 +12,7 @@
 //! | `c03.plan` | required | one | the input of the method from the image list and the matches, the components of the accepted view graph, the adjustment groups ([`OrientPlan`], in the form of [`PLAN_SCHEMA`]) |
 //! | `c03.reconstruct` | required; a chain of segments | one chain for each component of the view graph | a segment state ([`crate::stage::put_segment`]) of the reconstruction of the component: poses, its own calibration copy, points ([`parallaxcraft_sfm::ReconRecord`], with the growth state while the chain goes on, and the finished reconstructions of the starts before the current one) |
 //! | `c03.links` | required | one, after every reconstruction chain | the link decision on the geometry built without the provisional links, and the check of the stationary candidates ([`parallaxcraft_sfm::link`]: the link-decision record; when it joined parts or tracks or checked candidates, the plan with its tracks built again and the parts after the joins; [`LinkOutput`]) |
-//! | `c03.adjust` | required; a chain of segments | one chain for each adjustment group (of the parts after the joins, when the link task joined any) | a segment state: the state of the end sequence after a round ([`EndState`]); at the end, converged and checked components, or the reason ([`GroupOutcome`]); the last segment also verifies again the ordinary links of a sensor whose calibration changed past the stated amount (it reads their stored candidates and verified pairs, [`again`]), runs the track extension with known poses on the published components (it reads their C1 feature sets), and the end sequence again on the tracks extended or added ([`parallaxcraft_sfm::adjust_after_end`]) |
+//! | `c03.adjust` | required; a chain of segments | one chain for each adjustment group (of the parts after the joins, when the link task joined any) | a segment state: the state of the end sequence after a round, or inside the solve of a round ([`EndState`], [`parallaxcraft_sfm::SolveCut`]); at the end, converged and checked components, or the reason ([`GroupOutcome`]); the last segment also verifies again the ordinary links of a sensor whose calibration changed past the stated amount (it reads their stored candidates and verified pairs, [`again`]), runs the track extension with known poses on the published components (it reads their C1 feature sets), and the end sequence again on the tracks extended or added ([`parallaxcraft_sfm::adjust_after_end`]) |
 //!
 //! References (plans/fv/platform.md §3.4): a segment envelope needs its state; the link output
 //! needs its joined plan and parts; the review names a continued orientation's base, and a
@@ -29,7 +29,12 @@
 //! `stalled` (no valid first start), or
 //! at the maximum length [`parallaxcraft_sfm::Params::growth_max_segments`] `maximum_length`,
 //! with the images that still wait not oriented (`segment_limit`). An adjustment segment is one
-//! round of the end sequence; the chain ends `converged` (a settled set), `maximum_length` (the
+//! round of the end sequence; where a solve of the group's size takes longer than about
+//! [`SOLVE_SECONDS_PER_SEGMENT`], a segment ends inside it after a fixed number of attempted
+//! steps (the task parameter `solve_steps`, from the size and the method, [`Adjustment::solve_steps`];
+//! not a setting), and the next segment continues the solve from its stored state to the same
+//! bits (pxc-zxvj); the chain's maximum length counts those segments ([`adjust_chain_max`]). The
+//! chain ends `converged` (a settled set), `maximum_length` (the
 //! last round published a set that did not settle), the solver's stop (`stalled`, `singular`,
 //! `maximum_length`), or `stalled` (no publication). Each state holds what an equal
 //! continuation needs, so a stop after any segment resumes to the product of a run with no
@@ -127,7 +132,7 @@ use crate::workflow::TIE_POINT_LIMIT;
 
 /// The version of the three kinds: the method of `parallaxcraft-sfm`, its parameters, and the
 /// checks. Raise it when any of them changes.
-pub const KERNEL_VERSION: u32 = 42;
+pub const KERNEL_VERSION: u32 = 43;
 /// The reservation of a segment of either chain: its poses, points and solves run side by side,
 /// with the same result on any number of threads, so it declares the whole node
 /// ([`Resources::TASK_PARALLEL`]; plans/fv/platform.md §3.10 rule 4). The chains of a block of
@@ -176,6 +181,11 @@ pub const TRIAL_REDUCED_ENV: &str = "PXC_TRIAL_REDUCED";
 /// tasks' `tie_limit` parameter; production runs never set it (the budget chooses,
 /// [`adjustment_for`]), and it is not a setting.
 pub const TRIAL_TIE_LIMIT_ENV: &str = "PXC_TRIAL_TIE_LIMIT";
+/// The internal trial switch of the cut of the adjustment solves (pxc-zxvj): set to a number of
+/// attempted steps, every adjustment chain ends a segment after that many steps of a solve also
+/// where a whole solve fits its time ([`Adjustment::solve_steps`]). In the keys through the
+/// tasks' `solve_steps` parameter; production runs never set it, and it is not a setting.
+pub const TRIAL_SOLVE_STEPS_ENV: &str = "PXC_TRIAL_SOLVE_STEPS";
 /// Per point and per observation of the whole tie-point set of a group whose adjustment uses
 /// fewer ([`reduced_chain_memory`]): what every segment holds beside the reduced problem (the
 /// reconstructions of the group as read, the published points and their review, the outcome
@@ -569,6 +579,7 @@ const STATE_POINTS: u32 = 3;
 const STATE_ACTIVE: u32 = 4;
 const STATE_KEPT_OUT: u32 = 5;
 const STATE_REFUSED: u32 = 6;
+const STATE_PASSED: u32 = 7;
 const STATE_COUNT_LEN: usize = 8;
 const STATE_POINT_LEN: usize = 40;
 const STATE_ACTIVE_LEN: usize = 4;
@@ -585,13 +596,15 @@ const STATE_PAIR_LEN: usize = 8;
 /// | `active` | image `u32`, by point, in the order of its active set |
 /// | `kept_out` | track `u32`, image `u32` (the end state only) |
 /// | `refused` | track index `u32`, component `u32`: the tracks whose triangulation the last revival of growth refused ([`parallaxcraft_sfm::GrowthState::refused`]; a reconstruction state only) |
-const STATE_CHUNKS: [ChunkSpec; 6] = [
+/// | `passed` | track `u32`, image `u32`: the observations that passed the check of the round before a solve that a segment cut ([`parallaxcraft_sfm::SolveCut::passed`]; the end state only, empty with no cut) |
+const STATE_CHUNKS: [ChunkSpec; 7] = [
     plan_chunk(STATE_HEADER, "state", None),
     plan_chunk(STATE_COUNTS, "counts", Some(STATE_COUNT_LEN as u64)),
     plan_chunk(STATE_POINTS, "points", Some(STATE_POINT_LEN as u64)),
     plan_chunk(STATE_ACTIVE, "active", Some(STATE_ACTIVE_LEN as u64)),
     plan_chunk(STATE_KEPT_OUT, "kept_out", Some(STATE_PAIR_LEN as u64)),
     plan_chunk(STATE_REFUSED, "refused", Some(STATE_PAIR_LEN as u64)),
+    plan_chunk(STATE_PASSED, "passed", Some(STATE_PAIR_LEN as u64)),
 ];
 
 /// The state of a reconstruction segment ([`ReconRecord`]); its point lists are those of the
@@ -607,14 +620,22 @@ pub const RECONSTRUCTION_SCHEMA: Schema = Schema {
     record_order: "point lists depth first: a record, then its earlier starts; points in the order of the list; refused tracks in ascending order",
 };
 
-/// The state of the end sequence between two rounds ([`EndState`]): one point list, and the
-/// observations kept out.
+/// The state of the end sequence between two segments ([`EndState`]): its point list, and the
+/// points of a cut solve as a second list when it has one ([`parallaxcraft_sfm::SolveCut`]);
+/// the observations kept out, and those that passed the check before a cut solve.
 pub const END_SCHEMA: Schema = Schema {
     kind: END_KIND,
-    version: 2,
-    chunks: &[STATE_CHUNKS[0], STATE_CHUNKS[1], STATE_CHUNKS[2], STATE_CHUNKS[3], STATE_CHUNKS[4]],
+    version: 3,
+    chunks: &[
+        STATE_CHUNKS[0],
+        STATE_CHUNKS[1],
+        STATE_CHUNKS[2],
+        STATE_CHUNKS[3],
+        STATE_CHUNKS[4],
+        STATE_CHUNKS[6],
+    ],
     max_references: 0,
-    record_order: "points in the order of the state; kept-out observations in the order of the state",
+    record_order: "points in the order of the state, then those of the cut solve in the order of its problem; kept-out and passed observations in the order of the state",
 };
 
 /// The outcome of a group's end sequence ([`GroupOutcome`]): the point lists of its
@@ -723,17 +744,19 @@ fn state_error(detail: impl std::fmt::Display) -> TaskFailure {
 
 /// The chunk of pairs of a state schema: the kept-out observations of an end state, or the
 /// refused tracks of a reconstruction state.
-fn pair_chunk(schema: &Schema) -> Option<u32> {
-    schema.chunks.iter().map(|c| c.id).find(|id| [STATE_KEPT_OUT, STATE_REFUSED].contains(id))
+fn pair_chunks(schema: &Schema) -> Vec<u32> {
+    let pairs = [STATE_KEPT_OUT, STATE_REFUSED, STATE_PASSED];
+    schema.chunks.iter().map(|c| c.id).filter(|id| pairs.contains(id)).collect()
 }
 
 /// Writes a state of [`STATE_CHUNKS`]: its header (the value with its point lists taken out),
-/// the point arrays, and the pairs of the schema's pair chunk ([`pair_chunk`]) when it has one.
+/// the point arrays, and the pairs of each pair chunk of the schema ([`pair_chunks`]), in its
+/// order.
 fn put_state<T: Serialize>(
     store: &dyn ArtifactStore,
     scope: &TempScope,
     schema: &Schema,
-    (header, arrays, pairs): (&T, PointArrays, &[(u32, u32)]),
+    (header, arrays, pairs): (&T, PointArrays, &[&[(u32, u32)]]),
 ) -> Result<ContentHash, TaskFailure> {
     let json = parallaxcraft_types::canonical::to_canonical_json(header).map_err(state_error)?;
     let mut w = ContainerWriter::new(schema.kind, schema.version).map_err(state_error)?;
@@ -742,27 +765,30 @@ fn put_state<T: Serialize>(
         .and_then(|w| w.chunk(STATE_POINTS, arrays.total, arrays.points))
         .and_then(|w| w.chunk(STATE_ACTIVE, arrays.active_total, arrays.active))
         .map_err(state_error)?;
-    match pair_chunk(schema) {
-        Some(id) => {
-            let bytes: Vec<u8> =
-                pairs.iter().flat_map(|(a, b)| [a.to_le_bytes(), b.to_le_bytes()]).flatten().collect();
-            w.chunk(id, pairs.len() as u64, bytes).map_err(state_error)?;
-        }
-        None if !pairs.is_empty() => return Err(state_error("pairs for a schema with no pair chunk")),
-        None => {}
+    let ids = pair_chunks(schema);
+    if ids.len() != pairs.len() {
+        return Err(state_error(format!("{} pair lists for {} pair chunks", pairs.len(), ids.len())));
+    }
+    for (id, pairs) in ids.into_iter().zip(pairs) {
+        let bytes: Vec<u8> =
+            pairs.iter().flat_map(|(a, b)| [a.to_le_bytes(), b.to_le_bytes()]).flatten().collect();
+        w.chunk(id, pairs.len() as u64, bytes).map_err(state_error)?;
     }
     let (_, bytes) = w.finish().map_err(state_error)?;
     Ok(store.put(scope, &bytes, NameRule::Container)?.name)
 }
 
+/// The elements of a pair chunk.
+type Pairs = Vec<(u32, u32)>;
+
 /// Reads a state of [`put_state`], checked: its header, and a reader of its point lists that
-/// the caller fills them from; the pairs of the schema's pair chunk when it has one.
+/// the caller fills them from; the pairs of each pair chunk of the schema, in its order.
 fn get_state<T: serde::de::DeserializeOwned>(
     store: &dyn ArtifactStore,
     name: &ContentHash,
     schema: &Schema,
     fill: impl FnOnce(&mut T, &mut PointLists<'_>) -> Result<(), String>,
-) -> Result<(T, Vec<(u32, u32)>), TaskFailure> {
+) -> Result<(T, Vec<Pairs>), TaskFailure> {
     let bad = |e: String| wrong_input(format!("the state {name}: {e}"));
     let head = store.head(name, &READ_BUDGET)?;
     schema.check_head(&head).map_err(|e| bad(e.to_string()))?;
@@ -775,12 +801,18 @@ fn get_state<T: serde::de::DeserializeOwned>(
         active: active.as_chunks().0.iter(),
     };
     fill(&mut value, &mut lists).and_then(|()| lists.finish()).map_err(bad)?;
-    let pairs = if let Some(id) = pair_chunk(schema) {
+    let mut pairs = Vec::new();
+    for id in pair_chunks(schema) {
         let bytes = chunk(id)?;
-        bytes.as_chunks::<STATE_PAIR_LEN>().0.iter().map(|r| (words::<2>(r)[0], words::<2>(r)[1])).collect()
-    } else {
-        vec![]
-    };
+        pairs.push(
+            bytes
+                .as_chunks::<STATE_PAIR_LEN>()
+                .0
+                .iter()
+                .map(|r| (words::<2>(r)[0], words::<2>(r)[1]))
+                .collect(),
+        );
+    }
     Ok((value, pairs))
 }
 
@@ -793,7 +825,7 @@ pub fn put_reconstruction(
     let mut arrays = PointArrays::default();
     arrays.push_record(&mut record)?;
     let refused = record.growth.as_mut().map(|g| std::mem::take(&mut g.refused)).unwrap_or_default();
-    put_state(store, scope, &RECONSTRUCTION_SCHEMA, (&record, arrays, &refused))
+    put_state(store, scope, &RECONSTRUCTION_SCHEMA, (&record, arrays, &[&refused]))
 }
 
 /// Reads the state of a reconstruction segment, checked.
@@ -801,8 +833,9 @@ pub fn read_reconstruction(
     store: &dyn ArtifactStore,
     name: &ContentHash,
 ) -> Result<ReconRecord, TaskFailure> {
-    let (mut record, refused) =
+    let (mut record, mut pairs) =
         get_state(store, name, &RECONSTRUCTION_SCHEMA, |r: &mut ReconRecord, lists| lists.fill_record(r))?;
+    let refused = pairs.pop().unwrap_or_default();
     match record.growth.as_mut() {
         Some(g) => g.refused = refused,
         None if !refused.is_empty() => {
@@ -821,17 +854,34 @@ pub fn put_end_state(
 ) -> Result<ContentHash, TaskFailure> {
     let mut arrays = PointArrays::default();
     arrays.push(std::mem::take(&mut state.points))?;
+    let mut passed = Vec::new();
+    if let Some(cut) = state.cut.as_mut() {
+        arrays.push(std::mem::take(&mut cut.points))?;
+        passed = std::mem::take(&mut cut.passed);
+    }
     let kept_out = std::mem::take(&mut state.kept_out);
-    put_state(store, scope, &END_SCHEMA, (&state, arrays, &kept_out))
+    put_state(store, scope, &END_SCHEMA, (&state, arrays, &[&kept_out, &passed]))
 }
 
 /// Reads the state of the end sequence, checked.
 pub fn read_end_state(store: &dyn ArtifactStore, name: &ContentHash) -> Result<EndState, TaskFailure> {
-    let (mut state, kept_out) = get_state(store, name, &END_SCHEMA, |s: &mut EndState, lists| {
+    let (mut state, pairs) = get_state(store, name, &END_SCHEMA, |s: &mut EndState, lists| {
         s.points = lists.next_list()?;
+        if let Some(cut) = s.cut.as_mut() {
+            cut.points = lists.next_list()?;
+        }
         Ok(())
     })?;
+    let [kept_out, passed]: [Vec<(u32, u32)>; 2] =
+        pairs.try_into().map_err(|_| wrong_input(format!("the state {name}: not two pair lists")))?;
     state.kept_out = kept_out;
+    match state.cut.as_mut() {
+        Some(cut) => cut.passed = passed,
+        None if !passed.is_empty() => {
+            return Err(wrong_input(format!("the state {name}: passed observations with no cut solve")));
+        }
+        None => {}
+    }
     Ok(state)
 }
 
@@ -1860,6 +1910,47 @@ pub fn reduced_chain_memory(
         .saturating_add(all.observations.saturating_mul(HELD_MEMORY_PER_OBSERVATION))
 }
 
+/// The time of one segment of an adjustment chain whose solves are cut (plans/fv/jobs.md §4.3
+/// "Long sequential work is a chain of segments": a segment ends at a fixed number of attempted
+/// solver iterations, sized for about 10 minutes at the planned problem size; never at a time, so
+/// the keys do not depend on the speed of a node; pxc-zxvj). A task lost inside a long solve
+/// repeats at most this much of it, not its whole round.
+pub const SOLVE_SECONDS_PER_SEGMENT: u64 = 600;
+/// The attempted steps a second of a solve times its observations, per method of the reduced
+/// system: the block of the tier-1 bench of `crates/ba` (plans/speed.md §S4 decision 4: 6 × 100
+/// images, 1,283,010 observations, one job of 16 cores; factored 58 steps in 83 s, matrix-free
+/// 200 steps in 2,099 s). A larger factored problem fills its factor more and takes longer a
+/// step; the segment is then longer, not shorter.
+pub const SOLVE_RATE_FACTORED: u64 = 1_283_010 * 58 / 83;
+pub const SOLVE_RATE_MATRIX_FREE: u64 = 1_283_010 * 200 / 2_099;
+
+/// The task parameter of the attempted solver steps of one adjustment segment
+/// ([`Adjustment::solve_steps`]); absent: a segment is a whole round.
+const PARAM_SOLVE_STEPS: &str = "solve_steps";
+
+/// The fixed maximum length of a group's adjustment chain: a segment for each round of the end
+/// sequence, more for a round whose solve is cut after `steps` attempted steps (its last
+/// segment can begin at the step limit), and under a kept base twice the rounds (they begin
+/// again with the kept part alone after a failed scoped solve, [`parallaxcraft_sfm::end_round`]).
+fn adjust_chain_max(params: &parallaxcraft_sfm::Params, steps: Option<u32>, kept_base: bool) -> u32 {
+    let rounds = params.end_rounds as u32 * if kept_base { 2 } else { 1 };
+    let per_round = steps.map_or(1, |n| params.solve.max_iterations as u32 / n.max(1) + 1);
+    rounds.saturating_mul(per_round)
+}
+
+/// The attempted solver steps of one segment of an adjustment task ([`PARAM_SOLVE_STEPS`]).
+fn solve_steps_of(params: &BTreeMap<String, String>) -> Result<Option<u32>, TaskFailure> {
+    params
+        .get(PARAM_SOLVE_STEPS)
+        .map(|v| {
+            v.parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| wrong_input(format!("{PARAM_SOLVE_STEPS} {v}")))
+        })
+        .transpose()
+}
+
 /// How a group's final adjustment runs: the method of its reduced system, and a lower tie-point
 /// limit when the whole set does not fit ([`adjustment_for`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1869,6 +1960,19 @@ pub struct Adjustment {
 }
 
 impl Adjustment {
+    /// The attempted solver steps of one segment of the group's adjustment chain, sized for
+    /// [`SOLVE_SECONDS_PER_SEGMENT`] at the size it adjusts and its method; `None` where a whole
+    /// solve fits (a segment is then a whole round of the end sequence).
+    pub fn solve_steps(self, size: ComponentSize, max_iterations: usize) -> Option<u32> {
+        let observations = self.rung.map_or(size.observations, |r| r.observations).max(1);
+        let rate = match self.reduced {
+            ReducedMethod::Factored => SOLVE_RATE_FACTORED,
+            ReducedMethod::MatrixFree => SOLVE_RATE_MATRIX_FREE,
+        };
+        let steps = (SOLVE_SECONDS_PER_SEGMENT * rate / observations).max(1);
+        (steps < max_iterations as u64).then_some(steps as u32)
+    }
+
     /// The parameters of the group's adjustment task: the size it adjusts (with a rung, the
     /// kept tracks, and the whole set apart), the plan it reads, the method, the limit.
     fn params(self, size: ComponentSize, plan_observations: u64) -> Vec<(String, String)> {
@@ -1954,6 +2058,16 @@ fn tie_limit_trial() -> Result<Option<u32>, StageError> {
             .parse()
             .map(Some)
             .map_err(|_| StageError::Invalid(format!("{TRIAL_TIE_LIMIT_ENV}={text}: a whole number"))),
+    }
+}
+
+/// The steps the internal trial [`TRIAL_SOLVE_STEPS_ENV`] asks for.
+fn solve_steps_trial() -> Result<Option<u32>, StageError> {
+    match std::env::var(TRIAL_SOLVE_STEPS_ENV) {
+        Err(_) => Ok(None),
+        Ok(text) => text.parse().ok().filter(|n| *n > 0).map(Some).ok_or_else(|| {
+            StageError::Invalid(format!("{TRIAL_SOLVE_STEPS_ENV}={text}: a positive whole number"))
+        }),
     }
 }
 
@@ -2470,7 +2584,11 @@ impl TaskKind for AdjustTask {
             return Err(wrong_input("the plan, then the reconstructions"));
         };
         let mut plan = read_plan(env.store(), plan)?;
-        let (index, _) = segment_of(self, input, plan.params.end_rounds as u32)?;
+        // `base` = `adjust`: the ordinary end sequence, the base gives start values only.
+        let keep = input.params.get(BASE).map(String::as_str) != Some(BASE_ADJUST);
+        let steps = solve_steps_of(&input.params)?;
+        let planned = adjust_chain_max(&plan.params, steps, keep && plan.input.base.is_some());
+        let (index, _) = segment_of(self, input, planned)?;
         let members =
             plan.groups.get(g).cloned().ok_or_else(|| wrong_input(format!("the plan has no group {g}")))?;
         // Fewer tie points (plans/fv/sparse.md §5.6): the tracks the lower limit leaves out are
@@ -2519,8 +2637,6 @@ impl TaskKind for AdjustTask {
             return put_segment(env.store(), env.scope(), ChainStatus::Stalled, state);
         }
         let params = plan.params.with_reduced(reduced_param(input)?);
-        // `base` = `adjust`: the ordinary end sequence, the base gives start values only.
-        let keep = input.params.get(BASE).map(String::as_str) != Some(BASE_ADJUST);
         let ctx = if keep {
             parallaxcraft_sfm::Ctx::new(&plan.input, &params)
         } else {
@@ -2530,10 +2646,11 @@ impl TaskKind for AdjustTask {
             None => parallaxcraft_sfm::end_begin(&ctx, &parts),
             Some(p) => read_end_state(env.store(), &continued(env.store(), p)?)?,
         };
-        if state.round != index {
-            return Err(wrong_input(format!("segment {index} read the state before round {}", state.round)));
+        if state.segment != index {
+            return Err(wrong_input(format!("segment {index} read the state of segment {}", state.segment)));
         }
-        let end = parallaxcraft_sfm::end_round(&ctx, &state).map_err(wrong_input)?;
+        let end =
+            parallaxcraft_sfm::end_round(&ctx, &state, steps.map(|n| n as usize)).map_err(wrong_input)?;
         env.check_cancel()?;
         match end {
             RoundEnd::Continue(next) => {
@@ -2640,12 +2757,15 @@ fn adjust_round(
     };
     let (plan, read) = joined.as_ref().map_or((plan, read), |(p, r, _)| (p, *r));
     let (budget, forced, trial) = (inputs.budget, reduced_forced()?, tie_limit_trial()?);
+    let steps_trial = solve_steps_trial()?;
     let base = base_param(inputs, plan)?;
     let mut tasks = Vec::new();
     for (g, members) in plan.groups.iter().enumerate() {
         let size = group_size(plan, members);
         let ladder = plan.reductions.get(g).map_or(&[][..], Vec::as_slice);
         let adjustment = adjustment_for(size, ladder, read, &budget, forced, trial)?;
+        let steps = steps_trial.or(adjustment.solve_steps(size, plan.params.solve.max_iterations));
+        let kept_base = base.as_ref().is_some_and(|(_, word)| word == BASE_KEEP);
         let (inputs, after) = match &joined {
             None => (vec![output], members.iter().map(|k| format!("reconstruct-{k}")).collect()),
             Some((_, _, j)) => {
@@ -2667,9 +2787,10 @@ fn adjust_round(
             after,
             after_items: vec![],
             params: BTreeMap::from_iter(
-                [("max".to_string(), plan.params.end_rounds.to_string())]
+                [("max".to_string(), adjust_chain_max(&plan.params, steps, kept_base).to_string())]
                     .into_iter()
                     .chain(adjustment.params(size, read))
+                    .chain(steps.map(|n| (PARAM_SOLVE_STEPS.to_string(), n.to_string())))
                     .chain(base.clone()),
             ),
         });
@@ -3295,6 +3416,7 @@ fn build_parts(
                 inner_iterations: s.inner_iterations,
                 inner_limited: s.inner_limited,
                 inner_failed: s.inner_failed,
+                cuts: s.cuts,
             })
             .collect();
         let sensor = |s: usize| plan.sensors.get(s).copied().ok_or_else(|| format!("no sensor {s}"));
@@ -3952,9 +4074,66 @@ mod tests {
             solves: vec![],
             kept_out: vec![(4, 1), (8, 2)],
             fallback: None,
+            segment: 4,
+            cut: None,
         };
         let name = put_end_state(&store, &scope, state.clone()).unwrap();
         assert_eq!(read_end_state(&store, &name).unwrap(), state);
+        // With a cut solve (pxc-zxvj): its points and passed observations in arrays, every value
+        // of its solver state exact (the infinite scale of least squares too).
+        let solver = parallaxcraft_ba::SolveState {
+            gauges: vec![parallaxcraft_ba::ComponentGauge::Internal {
+                reference: 0,
+                scale: 1,
+                distance: 0.1,
+            }],
+            bases: vec![None, Some(nalgebra::Matrix3x2::new(1.0, 0.0, 0.0, 1.0 / 3.0, 0.0, -0.5))],
+            loss: parallaxcraft_ba::Loss::LEAST_SQUARES,
+            start_cost: 1e3 / 7.0,
+            lambda: 1e-4,
+            nu: 2.0,
+            iterations: 7,
+            accepted: 5,
+            rejected_in_a_row: 1,
+            last_step_small: false,
+            forcing: Some((0.1, 1e-3 / 3.0)),
+            inner: parallaxcraft_ba::InnerReport {
+                solves: 7,
+                iterations: 90,
+                limited: 2,
+                failed: 0,
+                residual: 0.3,
+            },
+            point_damping: vec![(3, 4.0)],
+            flat: vec![(142.0, 1e-9)],
+            edge: Some((vec![2, 5], 142.5)),
+        };
+        let cut = parallaxcraft_sfm::SolveCut {
+            candidates: vec![(0, vec![FrameTerm::F, FrameTerm::K1])],
+            free: vec![(0, vec![FrameTerm::F])],
+            held: Some(vec![(
+                0,
+                vec![(FrameTerm::K1, parallaxcraft_ba::analysis::HoldReason::NullDirection)],
+            )]),
+            rejected_before: 3,
+            passed: (0..1000u32).map(|t| (t, t % 3)).collect(),
+            sensors: vec![parallaxcraft_types::sensor::FrameTerms { f: 1000.0 / 3.0, ..Default::default() }],
+            cameras: vec![(parallaxcraft_sfm::pose_bits(&Pose::identity()), [0.1, -0.2], 1.0 / 7.0)],
+            cuts: 2,
+            points: (0..50u32)
+                .map(|t| PointRecord {
+                    track: t,
+                    component: 0,
+                    x: [t as f64 / 3.0, 1.0, -2.0],
+                    active: vec![],
+                    on: true,
+                })
+                .collect(),
+            solver,
+        };
+        let cut_state = EndState { cut: Some(Box::new(cut)), ..state.clone() };
+        let name = put_end_state(&store, &scope, cut_state.clone()).unwrap();
+        assert_eq!(read_end_state(&store, &name).unwrap(), cut_state);
 
         // A state whose point lists name more points than it holds.
         let json = parallaxcraft_types::canonical::to_canonical_json(&record).unwrap();

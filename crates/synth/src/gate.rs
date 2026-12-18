@@ -343,6 +343,11 @@ const STUDY_TOLERANCES: [(&str, &str, f64); 6] = [
     ("camera_model", "projection_p95_px", 0.01),
 ];
 
+/// The families whose held-out bar the development study sets, not the fixed 1 px of
+/// plans/fv/evaluation.md §8.4: in the corridor C1 finds the same wall points too rarely over the
+/// long forward steps for any C3 method to reach 1 px (owner decision on pxc-d5kg, 2026-12-16).
+const HELDOUT_FROM_STUDY: [&str; 1] = ["corridor"];
+
 /// The thresholds that a development study proposes, per family, for the acceptance runs, and a
 /// note for each tolerance that it could not set:
 ///
@@ -354,9 +359,10 @@ const STUDY_TOLERANCES: [(&str, &str, f64); 6] = [
 ///   expected refusal no reconstruction with translation;
 /// - the tolerances that the plan leaves to the study (centre and rotation median and 95th
 ///   percentile; total projection error RMS and 95th percentile where a complete calibration is
-///   expected): twice the development value, rounded up to two significant digits, never below a
-///   floor (1e-6 scene units, 1e-4°, 0.01 px) so that an exact development result does not make
-///   a zero bar.
+///   expected; the held-out median of [`HELDOUT_FROM_STUDY`]): twice the development value,
+///   rounded up to two significant digits, never below a floor (1e-6 scene units, 1e-4°,
+///   0.01 px; 1 px for the held-out median, the §8.4 target) so that an exact development result
+///   does not make a zero bar.
 ///
 /// A family whose development run gave no value for a tolerance gets none: an unset threshold
 /// is never a pass, so the family cannot pass until a development study sets it.
@@ -388,8 +394,10 @@ pub fn propose(
             put("orientation", "focal_error", Some(0.002), None, source);
         }
         if f.heldout {
-            let median = fixed("Synthetic sets: held-out median below 1 px at the stated noise");
-            put("orientation", "heldout_median_px", Some(1.0), None, median);
+            if !HELDOUT_FROM_STUDY.contains(&fam.as_str()) {
+                let median = fixed("Synthetic sets: held-out median below 1 px at the stated noise");
+                put("orientation", "heldout_median_px", Some(1.0), None, median);
+            }
             let coverage = fixed("Synthetic sets: with the observation coverage of the manifest");
             put("orientation", "heldout_coverage", None, Some(0.95), coverage);
         }
@@ -413,7 +421,12 @@ pub fn propose(
         }
         let mut unset = Vec::new();
         let mut why = BTreeMap::new();
-        for (case, name, floor) in STUDY_TOLERANCES {
+        let heldout = (f.heldout && HELDOUT_FROM_STUDY.contains(&fam.as_str())).then_some((
+            "orientation",
+            "heldout_median_px",
+            1.0,
+        ));
+        for (case, name, floor) in STUDY_TOLERANCES.into_iter().chain(heldout) {
             if case == "camera_model" && !calibration {
                 continue;
             }
@@ -603,6 +616,7 @@ mod tests {
             ("plane".to_string(), vec![facts(false, true, true, true)]),
             ("hard-pure-rotation".to_string(), vec![facts(true, true, true, true)]),
             ("hard-plane-nadir".to_string(), vec![facts(false, false, true, true)]),
+            ("corridor".to_string(), vec![facts(false, true, false, true)]),
             (
                 "lens-wide-fisheye".to_string(),
                 vec![
@@ -634,6 +648,7 @@ mod tests {
             ),
             record("camera_model@dev-plane", &[("projection_rms_px", 0.6)], record::State::Reported),
             record("orientation@dev-hard-plane-nadir", &[], failed.clone()),
+            record("orientation@dev-corridor", &[("heldout_median_px", 2.041)], record::State::Reported),
             Record {
                 profile: Some("full".into()),
                 ..record(
@@ -655,6 +670,11 @@ mod tests {
         assert_eq!(bar("plane", "camera_model.projection_rms_px"), Some((Some(1.2), None)));
         assert_eq!(bar("plane", "orientation.focal_error"), Some((Some(0.002), None)));
         assert_eq!(bar("plane", "orientation.heldout_median_px"), Some((Some(1.0), None)));
+        // The corridor's held-out bar is a study tolerance (pxc-d5kg), the others keep 1 px.
+        assert_eq!(bar("corridor", "orientation.heldout_median_px"), Some((Some(4.1), None)));
+        assert!(
+            family["corridor"]["orientation.heldout_median_px"].source.starts_with("M1 development study")
+        );
 
         let refusal: Vec<_> = family["hard-pure-rotation"].keys().collect();
         assert_eq!(refusal, ["orientation.reconstructions_with_translation"]);

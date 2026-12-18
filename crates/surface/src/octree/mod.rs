@@ -9,7 +9,8 @@
 //!    work volume: small near the samples, large in the empty space around them.
 //! 2. **Histograms** ([`vote`]). Every map votes in every leaf it sees: free space in front of
 //!    its surface, a signed distance in a band of `sigma` sample radii around it, and behind it
-//!    the inside bin for a few cells (`inside`).
+//!    the inside bin for a few cells (`inside`), and deeper (`inside_seen`) in a cell that a map
+//!    sees through.
 //! 3. **Solve** ([`solve`]). TGV-L1 by a preconditioned primal-dual iteration, coarse to fine:
 //!    the tree cut at every `level_step`-th level from `coarsest` to the deepest, each cut started
 //!    from the one before (the first from 0), `iterations` steps each. A coarse cell that is not
@@ -156,6 +157,11 @@ pub struct OctreeParams {
     /// Behind the band a map votes inside (the first bin, `behind_weight`) down to this many cell
     /// edges and 1.5 bands behind its surface; 0: no vote behind the band.
     pub inside: f64,
+    /// In a cell that a map sees through (its surface lies further behind: it votes free space
+    /// there) the maps vote inside down to this many cell edges and 1.5 bands when that is more
+    /// than `inside`: contested space, where maps whose depths spread behind the surface carve it
+    /// back. Elsewhere the deeper votes would only grow the inside into space no map voted on.
+    pub inside_seen: f64,
     /// How a map votes in a cell: 0, the pixel at most the cell's edge from the nearest-depth
     /// pyramid, the band in sample radii at level 0 and pixels above; 1, the reference rule
     /// ([`vote`]: a weight-averaged pyramid read bilinear with its pixel a quarter to a half of
@@ -299,6 +305,22 @@ impl Default for OctreeParams {
             // rest, 2 edges give 50.59 / 0.965, 3 50.91 / 0.966, 3.5 51.23 / 0.966; 4.4 (the
             // reference's 8 R) fills the foot of the T-SURF-1 box from the cameras behind it.
             inside: 3.5,
+            // pxc-j862: deeper inside votes everywhere (inside 8) gain gopro-415 but cost phone-28:
+            // on both they move coarse surface (leaf levels 8-12, mostly no map agrees) forward. On
+            // gopro-415 that surface lies behind the reference mesh (maps that spread in depth carve
+            // it back), on phone-28 it lies where no map voted and goes past it. Counted only in cells
+            // that a map sees through (contested), they keep part of the gain and nearly none of the
+            // loss. Measured (area / accuracy / completeness within 2 cells by area, near-fixed
+            // accuracy): phone-28 C8 alone, the reference's maps 47.51 / 0.8959 / 0.7446 / 0.9148 ->
+            // 47.64 / 0.8942 / 0.7454 / 0.9144 (inside 8: 47.54 / 0.8890 / 0.7397 / 0.9101; 8 and 12
+            // edges the same as 16, 32 0.8934 / 0.7461); our maps 50.24 / 0.7952 / 0.7013 / 0.8370 ->
+            // 50.22 / 0.7963 / 0.7018 / 0.8384 (inside 8: 0.7895 / 0.7000). gopro-415 our maps, whole
+            // C8 at 185c30da with the rule and the trimming at 0.1 replayed: 1125.6 / 0.5655 / 0.5124
+            // -> 1121.8 / 0.5762 / 0.5203 (8 edges 0.5729 / 0.5182, 32 0.5715 / 0.5165; inside 8
+            // everywhere 0.5846 / 0.5239). Checker board area RMS 0.3698 -> 0.3694 mm (8 edges);
+            // T-SURF-1 the same as without on every case. Capping the reach in bands instead (any
+            // cap from 3 to 12 bands at inside 8) does not keep phone-28.
+            inside_seen: 16.0,
             vote_radius: 1.1,
             vote_rule: 1,
             own_votes: true,
@@ -450,6 +472,7 @@ impl OctreeParams {
         let free = [
             self.front_until,
             self.inside,
+            self.inside_seen,
             f64::from(self.normalise),
             self.speck_volume,
             self.speck_reach,
@@ -500,6 +523,7 @@ impl OctreeParams {
                 "own_votes" => p.own_votes = v.parse().map_err(|e| bad(&e))?,
                 "start_zero" => p.start_zero = v.parse().map_err(|e| bad(&e))?,
                 "inside" => p.inside = v.parse().map_err(|e| bad(&e))?,
+                "inside_seen" => p.inside_seen = v.parse().map_err(|e| bad(&e))?,
                 "normalise" => p.normalise = v.parse().map_err(|e| bad(&e))?,
                 "trim_rings" => p.trim_rings = v.parse().map_err(|e| bad(&e))?,
                 "trim_open_border" => p.trim_open_border = v.parse().map_err(|e| bad(&e))?,
@@ -548,6 +572,10 @@ impl OctreeParams {
         m.insert("octree.trim_quantile".into(), num(self.trim_quantile));
         m.insert("octree.front_until".into(), num(self.front_until));
         m.insert("octree.inside".into(), num(self.inside));
+        // Absent: no deeper inside votes in contested cells.
+        if self.inside_seen > self.inside {
+            m.insert("octree.inside_seen".into(), num(self.inside_seen));
+        }
         m.insert("octree.normalise".into(), num(f64::from(self.normalise)));
         m.insert("octree.trim_rings".into(), self.trim_rings.to_string());
         m.insert("octree.trim_open_border".into(), self.trim_open_border.to_string());

@@ -5,7 +5,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use crate::blend::{RAMP, Second, blend, ramp, ramp_reach, reach};
+use crate::blend::{RAMP, SPECK, Second, blend, ramp, ramp_reach, reach, specks, specks_reach};
 use crate::colour::{Image, Sources, colour_layers, colour_rect};
 use crate::fill::{FillMode, FillReport, fill_in_bands};
 use crate::grid::{Grid, NO_SOURCE, Pixels, PlanRect, Reason, Rect, State, plan_extent};
@@ -143,6 +143,7 @@ fn plan_view_orthomosaic_matches_known_pattern() {
         ("grid: the automatic pixel size of oblique photos is their photo pixel", automatic_oblique),
         ("projection: a pattern with no symmetry in the frame Q", projection),
         ("visibility: a back face hides a surface", back_face_hides),
+        ("visibility: the rims of a pit take the photo about them", rims_take_the_photo_about),
         ("states: an overhang shows the top front face", overhang),
         ("topmost: a roof facing down is the top and is coloured from below", topmost_roof),
         ("topmost: a surface seen only from below is coloured, sized and filled", topmost_ceiling),
@@ -172,6 +173,11 @@ fn plan_view_orthomosaic_matches_known_pattern() {
         ("blend: tiles with a ring of the reach give the raster of one tile", blend_split),
         ("blend: the ramp moves a seam off the edge of an image's data", ramp_off_data_edges),
         ("blend: tiles with a ring of the ramp's reach move as the raster of one tile", ramp_split),
+        (
+            "blend: a speck of one photo within another takes the photo around",
+            specks_move_to_the_photo_around,
+        ),
+        ("blend: tiles with a ring of the specks' reach move as the raster of one tile", specks_split),
         ("blend: a tie takes the lower image id, and no seam gives no second source", blend_tie),
         ("blend: the second source is the image across the seam", blend_second_across),
         ("blend: a seam at a photo's frame edge is blended on the photo's side", blend_frame_edge),
@@ -306,6 +312,66 @@ fn back_face_hides() {
     }
 }
 
+/// The pixels of a run whose source photo gives no valid sample there, and the pits (empty for
+/// occlusion or no valid image).
+fn hidden_sources(kit: &Kit, r: &Run) -> (Vec<usize>, Vec<usize>) {
+    let q = rotation_q();
+    let (index, cameras, _) = kit.render(&q);
+    let volume = Kit::volume(&q, [-1.0, -1.0, -1.0], [13.0, 13.0, 5.0]);
+    let scene =
+        Scene::new(&index, Kit::frame(&q), volume, &cameras).with_top_surface(TopSurface::FrontFacing);
+    let w = r.grid.width as usize;
+    let mut hidden = Vec::new();
+    let mut pits = Vec::new();
+    for i in 0..r.px.state.len() {
+        let (x, y) = ((i % w) as u32, (i / w) as u32);
+        match r.state(i) {
+            (State::Observed, _) => {
+                let c = cameras.iter().position(|c| c.image == u64::from(r.px.source[i])).unwrap();
+                let top = scene.top_at(r.grid.centre(x, y)).unwrap();
+                if !crate::colour::sees_sample(&scene, &r.grid, c, &top, (x, y), &mut 0) {
+                    hidden.push(i);
+                }
+            }
+            (State::Empty, Reason::Occlusion | Reason::NoValidImage) => pits.push(i),
+            _ => {}
+        }
+    }
+    (hidden, pits)
+}
+
+/// The floor of [`floor_scene`] with a well of walls `h` high about the cell (5, 4): no photo sees
+/// the middle of its floor, and each sees a corner.
+fn well(h: f64) -> Kit {
+    let mut kit = floor_scene(|_, _| false);
+    let c = [[5.0, 4.0], [6.0, 4.0], [6.0, 5.0], [5.0, 5.0]];
+    for k in 0..4 {
+        let (a, b) = (c[k], c[(k + 1) % 4]);
+        kit.quad([a[0], a[1], 0.0], [b[0], b[1], 0.0], [b[0], b[1], h], [a[0], a[1], h], Material::Roof);
+    }
+    kit
+}
+
+/// Guards the rim rule (crate document, "Colour"): about the pits under a roof that faces down,
+/// pixels take the photo of the pixels about them that the roof hides from them, and no pixel
+/// farther than the rims' radius from a pit takes a photo that gives it no valid sample.
+fn rims_take_the_photo_about() {
+    let kit = well(3.0);
+    let r = run(&kit, 0.25);
+    let (hidden, pits) = hidden_sources(&kit, &r);
+    let w = r.grid.width as i64;
+    let near = |i: usize| {
+        pits.iter().any(|&p| {
+            let (dx, dy) = (i as i64 % w - p as i64 % w, i as i64 / w - p as i64 / w);
+            (dx * dx + dy * dy) as f64 <= crate::RIM_RADIUS * crate::RIM_RADIUS
+        })
+    };
+    assert!(!pits.is_empty() && !hidden.is_empty(), "{} pits, {} hidden", pits.len(), hidden.len());
+    for &i in &hidden {
+        assert!(near(i), "a hidden photo at {:?}, off the rims", r.at(i));
+    }
+}
+
 /// Guards the floor through a roof: a roof that faces up is the top surface; the floor under it
 /// never shows, and the pixels count as layered.
 fn overhang() {
@@ -377,7 +443,8 @@ fn topmost_ceiling() {
     assert!(matches!(size, PixelSize::Size { value, .. } if value > 0.13 && value < 0.2), "{size:?}");
 }
 
-/// Guards seams that move with the split: tiles of 7 pixels give the same raster as one tile, and
+/// Guards seams and rims that move with the split: tiles of 7 pixels give the same raster as one
+/// tile (a well's rims among them), and
 /// the gap fill read in bands of 1 or 7 rows gives the bytes and the report of one band (filled
 /// holes, a hole too wide, a hole beside a mask; gaps split by the bands).
 fn tile_split() {
@@ -386,6 +453,9 @@ fn tile_split() {
     let tiled = run_tiled(&small, 0.25, 7);
     assert_eq!(one.px, tiled.px);
     assert_eq!(one.fill, tiled.fill);
+    // The rim rule reads the selection about each tile (its halo): a well's rims across tiles.
+    let deep = well(3.0);
+    assert!(run(&deep, 0.25).px == run_tiled(&deep, 0.25, 7).px, "the rims of a well");
     let mut beside_mask = floor_scene(|x, y| (x, y) == (5, 4));
     for c in &mut beside_mask.cameras {
         c.mask = Some([6.0, 4.0, 7.0, 5.0]);
@@ -967,16 +1037,16 @@ fn blend_spreads_an_exposure_step() {
 
 /// Guards seams and colours that move with the split: tiles of 7 pixels give the layers of one
 /// tile, and each tile blended from its window (the tile and a ring of the blend's own reach, with
-/// no ramp: [`ramp_split`]) gives the bytes of the whole raster's blend. One level, so the reach
-/// (with the pairs' cells) leaves windows smaller than this raster; the blend's own test splits at
-/// more levels.
+/// no ramp and no specks: [`ramp_split`], [`specks_split`]) gives the bytes of the whole raster's
+/// blend. One level, so the reach (with the pairs' cells) leaves windows smaller than this raster;
+/// the blend's own test splits at more levels.
 fn blend_split() {
     let kit = floor_scene(|x, y| (x, y) == (5, 4));
     let levels = 1;
     let one = run_layers(&kit, &[0.8, 1.0, 1.1, 0.9], 0.25, u32::MAX, levels);
     let tiled = run_layers(&kit, &[0.8, 1.0, 1.1, 0.9], 0.25, 7, levels);
     assert_eq!((&one.px, &one.second), (&tiled.px, &tiled.second));
-    let (g, r) = (&one.grid, reach(levels) - ramp_reach());
+    let (g, r) = (&one.grid, reach(levels) - ramp_reach() - specks_reach());
     assert!(r < g.width / 2, "the reach covers the raster: no window is tested");
     let w = g.width;
     let (nx, ny) = g.tiles(7);
@@ -1088,6 +1158,98 @@ fn ramp_split() {
         _ if strip.contains(&x) => (1, 2),
         _ if x < strip.start => (2, 3),
         _ => (2, 1),
+    });
+    check(&px, &second);
+}
+
+/// Layers of `w × h` observed pixels whose selected image and second source are `at(x, y)`: the
+/// selected colour is ten times the image, the second's 100 more (none with no second source).
+fn speck_layers(w: u32, h: u32, at: &dyn Fn(usize, usize) -> (u32, u32)) -> (Pixels, Second) {
+    let mut px = Pixels::empty(w, h, Reason::None);
+    let mut second = Second::none((w * h) as usize);
+    for p in 0..(w * h) as usize {
+        let (image, other) = at(p % w as usize, p / w as usize);
+        px.state[p] = State::Observed as u8;
+        (px.source[p], px.rgb[3 * p]) = (image, 10 * image as u8);
+        if other != NO_SOURCE {
+            (second.source[p], second.rgb[3 * p]) = (other, 100 + 10 * other as u8);
+        }
+    }
+    (px, second)
+}
+
+/// Guards the move of the specks (pxc-zmjq): in a field of image 1 whose second source is 2, a
+/// speck of 2 of nine pixels and a strip of 2 of [`SPECK`] pixels (second source 1) take 1 and its
+/// colour with 2 as their second source; a strip of one pixel more, a speck whose second source is
+/// an image not around it and a speck with no second source keep their own.
+fn specks_move_to_the_photo_around() {
+    let (w, h, n) = (60u32, 20u32, SPECK as usize);
+    let at = |x: usize, y: usize| {
+        let speck = (3..6).contains(&x);
+        match y {
+            3..=5 if speck => (2, 1),
+            9..=11 if speck => (2, 3),
+            15..=17 if speck => (2, NO_SOURCE),
+            4 if (10..10 + n).contains(&x) => (2, 1),
+            10 if (10..11 + n).contains(&x) => (2, 1),
+            _ => (1, 2),
+        }
+    };
+    let (mut px, mut second) = speck_layers(w, h, &at);
+    assert_eq!(specks(&rect(0, 0, w, h), &mut px, &mut second), 9 + SPECK as u64);
+    for p in 0..(w * h) as usize {
+        let (x, y) = (p % w as usize, p / w as usize);
+        let moves = ((3..6).contains(&x) && (3..=5).contains(&y)) || (y == 4 && (10..10 + n).contains(&x));
+        let (image, other) = at(x, y);
+        let want =
+            if moves { (other, 100 + 10 * other as u8, image) } else { (image, 10 * image as u8, other) };
+        assert_eq!((px.source[p], px.rgb[3 * p], second.source[p]), want, "pixel {x}, {y}");
+    }
+}
+
+/// Guards moves of the specks that change with the split (the C10 blend task moves the specks of
+/// each window after its ramp): each tile of 7 pixels moved within a ring of [`specks_reach`]
+/// pixels moves as in the whole raster. Two rasters: patches of three images with specks of
+/// others, whose second sources lack in places, and a strip of image 2 of [`SPECK`] + 1 pixels in
+/// a field of 1 whose first pixel is a tile's last, which keeps its image only where the window
+/// holds the whole strip (a ring of [`SPECK`] − 1 pixels fails).
+fn specks_split() {
+    let check = |px: &Pixels, second: &Second| {
+        let (w, h) = (px.w, px.h);
+        let (mut one, mut one_second) = (px.clone(), second.clone());
+        assert!(specks(&rect(0, 0, w, h), &mut one, &mut one_second) > 0, "no speck moves: it is not tested");
+        let r = specks_reach();
+        for ty in 0..h.div_ceil(7) {
+            for tx in 0..w.div_ceil(7) {
+                let t = rect(7 * tx, 7 * ty, 7.min(w - 7 * tx), 7.min(h - 7 * ty));
+                let (x0, y0) = (t.x0.saturating_sub(r), t.y0.saturating_sub(r));
+                let window = rect(x0, y0, (t.x0 + t.w + r).min(w) - x0, (t.y0 + t.h + r).min(h) - y0);
+                let (mut p, mut s) = (px.crop(&window), second.crop(w, &window));
+                specks(&window, &mut p, &mut s);
+                let inner = rect(t.x0 - x0, t.y0 - y0, t.w, t.h);
+                assert_eq!(
+                    (p.crop(&inner), s.crop(window.w, &inner)),
+                    (one.crop(&t), one_second.crop(w, &t)),
+                    "{w} x {h}: tile {tx}, {ty}"
+                );
+            }
+        }
+    };
+    let hash = |a: usize, b: usize| (a.wrapping_mul(73_856_093) ^ b.wrapping_mul(19_349_663)) % 7;
+    let (px, second) = speck_layers(64, 48, &|x, y| {
+        let around = 1 + hash(x / 9, y / 8) as u32 % 3;
+        let other = 1 + around % 3;
+        if hash(x / 2 + 5, y / 3 + 11) == 0 {
+            (other, if hash(x / 5, y / 6 + 3) < 2 { NO_SOURCE } else { around })
+        } else {
+            (around, other)
+        }
+    });
+    check(&px, &second);
+    let strip = 27..28 + SPECK as usize;
+    let (px, second) = speck_layers(64, 9, &|x, y| {
+        let speck = (5..7).contains(&x) && (2..4).contains(&y);
+        if speck || (y == 4 && strip.contains(&x)) { (2, 1) } else { (1, 2) }
     });
     check(&px, &second);
 }

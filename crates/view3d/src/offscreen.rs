@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use parallaxcraft_commands::view::{CutPlane, ViewCamera};
+use parallaxcraft_commands::view::{CutPlane, SurfaceDisplay, ViewCamera};
 
 use crate::camera::RenderCamera;
 use crate::camera::{FAR_PART, NEAR_PART};
@@ -89,17 +89,18 @@ fn gpu(software: bool) -> Result<&'static Gpu, String> {
     .map_err(Clone::clone)
 }
 
-/// Draws the drawn layers of `composition` seen by `camera`, cut by `cut`, into an image of
-/// `width` × `height`, on a software adapter when `software` (the GPU is off).
+/// Draws the drawn layers of `composition` seen by `camera`, cut by `cut`, their faces in the mode
+/// `surface`, into an image of `width` × `height`, on a software adapter when `software` (the
+/// GPU is off).
 pub fn render(
     composition: &Composition<'_>,
     camera: &ViewCamera,
-    cut: Option<CutPlane>,
+    (cut, surface): (Option<CutPlane>, SurfaceDisplay),
     width: u32,
     height: u32,
     software: bool,
 ) -> Result<Image, String> {
-    render_with(composition, camera, cut, (width, height), software, None, 1.0)
+    render_with(composition, camera, (cut, surface), (width, height), software, None, 1.0)
 }
 
 /// [`render`] with chunks of at most `chunk_bytes` and the first `fraction` of each point batch
@@ -107,7 +108,7 @@ pub fn render(
 pub(crate) fn render_with(
     composition: &Composition<'_>,
     camera: &ViewCamera,
-    cut: Option<CutPlane>,
+    (cut, surface): (Option<CutPlane>, SurfaceDisplay),
     (width, height): (u32, u32),
     software: bool,
     chunk_bytes: Option<u64>,
@@ -147,6 +148,7 @@ pub(crate) fn render_with(
         Some(std::sync::Arc::new(crate::render::batch_bytes(g, anchor)))
     });
     list.cut = cut;
+    list.surface = surface;
     renderer.prepare(device, queue, &view, &list);
     // Rows of the copy are padded to the copy alignment.
     let row = width * 4;
@@ -257,8 +259,16 @@ mod tests {
         let camera =
             ViewCamera { eye: [0.0, 0.0, 10.0], target: [0.0; 3], up: [0.0, 1.0, 0.0], fov_deg: 90.0 };
         let draw = |fraction| {
-            render_with(&composition, &camera, None, (side, side), false, Some(1_200 * 16), fraction)
-                .map(|image| image.drawn_pixels())
+            render_with(
+                &composition,
+                &camera,
+                (None, SurfaceDisplay::Plain),
+                (side, side),
+                false,
+                Some(1_200 * 16),
+                fraction,
+            )
+            .map(|image| image.drawn_pixels())
         };
         let n = (grid * grid) as u64;
         assert_eq!(draw(1.0), Ok(n), "every point of every buffer");
@@ -287,8 +297,10 @@ mod tests {
         let composition = Composition { drawn: vec![&cloud as &dyn Layer], held_back: Vec::new() };
         let camera =
             ViewCamera { eye: [0.0, 0.0, 10.0], target: [0.0, 0.0, 2.5], up: [0.0, 1.0, 0.0], fov_deg: 90.0 };
-        let draw =
-            |cut| render(&composition, &camera, cut, 128, 128, false).unwrap_or_else(|e| panic!("{e}"));
+        let draw = |cut| {
+            render(&composition, &camera, (cut, SurfaceDisplay::Plain), 128, 128, false)
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
         let whole = draw(None);
         assert!(count(&whole, front) > 300 && count(&whole, back) > 300);
         let cut = draw(CutPlane::facing(&camera));
@@ -324,8 +336,73 @@ mod tests {
             ..Default::default()
         };
         state.apply(parallaxcraft_commands::view::ViewAction::Inside { on: true });
-        let image =
-            render(&composition, &state.camera, None, 64, 64, false).unwrap_or_else(|e| panic!("{e}"));
+        let image = render(&composition, &state.camera, (None, SurfaceDisplay::Plain), 64, 64, false)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(image.drawn_pixels(), 64 * 64, "every pixel is an inner face");
+    }
+
+    /// The display modes of a surface (app subplan §6.6): plain draws each face in its vertex
+    /// colour; shaded lights it from the camera with its vertex normals, so the part that faces
+    /// the eye is brighter than the slope and none is brighter than its colour; wire darkens the
+    /// edges of the faces in front, and a dense surface hidden behind them changes no pixel.
+    #[test]
+    fn a_surface_draws_plain_shaded_and_wire() {
+        let colour = [200, 160, 120, 255];
+        let quad = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3], colour| {
+            [a, b, c, a, c, d].map(|position| Vertex { position, colour })
+        };
+        // A roof seen from above: a flat half toward the eye and a slope of 45°.
+        let mut roof =
+            quad([-4.0, -4.0, 1.0], [0.0, -4.0, 1.0], [0.0, 4.0, 1.0], [-4.0, 4.0, 1.0], colour).to_vec();
+        roof.extend(quad([0.0, -4.0, 1.0], [4.0, -4.0, -3.0], [4.0, 4.0, -3.0], [0.0, 4.0, 1.0], colour));
+        // Behind it, a dense grid of faces in another colour: its edges are all hidden.
+        let mut grid = Vec::new();
+        for i in 0..32 {
+            for j in 0..32 {
+                let (x, y) = (f64::from(i) * 0.5 - 8.0, f64::from(j) * 0.5 - 8.0);
+                grid.extend(quad(
+                    [x, y, -6.0],
+                    [x + 0.5, y, -6.0],
+                    [x + 0.5, y + 0.5, -6.0],
+                    [x, y + 0.5, -6.0],
+                    [40, 90, 200, 255],
+                ));
+            }
+        }
+        let shown = |h: &str| ShownProduct { header: h.into(), kind: "surface".into(), frame: "f".into() };
+        let front = Cloud(shown("r"), vec![Geometry::plain(Topology::Triangles, roof).with_normals()]);
+        let back = Cloud(shown("g"), vec![Geometry::plain(Topology::Triangles, grid).with_normals()]);
+        let camera =
+            ViewCamera { eye: [0.0, 0.0, 10.0], target: [0.0; 3], up: [0.0, 1.0, 0.0], fov_deg: 90.0 };
+        let draw = |layers: Vec<&dyn Layer>, mode| {
+            let composition = Composition { drawn: layers, held_back: Vec::new() };
+            render(&composition, &camera, (None, mode), 128, 128, false).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let px = |image: &Image, col: usize, row: usize| {
+            let at = (row * 128 + col) * 4;
+            [image.rgba[at], image.rgba[at + 1], image.rgba[at + 2], image.rgba[at + 3]]
+        };
+        // The roof's inside on the screen: columns 40 to 80, rows 50 to 78.
+        let inside = |image: &Image| -> Vec<[u8; 4]> {
+            (50..=78)
+                .flat_map(|row| (40..=80).map(move |col| (col, row)))
+                .map(|(c, r)| px(image, c, r))
+                .collect()
+        };
+        let plain = draw(vec![&front, &back], SurfaceDisplay::Plain);
+        assert!(inside(&plain).iter().all(|p| *p == colour), "plain: the vertex colour, unlit");
+        let shaded = draw(vec![&front, &back], SurfaceDisplay::Shaded);
+        let (flat, slope) = (px(&shaded, 43, 64), px(&shaded, 80, 64));
+        assert!(flat[0] > slope[0] + 20, "the part toward the eye is brighter: {flat:?} {slope:?}");
+        assert!(
+            inside(&shaded).iter().all(|p| (0..3).all(|i| p[i] <= colour[i])),
+            "never brighter than its colour"
+        );
+        let alone = draw(vec![&front], SurfaceDisplay::Wire);
+        let over = draw(vec![&front, &back], SurfaceDisplay::Wire);
+        let dark = inside(&alone).iter().filter(|p| p[0] < 100).count();
+        assert!(dark > 20, "the edges of the roof are drawn: {dark} dark pixels");
+        assert!(inside(&alone).iter().filter(|p| **p == colour).count() > 600, "the faces keep their colour");
+        assert_eq!(inside(&alone), inside(&over), "no hidden edge shows through");
     }
 }

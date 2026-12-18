@@ -323,18 +323,21 @@ mod tests {
             vertices: vec![v([0.0, 0.0, 0.0]), v([0.0, 5.0, 0.0]), v([-2.0, 0.0, 0.0])],
             items: Items::Each { kind: ItemKind::CloudPoint, ids: vec![3 << 32 | 9, 3 << 32 | 10, 0] },
             values: None,
+            normals: Vec::new(),
         };
         let ties = Geometry {
             topology: Topology::Points,
             vertices: vec![v([-1.0, 0.0, 1.0]), v([-1.0, 0.0, -1.0])],
             items: Items::Numbered { kind: ItemKind::TiePoint, first: 7 },
             values: None,
+            normals: Vec::new(),
         };
         let frustum = Geometry {
             topology: Topology::Lines,
             vertices: vec![v([2.0, 0.0, 1.0]), v([2.0, 0.0, -1.0])],
             items: Items::Runs { kind: ItemKind::Image, runs: vec![(42, 2)] },
             values: None,
+            normals: Vec::new(),
         };
         let plain = Geometry::plain(Topology::Points, vec![v([3.0, 0.0, 0.0])]);
         vec![Box::new(Fixed(shown, vec![cloud, ties, frustum, plain]))]

@@ -4,7 +4,8 @@
 //!
 //! The input of a window of the raster is, per observed pixel, the colour of its selected image
 //! (the seam selection: the recorded source of [`Pixels`]; with the default seams after the ramp
-//! near the edges of each image's data, [`ramp`]) and the colour of its second valid
+//! near the edges of each image's data, [`ramp`], and the move of the specks of one photo within
+//! another to their second sources, [`specks`]) and the colour of its second valid
 //! image ([`Second`]: the image across the nearest seam, crate document "Colour"), or none when
 //! the pixel has exactly one valid source. Per image `i`:
 //!
@@ -13,7 +14,7 @@
 //!   pixel with a second source the fade (below) of the share of the observed pixels under the
 //!   kernel `[1 4 6 4 1]²` about the pixel where it is a source, times the share of the pixels
 //!   selected as it among those selected as it or as the second source under a binomial kernel
-//!   of radius 3 ([`SOFT`]: a seam between the two is soft over three pixels on each side at
+//!   of radius 7 ([`SOFT`]: a seam between the two is soft over seven pixels on each side at
 //!   level 0), 1 where the pixel has one source, and 1 less the selected image's weight where it
 //!   is the second source (`T_i ≤ V_i`, the seam weights of a pixel sum to 1): near the edge of
 //!   the selected image's validity (its frame edge) the pixel is the second source's at level 0;
@@ -119,23 +120,27 @@ use crate::pyramid::{Plane, expand_sum, reduce_sum_onto};
 
 mod pairs;
 mod ramp;
+mod specks;
 
 use pairs::Pairs;
 pub use ramp::{RAMP, ramp, ramp_reach};
+pub use specks::{SPECK, VOTE, specks, specks_reach};
 
 /// The pixels around a rectangle whose input its blend with `levels` levels above level 0 reads:
 /// the pyramid's reach ([`pyramid_reach`]), for the colour of an image past its validity at a
 /// pixel read there the pixels about it that the estimate of the pair reads
-/// ([`pairs::fill_reach`]), and about those the pixels that their move by the ramp near the edges
-/// of the images' data reads ([`ramp_reach`]; [`ramp`] on the window before the blend).
+/// ([`pairs::fill_reach`]), about those the pixels that their move as specks reads
+/// ([`specks_reach`]; [`specks`] after the ramp), and about those the pixels that their move by
+/// the ramp near the edges of the images' data reads ([`ramp_reach`]; [`ramp`] on the window
+/// before the blend).
 pub fn reach(levels: u32) -> u32 {
-    pyramid_reach(levels) + pairs::fill_reach(levels) + ramp_reach()
+    pyramid_reach(levels) + pairs::fill_reach(levels) + specks_reach() + ramp_reach()
 }
 
 /// The pixels around a rectangle whose image colours its pyramid of `levels` levels reads: the
 /// band of level `l` reads less than `6 · 2^l` pixels about its sample, the collapse from level
 /// `l` less than `2^(l+1)` more, and the top level `L` its own `2^(L+1)` and the collapse
-/// `2^(L+1)`, so `4 · 2^L − 4`, and the seam weights of level 0 read three pixels more (the
+/// `2^(L+1)`, so `4 · 2^L − 4`, and the seam weights of level 0 read seven pixels more (the
 /// radius of the larger of the kernels of their shares, [`SOFT`]). A pixel farther than this from
 /// every seam has only its selected image's weight on every level.
 pub fn pyramid_reach(levels: u32) -> u32 {
@@ -163,11 +168,35 @@ const EDGE_KERNEL: [f32; 2 * EDGE + 1] = [1.0, 4.0, 6.0, 4.0, 1.0];
 /// (with the colour form on levels 0 and 1, [`FINE_LEVELS`], the colours past validity at 0.5)
 /// the seam excess was 0.508 grey levels with a hard seam at level 0, 0.494 with a radius of 2 and
 /// 0.490 with 3 (the reference run 0.289 at the same places), the colour of the ghosting test's
-/// minority object about it 0.0137 hard and 0.0131 with 3.
-const SOFT: usize = 3;
+/// minority object about it 0.0137 hard and 0.0131 with 3. Ours, pxc-zmjq: with the specks moved
+/// ([`specks`]), on that region 0.453 with 3, 0.449 with 4, 0.445 with 5 and 0.439 with 7 (the
+/// reference run 0.264 at the same places), the minority object 0.0104 with 3 and 0.0103 with 5
+/// and 7; on the whole of `gopro-415` the judge's seam excess 0.327 with 3 and 0.316 with 7 (the
+/// reference run 0.288 at the same places), its sharpness 0.945 and 0.942 of the control, its
+/// agreement 0.673 and 0.675.
+const SOFT: usize = 7;
 
-/// The kernel of the soft seam at level 0, per axis: binomial, of radius [`SOFT`].
-const SOFT_KERNEL: [f32; 2 * SOFT + 1] = [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0];
+/// The kernel of the soft seam at level 0, per axis: binomial, of radius [`SOFT`] (its square
+/// sums to `4^(2 SOFT)`, below 2^32).
+const SOFT_KERNEL: [u32; 2 * SOFT + 1] = binomial();
+
+const _: () = assert!(4 * SOFT < 32, "the soft seam's sums pass 2^32");
+
+/// The binomial coefficients of `N − 1`: a row of Pascal's triangle.
+const fn binomial<const N: usize>() -> [u32; N] {
+    let mut k = [0u32; N];
+    k[0] = 1;
+    let mut n = 1;
+    while n < N {
+        let mut i = n;
+        while i > 0 {
+            k[i] += k[i - 1];
+            i -= 1;
+        }
+        n += 1;
+    }
+    k
+}
 
 /// The second valid source of each pixel of a rectangle, beside its [`Pixels`] (whose source is
 /// the selected image): the image id, [`NO_SOURCE`] where the pixel has one valid source (or is
@@ -314,8 +343,23 @@ fn image_boxes(window: &Rect, px: &Pixels, second: &Second, selection: &[f32]) -
 fn selection_weights(window: &Rect, px: &Pixels, second: &Second) -> Vec<f32> {
     let (w, h) = (window.w as usize, window.h as usize);
     let observed = |p: usize| px.state[p] == State::Observed as u8;
+    let selected = |p: usize| if observed(p) { px.source[p] } else { NO_SOURCE };
     let mut out = vec![1.0f32; w * h];
     out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        // The rows of the soft seam's square about the row: the last pixel of the run of one
+        // selected image from each pixel.
+        let rows = y.saturating_sub(SOFT)..(y + SOFT + 1).min(h);
+        let runs: Vec<Vec<u32>> = rows
+            .clone()
+            .map(|r| {
+                let mut end = vec![0u32; w];
+                for x in (0..w).rev() {
+                    let same = x + 1 < w && selected(r * w + x + 1) == selected(r * w + x);
+                    end[x] = if same { end[x + 1] } else { x as u32 };
+                }
+                end
+            })
+            .collect();
         for (x, o) in row.iter_mut().enumerate() {
             let p = y * w + x;
             if !observed(p) || second.source[p] == NO_SOURCE {
@@ -338,8 +382,17 @@ fn selection_weights(window: &Rect, px: &Pixels, second: &Second) -> Vec<f32> {
                     }
                 }
             }
+            // The square selected as `a` alone (each of its rows one run): a share of 1.
+            let (x0, x1) = (x.saturating_sub(SOFT), (x + SOFT).min(w - 1));
+            let alone =
+                rows.clone().zip(&runs).all(|(r, end)| selected(r * w + x0) == a && end[x0] as usize >= x1);
+            if alone {
+                *o = fade(held / all);
+                continue;
+            }
             let b = second.source[p];
-            let (mut sa, mut sb) = (0.0f32, 0.0f32);
+            // Sums of whole numbers below 2^32 ([`SOFT_KERNEL`]): exact in any order.
+            let (mut sa, mut sb) = (0u32, 0u32);
             for (j, ky) in SOFT_KERNEL.iter().enumerate() {
                 let Some(yy) = (y + j).checked_sub(SOFT).filter(|&v| v < h) else { continue };
                 for (i, kx) in SOFT_KERNEL.iter().enumerate() {
@@ -356,7 +409,7 @@ fn selection_weights(window: &Rect, px: &Pixels, second: &Second) -> Vec<f32> {
                 }
             }
             // `sa` holds the pixel itself, so the share is defined.
-            *o = fade(held / all) * (sa / (sa + sb));
+            *o = fade(held / all) * (f64::from(sa) / f64::from(sa + sb)) as f32;
         }
     });
     out
@@ -845,7 +898,8 @@ mod tests {
         let blended = side(&out.rgb, 128..136) - side(&out.rgb, 120..128);
         assert!(raw > 10.0, "raw step {raw}");
         assert!(blended.abs() < 0.25 * raw, "blended step {blended} of raw {raw}");
-        let reach = reach(levels);
+        // The blend's own reach: no ramp or specks here.
+        let reach = reach(levels) - ramp_reach() - specks_reach();
         for y in 0..h {
             for x in (0..128 - reach).chain(128 + reach..w) {
                 assert!(
@@ -965,7 +1019,8 @@ mod tests {
         let (px, sec) = rough_scene(w, h);
         for levels in [2, 3] {
             let all = blend(&whole(w, h), &px, &sec, (w, h), levels, &whole(w, h));
-            let r = reach(levels);
+            // The blend's own reach: no ramp or specks here.
+            let r = reach(levels) - ramp_reach() - specks_reach();
             let tile = 32;
             for ty in (0..h).step_by(tile as usize) {
                 for tx in (0..w).step_by(tile as usize) {

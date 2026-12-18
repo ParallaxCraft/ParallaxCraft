@@ -321,16 +321,37 @@ pub fn run(
             }
             return ViewResult::new(id, Status::Ok, next);
         }
-        ViewCommand::ViewMode { points, .. } => {
+        ViewCommand::ViewMode { points, surface, .. } => {
+            if points.is_none() && surface.is_none() {
+                return refuse(
+                    state,
+                    Status::Refused,
+                    "give the mode of the points, of the surfaces, or both".into(),
+                );
+            }
             if let Err(e) = scene.sync(&project, &next, ask) {
                 return refuse(state, Status::Failed, e);
             }
-            if let Some(why) = scene.refusal(*points) {
-                let mut r = refuse(state, Status::Refused, format!("{} is not shown: {why}", points.word()));
+            let why = match (points, surface) {
+                (Some(p), _) if let Some(why) = scene.refusal(*p) => {
+                    Some(format!("{} is not shown: {why}", p.word()))
+                }
+                (_, Some(s)) if !scene.layers.iter().any(|l| products::is_surface(&l.product().kind)) => {
+                    Some(format!("{} is not shown: the view shows no surface to draw", s.word()))
+                }
+                _ => None,
+            };
+            if let Some(why) = why {
+                let mut r = refuse(state, Status::Refused, why);
                 r.layers = scene.reports(&r.state);
                 return r;
             }
-            next.apply(ViewAction::PointColour { by: *points });
+            if let Some(by) = points {
+                next.apply(ViewAction::PointColour { by: *by });
+            }
+            if let Some(by) = surface {
+                next.apply(ViewAction::SurfaceDisplay { by: *by });
+            }
         }
         _ => {
             if let Some(action) = command.action(&state.camera) {
@@ -384,7 +405,8 @@ fn draw(
     if let Some(h) = &highlight {
         composition.drawn.push(h);
     }
-    let image = crate::offscreen::render(&composition, camera, cut, width, height, scene.software)?;
+    let image =
+        crate::offscreen::render(&composition, camera, (cut, state.surface), width, height, scene.software)?;
     image.write_png(out)?;
     Ok(ImageReport {
         path: out.to_path_buf(),

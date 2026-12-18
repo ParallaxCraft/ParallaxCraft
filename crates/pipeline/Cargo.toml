@@ -85,3 +85,5 @@ tracing.workspace = true
 parallaxcraft-gpu = { workspace = true, features = ["noop"] }
 # The store of the unit tests of a stage's own containers.
 tempfile.workspace = true
+# The solver state of a cut adjustment segment in the C3 state test.
+parallaxcraft-ba = { path = "../ba" }

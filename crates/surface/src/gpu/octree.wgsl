@@ -249,7 +249,7 @@ struct VoteRules {
     saturation: f32,
     fade0: f32,
     fade1: f32,
-    pad0: f32,
+    inside_seen: f32,       // deeper inside votes, counted only where a map sees through (fold)
     pad1: f32,
 }
 
@@ -370,8 +370,20 @@ fn vote(@builtin(global_invocation_id) id: vec3<u32>) {
     if (fade <= 0.0) {
         return;
     }
-    if (t < -1.0 && (votes.inside <= 0.0 || (t + 1.5) * band < -votes.inside * edge)) {
-        return;
+    if (t < -1.0) {
+        if (votes.inside <= 0.0) {
+            return;
+        }
+        // Behind `inside` edges and 1.5 bands: the deeper vote waits in the slot after the bins of
+        // the chunk's cells until `fold`, which counts it where a map sees through the cell.
+        let depth = -(t + 1.5) * band;
+        if (depth > votes.inside * edge) {
+            if (depth <= votes.inside_seen * edge) {
+                let i = BINS * chunk.cells + c;
+                tally[i] = tally[i] + votes.behind_weight * fade;
+            }
+            return;
+        }
     }
     var weight = votes.behind_weight;
     if (t > -votes.front_until) {
@@ -387,6 +399,20 @@ fn vote(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if (abs(t) <= 1.0) {
         count(c, 0u);
+    }
+}
+
+// After every map's votes: the deeper inside votes of a cell into its first bin where a map sees
+// through it (vote.rs vote_keys).
+@compute @workgroup_size(64)
+fn fold(@builtin(global_invocation_id) id: vec3<u32>) {
+    let c = id.x;
+    if (c >= chunk.cells) {
+        return;
+    }
+    let deep = tally[BINS * chunk.cells + c];
+    if (deep > 0.0 && ((in_band[c] >> 16u) & 255u) > 0u) {
+        add(c, 0u, deep);
     }
 }
 

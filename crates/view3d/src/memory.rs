@@ -9,11 +9,11 @@
 //! starts to be read: half of what it could give then, so the app and the jobs beside it keep
 //! room.
 
-use crate::render::VERTEX_BYTES;
+use crate::render::FACE_VERTEX_BYTES;
 
-/// What a vertex costs the CPU side of a view: the vertex in `f64` with its colour (32 bytes)
-/// and the id of its item (8 bytes, a cloud point's key).
-pub const CPU_VERTEX_BYTES: u64 = 40;
+/// What a vertex costs the CPU side of a view: the vertex in `f64` with its colour (32 bytes),
+/// the id of its item (8 bytes, a cloud point's key) and the normal of a face vertex (4 bytes).
+pub const CPU_VERTEX_BYTES: u64 = 44;
 
 /// The GPU memory of a device the host knows nothing about: the table's value for a device that
 /// is not discrete (`parallaxcraft_gpu::device::memory_budget`).
@@ -37,10 +37,10 @@ impl Default for ViewMemory {
 
 impl ViewMemory {
     /// The vertices a view may hold now, of all its products together: what the GPU budget
-    /// holds at [`VERTEX_BYTES`] a vertex, and half the available CPU memory at
+    /// holds at [`FACE_VERTEX_BYTES`] a vertex (the largest), and half the available CPU memory at
     /// [`CPU_VERTEX_BYTES`] a vertex; with no reading of the CPU memory, the GPU part alone.
     pub fn vertices(&self) -> u64 {
-        let gpu = self.gpu / VERTEX_BYTES;
+        let gpu = self.gpu / FACE_VERTEX_BYTES;
         (self.available)().map_or(gpu, |free| gpu.min(free / 2 / CPU_VERTEX_BYTES))
     }
 }
@@ -82,9 +82,9 @@ mod tests {
     #[test]
     fn the_vertex_budget_follows_the_gpu_and_cpu_memory() {
         let gpu_only = ViewMemory { gpu: 160 << 20, available: || None };
-        assert_eq!(gpu_only.vertices(), 10 << 20);
+        assert_eq!(gpu_only.vertices(), (160 << 20) / FACE_VERTEX_BYTES);
         let roomy = ViewMemory { gpu: 160 << 20, available: || Some(64 << 30) };
-        assert_eq!(roomy.vertices(), 10 << 20, "the GPU holds fewer");
+        assert_eq!(roomy.vertices(), (160 << 20) / FACE_VERTEX_BYTES, "the GPU holds fewer");
         let tight = ViewMemory { gpu: 16 << 30, available: || Some(800 << 20) };
         assert_eq!(tight.vertices(), (400 << 20) / CPU_VERTEX_BYTES, "half the free CPU memory");
     }

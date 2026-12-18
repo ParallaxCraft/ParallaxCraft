@@ -311,6 +311,7 @@ fn review_snapshot(h: &mut StageHarness) -> ContentHash {
                 inner_iterations: 0,
                 inner_limited: 0,
                 inner_failed: 0,
+                cuts: 0,
             }],
             calibrations: vec![CalibrationReview {
                 sensor: SensorId(1),

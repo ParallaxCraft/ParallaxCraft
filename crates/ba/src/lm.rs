@@ -1485,8 +1485,10 @@ fn loss_of(options: &SolveOptions, problem: &Problem) -> Result<Loss, usize> {
 
 /// The state of a solve between two of its steps: what an equal restart needs
 /// (plans/fv/sparse.md §5.6: the damping, the counters, the gauge, the loss scale and the inner
-/// solves' target). The values themselves are in the problem.
-#[derive(Clone, Debug, PartialEq)]
+/// solves' target). The values themselves are in the problem. Stored ([`StoredSolveState`])
+/// with every float as its bits: a resumed solve gives the same bits as one run whole.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(into = "StoredSolveState", try_from = "StoredSolveState")]
 pub struct SolveState {
     pub gauges: Vec<ComponentGauge>,
     /// Per camera: the basis of the two free centre directions of a scale camera (fixed at the
@@ -1511,6 +1513,132 @@ pub struct SolveState {
     /// The observations of the last trial refused because it moved them out of the valid
     /// region, by index, and the cost when it was refused ([`SolveOptions::edge_creep`]).
     pub edge: Option<(Vec<usize>, f64)>,
+}
+
+/// A float of a stored state: the hex form of its bits (exact, and canonical JSON holds no
+/// infinity: the scale of least squares is one).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Bits(pub f64);
+
+impl From<Bits> for String {
+    fn from(b: Bits) -> String {
+        format!("{:016x}", b.0.to_bits())
+    }
+}
+
+impl TryFrom<String> for Bits {
+    type Error = String;
+    fn try_from(s: String) -> Result<Self, String> {
+        if s.len() != 16 {
+            return Err(format!("{s}: not the 16 hex digits of a float"));
+        }
+        u64::from_str_radix(&s, 16).map(|b| Bits(f64::from_bits(b))).map_err(|e| format!("{s}: {e}"))
+    }
+}
+
+/// The gauge of a component in a stored state ([`ComponentGauge`]).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum StoredGauge {
+    Internal { reference: usize, scale: usize, distance: Bits },
+    OneFixed { fixed: usize, scale: usize, distance: Bits },
+    Fixed,
+    Degenerate,
+}
+
+/// [`SolveState`] as it is stored.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredSolveState {
+    gauges: Vec<StoredGauge>,
+    /// Per camera: the six values of its basis by columns.
+    bases: Vec<Option<[Bits; 6]>>,
+    loss: (LossKind, Bits),
+    start_cost: Bits,
+    lambda: Bits,
+    nu: Bits,
+    iterations: usize,
+    accepted: usize,
+    rejected_in_a_row: usize,
+    last_step_small: bool,
+    forcing: Option<(Bits, Bits)>,
+    /// Inner solves, iterations, limited, failed, and the residual.
+    inner: (usize, usize, usize, usize, Bits),
+    point_damping: Vec<(usize, Bits)>,
+    flat: Vec<(Bits, Bits)>,
+    edge: Option<(Vec<usize>, Bits)>,
+}
+
+impl From<SolveState> for StoredSolveState {
+    fn from(s: SolveState) -> Self {
+        let gauge = |g: &ComponentGauge| match *g {
+            ComponentGauge::Internal { reference, scale, distance } => {
+                StoredGauge::Internal { reference, scale, distance: Bits(distance) }
+            }
+            ComponentGauge::OneFixed { fixed, scale, distance } => {
+                StoredGauge::OneFixed { fixed, scale, distance: Bits(distance) }
+            }
+            ComponentGauge::Fixed => StoredGauge::Fixed,
+            ComponentGauge::Degenerate => StoredGauge::Degenerate,
+        };
+        let i = s.inner;
+        StoredSolveState {
+            gauges: s.gauges.iter().map(gauge).collect(),
+            bases: s.bases.iter().map(|b| b.map(|m| std::array::from_fn(|k| Bits(m[k])))).collect(),
+            loss: (s.loss.kind, Bits(s.loss.c)),
+            start_cost: Bits(s.start_cost),
+            lambda: Bits(s.lambda),
+            nu: Bits(s.nu),
+            iterations: s.iterations,
+            accepted: s.accepted,
+            rejected_in_a_row: s.rejected_in_a_row,
+            last_step_small: s.last_step_small,
+            forcing: s.forcing.map(|(a, b)| (Bits(a), Bits(b))),
+            inner: (i.solves, i.iterations, i.limited, i.failed, Bits(i.residual)),
+            point_damping: s.point_damping.iter().map(|(p, f)| (*p, Bits(*f))).collect(),
+            flat: s.flat.iter().map(|(a, b)| (Bits(*a), Bits(*b))).collect(),
+            edge: s.edge.map(|(o, c)| (o, Bits(c))),
+        }
+    }
+}
+
+impl TryFrom<StoredSolveState> for SolveState {
+    type Error = String;
+    fn try_from(s: StoredSolveState) -> Result<Self, String> {
+        let gauge = |g: &StoredGauge| match *g {
+            StoredGauge::Internal { reference, scale, distance } => {
+                ComponentGauge::Internal { reference, scale, distance: distance.0 }
+            }
+            StoredGauge::OneFixed { fixed, scale, distance } => {
+                ComponentGauge::OneFixed { fixed, scale, distance: distance.0 }
+            }
+            StoredGauge::Fixed => ComponentGauge::Fixed,
+            StoredGauge::Degenerate => ComponentGauge::Degenerate,
+        };
+        let (solves, iterations, limited, failed, residual) = s.inner;
+        Ok(SolveState {
+            gauges: s.gauges.iter().map(gauge).collect(),
+            bases: s
+                .bases
+                .iter()
+                .map(|b| b.map(|v| nalgebra::Matrix3x2::from_iterator(v.iter().map(|x| x.0))))
+                .collect(),
+            loss: Loss { kind: s.loss.0, c: s.loss.1.0 },
+            start_cost: s.start_cost.0,
+            lambda: s.lambda.0,
+            nu: s.nu.0,
+            iterations: s.iterations,
+            accepted: s.accepted,
+            rejected_in_a_row: s.rejected_in_a_row,
+            last_step_small: s.last_step_small,
+            forcing: s.forcing.map(|(a, b)| (a.0, b.0)),
+            inner: InnerReport { solves, iterations, limited, failed, residual: residual.0 },
+            point_damping: s.point_damping.iter().map(|(p, f)| (*p, f.0)).collect(),
+            flat: s.flat.iter().map(|(a, b)| (a.0, b.0)).collect(),
+            edge: s.edge.map(|(o, c)| (o, c.0)),
+        })
+    }
 }
 
 /// Where a segment of a solve ended.

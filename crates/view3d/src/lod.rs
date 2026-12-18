@@ -269,7 +269,8 @@ pub fn node_geometry(result: &QueryResult) -> Geometry {
             })
         })
         .collect();
-    Geometry::plain(Topology::Triangles, vertices)
+    // The normals of this node's faces: the shaded mode lights the level drawn.
+    Geometry::plain(Topology::Triangles, vertices).with_normals()
 }
 
 /// What a tiled layer draws now, for reports and tests.

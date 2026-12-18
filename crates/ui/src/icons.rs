@@ -113,6 +113,8 @@ pub fn spec(name: &'static str) -> IconSpec<'static> {
 pub const PROJECT: &str = "pxc_project";
 /// The block of images in the tree.
 pub const BLOCK: &str = "pxc_block";
+/// A component of the orientation in the tree.
+pub const COMPONENT: &str = "layers";
 
 /// The icon of each command, by its id: a step has the icon of its product, an export the
 /// product with the arrow out, a view the box with the face it looks at. A command that is not
@@ -153,6 +155,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("tools.sensors", "pxc_sensors"),
     ("tools.preferences", "settings"),
     ("products.pin", "pin"),
+    ("products.make_current", "pxc_current"),
     ("project.clean", "brush_cleaning"),
     ("view.work_volume_box", "pxc_volume"),
     ("view.edit_work_volume", "pxc_volume_edit"),
@@ -160,6 +163,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("view.points_by_colour", "palette"),
     ("view.points_by_confidence", "pxc_points_confidence"),
     ("view.points_by_height", "pxc_points_height"),
+    ("view.surface_plain", "square"),
+    ("view.surface_shaded", "sun"),
+    ("view.surface_wire", "grid"),
     ("view.section_cut", "pxc_section_cut"),
     ("view.section_cut_to_view", "pxc_section_cut_to_view"),
     ("view.inside", "pxc_inside"),
@@ -283,7 +289,7 @@ mod tests {
             .map(|(_, icon)| *icon)
             .chain(Pane::ALL.into_iter().map(of_pane))
             .chain([State::Current, State::NotCurrent, State::OutOfDate].map(State::icon))
-            .chain([PROJECT, BLOCK]);
+            .chain([PROJECT, BLOCK, COMPONENT]);
         for name in named {
             assert!(has_icon(&IconId::new(name)), "no icon is named {name}");
         }

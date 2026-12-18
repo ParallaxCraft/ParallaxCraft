@@ -355,9 +355,9 @@ fn c10_orthomosaic_of_a_known_floor() {
 
     // The blend (FV-01, dense §5.14a): `off` takes each pixel from its selected photo alone, the
     // default pyramid mixes the photos' colours; both have the same states, the pyramid's sources
-    // are `off`'s moved by the ramp near the edges of the images' data (a pixel that moves takes
-    // an image that `off` selects within the ramp's reach of it), and each value reaches the
-    // method and the key.
+    // are `off`'s moved by the ramp near the edges of the images' data and then as specks (a pixel
+    // that moves takes an image that `off` selects within the ramp's reach and the speck vote's
+    // square of it), and each value reaches the method and the key.
     let unblended =
         h.run_with_params("c10", &pins(("c08", holed)), &[("pixel_size", "0.1"), ("blend", "off")]).unwrap();
     match (published(&unblended), manifests.first()) {
@@ -370,7 +370,7 @@ fn c10_orthomosaic_of_a_known_floor() {
             );
             check(b != *on_h, "blend off made the product of the pyramid".into());
             let (w, h) = (r_off.manifest.grid.width as usize, r_off.manifest.grid.height as usize);
-            let r = parallaxcraft_raster::blend::ramp_reach() as usize;
+            let r = (parallaxcraft_raster::blend::ramp_reach() + parallaxcraft_raster::blend::VOTE) as usize;
             let near = |i: usize, image: u32| {
                 let (x, y) = (i % w, i / w);
                 (y.saturating_sub(r)..(y + r + 1).min(h))

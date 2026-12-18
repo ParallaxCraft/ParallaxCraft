@@ -21,12 +21,14 @@
 //! passes them, and the segments of that one go to the device together with those of every
 //! other pixel of the round, of this rectangle and of the next ones. A pixel whose candidate is
 //! then hidden goes on in the next round. Each pixel's answer is the CPU rule on the same tests
-//! in the same order, so the round structure and the batch sizes are scheduling only. With the
-//! blend the pass walks twice: the selection of the rectangles' pixels and of the lattice points
-//! of the ring around them ([`crate::seams::ring`]), then the second sources of the pixels with a
-//! target (the target first, then the candidates after the selected one).
+//! in the same order, so the round structure and the batch sizes are scheduling only. The
+//! selection walks the rectangles' pixels and the halo about them that the rim rule reads
+//! ([`rim_reach`]; the rule itself runs on the CPU after it, with no ray test). With the blend the
+//! pass walks twice: the selection, also of the lattice points of the ring around the rectangles
+//! ([`crate::seams::ring`]), then the second sources of the pixels with a target (the target
+//! first, then the candidates after the selected one).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use nalgebra::{Vector2, Vector3};
@@ -37,12 +39,12 @@ use parallaxcraft_visibility::rays::{RayService, Segment, Target};
 use parallaxcraft_visibility::reach::{Bound, Reach};
 use rayon::prelude::*;
 
-use crate::MAX_SUBSAMPLES;
 use crate::blend::Second;
 use crate::ghost::{Masks, PixelCounts};
 use crate::grid::{Grid, NO_SOURCE, Pixels, Reason, Rect, State, linear_to_srgb, srgb_to_linear};
 use crate::seams;
 use crate::surface::{Ranked, Scene, Slopes, Top};
+use crate::{MAX_SUBSAMPLES, RIM_AROUND, RIM_RADIUS, TILE_SIZE};
 
 /// A pixel that chose a camera: its samples are `samples[first..first + count]`; `rank`: 0 for
 /// the pixel's selected image, 1 for its second valid source (the blend's), and with
@@ -262,6 +264,19 @@ fn camera_sample(
     Ok(visible(fp, &subs))
 }
 
+/// Whether camera `camera` gives pixel `(i, j)` of top point `top` a valid sample (the tests of
+/// [`camera_sample`]).
+pub(crate) fn sees_sample(
+    scene: &Scene<'_>,
+    grid: &Grid,
+    camera: usize,
+    top: &Top,
+    (i, j): (u32, u32),
+    queries: &mut u64,
+) -> bool {
+    camera_sample(scene, grid, camera, top, (i, j), queries).is_ok()
+}
+
 /// The samples of a footprint whose top point is seen, from the seen class of each sub-sample
 /// (none asked when `k` is 1): the visible sub-samples, or the top point alone when none is.
 /// The top point decides whether the camera sees the pixel; a sub-sample decides only whether it
@@ -289,6 +304,19 @@ fn footprint(
     if (cam.centre() - top.point).dot(&top.normal) <= 0.0 {
         return Err(Failed::NoValidImage);
     }
+    footprint_in(scene, grid, camera, top, i, j)
+}
+
+/// [`footprint`] after its facing test: the valid region and mask tests, and the footprint.
+fn footprint_in(
+    scene: &Scene<'_>,
+    grid: &Grid,
+    camera: usize,
+    top: &Top,
+    i: u32,
+    j: u32,
+) -> Result<Footprint, Failed> {
+    let cam = &scene.cameras[camera];
     let at = |ci: f64, cj: f64| -> Result<(Vector3<f64>, Vector2<f64>), Failed> {
         let p = scene.on_plane(&top.point, &top.normal, grid.plan_at(ci, cj)).ok_or(Failed::NoValidImage)?;
         let px = cam.pixel(&p).ok_or(Failed::NoValidImage)?;
@@ -315,6 +343,181 @@ fn footprint(
         return Err(Failed::Mask);
     }
     Ok(Footprint { centre, subs, k })
+}
+
+/// How far about a rectangle the rim rule reads the selection (crate document, "Colour", the rim
+/// rule): the rims reach [`RIM_RADIUS`] from a pit, and a rim pixel reads the photos within
+/// [`RIM_AROUND`] of it outside the rims.
+pub fn rim_reach() -> u32 {
+    RIM_RADIUS.ceil() as u32 + RIM_AROUND
+}
+
+/// The pixels within [`rim_reach`] (a square) of the rectangles that none of them holds, inside
+/// the raster, by the tile of [`TILE_SIZE`] that holds them (in row order): the halo whose
+/// selection the rim rule reads, the same as the tasks that hold them select, so the rule does not
+/// depend on the split.
+fn halo(grid: &Grid, rects: &[Rect]) -> Vec<(Rect, Vec<(u32, u32)>)> {
+    let r = rim_reach();
+    let t = TILE_SIZE;
+    let held = |x: u32, y: u32| rects.iter().any(|q| holds(q, x, y));
+    let mut groups: BTreeMap<(u32, u32), BTreeSet<(u32, u32)>> = BTreeMap::new();
+    for q in rects {
+        let (x0, y0) = (q.x0.saturating_sub(r), q.y0.saturating_sub(r));
+        let (x1, y1) = ((q.x0 + q.w + r).min(grid.width), (q.y0 + q.h + r).min(grid.height));
+        for y in y0..y1 {
+            let across = y >= q.y0 && y < q.y0 + q.h;
+            let runs = if across { [(x0, q.x0), (q.x0 + q.w, x1)] } else { [(x0, x1), (x1, x1)] };
+            for (a, b) in runs {
+                for x in (a..b).filter(|&x| !held(x, y)) {
+                    groups.entry((y / t, x / t)).or_default().insert((y, x));
+                }
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .map(|((ty, tx), points)| {
+            (grid.tile_rect(t, tx, ty), points.into_iter().map(|(y, x)| (x, y)).collect())
+        })
+        .collect()
+}
+
+/// Whether pixel `(x, y)` is in `rect`.
+fn holds(rect: &Rect, x: u32, y: u32) -> bool {
+    x >= rect.x0 && x < rect.x0 + rect.w && y >= rect.y0 && y < rect.y0 + rect.h
+}
+
+/// Whether two rectangles share a pixel.
+fn meet(a: &Rect, b: &Rect) -> bool {
+    a.x0 < b.x0 + b.w && b.x0 < a.x0 + a.w && a.y0 < b.y0 + b.h && b.y0 < a.y0 + a.h
+}
+
+/// The number of pixels of the halo of `rects` (its memory in a colour task).
+pub fn halo_len(grid: &Grid, rects: &[Rect]) -> u64 {
+    halo(grid, rects).iter().map(|(_, points)| points.len() as u64).sum()
+}
+
+/// What the rim rule reads at a pixel: no top point (or outside the parts), a pit (a top point
+/// and no valid sample, for occlusion or no valid image), or the selected camera.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Strict {
+    None,
+    Pit,
+    Selected(usize),
+}
+
+impl Strict {
+    fn of(top: &Option<Top>, choice: &Option<Choice>) -> Self {
+        match (top, choice) {
+            (Some(_), Some(Ok(((c, _), _)))) => Strict::Selected(*c),
+            (Some(_), Some(Err(Failed::Occlusion | Failed::NoValidImage))) => Strict::Pit,
+            _ => Strict::None,
+        }
+    }
+}
+
+/// The rim rule over the selection of the rectangles `parts` and their `halo` (crate document,
+/// "Colour"): of each rectangle, the pixels whose choice it changes and the camera and samples
+/// each takes. A selected pixel within [`RIM_RADIUS`] of a pit takes the first of its candidates
+/// in score order, before its selected one, that a pixel outside the rims within [`RIM_AROUND`]
+/// of it selected, that the ghosting filter did not reject, and whose footprint is in the valid
+/// region and unmasked, with no facing and no visibility test (all its sub-samples, as seen).
+fn rims(
+    scene: &Scene<'_>,
+    grid: &Grid,
+    parts: &[Part],
+    halo: &[Part],
+    masks: Option<&Masks>,
+) -> Vec<Vec<(usize, Sampled)>> {
+    parts.par_iter().map(|part| rim_part(scene, grid, part, parts, halo, masks)).collect()
+}
+
+fn rim_part(
+    scene: &Scene<'_>,
+    grid: &Grid,
+    part: &Part,
+    parts: &[Part],
+    halo: &[Part],
+    masks: Option<&Masks>,
+) -> Vec<(usize, Sampled)> {
+    let rect = part.rect;
+    if part.at.len() != rect.w as usize * rect.h as usize {
+        return Vec::new();
+    }
+    // The window: the rectangle and the reach about it, inside the raster.
+    let reach = rim_reach();
+    let (x0, y0) = (rect.x0.saturating_sub(reach), rect.y0.saturating_sub(reach));
+    let (x1, y1) = ((rect.x0 + rect.w + reach).min(grid.width), (rect.y0 + rect.h + reach).min(grid.height));
+    let ww = (x1 - x0) as usize;
+    let at = |i: u32, j: u32| (j - y0) as usize * ww + (i - x0) as usize;
+    let mut strict = vec![Strict::None; ww * (y1 - y0) as usize];
+    let window = Rect { x0, y0, w: x1 - x0, h: y1 - y0 };
+    for q in parts.iter().filter(|q| meet(&q.rect, &window)) {
+        for (k, &(i, j, _)) in q.at.iter().enumerate() {
+            if holds(&window, i, j) {
+                strict[at(i, j)] = Strict::of(&q.tops[k], &q.choices[k]);
+            }
+        }
+    }
+    for q in halo.iter().filter(|q| meet(&q.rect, &window)) {
+        for (k, &(i, j, _)) in q.at.iter().enumerate() {
+            if holds(&window, i, j) {
+                strict[at(i, j)] = Strict::of(&q.tops[k], &q.choices[k]);
+            }
+        }
+    }
+    // The rims: the window pixels within the radius of a pit.
+    let ri = RIM_RADIUS.ceil() as i64;
+    let disc: Vec<(i64, i64)> = (-ri..=ri)
+        .flat_map(|dy| (-ri..=ri).map(move |dx| (dx, dy)))
+        .filter(|&(dx, dy)| ((dx * dx + dy * dy) as f64) <= RIM_RADIUS * RIM_RADIUS)
+        .collect();
+    let mut rim = vec![false; strict.len()];
+    for (k, _) in strict.iter().enumerate().filter(|(_, s)| **s == Strict::Pit) {
+        let (x, y) = ((k % ww) as i64, (k / ww) as i64);
+        for &(dx, dy) in &disc {
+            let (xx, yy) = (x + dx, y + dy);
+            if xx >= 0 && yy >= 0 && (xx as usize) < ww && (yy as u32) < window.h {
+                rim[yy as usize * ww + xx as usize] = true;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (p, &(i, j, _)) in part.at.iter().enumerate() {
+        if !rim[at(i, j)] {
+            continue;
+        }
+        let (Some(top), Some(Ok(((selected, _), _)))) = (part.tops[p], &part.choices[p]) else { continue };
+        let a = RIM_AROUND;
+        let mut around: Vec<usize> = Vec::new();
+        for y in j.saturating_sub(a).max(y0)..(j + a + 1).min(y1) {
+            for x in i.saturating_sub(a).max(x0)..(i + a + 1).min(x1) {
+                if let (false, Strict::Selected(c)) = (rim[at(x, y)], strict[at(x, y)])
+                    && !around.contains(&c)
+                {
+                    around.push(c);
+                }
+            }
+        }
+        if around.is_empty() {
+            continue;
+        }
+        let mut ranked = part.ranked(scene, grid, p, &top);
+        while let Some(c) = ranked.next(scene) {
+            if c == *selected {
+                break;
+            }
+            if !around.contains(&c) || rejected(scene, masks, c, (i, j)) {
+                continue;
+            }
+            if let Ok(fp) = footprint_in(scene, grid, c, &top, i, j) {
+                let samples = if fp.k == 1 { vec![fp.centre] } else { fp.subs.iter().map(|s| s.1).collect() };
+                out.push((p, (c, samples)));
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// The candidate cameras of a rectangle: those that the broad test of the colour products keeps
@@ -1031,31 +1234,47 @@ pub fn tiles_geometry_with(
         .iter()
         .map(|&rect| Part::with_rays(scene, grid, rect, centres(grid, &rect), rays))
         .collect::<Result<_, _>>()?;
+    // The halo of the rim rule ([`halo`]), then with the blend the ring's lattice points.
+    for (rect, points) in halo(grid, rects) {
+        let at = points.into_iter().map(|(x, y)| (x, y, grid.centre(x, y))).collect();
+        parts.push(Part::with_rays(scene, grid, rect, at, rays)?);
+    }
+    let held = parts.len();
     if sources == Sources::Two {
         for (rect, points) in seams::ring(grid, rects) {
             let at = points.into_iter().map(|(x, y)| (x, y, grid.centre(x, y))).collect();
             parts.push(Part::with_rays(scene, grid, rect, at, rays)?);
         }
     }
-    // One selection of the rectangles' pixels and the ring's lattice points: shared rounds.
+    // One selection of the rectangles' pixels, the halo and the ring's lattice points: shared
+    // rounds.
     select(scene, grid, &mut parts, rays, window, masks)?;
-    let ring = parts.split_off(rects.len());
-    if sources == Sources::Two {
+    let ring = parts.split_off(held);
+    let halo = parts.split_off(rects.len());
+    let rims = rims(scene, grid, &parts, &halo, masks);
+    // The halo's and the ring's ray queries are the pass's: counted with its first rectangle's.
+    let extra: u64 = halo.iter().chain(&ring).map(|p| p.queries).sum();
+    drop(halo);
+    if let Some(first) = parts.first_mut() {
+        first.queries += extra;
+    }
+    // The targets read the selection before the rim rule, as the ring's lattice points hold it.
+    let targets = (sources == Sources::Two).then(|| {
         let labels: BTreeMap<(u32, u32), u32> = ring
             .iter()
             .flat_map(|part| {
                 (0..part.at.len()).filter_map(|p| part.label(p).map(|c| ((part.at[p].0, part.at[p].1), c)))
             })
             .collect();
-        // The ring's ray queries are the pass's: counted with its first rectangle's.
-        let extra: u64 = ring.iter().map(|p| p.queries).sum();
-        drop(ring);
-        if let Some(first) = parts.first_mut() {
-            first.queries += extra;
+        seams::targets(grid, rects, |r, p| parts[r].label(p), |x, y| labels.get(&(x, y)).copied())
+    });
+    drop(ring);
+    for (part, changed) in parts.iter_mut().zip(rims) {
+        for (p, sampled) in changed {
+            part.choices[p] = Some(Ok((sampled, None)));
         }
-        let targets =
-            seams::targets(grid, rects, |r, p| parts[r].label(p), |x, y| labels.get(&(x, y)).copied());
-        drop(labels);
+    }
+    if let Some(targets) = targets {
         second(scene, grid, &mut parts, &targets, rays, window, masks)?;
     }
     if sources == Sources::Seams {

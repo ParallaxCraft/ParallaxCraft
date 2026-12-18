@@ -609,16 +609,22 @@ fn parts_of_a_closed_loop_joined_by_all_its_links() {
     }
 }
 
+/// The loop decisions, the centre error of a component of all images, and each component's
+/// images and centre error ([`corridor_ring`]).
+type Corridor = (Vec<(Outcome, Option<String>)>, Option<f64>, Vec<(usize, f64)>);
+
 /// A corridor around a ring (radius 6 m, walls 1.5 m to either side): 28 cameras walking it,
 /// each looking along the way. Two parts (images 1-10, 11-20) and a chain of images that no part
 /// poses (21-28) between them, held to their neighbours by two-view tracks and by `per`
 /// three-view tracks of each triple along the chain: the loop's lengths are fixed only through
-/// those few. Returns the loop decision (outcome, reason) and the centre error of the published
-/// component of all images, if one.
-fn corridor_ring(per: usize) -> (Vec<(Outcome, Option<String>)>, Option<f64>) {
+/// those few. `noise` in pixels. Returns the loop decision (outcome, reason), the centre error of
+/// the published component of all images, if one, and the images and the centre error of each
+/// published component.
+fn corridor_ring(per: usize, noise: f64) -> Corridor {
     let n = 28u32;
     let mut scene = Scene::ring(n as usize, 0, 31);
     scene.start = scene.truth;
+    scene.noise = noise;
     let at = |i: f64| {
         let a = std::f64::consts::TAU * i / f64::from(n);
         Vector3::new(6.0 * a.sin(), 0.1 * (i % 3.0), -6.0 * a.cos())
@@ -682,12 +688,17 @@ fn corridor_ring(per: usize) -> (Vec<(Outcome, Option<String>)>, Option<f64>) {
         .filter(|d| d.joint.is_some())
         .map(|d| (d.outcome, d.reason.clone()))
         .collect();
-    let error =
-        o.groups.iter().flat_map(|(_, g)| &g.components).find(|c| c.images.len() == n as usize).map(|c| {
+    let components: Vec<(usize, f64)> = o
+        .groups
+        .iter()
+        .flat_map(|(_, g)| &g.components)
+        .map(|c| {
             let est: Vec<(u32, Pose)> = c.images.iter().map(|p| (p.image, p.pose)).collect();
-            fitted_errors(&scene.poses, &est).0
-        });
-    (decisions, error)
+            (c.images.len(), fitted_errors(&scene.poses, &est).0)
+        })
+        .collect();
+    let error = components.iter().find(|c| c.0 == n as usize).map(|c| c.1);
+    (decisions, error, components)
 }
 
 /// A loop held by a chain of images that no part poses, as along a corridor (pxc-9dy0): its
@@ -697,11 +708,11 @@ fn corridor_ring(per: usize) -> (Vec<(Outcome, Option<String>)>, Option<f64>) {
 /// precision is far from its size and it stays open, the parts published apart.
 #[test]
 fn a_weakly_held_loop_joins_unshrunk_or_stays_open() {
-    let (decisions, error) = corridor_ring(4);
+    let (decisions, error, _) = corridor_ring(4, 0.12);
     assert_eq!(decisions, vec![(Outcome::Accepted, None)]);
     let error = error.expect("one component of all images");
     assert!(error < 0.05, "joined loop: centre error {error} of the loop's size");
-    let (decisions, error) = corridor_ring(2);
+    let (decisions, error, _) = corridor_ring(2, 0.12);
     assert!(
         decisions.len() == 1
             && decisions[0].0 == Outcome::Unresolved
@@ -709,4 +720,23 @@ fn a_weakly_held_loop_joins_unshrunk_or_stays_open() {
         "{decisions:?}"
     );
     assert!(error.is_none());
+}
+
+/// The same corridor with 0.5 px of noise and two three-view tracks a triple: the loop joins, and
+/// the joined component has null directions, as the two parts and the chain are each joined to
+/// the next by two-view tracks alone (the direction between their joined images known, not its
+/// length). It splits into those rigid parts and every image stays oriented; before pxc-62b2 the
+/// end sequence dropped the component whole and all 28 images were lost.
+#[test]
+fn a_loop_with_a_null_direction_keeps_its_rigid_parts() {
+    let (decisions, error, components) = corridor_ring(2, 0.5);
+    assert_eq!(decisions, vec![(Outcome::Accepted, None)]);
+    assert!(error.is_none(), "one component of all images: {components:?}");
+    assert!(components.len() > 1 && components.iter().map(|c| c.0).sum::<usize>() == 28, "{components:?}");
+    // The parts within 1 % of their size; the chain, whose scale passes through two three-view
+    // tracks a triple, drifts more (6 % at this seed).
+    assert!(
+        components.iter().all(|c| c.1 < if c.0 >= 10 { 0.01 } else { 0.1 }),
+        "centre errors of the parts: {components:?}"
+    );
 }

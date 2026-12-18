@@ -12,6 +12,7 @@ use parallaxcraft_visibility::{Seen, SurfaceIndex};
 
 use crate::focus::CameraFocus;
 use crate::grid::{PlanFrame, Volume};
+use crate::sharp::CameraSharp;
 
 /// Which face of a plan ray is the top surface (crate document, "The top surface"; the step
 /// setting `top_surface`).
@@ -117,6 +118,15 @@ pub struct Scene<'a> {
     /// The focus of the cameras' photos, which the score's resolution takes ([`crate::focus`]);
     /// none: every photo counts as sharp.
     pub focus: Option<&'a CameraFocus>,
+    /// The measured sharpness of the cameras' photos, whose term the score adds
+    /// ([`crate::sharp`]); none: no term.
+    pub sharp: Option<&'a CameraSharp>,
+    /// The weight of the sharpness term ([`crate::SHARP_WEIGHT`], or
+    /// [`crate::CONTENT_SHARP_WEIGHT`] with the seams moved by image content).
+    pub sharp_weight: f64,
+    /// The weight of the plan error term ([`crate::SHIFT_WEIGHT`]; 0 with the seams moved by image
+    /// content, where it is not measured).
+    pub shift_weight: f64,
     /// The height error of the score, output pixels ([`crate::SCORE_HEIGHT_ERROR`], or
     /// [`crate::CONTENT_SCORE_HEIGHT_ERROR`] with the seams moved by image content).
     pub height_error: f64,
@@ -150,6 +160,9 @@ impl<'a> Scene<'a> {
             cameras,
             top_surface: TopSurface::default(),
             focus: None,
+            sharp: None,
+            sharp_weight: crate::SHARP_WEIGHT,
+            shift_weight: crate::SHIFT_WEIGHT,
             height_error: crate::SCORE_HEIGHT_ERROR,
             ray_start: hi.z + margin,
             ray_length: hi.z - lo.z + 2.0 * margin,
@@ -166,6 +179,49 @@ impl<'a> Scene<'a> {
     pub fn with_focus(mut self, focus: Option<&'a CameraFocus>) -> Self {
         self.focus = focus;
         self
+    }
+
+    /// The same scene with the measured sharpness of the photos ([`crate::sharp`]).
+    pub fn with_sharp(mut self, sharp: Option<&'a CameraSharp>) -> Self {
+        self.sharp = sharp;
+        self
+    }
+
+    /// The terms of camera `c`'s measured sharpness and plan error at a point,
+    /// `hypot(w · s, v · d)` with the scene's weights ([`Scene::with_sharp_weight`],
+    /// [`Scene::with_shift_weight`]; [`crate::sharp`]; 0 without the field or outside the photo).
+    pub fn sharp_term(&self, c: usize, point: &Vector3<f64>) -> f64 {
+        self.sharp.map_or(0.0, |s| {
+            let cam = &self.cameras[c];
+            cam.pixel(point).map_or(0.0, |px| {
+                let size = cam.model.size();
+                let d = if self.shift_weight > 0.0 { self.shift_weight * s.shift(c, size, &px) } else { 0.0 };
+                (self.sharp_weight * s.term(c, size, &px)).hypot(d)
+            })
+        })
+    }
+
+    /// The same scene with another weight of the sharpness term ([`Scene::sharp_term`]).
+    pub fn with_sharp_weight(mut self, weight: f64) -> Self {
+        self.sharp_weight = weight;
+        self
+    }
+
+    /// The same scene with another weight of the plan error term ([`Scene::sharp_term`]).
+    pub fn with_shift_weight(mut self, weight: f64) -> Self {
+        self.shift_weight = weight;
+        self
+    }
+
+    /// The plan slope of camera `c`'s ray at an internal point: the plan shift of the ray's hit
+    /// per unit of height of the surface below the point, away from the camera, along the output
+    /// columns (+x of the plan) and rows (−y), [`crate::sharp`] "Shift". `None` for a camera not
+    /// above the point.
+    pub fn ray_slope(&self, c: usize, point: &Vector3<f64>) -> Option<[f64; 2]> {
+        let p = self.frame.to_model(point);
+        let o = self.frame.to_model(self.cameras[c].centre());
+        let up = o.z - p.z;
+        (up > 0.0).then(|| [(p.x - o.x) / up, -(p.y - o.y) / up]).filter(|s| s.iter().all(|v| v.is_finite()))
     }
 
     /// The same scene with another height error of the score ([`Scene::by_score`]).
@@ -418,9 +474,9 @@ impl Ranked {
             self.next += 1;
             let key = if bound.is_finite() {
                 match scene.plan_pixel(c, &self.top, &self.tangents) {
-                    Some(r) => {
-                        shift.hypot((scene.focus_factor(c, &self.top.point) * r / self.pixel).max(1.0))
-                    }
+                    Some(r) => shift
+                        .hypot((scene.focus_factor(c, &self.top.point) * r / self.pixel).max(1.0))
+                        .hypot(scene.sharp_term(c, &self.top.point)),
                     None => f64::INFINITY,
                 }
             } else {

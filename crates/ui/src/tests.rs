@@ -19,7 +19,7 @@ use parallaxcraft_client::{
 use parallaxcraft_commands::{COMMANDS, ImageQuality, ImageSort};
 use parallaxcraft_view3d::layer::{Topology, compose};
 use parallaxcraft_view3d::memory::ViewMemory;
-use parallaxcraft_view3d::render::VERTEX_BYTES;
+use parallaxcraft_view3d::render::FACE_VERTEX_BYTES;
 
 use crate::backend::{Answer, Backend, Request};
 use crate::jobs::{CloseState, JobView};
@@ -545,6 +545,9 @@ fn every_command_has_gui_cli_and_mcp_path() {
         // menu) and "Clean up project…".
         "products.pin",
         "project.clean",
+        // Tools, "Make the selected product current" (also the tree's context menu of a product
+        // that is not current; pxc-2fno).
+        "products.make_current",
         // The view actions (pxc-i9nc): double-click or View, Show the selected product; Hide on
         // the row of a shown product; the mouse moves the camera (turn, wheel zoom) and the keys
         // give the axis views and `0` frames the products; the rows above the view are its
@@ -1279,6 +1282,7 @@ fn a_shown_orientation_and_surface_hold_their_cameras_tie_points_and_triangles()
     let colours: Vec<[u8; 4]> = layer.geometry()[0].vertices[..3].iter().map(|v| v.colour).collect();
     let unobserved = parallaxcraft_view3d::products::NOT_OBSERVED;
     assert_eq!(colours, [[9, 9, 9, 255], unobserved, unobserved]);
+    assert_eq!(layer.geometry()[0].normals.len(), 7 * 3, "the normals the shaded mode lights");
     let composition = compose(&shell.layers, |a, b| a == b);
     assert_eq!((composition.drawn.len(), composition.held_back.len()), (3, 0));
     let rows = crate::view::layer_rows(&shell);
@@ -1389,7 +1393,7 @@ fn a_cloud_over_the_budget_is_shown_as_an_even_sample_of_every_block() {
     let blocks = total.div_ceil(BLOCK);
     let (engine, mut shell, row) = cloud_shell(total);
     let budget = 300_000;
-    shell.view_memory = ViewMemory { gpu: budget * VERTEX_BYTES, available: || None };
+    shell.view_memory = ViewMemory { gpu: budget * FACE_VERTEX_BYTES, available: || None };
     shell.show_product(&row);
     shell.poll();
     let first: BTreeSet<u64> = drawn_x(&shell).iter().map(|x| x / BLOCK).collect();
@@ -1418,7 +1422,7 @@ fn a_cloud_over_the_budget_is_shown_as_an_even_sample_of_every_block() {
     assert!(asked as u64 <= 2 * budget.div_ceil(BLOCK) + 8, "{asked} pages");
     // A machine whose memory holds it takes the whole cloud, still by levels.
     let (_, mut shell, row) = cloud_shell(total);
-    shell.view_memory = ViewMemory { gpu: 2_000_000 * VERTEX_BYTES, available: || None };
+    shell.view_memory = ViewMemory { gpu: 2_000_000 * FACE_VERTEX_BYTES, available: || None };
     shell.show_product(&row);
     for _ in 0..200 {
         shell.poll();
@@ -1437,7 +1441,7 @@ fn a_surface_over_the_budget_is_shown_as_an_even_sample_of_its_faces() {
     let mut shell = Shell::new(Box::new(engine), crate::stages::entries());
     shell.project = Some(PathBuf::from("/data/p"));
     let budget = 3 * 100_000 + 2;
-    shell.view_memory = ViewMemory { gpu: budget * VERTEX_BYTES, available: || None };
+    shell.view_memory = ViewMemory { gpu: budget * FACE_VERTEX_BYTES, available: || None };
     let surface = "cd".repeat(32);
     let mut row = shown_row(crate::stages::c08::KIND, &surface);
     row.counts.insert("faces".into(), total);
@@ -2075,4 +2079,81 @@ fn use_changed_and_a_switched_pipeline_send_their_commands() {
         "the estimate of the switched file: {sent:?}"
     );
     assert!(matches!(sent.last(), Some(Request::Command(c)) if switched(c)), "{sent:?}");
+}
+
+/// The surface display modes (app subplan §6.6): the View menu's modes are refused with no
+/// surface shown; with one shown, each choice changes the view state only, and no command goes to
+/// the engine (a view action makes no revision and does not enter undo).
+#[test]
+fn surface_display_modes_are_view_state() {
+    use crate::menus::Action;
+    use parallaxcraft_commands::view::SurfaceDisplay;
+    let recorder = Recorder::default();
+    let w = window(&recorder);
+    let wire = Action::SurfaceDisplay(SurfaceDisplay::Wire);
+    assert!(wire.enabled(&w.borrow().shell).is_err(), "no surface is shown");
+    let row = shown_row(crate::stages::c08::KIND, &"cd".repeat(32));
+    w.borrow_mut().shell.layers.push(parallaxcraft_view3d::products::layer(&row));
+    assert_eq!(wire.enabled(&w.borrow().shell), Ok(()));
+    let commands = |r: &Recorder| {
+        r.0.lock().map(|s| s.iter().filter(|q| matches!(q, Request::Command(_))).count()).unwrap_or(0)
+    };
+    let before = commands(&recorder);
+    for mode in SurfaceDisplay::ALL.into_iter().rev() {
+        w.borrow_mut().run_commands([&Action::SurfaceDisplay(mode).command()]);
+        assert_eq!(w.borrow().shell.view.surface, mode);
+    }
+    assert_eq!(commands(&recorder), before, "a view action sends no command");
+}
+
+/// "Make the selected product current" (Tools, and the tree's context menu of a product that is
+/// not current) sends `products.make_current` with the revision the tree was read on, and the
+/// chosen component for a product that names one; for the current product it is refused (app
+/// subplan §3.5: an edit with the expected revision, never a view action).
+#[test]
+fn make_current_sends_the_expected_revision() {
+    use crate::menus::Action;
+    let recorder = Recorder::default();
+    let w = window(&recorder);
+    let (full, older) = ("aa".repeat(32), "bb".repeat(32));
+    {
+        let s = &mut w.borrow_mut().shell;
+        let mut old = shown_row(crate::stages::c08::KIND, &older);
+        old.current = false;
+        old.settings.insert("component".into(), "1".into());
+        s.products = vec![shown_row(crate::stages::c08::KIND, &full), old];
+        s.revision = Some("r9".into());
+        s.component = Some(1);
+        s.selected = Some(full.clone());
+    }
+    assert!(Action::MakeCurrent.enabled(&w.borrow().shell).is_err(), "current already");
+    w.borrow_mut().shell.selected = Some(older.clone());
+    assert_eq!(Action::MakeCurrent.enabled(&w.borrow().shell), Ok(()));
+    w.borrow_mut().run_commands([&Action::MakeCurrent.command()]);
+    let last = recorder.0.lock().ok().and_then(|s| s.last().cloned());
+    assert!(
+        matches!(&last, Some(Request::Command(Command::ProductsMakeCurrent {
+            product, expected_revision, component: Some(1), ..
+        })) if *product == older && expected_revision == "r9"),
+        "{last:?}"
+    );
+}
+
+/// The components of the current orientation (W10): the shell reads them with their images from
+/// the orientation row, and the one chosen fills the `component` of the next step dialog; the
+/// choice is view state and sends nothing.
+#[test]
+fn the_chosen_component_fills_the_next_dialog() {
+    let recorder = Recorder::default();
+    let mut shell = Shell::new(Box::new(recorder.clone()), crate::stages::entries());
+    shell.project = Some(PathBuf::from("/data/p"));
+    let mut orientation = shown_row(crate::stages::c03::KIND, &"ab".repeat(32));
+    orientation.settings.insert("component_images".into(), "0:25,1:3".into());
+    shell.products = vec![orientation];
+    assert_eq!(shell.components(), [(0, 25), (1, 3)]);
+    shell.choose_component(Some(1));
+    shell.open_dialog(&crate::stages::c06::DENSE_CLOUD);
+    let value = shell.dialog.as_ref().and_then(|d| d.values.get("component").cloned());
+    assert_eq!(value.as_deref(), Some("1"));
+    assert!(recorder.0.lock().map(|s| s.is_empty()).unwrap_or(false), "no request");
 }
