@@ -587,6 +587,14 @@ pub static STAGES: &[StageKinds] = &[
         title: "Orthomosaic",
         kinds: &[
             cpu("c10.plan", |s, _| s.get(Fact::Faces), 4.0e-4),
+            // The blur of the photos' cells beside the plan, and the focus task after it (pxc-mzeu,
+            // phone-42-checker on a busy host: the blur tasks 55 task-s against the windows' 64, each
+            // photo decoded whole once; the focus task 1.9 s against the plan's 1.5).
+            KindInfo {
+                tasks: |s| (s.get(Fact::Photos) / 4.0).ceil(),
+                ..cpu("c10.blur", |s, _| s.get(Fact::Pixels), 1.3e-5)
+            },
+            cpu("c10.focus", |s, _| s.get(Fact::Faces), 5.0e-4),
             // The ghosting filter, only with `ghosting_filter` on (off by default), at the default
             // cells of 1/4: on the checker set (pxc-qu0x, 55.2 M pixels, CPU) its task time was
             // 0.37 (cells) and 0.30 (judges) of the colour tasks' and 1.47 of the windows'.
@@ -640,12 +648,15 @@ pub static STAGES: &[StageKinds] = &[
                 tasks: |s| (s.get(Fact::RasterPixels) / 0.4e6).ceil(),
                 ..cpu("c10.seam_apply", |s, _| s.get(Fact::RasterPixels), 5.4e-4)
             },
-            // The blend (`blend` = `pyramid`, the default): a merge task's tiles in blocks with a
-            // ring of one tile, each image's pyramid over its box. 2.8 times the merge's task
-            // time in the same phone-28 run (pxc-erho: 72.9 s against 26.1 s over 32 tasks each).
+            // The blend (`blend` = `pyramid`, the default): a merge task's tiles in blocks with
+            // two rings of tiles (the pairs of images read past the pyramid's reach, pxc-3a6d),
+            // each image's pyramid over its box. 2.8 times the merge's task time in the same
+            // phone-28 run (pxc-erho: 72.9 s against 26.1 s over 32 tasks each), and 15 % more
+            // with the colours past validity (pxc-3a6d: 601 CPU-s against 521 on 64 blocks of
+            // gopro-415's replayed layers, the runners' allocator settings, three rounds).
             KindInfo {
                 tasks: |s| (s.get(Fact::RasterPixels) / 0.4e6).ceil(),
-                ..cpu("c10.blend", |s, _| s.get(Fact::RasterPixels), 4.2e-4)
+                ..cpu("c10.blend", |s, _| s.get(Fact::RasterPixels), 4.8e-4)
             },
             // The colour enhancement, only with `colour_enhancement` on (off by default): about
             // 73 CPU-s for the 53.7 M pixels of the checker set (pxc-wfbq), split by the work of

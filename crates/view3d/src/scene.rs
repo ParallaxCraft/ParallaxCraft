@@ -171,6 +171,45 @@ impl Scene {
         modes.into_iter().find(|(m, why)| *m == by && why.is_some()).and_then(|(_, why)| why)
     }
 
+    /// The surfaces drawn by levels of detail: their display trees (waiting while the engine
+    /// makes them) and the tiles the camera of `state` needs in a viewport of `viewport` pixels,
+    /// within what the memory holds less what the other layers hold, shared by the surfaces.
+    fn read_tiles(
+        &mut self,
+        project: &Path,
+        state: &ViewState,
+        viewport: [f32; 2],
+        ask: &mut dyn FnMut(Query) -> QueryResult,
+    ) {
+        let tiled = self.layers.iter().filter(|l| l.tiles_ref().is_some()).count() as u64;
+        if tiled == 0 {
+            return;
+        }
+        let others: u64 = self
+            .layers
+            .iter()
+            .filter(|l| l.tiles_ref().is_none())
+            .flat_map(|l| l.geometry())
+            .map(|g| g.vertices.len() as u64)
+            .sum();
+        let budget = self.memory.vertices().saturating_sub(others) / tiled;
+        let camera = &state.camera;
+        let d: f64 = (0..3).map(|i| (camera.target[i] - camera.eye[i]).powi(2)).sum::<f64>().sqrt();
+        let (near, far) = (d * crate::camera::NEAR_PART, d * crate::camera::FAR_PART);
+        let sight = crate::lod::Sight::new(camera, viewport, near, far, state.cut.as_ref());
+        for layer in &mut self.layers {
+            let Some(t) = layer.tiles() else { continue };
+            if !t.has_tree() {
+                crate::lod::read_tree(t, project, ask);
+            }
+            if let Some(sight) = &sight
+                && t.has_tree()
+            {
+                crate::lod::read_view(t, project, sight, budget, ask);
+            }
+        }
+    }
+
     /// What the view draws of each shown product, in the order shown.
     fn reports(&self, state: &ViewState) -> Vec<LayerReport> {
         let composition = compose(&self.layers, |a, b| a == b);
@@ -314,6 +353,7 @@ pub fn run(
             }
         },
         ViewCommand::ViewRender { out, width, height, .. } => {
+            scene.read_tiles(&project, &result.state, [*width as f32, *height as f32], ask);
             match draw(scene, &result.state, out, *width, *height) {
                 Ok(image) => result.image = Some(image),
                 Err(e) => {

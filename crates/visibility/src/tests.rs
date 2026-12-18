@@ -16,7 +16,10 @@ fn square(z: f64, half: f64, first: u32) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
 
 /// The tree gives the same nearest hit as a test of every face, on a surface of many small
 /// faces in a fixed pseudo-random layout (guards the build and the walk: a face dropped from
-/// its box, a box that cuts a face, a wrong child order).
+/// its box, a box that cuts a face, a wrong child order), with the adversarial faces of T-IDX-0
+/// (plans/fv/platform.md §3.2.6): duplicates (equal `t`, the lowest face wins), slivers with a
+/// vertex on the opposite edge, zero-area faces, and a copy stacked `10⁻⁹` above (boxes that
+/// nearly coincide, `t` that differ in the last bits).
 #[test]
 fn index_matches_brute_force() {
     let mut s = 0x9e37_79b9_7f4a_7c15u64;
@@ -34,6 +37,20 @@ fn index_matches_brute_force() {
             positions.push([c[0] + next() - 0.5, c[1] + next() - 0.5, c[2] + next() - 0.5]);
         }
         triangles.push([3 * f, 3 * f + 1, 3 * f + 2]);
+    }
+    for f in (0..300u32).step_by(5) {
+        let [a, b, c] = triangles[f as usize];
+        triangles.push([a, b, c]);
+        let (pa, pb) = (positions[a as usize], positions[b as usize]);
+        positions.push([0, 1, 2].map(|k| (pa[k] + pb[k]) / 2.0));
+        triangles.push([a, b, positions.len() as u32 - 1]);
+        triangles.push([a, a, b]);
+        let base = positions.len() as u32;
+        for v in [a, b, c] {
+            let q = positions[v as usize];
+            positions.push([q[0], q[1], q[2] + 1e-9]);
+        }
+        triangles.push([base, base + 1, base + 2]);
     }
     let index = SurfaceIndex::new(&positions, &triangles).unwrap();
     let mut hits = 0;

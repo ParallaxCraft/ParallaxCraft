@@ -819,12 +819,24 @@ case = "surface"
 profile = "surface"
 exit = "M5"
 mandatory = true
-state = "inventory"
-conditions = ["AV-028 (97.3 % of the depth-map mesh vertices within 5 cm) follows the kit run's conditions; the source (depth maps) and preset decide the result"]
-our_conditions = ["to be fixed by M5-06"]
+state = "frozen"
+frozen = "2026-12-18"
+evaluator = "parallaxcraft-eval/1"
+conditions = [
+    "AV-028 (97.3 % of the depth-map mesh vertices within 5 cm) follows the kit run's conditions; the source (depth maps) and preset decide the result",
+    "the stored meshes: from depth maps at downscale 4 (Mild) on full-size alignments, the face count preset High (6,157 and 5,467 faces), interpolation on; whole runs from the photos",
+]
+our_conditions = [
+    "the profile 'surface' of the manifest: C2 at full size, C5 at 1/4, C8 at its defaults (method D, the detail tolerance of the step: the checked full surface); C1 to C8 through the pipeline file and the release CLI from the photos, three cold runs",
+]
 missing = [
     "The kit-run meshes behind AV-028 and the ring_ref model were not kept.",
-    "No two stored meshes share their conditions and alignment: no whole-chain repeat, so no margin yet.",
+    "Two whole-chain repeats only (tiled-12.1, tiled-12.8): the margin is their spread.",
+]
+notes = [
+    "DECIDED (M5-06, pxc-romm, 2026-12-18): the two tiled meshes share their settings (depth downscale 4 Mild, source depth maps, face count High, interpolation on) and come from separate whole runs with their own alignments: repeats, as their clouds are in cloud-ring24. ring7-mesh (depth at downscale 2) has other conditions: context, never a bar.",
+    "Each stored mesh is measured in its chunk's internal frame through the alignment of that run's own cameras (cameras = its chunk artifact), by the surface measure of our runs (parallaxcraft-eval cases::surface_of_triangles).",
+    "The reference meshes are decimated to their face count; ours is the full surface. The measure samples by area, so the face count does not weigh the values.",
 ]
 
 [[row.artifact]]
@@ -852,8 +864,9 @@ content = "3,151 vertices and 6,157 faces; poses: the 'tiled-12.1' chunk"
 units = "internal frame of the chunk"
 conventions = "vertices in the internal frame"
 source = "tiled-model base run, whole run from the photos (2026-12-05)"
-conditions = "full-size alignment, depth maps at downscale 4 Mild; CPU"
-repeat = false
+conditions = "full-size alignment, depth maps at downscale 4 Mild, face count High; CPU"
+repeat = true
+cameras = "tiled-12.1"
 
 [[row.artifact]]
 id = "tiled-12.8-mesh"
@@ -862,12 +875,62 @@ sha256 = "8f33846ae28be5c2d6c61aa51159512ee9d607d345abf03aaaa1f64797ccdcf5"
 bytes = 3063424
 format = "model container (zip: doc.xml, mesh.ply, texture)"
 read = "craft-psx model::read"
-content = "the mesh of the tiled-12.8 run; poses: the 'tiled-12.8' chunk (another alignment than tiled-12.1-mesh)"
+content = "2,808 vertices and 5,467 faces; poses: the 'tiled-12.8' chunk (another alignment than tiled-12.1-mesh)"
 units = "internal frame of the chunk"
 conventions = "vertices in the internal frame"
 source = "tiled-model run, whole run from the photos (2026-12-05)"
-conditions = "full-size alignment, depth maps at downscale 4 Mild; CPU"
-repeat = false
+conditions = "full-size alignment, depth maps at downscale 4 Mild, face count High; CPU"
+repeat = true
+cameras = "tiled-12.8"
+
+# Frozen 2026-12-18 by `cargo xtask accuracy tier2r-reference` (evaluator parallaxcraft-eval/1).
+[[row.measure]]
+value = "rms"
+unit = "m"
+better = "lower"
+group = "surface"
+reference = 0.009582274049092735
+margin = 0.00014753709953263527
+
+[row.measure.repeats]
+"tiled-12.1-mesh" = 0.009434736949560098
+"tiled-12.8-mesh" = 0.00972981114862537
+
+[[row.measure]]
+value = "p95"
+unit = "m"
+better = "lower"
+group = "surface"
+reference = 0.018598916693835288
+margin = 0.00014873450165453495
+
+[row.measure.repeats]
+"tiled-12.1-mesh" = 0.018450182192180753
+"tiled-12.8-mesh" = 0.018747651195489823
+
+[[row.measure]]
+value = "accuracy"
+unit = "share"
+better = "higher"
+group = "surface"
+reference = 0.9936809114472622
+margin = 0.00027684643444092494
+
+[row.measure.repeats]
+"tiled-12.1-mesh" = 0.993957757881703
+"tiled-12.8-mesh" = 0.9934040650128213
+
+[[row.measure]]
+value = "completeness"
+unit = "share"
+better = "higher"
+group = "surface"
+reference = 0.9868763754568031
+margin = 0.00001730587851844767
+
+[row.measure.repeats]
+"tiled-12.1-mesh" = 0.9868936813353216
+"tiled-12.8-mesh" = 0.9868590695782846
 
 # ---------------------------------------------------------------------------------------------
 # Plan-view orthomosaic tile shift, synthetic-ring24, against the ideal render (accuracy.md §5;

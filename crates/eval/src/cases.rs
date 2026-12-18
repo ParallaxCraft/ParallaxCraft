@@ -615,10 +615,9 @@ fn surface_measure(input: &CaseInput<'_>) -> Measured {
     use nalgebra::Vector3;
 
     use crate::align::{CameraPair, align};
-    use crate::surface::{Rules, measure};
 
     let manifest = input.fixture.manifest();
-    let (Some(g), Some(spec)) = (&manifest.geometry, &manifest.alignment) else {
+    let (Some(_), Some(spec)) = (&manifest.geometry, &manifest.alignment) else {
         return Measured::NotRun("the manifest fixes no geometry rules or no alignment".into());
     };
     let Some(run) = input.run else { return Measured::NotRun("no run of the fixture".into()) };
@@ -630,9 +629,9 @@ fn surface_measure(input: &CaseInput<'_>) -> Measured {
         Ok(t) => t,
         Err(e) => return Measured::Failed(format!("the truth: {e}")),
     };
-    let Some(scene) = &truth.scene else {
+    if truth.scene.is_none() {
         return Measured::NotRun("the truth states no analytic scene".into());
-    };
+    }
     // The colour cameras name images; their photos are in the run's image list.
     let paths = match image_paths(run) {
         Ok(p) => p,
@@ -663,6 +662,25 @@ fn surface_measure(input: &CaseInput<'_>) -> Measured {
     let x: Vec<Vector3<f64>> =
         p.surface.positions.iter().map(|q| alignment.point(&Vector3::from(*q))).collect();
     let tris: Vec<[Vector3<f64>; 3]> = p.surface.faces.iter().map(|f| f.map(|i| x[i as usize])).collect();
+    surface_of_triangles(input.fixture, &truth, &tris)
+}
+
+/// The surface measure of triangles in the evaluation frame (after the one alignment), with the
+/// manifest's rules: the one path of our runs ([`surface_measure`]) and of the reference's stored
+/// meshes (tier 2R).
+pub(crate) fn surface_of_triangles(
+    fixture: &Fixture,
+    truth: &crate::truth::Truth,
+    tris: &[[nalgebra::Vector3<f64>; 3]],
+) -> Measured {
+    use crate::surface::{Rules, measure};
+
+    let Some(g) = &fixture.manifest().geometry else {
+        return Measured::NotRun("the manifest fixes no geometry rules".into());
+    };
+    let Some(scene) = &truth.scene else {
+        return Measured::NotRun("the truth states no analytic scene".into());
+    };
     let rules = Rules {
         volume: [g.volume_min, g.volume_max],
         distance: g.distance,
@@ -671,7 +689,7 @@ fn surface_measure(input: &CaseInput<'_>) -> Measured {
         min_views: g.min_views,
     };
     let eligible: Vec<_> = truth.cameras.iter().filter(|c| c.photo.is_some()).cloned().collect();
-    Measured::Values(measure(&tris, scene, &eligible, &rules))
+    Measured::Values(measure(tris, scene, &eligible, &rules))
 }
 
 /// What the depth and cloud measures share: the truth with its analytic scene, the geometry

@@ -1,8 +1,6 @@
 # Scoreboard: each function against the reference run on `phone-28`
 
-Written by `cargo xtask scoreboard` (bead pxc-mvkw) from the reference run in `fixtures/phone-28/reference-run/` and our run files; do not edit above the kept line. The refine phase (`plans/plan.md` §10, epic pxc-e7b) ends when every row is ahead. The reference run is a comparison, never a truth (D18): a different value shows where to look, not an error.
-
-The reference ran twice with the same settings on the same hardware as our development host. Every time is judged against its run with 32 CPU threads, as many as our runs have (`fixtures/phone-28/reference-run/threads-32/run.log`; owner, 2026-12-10, pxc-p1f7); its run with 6 threads (`fixtures/phone-28/reference-run/run.log`) is the last column of the time table and judges nothing. Its summary times the depth maps and the dense cloud as one step: the log times the making and the filtering of the maps, which is the C5 row, and the C6 row is the rest of the step (inferred). The values in the result table are those of the run with 6 threads, except the correct samples and points, the mesh covered and the rows "on its maps", "on our maps" and "on its surface and pixel": those are measured on the project of the run with 32, where the same length is 1.083 times the number (an area 1.173 times). Nothing is converted between the two. Its depth maps' valid share (19.7 %) is measured from its stored maps, because the log counts samples before its last filter. Its dense cloud used downstream is the points that two or more views support, as ours below. The result of the C5 and C6 rows is their correct depth samples and points, within 2.5 of the reference's cloud cells of its mesh, then the share of that mesh they cover; the share that is correct and the raw counts are shown. Both sides are measured by `cargo xtask scoreboard --c5` (our C5 and C6 on the reference's orientation, not the run below), and a row without them is not judged. A row's time is judged only after its result is level or better. Our run: the `phone-28` workflow of `cargo xtask speed` with our defaults on the GPU (`--gpu auto`), cold, from the photos to the exports, through the CLI in release, alone on the machine. Our stages run side by side where their inputs allow it: a row's time is the time in which its stage worked, without its waits for other stages; stages that overlap still share the cores and the GPU, so it is an upper bound of the stage alone. The C5 size is our default 1/2, the confidence threshold is 2 (the reference run's split) and the C9 face budget is the reference run's 10,000,000. Both sides match at the reference run's detection size 1/4 (our run sets it; our product default is 1/2, a setting of its own) and make the depth maps at 1/2, like for like. Lengths and areas in reference units are ours times the scale of the camera fit. The CPU path is the fallback of a node without a GPU and has no column: the bar is with the GPU. The verdict is on our first run below: behind on time when our time for the same steps is longer, behind on result when a compared value is worse than the reference's by more than 2 %. The camera rotations of C2+C3 are judged in units of the uncertainty of their difference (owner, 2026-12-09): each photo's rotation difference to the reference's, after a similarity fit weighted by our rotation information (1/σ²), as a Mahalanobis distance under our 3 × 3 rotation covariance (scaled by σ0²) times k², where k (at least 1) takes in the reference's own pose error, taken as proportional to ours and set by the median distance over the photos. The row is behind when a photo lies beyond the chi-square bound of 3 degrees of freedom that 99 % of correct runs keep (per run, not per photo: 4.29 for 28 photos). The plain-angle RMS is information; weakly tied photos (sigma over 4 × the median) are named, still judged. A row behind on result has no verdict on time, and every later row is not comparable. A run that is partial only because a photo is not oriented or has few tie points, with every step's result, is judged; any other run that did not complete gives no verdicts, and one that did not start idle gives no row as ahead. A row whose values judge nothing yet is not ahead. C8 and C10 are judged on the reference's own input, in the `--c5` run: C8 on its depth maps against its mesh by the owner's bar (pxc-b7i0: accuracy at least 95 % of our vertices within 2 of its cloud cells of its mesh, area at least 90 % of its, largest part at least 95 % of the faces), and by the bar's area and largest part on our own maps and in the full run (there inside its region); C10 on its mesh, plane and pixel size, by the pixels coloured from a photo. A step that changes nothing on either side (C9 at this face budget) is not compared. Reference settings: `fixtures/phone-28/README.md`.
+Each function against the reference run, by `cargo xtask scoreboard` (bead pxc-mvkw; do not edit above the kept line): 6 of 12 compared rows ahead. How to read the numbers: [About these numbers](#about-these-numbers), below the tables.
 
 - Reference: two runs on NVIDIA GeForce RTX 4090, 192.6 s in total with 32 CPU threads and 260.1 s with 6.
 - Ours, gpu: linux 32 cores, 1-minute load average 3.82 at the start, 0.1.0 release, status ok, scratch empty.
@@ -85,8 +83,6 @@ The reference ran twice with the same settings on the same hardware as our devel
 | C10 orthomosaic | orthomosaic pixel size (reference units; another plan direction than its) | 0.000897867 | 0.001233739 (+37 %) |
 | C10 orthomosaic | orthomosaic observed area (reference units²) | — | 24.0090 |
 | C10 orthomosaic | orthomosaic covered share (ours only) | — | 67.6 % |
-
-6 of 12 compared rows ahead.
 
 ## The second set: `phone-42-checker` against the board's truth
 
@@ -225,7 +221,86 @@ From the same run, after the one ruler: the values that judge the C8 and C10 row
 | colour difference, 90 % | — | 34.3 |
 | time in this run (s) | | 18.8 |
 
+## About these numbers
+
+Written by `cargo xtask scoreboard` (bead pxc-mvkw) from the reference run in `fixtures/phone-28/reference-run/` and our run files; do not edit above the kept line. The refine phase (`plans/plan.md` §10, epic pxc-e7b) ends when every row is ahead. The reference run is a comparison, never a truth (D18): a different value shows where to look, not an error. Reference settings: `fixtures/phone-28/README.md`.
+
+### The reference's two runs
+
+- The reference ran twice with the same settings on the same hardware as our development host.
+- Every time is judged against its run with 32 CPU threads, as many as our runs have (`fixtures/phone-28/reference-run/threads-32/run.log`; owner, 2026-12-10, pxc-p1f7). Its run with 6 threads (`fixtures/phone-28/reference-run/run.log`) is the last column of the time table and judges nothing.
+- The values in the result table are those of the run with 6 threads, except the correct samples and points, the mesh covered and the rows "on its maps", "on our maps" and "on its surface and pixel": those are measured on the project of the run with 32, where the same length is 1.083 times the number (an area 1.173 times). Nothing is converted between the two.
+- Its summary times the depth maps and the dense cloud as one step: the log times the making and the filtering of the maps, which is the C5 row, and the C6 row is the rest of the step (inferred).
+- Its depth maps' valid share (19.7 %) is measured from its stored maps, because the log counts samples before its last filter.
+- Its dense cloud used downstream is the points that two or more views support, as ours below.
+
+### Our run
+
+- Our run: the `phone-28` workflow of `cargo xtask speed` with our defaults on the GPU (`--gpu auto`), cold, from the photos to the exports, through the CLI in release, alone on the machine.
+- Our stages run side by side where their inputs allow it: a row's time is the time in which its stage worked, without its waits for other stages. Stages that overlap still share the cores and the GPU, so it is an upper bound of the stage alone.
+- The C5 size is our default 1/2, the confidence threshold is 2 (the reference run's split) and the C9 face budget is the reference run's 10,000,000.
+- Both sides match at the reference run's detection size 1/4 (our run sets it; our product default is 1/2, a setting of its own) and make the depth maps at 1/2, like for like.
+- Lengths and areas in reference units are ours times the scale of the camera fit.
+- The CPU path is the fallback of a node without a GPU and has no column: the bar is with the GPU.
+
+### How the verdicts are decided
+
+- The verdict is on our first run: behind on time when our time for the same steps is longer, behind on result when a compared value is worse than the reference's by more than 2 %.
+- The result of the C5 and C6 rows is their correct depth samples and points, within 2.5 of the reference's cloud cells of its mesh, then the share of that mesh they cover; the share that is correct and the raw counts are shown. Both sides are measured by `cargo xtask scoreboard --c5` (our C5 and C6 on the reference's orientation, not the run below), and a row without them is not judged.
+- A row's time is judged only after its result is level or better. A row behind on result has no verdict on time, and every later row is not comparable.
+- The camera rotations of C2+C3 are judged in units of the uncertainty of their difference (owner, 2026-12-09): each photo's rotation difference to the reference's, after a similarity fit weighted by our rotation information (1/σ²), as a Mahalanobis distance under our 3 × 3 rotation covariance (scaled by σ0²) times k², where k (at least 1) takes in the reference's own pose error, taken as proportional to ours and set by the median distance over the photos. The row is behind when a photo lies beyond the chi-square bound of 3 degrees of freedom that 99 % of correct runs keep (per run, not per photo: 4.29 for 28 photos). The plain-angle RMS is information; weakly tied photos (sigma over 4 × the median) are named, still judged.
+- A run that is partial only because a photo is not oriented or has few tie points, with every step's result, is judged; any other run that did not complete gives no verdicts, and one that did not start idle gives no row as ahead.
+- A row whose values judge nothing yet is not ahead.
+- C8 and C10 are judged on the reference's own input, in the `--c5` run: C8 on its depth maps against its mesh by the owner's bar (pxc-b7i0: accuracy at least 95 % of our vertices within 2 of its cloud cells of its mesh, area at least 90 % of its, largest part at least 95 % of the faces), and by the bar's area and largest part on our own maps and in the full run (there inside its region); C10 on its mesh, plane and pixel size, by the pixels coloured from a photo.
+- A step that changes nothing on either side (C9 at this face budget) is not compared.
+
 <!-- Kept by hand below this line: cargo xtask scoreboard keeps it. -->
+
+## The scale card of `gopro-415` (truth: its 8 cm bar, pxc-x2ph)
+
+A scale card lies on the floor of `gopro-415`: a bar of 2 × 8 squares, 8 cm end to end, so its 7
+inner corners are 1 cm apart. Triangulated from the photos that see it (72 of 82 in each model, the
+corners found per photo; kit `/data/pxc-bench/kit-x2ph`, `triang.py`), the bar is straight to
+0.07 mm and its 1 cm steps agree within 0.4 % in both models: 1 cm is 0.139024 of our units and
+0.144599 of the reference's (1.0401 apart; the orthomosaics' own registration says 1.0398). The
+rows measure the bar in each orthomosaic against its own model's bar (`orthopos.py`): the scale
+of 1 cm, the spread of the six 1 cm steps, the straightness, the corners' position error (ours
+absolute through the grid, and for all after a fitted shift, the reference's grid not being
+kept), the width of the squares' edges (10–90 % on green) and the colour fringe (red against
+blue). Ours are C10 on the card's region of the kept project with its JPEG export (kit
+`/data/pxc-bench/kit-hu23`, `region.sh`, `card.py`), with the default seams and with `seams` =
+`content`.
+
+| Card bar | Reference | Ours, main ad02c15a | `seams` = `content` |
+| --- | --- | --- | --- |
+| pixel at the card (mm) | 0.144 | 0.133 | 0.133 |
+| 1 cm scale error | −0.07 % | +1.17 % | −0.48 % |
+| 1 cm steps, spread | 5.0 % (a smooth trend) | 15.2 % | 14.7 % |
+| straightness, max (mm) | 0.51 | 0.69 | 0.33 |
+| corner position error, rms / max (mm) | – | 0.69 / 1.08 | 0.61 / 1.16 |
+| the same after a fitted shift (mm) | 0.36 / 0.54 | 0.54 / 0.74 | 0.46 / 0.75 |
+| edge width, median / 90 % (mm) | 1.00 / 1.20 | 0.81 / 1.22 | 0.80 / 1.13 |
+| fringe, red against blue (mm); coloured share of the bar | 1.21; 29 % | 1.48; 36 % | 1.54; 37 % |
+| photos at the 7 corners (G00200..) | – | 26, 178 ×3, 165, 324, 323 | 178 ×3, 179 ×2, 166, 324 |
+
+Why ours was long and uneven (pxc-hu23). Not the surface: under the bar it is within 0.6 mm in
+height of the triangulated corners, at most 0.3 mm in plan at the photos' angles. Each photo
+places the corners with its own registration error: over 858 corners seen in 179 photos the
+squared plan error goes as a² + (b · t)², a = 0.74 mm (about 5 photo pixels), b = 0.46 mm, t the source
+score's tangent, and a single photo's own 1 cm steps vary by 1–2 %. The bar goes uneven where
+seams cut it between photos that place it up to 1 mm apart (G0020026 at the first corner).
+Replayed on these corners, the reference's rule (the plan distance to the nadir point) takes
+five corners from one close, low photo (G0020284) and gives −0.27 % and 6.1 %, as the
+reference's own orthomosaic; our score gives +1.20 % and 11.5 %. `seams` = `content` moves the
+seams off G0020026 but still cuts the bar at G0020166's corner (the fifth and sixth steps 9.46
+and 10.93 mm). A trial term in the content seams that charges an image for disagreeing with
+the others at a seam pixel gave −0.40 %, 5.0 %, 0.27 and 0.44 / 0.64 mm here (five corners from G0020179),
+but cost phone-42-checker its board and sharpness, so it was not taken (dense §5.14a, "Seams
+moved by image content"). The fringe is the photos' lateral chromatic aberration
+(a flat port: red inward, blue outward, up to 7 and 9 px at the frame's edge), which both
+orthomosaics keep (pxc-nwxq). The 1 mm jog of the bar at the seam of G0020026 and G0020178 is
+G0020026's registration there (8.6 px against the triangulated corner); at 2000–2400 px from the
+frame's centre the bar's corners reproject at 4.1 px rms in our model, 5.3 px in the reference's.
 
 ## How to make it again
 

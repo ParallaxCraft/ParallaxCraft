@@ -25,6 +25,8 @@ A project is two entries side by side (D20): the head file `<name>.pxc` and its 
   cache/<epoch>-<seq>.toml           completion and repair records, retirements of bindings (also of item bindings)
   exports/<epoch>-<seq>.toml         export intents, staging records, outcomes
   reports/                           quality reports
+  view/surface-<header>-r<rule>.tiles  the display tree of a published surface (levels of detail of the 3D view,
+                                     `surface.tiles`): a cache, never a product; made on the first view
   run/                               the job system's working state
     requests/<epoch>-<seq>.toml      request records
     marks/<epoch>-<seq>.toml         durable marks
@@ -70,6 +72,9 @@ writing; a kind that the revision no longer has loses its file. The revision sta
 - `cache/`, at the cost of recomputation: no step is skipped as unchanged until its results are
   made again, and the clean-up keeps nothing for those records.
 - `products/<kind>/` index files (made again at the next open for writing).
+- `view/`, the display caches of the 3D view: made again when a surface is shown (the view draws
+  an even sample of it meanwhile). A file of a surface no longer published, or of an older level
+  rule, is never read.
 
 A record file with more than one record is `<epoch>-<first>-<count>.toml`. Numbers in names are
 canonical decimals; epochs and sequence numbers start at 1.

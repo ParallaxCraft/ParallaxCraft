@@ -846,6 +846,42 @@ pub(crate) fn decimate_with(
     Ok(Outcome::Decimated(Box::new(decimated)))
 }
 
+/// A display level of `mesh` (the 3D view's levels of detail, [`crate::display`]): the ordered
+/// pass toward `budget` faces with the vertices of `locked` kept as they are (a tile's border, so
+/// that neighbouring tiles at any level meet without a crack), at most `scans` ordered scans, and
+/// no intersection check (a display level is never a product: a crossing there changes no
+/// count, check or export). It ends with what the scans reached: the budget is a goal, not a
+/// limit. `None` when nothing was collapsed.
+pub fn decimate_locked(
+    mesh: &Mesh,
+    budget: u64,
+    locked: &[bool],
+    scans: u32,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<Decimated>, DecimateError> {
+    if budget == 0 {
+        return Err(DecimateError::ZeroBudget);
+    }
+    if locked.len() != mesh.vertex_count() {
+        return Err(MeshError::LengthMismatch.into());
+    }
+    let topology = mesh.check(None)?;
+    if mesh.face_count() as u64 <= budget {
+        return Ok(None);
+    }
+    let mut s = State::new(mesh, &topology, None, false);
+    for (l, extra) in s.locked.iter_mut().zip(locked) {
+        *l |= *extra;
+    }
+    let mut report = Report::start(mesh, budget, topology.parts);
+    ordered_scans(&mut s, &mut report, budget, scans.max(1), cancelled)?;
+    if report.collapses == 0 {
+        return Ok(None);
+    }
+    report.budget = report.budget.max(s.live_faces);
+    finish(s, report, None).map(Some)
+}
+
 /// The ordered scans: collapses in key order until the surface has at most `budget` faces, a
 /// scan applies none, or `scans` scans have run.
 pub(crate) fn ordered_scans(
@@ -933,7 +969,7 @@ pub(crate) fn ordered_scans(
 /// no part lost.
 pub(crate) fn finish(
     s: State<'_>,
-    mut report: Report,
+    report: Report,
     volume: Option<&ConvexVolume>,
 ) -> Result<Decimated, DecimateError> {
     let mut new_index = vec![u32::MAX; s.pos.len()];
@@ -960,6 +996,18 @@ pub(crate) fn finish(
             new_index[v as usize]
         })
         .collect();
+    drop(s);
+    finish_mesh(mesh, source_to_vertex, report, volume)
+}
+
+/// The output checks of a decimated `mesh` (topology, budget, work volume, no part lost) and its
+/// counts in the report.
+pub(crate) fn finish_mesh(
+    mesh: Mesh,
+    source_to_vertex: Vec<u32>,
+    mut report: Report,
+    volume: Option<&ConvexVolume>,
+) -> Result<Decimated, DecimateError> {
     let topology = tracing::info_span!("decimate.finish.check")
         .in_scope(|| mesh.check(volume))
         .map_err(|e| DecimateError::OutputCheck(e.to_string()))?;

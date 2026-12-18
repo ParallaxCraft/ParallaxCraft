@@ -80,6 +80,7 @@ fn component(
         calibrations: vec![],
         observers: vec![],
         principal: vec![],
+        focal: vec![],
     }
 }
 

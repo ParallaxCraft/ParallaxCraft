@@ -5,7 +5,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use crate::blend::{Second, blend, reach};
+use crate::blend::{RAMP, Second, blend, ramp, ramp_reach, reach};
 use crate::colour::{Image, Sources, colour_layers, colour_rect};
 use crate::fill::{FillMode, FillReport, fill_in_bands};
 use crate::grid::{Grid, NO_SOURCE, Pixels, PlanRect, Reason, Rect, State, plan_extent};
@@ -170,6 +170,8 @@ fn plan_view_orthomosaic_matches_known_pattern() {
         ("blend: a known pattern keeps its place, states and sources", blend_keeps_the_pattern),
         ("blend: an exposure step between photos is spread across the seam", blend_spreads_an_exposure_step),
         ("blend: tiles with a ring of the reach give the raster of one tile", blend_split),
+        ("blend: the ramp moves a seam off the edge of an image's data", ramp_off_data_edges),
+        ("blend: tiles with a ring of the ramp's reach move as the raster of one tile", ramp_split),
         ("blend: a tie takes the lower image id, and no seam gives no second source", blend_tie),
         ("blend: the second source is the image across the seam", blend_second_across),
         ("blend: a seam at a photo's frame edge is blended on the photo's side", blend_frame_edge),
@@ -964,15 +966,17 @@ fn blend_spreads_an_exposure_step() {
 }
 
 /// Guards seams and colours that move with the split: tiles of 7 pixels give the layers of one
-/// tile, and each tile blended from its window (the tile and a ring of the reach) gives the bytes
-/// of the whole raster's blend.
+/// tile, and each tile blended from its window (the tile and a ring of the blend's own reach, with
+/// no ramp: [`ramp_split`]) gives the bytes of the whole raster's blend. One level, so the reach
+/// (with the pairs' cells) leaves windows smaller than this raster; the blend's own test splits at
+/// more levels.
 fn blend_split() {
     let kit = floor_scene(|x, y| (x, y) == (5, 4));
-    let levels = 2;
+    let levels = 1;
     let one = run_layers(&kit, &[0.8, 1.0, 1.1, 0.9], 0.25, u32::MAX, levels);
     let tiled = run_layers(&kit, &[0.8, 1.0, 1.1, 0.9], 0.25, 7, levels);
     assert_eq!((&one.px, &one.second), (&tiled.px, &tiled.second));
-    let (g, r) = (&one.grid, reach(levels));
+    let (g, r) = (&one.grid, reach(levels) - ramp_reach());
     assert!(r < g.width / 2, "the reach covers the raster: no window is tested");
     let w = g.width;
     let (nx, ny) = g.tiles(7);
@@ -994,6 +998,98 @@ fn blend_split() {
             assert_eq!(px, one.blended.crop(&t), "tile {tx}, {ty}");
         }
     }
+}
+
+/// Guards the ramp near the edges of the images' data (pxc-01kg): where image 2's data ends at
+/// its seam with image 1 (2 is not the second source on 1's side), the seam moves [`RAMP`] pixels
+/// into 2's region, whose pixels take 1 and its colour with 2 as their second source; where both
+/// images have data across the seam, nothing moves.
+fn ramp_off_data_edges() {
+    let (w, h, seam) = (40u32, 3u32, 20usize);
+    let layers = |left_second: u32| {
+        let mut px = Pixels::empty(w, h, Reason::None);
+        let mut second = Second::none((w * h) as usize);
+        for p in 0..(w * h) as usize {
+            let left = (p % w as usize) < seam;
+            px.state[p] = State::Observed as u8;
+            (px.source[p], px.rgb[3 * p]) = if left { (1, 10) } else { (2, 20) };
+            (second.source[p], second.rgb[3 * p]) = if left { (left_second, 30) } else { (1, 40) };
+        }
+        (px, second)
+    };
+    let whole = rect(0, 0, w, h);
+    let (mut px, mut second) = layers(NO_SOURCE);
+    assert_eq!(ramp(&whole, &mut px, &mut second), u64::from(RAMP * h));
+    for p in 0..(w * h) as usize {
+        let x = p % w as usize;
+        let want = match x {
+            _ if x < seam => (1, 10, NO_SOURCE),
+            _ if x < seam + RAMP as usize => (1, 40, 2),
+            _ => (2, 20, 1),
+        };
+        assert_eq!((px.source[p], px.rgb[3 * p], second.source[p]), want, "pixel {x}");
+    }
+    let (mut px, mut second) = layers(2);
+    let before = (px.clone(), second.clone());
+    assert_eq!(ramp(&whole, &mut px, &mut second), 0);
+    assert_eq!((px, second), before);
+}
+/// Guards moves of the ramp that change with the split (the C10 blend task ramps each window):
+/// each tile of 7 pixels moved within a ring of [`ramp_reach`] pixels moves as in the whole
+/// raster. Two rasters: patches of three images whose second sources lack in other patches (edges
+/// of their data), and a row where image 2's data ends at a strip of image 1 that is [`RAMP`]
+/// pixels wide, so the pixel of 2 at the first pixel of a tile moves by the seed [`RAMP`] pixels
+/// away, which is a seed by its neighbour one pixel farther (a ring of one pixel less fails).
+fn ramp_split() {
+    let check = |px: &Pixels, second: &Second| {
+        let (w, h) = (px.w, px.h);
+        let whole = rect(0, 0, w, h);
+        let (mut one, mut one_second) = (px.clone(), second.clone());
+        assert!(ramp(&whole, &mut one, &mut one_second) > 0, "the ramp moves no pixel: it is not tested");
+        let r = ramp_reach();
+        for ty in 0..h.div_ceil(7) {
+            for tx in 0..w.div_ceil(7) {
+                let t = rect(7 * tx, 7 * ty, 7.min(w - 7 * tx), 7.min(h - 7 * ty));
+                let (x0, y0) = (t.x0.saturating_sub(r), t.y0.saturating_sub(r));
+                let window = rect(x0, y0, (t.x0 + t.w + r).min(w) - x0, (t.y0 + t.h + r).min(h) - y0);
+                let (mut p, mut s) = (px.crop(&window), second.crop(w, &window));
+                ramp(&window, &mut p, &mut s);
+                let inner = rect(t.x0 - x0, t.y0 - y0, t.w, t.h);
+                assert_eq!(
+                    (p.crop(&inner), s.crop(window.w, &inner)),
+                    (one.crop(&t), one_second.crop(w, &t)),
+                    "{w} x {h}: tile {tx}, {ty}"
+                );
+            }
+        }
+    };
+    let layers = |w: u32, h: u32, at: &dyn Fn(usize, usize) -> (u32, u32)| {
+        let mut px = Pixels::empty(w, h, Reason::None);
+        let mut second = Second::none((w * h) as usize);
+        for p in 0..(w * h) as usize {
+            let (image, other) = at(p % w as usize, p / w as usize);
+            px.state[p] = State::Observed as u8;
+            (px.source[p], px.rgb[3 * p]) = (image, 10 * image as u8);
+            (second.source[p], second.rgb[3 * p]) = (other, 100);
+        }
+        (px, second)
+    };
+    let hash = |a: usize, b: usize| (a.wrapping_mul(73_856_093) ^ b.wrapping_mul(19_349_663)) % 7;
+    let (px, second) = layers(48, 40, &|x, y| {
+        let image = 1 + hash(x / 6, y / 5) as u32 % 3;
+        (image, if hash(x / 4 + 9, y / 4) < 2 { NO_SOURCE } else { 1 + image % 3 })
+    });
+    check(&px, &second);
+    // Image 2, a strip of 1 from 11 to 20 whose first pixel lacks 2's data, then 2 again, whose
+    // pixels have data of 1: pixel 21 (a tile's first) moves by the seed at 11, made by pixel 10.
+    let strip = 11..11 + RAMP as usize;
+    let (px, second) = layers(40, 1, &|x, _| match x {
+        _ if x == strip.start => (1, 3),
+        _ if strip.contains(&x) => (1, 2),
+        _ if x < strip.start => (2, 3),
+        _ => (2, 1),
+    });
+    check(&px, &second);
 }
 
 /// Guards the second source by the seam (pxc-0z1r): a twin of the left camera ties with it

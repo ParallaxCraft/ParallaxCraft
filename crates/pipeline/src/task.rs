@@ -297,6 +297,12 @@ pub const STAT_RAY_QUERIES: &str = "visibility.rays.queries";
 /// The ray queries that the CPU operation decided: all of a CPU attempt, the close ones of a GPU
 /// attempt. The report gives their share of [`STAT_RAY_QUERIES`].
 pub const STAT_RAY_CPU_DECIDED: &str = "visibility.rays.cpu_decided";
+/// The candidate images of the colour tasks, summed over their vertex ranges: the images the
+/// broad test kept for a block of the range (plans/fv/dense.md §5.13 "Visibility budget").
+pub const STAT_COLOUR_CANDIDATES: &str = "colour.candidates";
+/// The prefix of the colour samples taken at a pyramid level, the level after it (the level that
+/// fits each vertex's footprint, dense §5.13 "Vertex colours").
+pub const STAT_COLOUR_LEVEL_SAMPLES: &str = "colour.level_samples.";
 
 /// The sizes of what a job produced (`work.*`): the engine's time estimate reads them to size the
 /// work of the steps that are not planned yet (plans/fv/jobs.md §4.7, the time left). The photos

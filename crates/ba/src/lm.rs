@@ -4,7 +4,9 @@
 //! perturbation in the camera frame (Solà et al. 2018): `R ← Exp(δθ) R`, `c ← c + δc`.
 //!
 //! The whitened residual of an observation is `(π(R (X − c)) − z) / σ` with the full frame
-//! model π; the cost is half the sum of its squares. Damping is Marquardt's, on the diagonal of
+//! model π (with a camera's own focal length when it has one); a free focal-length offset adds
+//! the prior residual `focal / σ` (plans/fv/sparse.md §5.5 "Focal length per photo"); the cost
+//! is half the sum of their squares. Damping is Marquardt's, on the diagonal of
 //! the normal matrix with a floor relative to its largest entry; the same diagonal scales the
 //! gradient and the steps of the convergence test. One solve keeps its observation set: a
 //! trial step that moves an observation out of the valid region, or a calibration out of its
@@ -23,7 +25,8 @@ use nalgebra::{DMatrix, DVector, Matrix2, Matrix2x3, Matrix3, SMatrix, UnitQuate
 use parallaxcraft_types::Pose;
 use rayon::prelude::*;
 
-use parallaxcraft_camera::{CameraModel, Derivatives};
+use parallaxcraft_camera::{Camera, CameraModel, Derivatives};
+use parallaxcraft_types::sensor::{FrameTerm, FrameTerms};
 
 use crate::problem::{CameraRole, ComponentGauge, Layout, Observation, PointBlocks, Problem, gauges, skew};
 use crate::schur::{Damping, Inner, InnerEnd, Nodes, Operator, PcgLimits, pcg};
@@ -525,8 +528,9 @@ fn widths(problem: &Problem, layout: &Layout, i: usize) -> (usize, usize) {
     (layout.camera_width[cam], layout.sensor_free[problem.cameras[cam].sensor].len())
 }
 
-/// The most unknowns of one camera: six of the pose and two of the principal-point offset.
-pub(crate) const CAMERA_MAX: usize = 8;
+/// The most unknowns of one camera: six of the pose, two of the principal-point offset and
+/// one of the focal-length offset.
+pub(crate) const CAMERA_MAX: usize = 9;
 
 /// The observations of one parallel task of a pass over the observations. No result depends
 /// on it (the tests run with small chunks and batches, so every pass has several of each).
@@ -548,15 +552,71 @@ pub(crate) fn check_indices(problem: &Problem) -> Result<(), SolveError> {
     Ok(())
 }
 
+/// The calibration that a camera's observations project through.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Own {
+    /// Its sensor's.
+    Sensor,
+    /// Its sensor's with the camera's own focal length ([`crate::CameraBlock::focal`]).
+    Image(Camera),
+    /// The camera's focal length leaves no valid calibration: no projection.
+    Invalid,
+}
+
+/// The calibration of each camera with a focal-length offset of its own.
+pub(crate) fn own_cameras(problem: &Problem) -> Vec<Own> {
+    problem
+        .cameras
+        .iter()
+        .map(|c| {
+            if c.focal == 0.0 {
+                return Own::Sensor;
+            }
+            let Some(sensor) = problem.sensors.get(c.sensor) else { return Own::Invalid };
+            let t = sensor.camera.terms();
+            match sensor.camera.with_terms(FrameTerms { f: t.f + c.focal, ..*t }) {
+                Ok(camera) => Own::Image(camera),
+                Err(_) => Own::Invalid,
+            }
+        })
+        .collect()
+}
+
+/// The calibration of camera `j` ([`own_cameras`]); `None` when it has no valid one.
+#[inline]
+fn model_of<'a>(problem: &'a Problem, own: &'a [Own], j: usize) -> Option<&'a Camera> {
+    match &own[j] {
+        Own::Sensor => Some(&problem.sensors[problem.cameras[j].sensor].camera),
+        Own::Image(camera) => Some(camera),
+        Own::Invalid => None,
+    }
+}
+
+/// Half the sum of the squared prior residuals `focal / σ` of the free focal-length offsets,
+/// in camera order: the same for the linearisation and the cost alone.
+fn prior_cost(problem: &Problem) -> f64 {
+    let mut sum = 0.0;
+    for c in &problem.cameras {
+        if let Some(sigma) = c.focal_free() {
+            let r = c.focal / sigma;
+            sum += 0.5 * r * r;
+        }
+    }
+    sum
+}
+
 /// The whitened residual of one observation before its loss: the projection's derivatives,
 /// the residual, and the weight `1/σ`; `None` with no valid projection. The one formula of the
 /// linearisation and of the cost alone, so both give the same bits.
 #[inline]
-fn whitened(problem: &Problem, o: &Observation) -> Option<(Derivatives, Vector3<f64>, Vector2<f64>, f64)> {
+fn whitened(
+    problem: &Problem,
+    own: &[Own],
+    o: &Observation,
+) -> Option<(Derivatives, Vector3<f64>, Vector2<f64>, f64)> {
     let cam = &problem.cameras[o.camera];
-    let sensor = &problem.sensors[cam.sensor];
     let x = cam.pose.scene_to_camera(&problem.points[o.point]);
-    let d = sensor.camera.project_with_derivatives(&x)?;
+    let d = model_of(problem, own, o.camera)?.project_with_derivatives(&x)?;
     let w = 1.0 / o.sigma;
     let raw = (d.pixel + cam.principal - o.pixel) * w;
     Some((d, x, raw, w))
@@ -567,10 +627,10 @@ fn whitened(problem: &Problem, o: &Observation) -> Option<(Derivatives, Vector3<
 /// valid projection in both or in neither, so this equals the linearisation's bit for bit at
 /// the cost of the projection.
 #[inline]
-fn cost_terms(problem: &Problem, loss: &Loss, o: &Observation) -> Option<(f64, f64)> {
+fn cost_terms(problem: &Problem, own: &[Own], loss: &Loss, o: &Observation) -> Option<(f64, f64)> {
     let cam = &problem.cameras[o.camera];
     let x = cam.pose.scene_to_camera(&problem.points[o.point]);
-    let pixel = problem.sensors[cam.sensor].camera.project(&x).valid_pixel()?;
+    let pixel = model_of(problem, own, o.camera)?.project(&x).valid_pixel()?;
     let raw = (pixel + cam.principal - o.pixel) * (1.0 / o.sigma);
     let s = raw.norm_squared();
     Some((loss.weigh(s).0, s))
@@ -579,12 +639,12 @@ fn cost_terms(problem: &Problem, loss: &Loss, o: &Observation) -> Option<(f64, f
 fn obs_lin(
     problem: &Problem,
     layout: &Layout,
-    rotations: &[Matrix3<f64>],
+    (rotations, own): (&[Matrix3<f64>], &[Own]),
     (loss, second_order): (&Loss, bool),
     o: &Observation,
 ) -> Option<ObsLin> {
     let cam = &problem.cameras[o.camera];
-    let (d, x, raw, w) = whitened(problem, o)?;
+    let (d, x, raw, w) = whitened(problem, own, o)?;
     let s = raw.norm_squared();
     let (rho, k) = loss.weigh(s);
     let r = raw * k;
@@ -593,10 +653,15 @@ fn obs_lin(
     let jt = d.d_point * (-skew(&x)) * w;
     let jcen = d.d_point * (-rot) * w;
     let mut jc = SMatrix::<f64, 2, CAMERA_MAX>::zeros();
-    let pw = layout.pose_width[o.camera];
-    if layout.camera_width[o.camera] > pw {
-        jc[(0, pw)] = w;
-        jc[(1, pw + 1)] = w;
+    let first = layout.camera_offset[o.camera];
+    if let Some(at) = layout.principal_at[o.camera] {
+        jc[(0, at - first)] = w;
+        jc[(1, at - first + 1)] = w;
+    }
+    if let Some((at, _)) = layout.focal_at[o.camera] {
+        let f = FrameTerm::F.index();
+        jc[(0, at - first)] = d.d_terms[(0, f)] * w;
+        jc[(1, at - first)] = d.d_terms[(1, f)] * w;
     }
     match layout.roles[o.camera] {
         CameraRole::Held => {}
@@ -656,15 +721,17 @@ fn pass<T: Send, E>(
     Ok(())
 }
 
-/// The cost at the current values, `(Σ ρ(s)/2, Σ s/2)` in observation order, with no Jacobian
-/// (a trial step); `Err(i)` when observation i has no valid projection (the first such). Equal
-/// to the cost of [`linearise`] bit for bit.
+/// The cost at the current values, `(Σ ρ(s)/2, Σ s/2)` in observation order, then the priors
+/// of the focal-length offsets ([`prior_cost`]) in both, with no Jacobian (a trial step);
+/// `Err(i)` when observation i has no valid projection (the first such). Equal to the cost of
+/// [`linearise`] bit for bit.
 pub(crate) fn cost(problem: &Problem, loss: &Loss) -> Result<(f64, f64), usize> {
     let (mut cost, mut squares) = (0.0, 0.0);
+    let own = own_cameras(problem);
     pass(
         problem,
         |first, obs| -> Result<Vec<(f64, f64)>, usize> {
-            obs.iter().enumerate().map(|(k, o)| cost_terms(problem, loss, o).ok_or(first + k)).collect()
+            obs.iter().enumerate().map(|(k, o)| cost_terms(problem, &own, loss, o).ok_or(first + k)).collect()
         },
         |part| -> Result<(), usize> {
             for (rho, s) in part? {
@@ -674,20 +741,22 @@ pub(crate) fn cost(problem: &Problem, loss: &Loss) -> Result<(f64, f64), usize> 
             Ok(())
         },
     )?;
-    Ok((cost, squares))
+    let prior = prior_cost(problem);
+    Ok((cost + prior, squares + prior))
 }
 
 /// The length of the whitened residual of every observation (least squares), for the scale of
 /// a robust loss.
 fn residual_lengths(problem: &Problem) -> Result<Vec<f64>, usize> {
     let mut out = Vec::with_capacity(problem.observations.len());
+    let own = own_cameras(problem);
     pass(
         problem,
         |first, obs| -> Result<Vec<f64>, usize> {
             obs.iter()
                 .enumerate()
                 .map(|(k, o)| {
-                    cost_terms(problem, &Loss::LEAST_SQUARES, o).map(|(_, s)| s.sqrt()).ok_or(first + k)
+                    cost_terms(problem, &own, &Loss::LEAST_SQUARES, o).map(|(_, s)| s.sqrt()).ok_or(first + k)
                 })
                 .collect()
         },
@@ -713,6 +782,7 @@ pub(crate) fn linearise(
 ) -> Result<Linearised, usize> {
     let rotations: Vec<Matrix3<f64>> =
         problem.cameras.iter().map(|c| c.pose.rotation.to_rotation_matrix().into_inner()).collect();
+    let own = own_cameras(problem);
     let n = problem.observations.len();
     let mut start = Vec::with_capacity(n + 1);
     let mut at = 0usize;
@@ -745,7 +815,7 @@ pub(crate) fn linearise(
                 let mut terms = Vec::with_capacity(obs.len());
                 for (k, o) in obs.iter().enumerate() {
                     let i = first + k;
-                    let l = obs_lin(problem, layout, &rotations, (loss, second_order), o).ok_or(i)?;
+                    let l = obs_lin(problem, layout, (&rotations, &own), (loss, second_order), o).ok_or(i)?;
                     let (wc, ws) = widths(problem, layout, i);
                     let v = &mut vals[start[i] - base..start[i + 1] - base];
                     v[0] = l.r.x;
@@ -784,7 +854,8 @@ pub(crate) fn linearise(
         }
     }
     debug_assert_eq!(next, n);
-    Ok(Linearised { start, values, corrected, cost, squares })
+    let prior = prior_cost(problem);
+    Ok(Linearised { start, values, corrected, cost: cost + prior, squares: squares + prior })
 }
 
 /// The normal equations with the point blocks apart. The camera and sensor part (`U`) is kept
@@ -910,6 +981,13 @@ pub(crate) fn normal(problem: &Problem, layout: &Layout, lin: &Linearised) -> No
                 for (k, gk) in g.iter_mut().enumerate().take(wc) {
                     *gk += l.jc(0, k) * l.r.x + l.jc(1, k) * l.r.y;
                 }
+            }
+            // The prior of the focal-length offset: the residual `focal / σ`, its Jacobian `1/σ`.
+            if let Some((at, sigma)) = layout.focal_at[cam] {
+                let k = at - layout.camera_offset[cam];
+                let w = 1.0 / sigma;
+                m[(k, k)] += w * w;
+                g[k] += w * (problem.cameras[cam].focal * w);
             }
             (m, x, g)
         })
@@ -1255,6 +1333,14 @@ fn predicted_reduction(problem: &Problem, layout: &Layout, lin: &Linearised, ste
             Ok(())
         },
     );
+    // The priors of the focal-length offsets, in camera order (linear: exact).
+    for (cam, f) in layout.focal_at.iter().enumerate() {
+        if let Some((at, sigma)) = *f {
+            let (r, jd) = (problem.cameras[cam].focal / sigma, step.red[at] / sigma);
+            pred += -r * jd - 0.5 * jd * jd;
+            moved += jd * jd;
+        }
+    }
     (pred, moved.sqrt())
 }
 
@@ -1276,9 +1362,11 @@ fn apply_moving(problem: &mut Problem, layout: &Layout, step: &Step) -> Option<P
 fn apply_to(out: &mut Problem, layout: &Layout, step: &Step) -> Option<()> {
     for (j, cam) in out.cameras.iter_mut().enumerate() {
         let o = layout.camera_offset[j];
-        let pw = layout.pose_width[j];
-        if layout.camera_width[j] > pw {
-            cam.principal += nalgebra::Vector2::new(step.red[o + pw], step.red[o + pw + 1]);
+        if let Some(at) = layout.principal_at[j] {
+            cam.principal += nalgebra::Vector2::new(step.red[at], step.red[at + 1]);
+        }
+        if let Some((at, _)) = layout.focal_at[j] {
+            cam.focal += step.red[at];
         }
         let (dtheta, dc) = match layout.roles[j] {
             CameraRole::Held => continue,
@@ -1893,16 +1981,16 @@ fn at_region_edge(problem: &Problem, share: f64) -> bool {
 /// The whitened and pixel residuals of every observation at the current values (`None` for an
 /// observation with no valid projection).
 pub fn residuals(problem: &Problem) -> Vec<Option<Vector2<f64>>> {
+    let own = own_cameras(problem);
     problem
         .observations
         .par_iter()
         .with_min_len(1024)
         .map(|o| {
             let cam = problem.cameras.get(o.camera)?;
-            let sensor = problem.sensors.get(cam.sensor)?;
+            problem.sensors.get(cam.sensor)?;
             let x = cam.pose.scene_to_camera(problem.points.get(o.point)?);
-            use parallaxcraft_camera::CameraModel;
-            sensor.camera.project(&x).valid_pixel().map(|p| p + cam.principal - o.pixel)
+            model_of(problem, &own, o.camera)?.project(&x).valid_pixel().map(|p| p + cam.principal - o.pixel)
         })
         .collect()
 }
@@ -1933,6 +2021,10 @@ pub enum Unknown {
     Principal {
         camera: usize,
         axis: usize,
+    },
+    /// A camera's focal-length offset.
+    Focal {
+        camera: usize,
     },
     Point {
         point: usize,
@@ -1976,9 +2068,13 @@ pub fn jacobian_with(problem: &Problem, loss: &Loss) -> Result<DenseJacobian, So
                 }
             }
         }
-        let pw = layout.pose_width[j];
-        for axis in 0..layout.camera_width[j] - pw {
-            unknowns[o + pw + axis] = Unknown::Principal { camera: j, axis };
+        if let Some(at) = layout.principal_at[j] {
+            for axis in 0..2 {
+                unknowns[at + axis] = Unknown::Principal { camera: j, axis };
+            }
+        }
+        if let Some((at, _)) = layout.focal_at[j] {
+            unknowns[at] = Unknown::Focal { camera: j };
         }
     }
     for (s, free) in layout.sensor_free.iter().enumerate() {
@@ -1997,8 +2093,19 @@ pub fn jacobian_with(problem: &Problem, loss: &Loss) -> Result<DenseJacobian, So
         }
     }
     let n = problem.observations.len();
-    let mut j = DMatrix::zeros(2 * n, unknowns.len());
-    let mut r = DVector::zeros(2 * n);
+    // One more row per free focal-length offset: its prior residual `focal / σ`.
+    let priors: Vec<(usize, usize, f64)> = layout
+        .focal_at
+        .iter()
+        .enumerate()
+        .filter_map(|(cam, f)| f.map(|(at, sigma)| (cam, at, sigma)))
+        .collect();
+    let mut j = DMatrix::zeros(2 * n + priors.len(), unknowns.len());
+    let mut r = DVector::zeros(2 * n + priors.len());
+    for (k, &(cam, at, sigma)) in priors.iter().enumerate() {
+        r[2 * n + k] = problem.cameras[cam].focal / sigma;
+        j[(2 * n + k, at)] = 1.0 / sigma;
+    }
     for (i, o) in problem.observations.iter().enumerate() {
         let sensor = problem.cameras[o.camera].sensor;
         let (oc, wc) = (layout.camera_offset[o.camera], layout.camera_width[o.camera]);
@@ -2029,8 +2136,8 @@ mod tests {
     use parallaxcraft_types::sensor::{CameraModelKind, FrameTerm, FrameTerms};
 
     /// Six cameras on a ring looking at a box of points, one sensor with free f and k1, two
-    /// cameras with free principal-point offsets; pixels with a few gross errors (so a robust
-    /// loss corrects some observations).
+    /// cameras with free principal-point offsets, two with free focal-length offsets under a
+    /// prior; pixels with a few gross errors (so a robust loss corrects some observations).
     fn scene() -> Problem {
         let camera = Camera::new(CameraModelKind::Frame, 800, 600, FrameTerms::pinhole(700.0))
             .unwrap_or_else(|e| panic!("{e}"));
@@ -2048,6 +2155,8 @@ mod tests {
                     component: 0,
                     principal: Vector2::new(0.5 * k as f64, -0.25),
                     principal_free: k % 3 == 1,
+                    focal: if k % 3 == 2 { 3.0 - k as f64 } else { 0.0 },
+                    focal_prior: (k % 3 == 2).then_some(4.0),
                 }
             })
             .collect();

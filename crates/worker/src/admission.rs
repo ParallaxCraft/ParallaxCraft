@@ -359,29 +359,40 @@ impl MachineMemory {
 }
 
 /// The memory budget of the machine now (pxc-divi; plans/fv/jobs.md §4.7 "The memory budget
-/// leaves room for the GUI, the coordinator, and the system"): the physical memory less what the
-/// system and other programs use now, with [`headroom`] for their growth until the next look,
-/// and never less than [`system_floor`] for them. The memory of our reservations' holders is ours,
-/// not theirs, as far as their reservations cover it ([`Holding`]): their reservations count
-/// instead.
+/// leaves room for the GUI, the coordinator, and the system"): the physical memory less what
+/// this app's own process (the coordinator, the GUI) and the system and other programs use now,
+/// with [`headroom`] for the growth of the others until the next look, and never less than
+/// [`system_floor`] for them all. The memory of our reservations' holders is ours, not theirs,
+/// as far as their reservations cover it ([`Holding`]): their reservations count instead.
+///
+/// The headroom is for programs this app does not control, at most as much as they use now
+/// (pxc-7x6w): this process is measured at every look and the floor is kept for it, so on a node
+/// where it is all that runs beside the tasks (a container, a slice of the machine) the tasks get
+/// the whole budget they were planned for. With a whole headroom on top of it, a coordinator of
+/// 1.8 GiB on an 8 GiB node left 5.2 of the 6 GiB budget, below the tiles planned for 6, and a
+/// ready task waited for ever.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveMemory {
     pub total: u64,
-    /// What the system, this app and other programs use now, beside our holders.
+    /// What this app's own process uses now (the coordinator, the GUI), beside our holders.
+    pub own: u64,
+    /// What the system and other programs use now.
     pub others: u64,
     /// What our tasks may use together now.
     pub budget: u64,
 }
 
 impl LiveMemory {
-    /// From `now` and `ours`, what of the resident memory of the processes that hold reservations
-    /// their reservations cover ([`Holding::ours`]), and of this worker's idle runners what is
-    /// reclaimable.
-    pub fn of(now: MachineMemory, ours: u64) -> Self {
+    /// From `now`, `ours` (what of the resident memory of the processes that hold reservations
+    /// their reservations cover, [`Holding::ours`], and of this worker's idle runners what is
+    /// reclaimable) and `own` (the resident memory of this process where no reservation covers
+    /// it: 0 where its tasks run in it).
+    pub fn of(now: MachineMemory, ours: u64, own: u64) -> Self {
         let used = now.total.saturating_sub(now.available);
-        let others = used.saturating_sub(ours);
-        let reserve = system_floor(now.total).max(others.saturating_add(headroom(now.total)));
-        Self { total: now.total, others, budget: now.total.saturating_sub(reserve) }
+        let others = used.saturating_sub(ours).saturating_sub(own);
+        let growth = headroom(now.total).min(others);
+        let reserve = system_floor(now.total).max(own.saturating_add(others).saturating_add(growth));
+        Self { total: now.total, own, others, budget: now.total.saturating_sub(reserve) }
     }
 
     /// `full` lowered to what the machine holds now (never raised). On unified memory the GPU
@@ -395,8 +406,9 @@ impl LiveMemory {
         let gib = |v: u64| v as f64 / f64::from(1u32 << 30);
         (self.budget < full.memory).then(|| {
             format!(
-                "other programs and the system use {:.1} GiB of this computer's {:.1} GiB: the tasks may \
-                 use {:.1} GiB now, not {:.1} GiB, and new tasks wait for memory",
+                "this app uses {:.1} GiB and other programs and the system {:.1} GiB of this computer's \
+                 {:.1} GiB: the tasks may use {:.2} GiB now, not {:.2} GiB, and new tasks wait for memory",
+                gib(self.own),
                 gib(self.others),
                 gib(self.total),
                 gib(self.budget),
@@ -904,20 +916,47 @@ mod tests {
         assert_eq!(gib(8) - system_floor(gib(8)), gib(6));
         let full = Resources::cpu(32, gib(184) - system_floor(gib(184)), 0);
         // A quiet machine: others use 6 GiB, the floor's room holds.
-        let quiet = LiveMemory::of(MachineMemory { total: gib(184), available: gib(178) }, 0);
+        let quiet = LiveMemory::of(MachineMemory { total: gib(184), available: gib(178) }, 0, 0);
         assert_eq!(quiet.limit(&full), full);
         assert_eq!(quiet.note(&full), None);
         // Another program takes 60 GiB: the budget of admission falls by it and the headroom.
-        let busy = LiveMemory::of(MachineMemory { total: gib(184), available: gib(118) }, 0);
+        let busy = LiveMemory::of(MachineMemory { total: gib(184), available: gib(118) }, 0, 0);
         assert_eq!(busy.others, gib(66));
         assert_eq!(busy.limit(&full).memory, gib(184) - gib(66) - headroom(gib(184)));
         assert!(busy.note(&full).is_some_and(|n| n.contains("66.0 GiB") && n.contains("wait")));
         // Our runners hold 50 GiB of the used memory: theirs, not the others'.
-        let ours = LiveMemory::of(MachineMemory { total: gib(184), available: gib(118) }, gib(50));
+        let ours = LiveMemory::of(MachineMemory { total: gib(184), available: gib(118) }, gib(50), 0);
         assert_eq!(ours.others, gib(16));
         // The smallest workstation with a desktop of 3 GiB still gets its 12 GiB.
-        let small = LiveMemory::of(MachineMemory { total: gib(16), available: gib(13) }, 0);
+        let small = LiveMemory::of(MachineMemory { total: gib(16), available: gib(13) }, 0, 0);
         assert_eq!(small.budget, gib(12));
+    }
+
+    /// The stall of pxc-7x6w: on an 8 GiB node (a container) the coordinator held 1.8 GiB and
+    /// nothing else ran beside the tasks; a whole headroom on top of it left 5.2 of the 6 GiB
+    /// budget, below the tiles planned for 6, and they waited for ever. This process is what the
+    /// floor is kept for: the headroom is for other programs, at most as much as they use.
+    #[test]
+    fn this_process_alone_leaves_the_tasks_their_budget() {
+        let mib = |m: u64| m << 20;
+        let total = mib(8192);
+        let full = Resources::cpu(16, total - system_floor(total), 0);
+        let node = |own: u64, others: u64| {
+            LiveMemory::of(MachineMemory { total, available: total - mib(own) - mib(others) }, 0, mib(own))
+        };
+        let alone = node(1843, 0);
+        assert_eq!(alone.limit(&full), full, "the coordinator within the floor: the whole budget");
+        assert_eq!(alone.note(&full), None);
+        // Past the floor it is used memory like any other: the tasks get what is left, no less.
+        assert_eq!(node(2560, 0).budget, total - mib(2560));
+        // Other programs keep room for their growth: as much as they use, at most the headroom.
+        assert_eq!(node(1024, 512).budget, full.memory);
+        assert_eq!(node(1843, 512).budget, total - mib(1843 + 512 + 512));
+        let desktop = node(1843, 1536);
+        assert_eq!(desktop.budget, total - mib(1843 + 1536) - headroom(total));
+        // The note tells this app's memory from the others'.
+        let note = desktop.note(&full).unwrap_or_default();
+        assert!(note.contains("this app uses 1.8 GiB") && note.contains("system 1.5 GiB"), "{note}");
     }
 
     /// The kill of pxc-dncb: on a 16 GiB node a warm runner held twice its task's reservation (the
@@ -931,7 +970,7 @@ mod tests {
         let budget = |resident: u64| {
             let runner = Holding { resident, covered: gib(6) };
             let now = MachineMemory { total: gib(16), available: gib(16) - gib(3) - resident };
-            LiveMemory::of(now, runner.ours()).budget
+            LiveMemory::of(now, runner.ours(), 0).budget
         };
         assert_eq!(budget(gib(6)), gib(12), "at its reservation: the whole budget of the node");
         assert_eq!(budget(gib(5)), gib(12), "under it: its reservation counts, not its memory");

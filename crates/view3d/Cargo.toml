@@ -17,7 +17,7 @@ wgpu.workspace = true
 # else a software adapter; and the PNG file of its image.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 craft-gpu-device = { workspace = true, features = ["native-dx12", "native-metal", "native-vulkan"] }
-craft-png = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-png = { git = "https://github.com/storytold/craft-libs", rev = "6ed339bcb8d39c588227073c6c4901ff0d227b34" }
 
 # The memory the system could give, outside Linux (crate::memory).
 [target.'cfg(all(not(target_os = "linux"), not(target_arch = "wasm32")))'.dependencies]

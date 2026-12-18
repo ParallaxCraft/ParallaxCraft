@@ -1737,43 +1737,79 @@ fn frame(words: &mut Words, lattice: &Lattice, pose: &Pose, origin: [u32; 3]) {
 /// texel, times the layers) stays within `budget` and the layer count; an image not used is None.
 /// Gives the batches.
 ///
-/// The first wave is `threads` images; each one after it as many as one batch holds at the
-/// largest size read so far, and at least `threads`. A wave waits for its slowest image, so waves
-/// of one image per thread would leave threads idle at every wave's end, which the CPU path's one
-/// parallel loop over the images does not (decoding the photos is most of the colour step on both
-/// paths). The next wave is read while the batches that the last one closed run (the device's
-/// work beside the host's reading: plans/speed.md §S3), so the host holds about three batches:
-/// the ones running, the one being formed and one wave.
+/// A wave is read by `threads` readers that take the images in order, each the next one, until
+/// the images taken hold a batch's `budget` of texels at their own sizes: a wave is a run of
+/// whole images, the batches form as they would from one read, and no reader waits for a wave's
+/// slowest image while there are images left in it (the CPU path's one parallel loop over the
+/// images does not either; decoding the photos is most of the colour step on both paths). A wave
+/// sized by the images read before it held 15 GiB of maps on a gopro-415 ground tile whose first
+/// footprints were small (pxc-fftv). The next wave is read while the batches that the last one
+/// closed run (the device's work beside the host's reading: plans/speed.md §S3), so the host
+/// holds about three batches: the ones running, the one being formed and one wave, and an image
+/// a reader past the budget.
 #[allow(clippy::too_many_arguments)]
 fn in_batches<T: Send, E: Send>(
     used: &[bool],
     threads: usize,
     load: impl Fn(usize) -> Result<T, E> + Sync,
-    side: impl Fn(&T) -> (u32, u32),
+    side: impl Fn(&T) -> (u32, u32) + Sync,
     texel: u64,
     budget: u64,
     max_layers: usize,
     mut run: impl FnMut(Range<usize>, Vec<Option<T>>) -> Result<(), E> + Send,
 ) -> Result<u32, E> {
     let n = used.len();
-    let read = |r: Range<usize>| -> Vec<Result<Option<T>, E>> {
-        let _span = tracing::info_span!("batch.load", images = r.len()).entered();
-        r.into_par_iter().map(|k| if used[k] { load(k).map(Some) } else { Ok(None) }).collect()
+    let read = |from: usize| -> (Range<usize>, Vec<Result<Option<T>, E>>) {
+        let _span = tracing::info_span!("batch.load").entered();
+        // The next image to take and the texel bytes of the images taken: one lock, so that once
+        // a reader finds the budget reached every later one does, and the wave has no gap.
+        let taken = std::sync::Mutex::new((from, 0u64));
+        let got = std::sync::Mutex::new(Vec::new());
+        fn lock<X>(m: &std::sync::Mutex<X>) -> std::sync::MutexGuard<'_, X> {
+            m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+        (0..threads.max(1)).into_par_iter().for_each(|_| {
+            loop {
+                let k = {
+                    let mut t = lock(&taken);
+                    if t.0 >= n || (t.0 > from && t.1 >= budget) {
+                        break;
+                    }
+                    t.0 += 1;
+                    t.0 - 1
+                };
+                let item = if used[k] { load(k).map(Some) } else { Ok(None) };
+                let bytes = match &item {
+                    Ok(Some(t)) => {
+                        let (w, h) = side(t);
+                        u64::from(w) * u64::from(h) * texel
+                    }
+                    Ok(None) => 0,
+                    // No image after a failed one is needed.
+                    Err(_) => u64::MAX,
+                };
+                {
+                    let mut t = lock(&taken);
+                    t.1 = t.1.saturating_add(bytes);
+                }
+                lock(&got).push((k, item));
+            }
+        });
+        let mut got = got.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        got.sort_unstable_by_key(|(k, _)| *k);
+        (from..from + got.len(), got.into_iter().map(|(_, item)| item).collect())
     };
     let mut batches = 0;
     let mut start = 0;
     let mut items: Vec<Option<T>> = Vec::new();
     let mut largest = (1u64, 1u64);
-    let mut largest_read = 1u64;
-    let mut wave = threads.max(1);
-    let mut next = Some((0..wave.min(n), read(0..wave.min(n))));
+    let mut next = (n > 0).then(|| read(0));
     while let Some((range, loaded)) = next.take() {
         // The batches this wave closes.
         let mut closed: Vec<(Range<usize>, Vec<Option<T>>)> = Vec::new();
         for (k, item) in range.clone().zip(loaded) {
             let item = item?;
             let (w, h) = item.as_ref().map_or((1, 1), &side);
-            largest_read = largest_read.max(u64::from(w) * u64::from(h) * texel);
             let grown = (largest.0.max(u64::from(w)), largest.1.max(u64::from(h)));
             let layers = items.len() + 1;
             if items.iter().any(Option::is_some)
@@ -1787,9 +1823,7 @@ fn in_batches<T: Send, E: Send>(
             }
             items.push(item);
         }
-        wave =
-            usize::try_from(budget / largest_read).unwrap_or(usize::MAX).min(max_layers).max(threads.max(1));
-        let following = range.end..(range.end + wave).min(n);
+        let following = range.end;
         batches += closed.len() as u32;
         let (ran, loaded) = rayon::join(
             || {
@@ -1798,10 +1832,10 @@ fn in_batches<T: Send, E: Send>(
                     run(r, batch)
                 })
             },
-            || (!following.is_empty()).then(|| read(following.clone())),
+            || (following < n).then(|| read(following)),
         );
         ran?;
-        next = loaded.map(|l| (following, l));
+        next = loaded;
     }
     if items.iter().any(Option::is_some) {
         let _run = tracing::info_span!("batch.run", images = n - start).entered();

@@ -51,13 +51,27 @@
 //!   the turned frame, and a reading off the level's range is flagged there.
 //! - **DJI** (XMP `drone-dji:GimbalRollDegree`, `GimbalPitchDegree`): the camera on its gimbal, in
 //!   the aviation sense (a pitch of −90° looks straight down; a positive roll lowers the right side).
+//! - **Parrot** (XMP `Camera:Roll`, `Camera:Pitch`; Bebop, Bebop 2, Anafi): the same aviation sense
+//!   as DJI. Checked on the raw.pixls.us samples (CC0): Bebop 2 (pitch +27.3°, roll 3.1°; the
+//!   photo looks up at the sky over a horizon below its centre), Bebop Drone (0.05°, 0.10°) and
+//!   Anafi (−0.01°, −0.00°; also `drone-parrot:CameraPitchDegree`), both level views.
 //!
 //! A roll and a pitch of exactly 0 are no reading: bodies without a level write them so (Panasonic
 //! FZ45, FZ80, FZ82, FZ83, Pentax K-01 samples, every photo).
 //!
-//! Not read: Nikon keeps its level (OrientationInfo) inside the encrypted ShotInfo block;
-//! Fujifilm stores the roll alone (`0x144D`), which gives no down; Sony stores only the quarter
-//! turn of the body; none of the Olympus and OM System samples held their level tags.
+//! - **Olympus and OM System** (maker note sub-IFD `0x2020`, tags `0x0903` roll and `0x0904`
+//!   pitch, signed 16-bit tenths of a degree, each followed by a flag): roll `−v/10`, pitch `v/10`
+//!   (OM-1, OM-1 Mark II, OM-5, OM-3, OM-5 Mark II, TG-7, E-M5 Mark III samples: roll within ±3°,
+//!   pitch within ±4°, all held about level, so these two signs rest on the tag tables).
+//! - **Fujifilm** (maker note `0x144D`, the roll, a signed rational; Exif `0x9405`, the camera
+//!   elevation angle, degrees above the horizon, a signed rational; X-T30 III, X-E5, GFX100RF,
+//!   GFX100S II, X-M5 samples): roll as stored (0 when absent), pitch as stored. Checked on a
+//!   GFX100RF photo of pavement and a hedge at −38.6°: it looks steeply down. A body that writes
+//!   no elevation gives no reading.
+//!
+//! Not read: Nikon keeps its level (OrientationInfo) inside the encrypted ShotInfo block; Sony
+//! stores only the quarter turn of the body; Olympus bodies without the sub-IFD values (older
+//! ones) give nothing.
 //!
 //! # A check by the Exif orientation
 //!
@@ -103,8 +117,14 @@ pub enum GravitySource {
     Panasonic,
     /// The electronic level of a Pentax maker note.
     Pentax,
+    /// The roll and pitch of an Olympus or OM System maker note.
+    Olympus,
+    /// The roll of a Fujifilm maker note and the camera elevation angle of its Exif.
+    Fujifilm,
     /// The gimbal angles of the DJI XMP.
     DjiGimbal,
+    /// The camera attitude of a Parrot XMP (`Camera:Roll`, `Camera:Pitch`).
+    Parrot,
 }
 
 /// The direction of gravity when the photo was taken, in the camera frame of the stored pixel
@@ -177,9 +197,13 @@ pub fn read(s: &Sources<'_>) -> Option<Gravity> {
         .or_else(|| apple(exif?, s.lens_model?))
         .or_else(|| {
             let (tiff, ifd0) = s.tiff?;
-            level_of_note(&maker_note(tiff, ifd0, s.make?)?, s.make?, s.model.unwrap_or(""))
+            let note = maker_note(tiff, ifd0, s.make?)?;
+            level_of_note(&note, s.make?, s.model.unwrap_or(""))
+                .or_else(|| olympus_level(tiff, &note))
+                .or_else(|| fujifilm_level(&note, ifd0.exif.as_deref()?))
         })
-        .or_else(|| dji(s.attitude?))?;
+        .or_else(|| dji(s.attitude?))
+        .or_else(|| parrot(s.make?, s.attitude?))?;
     found.agrees_with(s.orientation).then_some(found)
 }
 
@@ -189,6 +213,15 @@ fn dji(a: &crate::xmp::Attitude) -> Option<Gravity> {
     let unread = [a.yaw, a.pitch, a.roll].iter().all(|v| *v == 0.0);
     (a.source == crate::xmp::AttitudeSource::DjiGimbal && !unread)
         .then(|| Gravity::of_level(GravitySource::DjiGimbal, a.roll, a.pitch))
+        .flatten()
+}
+
+/// The `Camera:` attitude of a Parrot body (module document): roll and pitch in the aviation
+/// sense, as for DJI (a Bebop 2 sample at +27° looks up; Bebop and Anafi samples at ~0° look level).
+/// Other writers of `Camera:` angles are not read: their zero attitude may be nadir.
+fn parrot(make: &str, a: &crate::xmp::Attitude) -> Option<Gravity> {
+    (a.source == crate::xmp::AttitudeSource::Camera && make.trim().eq_ignore_ascii_case("parrot"))
+        .then(|| Gravity::of_level(GravitySource::Parrot, a.roll, a.pitch))
         .flatten()
 }
 
@@ -241,6 +274,13 @@ mod level_tag {
     pub const PANASONIC_ROLL: u16 = 0x0090;
     pub const PANASONIC_PITCH: u16 = 0x0091;
     pub const PENTAX_LEVEL_INFO: u16 = 0x022B;
+    /// The Olympus camera settings, a sub-IFD of the maker note, and its roll and pitch.
+    pub const OLYMPUS_CAMERA_SETTINGS: u16 = 0x2020;
+    pub const OLYMPUS_ROLL: u16 = 0x0903;
+    pub const OLYMPUS_PITCH: u16 = 0x0904;
+    /// The Fujifilm roll (maker note) and the Exif camera elevation angle (Exif IFD).
+    pub const FUJIFILM_ROLL: u16 = 0x144D;
+    pub const EXIF_CAMERA_ELEVATION: u16 = 0x9405;
 }
 
 /// An angle in degrees turned into (−180°, 180°].
@@ -303,6 +343,48 @@ pub fn level_of_note(note: &craft_tiff::makernote::MakerNote, make: &str, model:
         }
         _ => None,
     }
+}
+
+/// The level of an Olympus or OM System maker note (module document): the roll and pitch in tenths
+/// of a degree in the sub-IFD `0x2020`, whose offset counts from the start of the note. The first
+/// of each pair of values is the angle (the second is a flag).
+pub fn olympus_level(tiff: &[u8], note: &craft_tiff::makernote::MakerNote) -> Option<Gravity> {
+    if note.kind != craft_tiff::makernote::MakerNoteKind::OlympusNew {
+        return None;
+    }
+    let offset = match note.ifd.value(level_tag::OLYMPUS_CAMERA_SETTINGS)? {
+        craft_tiff::Value::Ifd(v) | craft_tiff::Value::Long(v) => u64::from(*v.first()?),
+        _ => return None,
+    };
+    let opts = craft_tiff::ParseOptions {
+        max_ifds: 4,
+        max_depth: 1,
+        value_budget: Some(1 << 20),
+        ..Default::default()
+    };
+    let (settings, _) =
+        craft_tiff::parse_ifd_at(tiff, note.base.checked_add(offset)?, note.order, note.base, false, &opts)
+            .ok()?;
+    let first = |tag| signed(settings.value(tag)?)?.first().copied();
+    let (roll, pitch) = (first(level_tag::OLYMPUS_ROLL)?, first(level_tag::OLYMPUS_PITCH)?);
+    Gravity::of_level(GravitySource::Olympus, -(roll as f64) / 10.0, pitch as f64 / 10.0)
+}
+
+/// The level of a Fujifilm body (module document): the roll of the maker note (`0x144D`) and the
+/// camera elevation angle of the Exif IFD (`0x9405`, degrees above the horizon).
+pub fn fujifilm_level(note: &craft_tiff::makernote::MakerNote, exif: &craft_tiff::Ifd) -> Option<Gravity> {
+    if note.kind != craft_tiff::makernote::MakerNoteKind::Fujifilm {
+        return None;
+    }
+    let rational = |v: &craft_tiff::Value| match v {
+        craft_tiff::Value::SRational(r) => {
+            r.first().filter(|(_, d)| *d != 0).map(|(n, d)| f64::from(*n) / f64::from(*d))
+        }
+        _ => None,
+    };
+    let pitch = rational(exif.value(level_tag::EXIF_CAMERA_ELEVATION)?)?;
+    let roll = note.ifd.value(level_tag::FUJIFILM_ROLL).and_then(rational).unwrap_or(0.0);
+    Gravity::of_level(GravitySource::Fujifilm, roll, pitch)
 }
 
 /// The payload of the first APP6 segment `GoPro\0` of a JPEG, before the scan data.
@@ -542,6 +624,45 @@ mod tests {
         assert_eq!(level_of_note(&k3(3), "RICOH IMAGING COMPANY, LTD.", "PENTAX K-3 Mark III"), None);
     }
 
+    /// An Olympus sub-IFD `0x2020` laid out at offset 16 of the note (OM-1 sample: raw roll −13,
+    /// pitch −6, each with a flag of 1) and a Fujifilm note with the Exif elevation (GFX100RF:
+    /// −38.6°, an X-E5 at +8.4°): roll counted as the tag tables do, pitch as the height of the view.
+    #[test]
+    fn olympus_and_fujifilm_levels_decode_as_the_samples_read() {
+        use craft_tiff::Value;
+        use craft_tiff::makernote::MakerNoteKind::{Fujifilm, OlympusNew};
+        let mut buf = vec![0u8; 16];
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        for (tag, raw) in [(level_tag::OLYMPUS_ROLL, -13i16), (level_tag::OLYMPUS_PITCH, -6)] {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&8u16.to_le_bytes()); // SSHORT
+            buf.extend_from_slice(&2u32.to_le_bytes());
+            buf.extend_from_slice(&raw.to_le_bytes());
+            buf.extend_from_slice(&1i16.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        let olympus = note(OlympusNew, level_tag::OLYMPUS_CAMERA_SETTINGS, Value::Ifd(vec![16]));
+        assert_eq!(roll_pitch(olympus_level(&buf, &olympus)), Some((1.3, -0.6)));
+        let wrong_kind = note(Fujifilm, level_tag::OLYMPUS_CAMERA_SETTINGS, Value::Ifd(vec![16]));
+        assert_eq!(olympus_level(&buf, &wrong_kind), None);
+
+        let exif = |tenths: i32| craft_tiff::Ifd {
+            entries: vec![craft_tiff::Entry {
+                tag: level_tag::EXIF_CAMERA_ELEVATION,
+                value: Value::SRational(vec![(tenths, 10)]),
+                offset: 0,
+            }],
+            ..olympus.ifd.clone()
+        };
+        let fuji = note(Fujifilm, level_tag::FUJIFILM_ROLL, Value::SRational(vec![(-12, 10)]));
+        assert_eq!(roll_pitch(fujifilm_level(&fuji, &exif(-386))), Some((-1.2, -38.6)));
+        // No roll in the note: level; a pitch above the horizon looks up (down has z < 0).
+        let no_roll = note(Fujifilm, 1, Value::Short(vec![0]));
+        let g = fujifilm_level(&no_roll, &exif(84)).unwrap();
+        assert!(g.down[2] < 0.0 && g.down[0] == 0.0, "{g:?}");
+        assert_eq!(fujifilm_level(&fuji, &olympus.ifd), None, "no elevation: no down");
+    }
+
     /// A DNG whose converter moved the maker note into Adobe's private data record: the note is
     /// laid out again at its original offset, so its offsets from the original TIFF header hold.
     #[test]
@@ -598,5 +719,20 @@ mod tests {
         let mut cut = jpeg_with_gpmf(&container(&grav));
         cut.truncate(cut.len() - 8);
         assert_eq!(gopro(&cut), None);
+    }
+
+    /// Parrot `Camera:` angles give the down of an aviation attitude (pitch up = positive, as the
+    /// Bebop 2 sample); the same angles from another make are not read. A wrong sign would put
+    /// up below the ground.
+    #[test]
+    fn parrot_attitude_is_read_only_for_parrot() {
+        use crate::xmp::{Attitude, AttitudeSource};
+        let a = Attitude { source: AttitudeSource::Camera, yaw: 162.8, pitch: 27.3, roll: 0.0 };
+        let g = parrot("PARROT", &a).expect("read");
+        let p = 27.3f64.to_radians();
+        assert!(close(g.down, [0.0, p.cos(), -p.sin()]), "{:?}", g.down);
+        assert!(g.down[2] < 0.0, "looking up: down is behind the view");
+        assert_eq!(parrot("Sentera", &a), None);
+        assert_eq!(parrot("PARROT", &Attitude { pitch: 0.0, roll: 0.0, ..a }), None, "all zero");
     }
 }

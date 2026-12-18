@@ -34,6 +34,7 @@ use parallaxcraft_camera::CameraModel as _;
 use parallaxcraft_gpu::GpuError;
 use parallaxcraft_visibility::Seen;
 use parallaxcraft_visibility::rays::{RayService, Segment, Target};
+use parallaxcraft_visibility::reach::{Bound, Reach};
 use rayon::prelude::*;
 
 use crate::MAX_SUBSAMPLES;
@@ -316,8 +317,10 @@ fn footprint(
     Ok(Footprint { centre, subs, k })
 }
 
-/// The candidate cameras of a rectangle: those that its box (plan rectangle by the heights of
-/// its top points) is not wholly behind.
+/// The candidate cameras of a rectangle: those that the broad test of the colour products keeps
+/// for its box (plan rectangle by the heights of its top points; dense §5.13 "Visibility
+/// budget", `parallaxcraft_visibility::reach`, the rule of the vertex colours): the ball around
+/// the box is not wholly outside the cone of the camera's valid region.
 pub(crate) fn candidates(scene: &Scene<'_>, grid: &Grid, rect: &Rect, tops: &[Option<Top>]) -> Vec<usize> {
     let (mut zlo, mut zhi) = (f64::INFINITY, f64::NEG_INFINITY);
     for t in tops.iter().flatten() {
@@ -338,10 +341,13 @@ pub(crate) fn candidates(scene: &Scene<'_>, grid: &Grid, rect: &Rect, tops: &[Op
             }
         }
     }
+    let bound = Bound::ball(&corners);
+    let centre = bound.ball_of().0;
     (0..scene.cameras.len())
         .filter(|&c| {
             let cam = &scene.cameras[c];
-            corners.iter().any(|p| (cam.rotation() * p + cam.pose.translation).z > 0.0)
+            let valid = Reach::valid(cam.model.valid_radius().atan());
+            !bound.outside(&(cam.rotation() * centre + cam.pose.translation), &cam.pose.translation, &valid)
         })
         .collect()
 }
@@ -425,6 +431,8 @@ struct Part {
     tops: Vec<Option<Top>>,
     cams: Vec<usize>,
     slopes: Slopes,
+    /// The slopes of the score's height error (its normal).
+    normals: Slopes,
     queries: u64,
     choices: Vec<Option<Choice>>,
     /// What the ghosting filter did to each pixel's selection.
@@ -444,6 +452,7 @@ impl Part {
     ) -> Part {
         let cams = candidates(scene, grid, &rect, &tops);
         let slopes = Slopes::new(scene, grid, &rect);
+        let normals = Slopes::with_step(scene, grid, &rect, crate::NORMAL_STEP);
         let n = tops.len();
         Part {
             rect,
@@ -451,6 +460,7 @@ impl Part {
             tops,
             cams,
             slopes,
+            normals,
             queries: n as u64,
             choices: vec![None; n],
             ghosted: vec![Ghosted::default(); n],
@@ -487,7 +497,8 @@ impl Part {
     fn ranked(&self, scene: &Scene<'_>, grid: &Grid, p: usize, top: &Top) -> Ranked {
         let (i, j, _) = self.at[p];
         let tangents = scene.plan_tangents(self.slopes.gradient(i, j));
-        scene.ranked(top, &tangents, &self.cams, grid.pixel)
+        let normal = scene.slope_normal(self.normals.gradient(i, j));
+        scene.ranked(top, &tangents, &normal, &self.cams, grid.pixel)
     }
 
     /// The selected camera of pixel `p` (the label of [`seams`]).

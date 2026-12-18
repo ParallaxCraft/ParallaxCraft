@@ -58,6 +58,17 @@ pub const EDGE_GRADIENT_FLOOR: f32 = 0.01;
 pub const EDGE_SHARE: f64 = 0.05;
 /// The fewest edge pixels that give a blur width.
 pub const MIN_EDGE_PIXELS: usize = 50;
+/// The side of a cell of [`blur_cells`], pixels (ours: about 3,000 cells of a 12-megapixel photo).
+pub const BLUR_CELL: u32 = 64;
+/// The lowest gradient of an edge pixel of a cell: above the noise of a flat area in a phone
+/// photo (ours).
+pub const CELL_GRADIENT_FLOOR: f32 = 0.02;
+/// The share of a cell's pixels with the highest gradients that can be its edge pixels (ours).
+pub const CELL_EDGE_SHARE: f64 = 0.10;
+/// The fewest edge pixels that give a cell its blur width.
+pub const CELL_MIN_EDGES: usize = 20;
+/// The largest blur width of a cell, pixels: beyond it the two blurs no longer tell widths apart.
+pub const CELL_MAX_SIGMA: f64 = 8.0;
 
 /// The sharpness of one image.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,6 +82,19 @@ pub struct Sharpness {
     pub score: f64,
     /// The blur width σ in pixels, when the image has enough edges.
     pub blur_px: Option<f64>,
+}
+
+/// The blur width of each cell of a photo ([`blur_cells`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlurCells {
+    /// The side of a cell, pixels ([`BLUR_CELL`]); the last column and row may be narrower.
+    pub cell: u32,
+    pub columns: u32,
+    pub rows: u32,
+    /// The blur width σ in pixels of each cell, row by row from the top left of the stored grid;
+    /// none for a cell with too few edges.
+    pub sigma: Vec<Option<f32>>,
 }
 
 /// A thumbnail in the display grid.
@@ -386,6 +410,98 @@ fn blur_width(luma: &[f32], w: usize, h: usize) -> Option<f64> {
     (widths.len() >= MIN_EDGE_PIXELS).then(|| median(widths))
 }
 
+/// The blur width of each cell of [`BLUR_CELL`] pixels of an image from its luma (`width ×
+/// height`, rows from the top): the re-blur width of [`blur_width`] over the cell's edge
+/// pixels, those whose gradient after the first blur is at least [`CELL_GRADIENT_FLOOR`] and in
+/// the cell's top [`CELL_EDGE_SHARE`]; the median of their `σ²` (at most [`CELL_MAX_SIGMA`]²),
+/// from [`CELL_MIN_EDGES`] widths. The width of a region tells a part of the photo that is out of
+/// focus (the orthomosaic's source score, `parallaxcraft-raster` `focus`); one width per image
+/// does not, as the focus of a close photo falls off with depth.
+///
+/// The same dispatch as [`sharpness`]: the same bits on every processor.
+pub fn blur_cells(luma: &[f32], width: u32, height: u32) -> BlurCells {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(simd) = pulp::x86::V3::try_new() {
+        return simd.vectorize(
+            #[inline(always)]
+            || blur_cells_of(luma, width, height),
+        );
+    }
+    blur_cells_of(luma, width, height)
+}
+
+#[inline(always)]
+fn blur_cells_of(luma: &[f32], width: u32, height: u32) -> BlurCells {
+    let (w, h, side) = (width as usize, height as usize, BLUR_CELL as usize);
+    let (columns, rows) = (w.div_ceil(side), h.div_ceil(side));
+    let mut sigma = vec![None; columns * rows];
+    let out = |sigma| BlurCells { cell: BLUR_CELL, columns: columns as u32, rows: rows as u32, sigma };
+    if w < 3 || h < 3 || luma.len() < w * h {
+        return out(sigma);
+    }
+    let mut b1 = ThreeRows::new(RowBlur::new(luma, w, h, BLUR_SIGMA_1));
+    let mut b2 = ThreeRows::new(RowBlur::new(luma, w, h, BLUR_SIGMA_2));
+    let (s1, s2) = (BLUR_SIGMA_1 * BLUR_SIGMA_1, BLUR_SIGMA_2 * BLUR_SIGMA_2);
+    // A band of cells at a time: the first gradient of its interior pixels, the edge pixels of
+    // each cell, then the second gradient of those in image order (the rows of both blurs are
+    // made once, down the image).
+    let mut g1 = vec![0.0f32; side * w];
+    let mut cell_pixels: Vec<(f32, u32)> = Vec::with_capacity(side * side);
+    let mut kept: Vec<(u32, f32, u32)> = Vec::new();
+    let mut widths: Vec<Vec<f64>> = vec![Vec::new(); columns];
+    for band in 0..rows {
+        let (y0, y1) = (band * side, ((band + 1) * side).min(h));
+        let (ya, yb) = (y0.max(1), y1.min(h - 1));
+        for y in ya..yb {
+            let (up, mid, down) = b1.around(y);
+            let row = &mut g1[(y - y0) * w..(y - y0) * w + w];
+            for x in 1..w - 1 {
+                row[x] = length((mid[x + 1] - mid[x - 1]) / 2.0, (down[x] - up[x]) / 2.0);
+            }
+        }
+        kept.clear();
+        for c in 0..columns {
+            let (xa, xb) = ((c * side).max(1), ((c + 1) * side).min(w - 1));
+            cell_pixels.clear();
+            for y in ya..yb {
+                for x in xa..xb {
+                    cell_pixels.push((g1[(y - y0) * w + x], (y * w + x) as u32));
+                }
+            }
+            let n = cell_pixels.len();
+            let keep = ((CELL_EDGE_SHARE * n as f64).ceil() as usize).min(n);
+            if keep < CELL_MIN_EDGES {
+                continue;
+            }
+            if keep < n {
+                cell_pixels.select_nth_unstable_by(keep, |a, b| b.0.total_cmp(&a.0));
+            }
+            let edges = cell_pixels[..keep].iter().filter(|e| e.0 >= CELL_GRADIENT_FLOOR);
+            kept.extend(edges.map(|&(g, p)| (p, g, c as u32)));
+        }
+        kept.sort_unstable_by_key(|e| e.0);
+        for &(p, g, c) in &kept {
+            let (x, y) = (p as usize % w, p as usize / w);
+            let (up, mid, down) = b2.around(y);
+            let g2 = length((mid[x + 1] - mid[x - 1]) / 2.0, (down[x] - up[x]) / 2.0);
+            if g2 > 0.0 {
+                let r2 = (f64::from(g) / f64::from(g2)).powi(2);
+                if r2 > 1.0 {
+                    widths[c as usize].push((s2 - r2 * s1) / (r2 - 1.0));
+                }
+            }
+        }
+        for (c, v) in widths.iter_mut().enumerate() {
+            if v.len() >= CELL_MIN_EDGES {
+                let m = median(std::mem::take(v)).clamp(0.0, CELL_MAX_SIGMA * CELL_MAX_SIGMA);
+                sigma[band * columns + c] = Some(m.sqrt() as f32);
+            }
+            v.clear();
+        }
+    }
+    out(sigma)
+}
+
 /// The stored pixel `(sx, sy)` that the display pixel `(x, y)` shows, for an image stored as
 /// `w × h` with the Exif orientation `code` (CIPA DC-008 tag 0x0112). Codes outside 1 to 8 act
 /// as 1.
@@ -534,5 +650,51 @@ mod tests {
         );
         assert_eq!(plain.blur_px.map(f64::to_bits), any.blur_px.map(f64::to_bits));
         assert!(plain.blur_px.is_some());
+        let bits = |c: &BlurCells| c.sigma.iter().map(|v| v.map(f32::to_bits)).collect::<Vec<_>>();
+        assert_eq!(
+            bits(&blur_cells_of(&luma, w as u32, h as u32)),
+            bits(&blur_cells(&luma, w as u32, h as u32))
+        );
+    }
+
+    /// Guards the cells: each cell measures its own region, so a photo sharp on one side and out
+    /// of focus on the other gives each side its width (within a tenth on the blurred side; below
+    /// the first blur the method reads a sharp edge a little wide).
+    #[test]
+    fn each_cell_gives_the_blur_of_its_own_region() {
+        let (w, h) = (256usize, 128usize);
+        let sharp = 0.8;
+        let soft = 3.0;
+        // Vertical edges every 16 pixels, blurred by `sharp` left of x = 128 and `soft` right of it.
+        let luma: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let x = (i % w) as f64;
+                let s = if x < 128.0 { sharp } else { soft };
+                let mut v = 0.0;
+                for k in 0..=16 {
+                    let e = 8.3 + 16.0 * f64::from(k);
+                    let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+                    v += sign * 0.5 * (1.0 + libm_erf((x - e) / (s * std::f64::consts::SQRT_2)));
+                }
+                (0.2 + 0.5 * v) as f32
+            })
+            .collect();
+        let c = blur_cells(&luma, w as u32, h as u32);
+        assert_eq!((c.columns, c.rows), (4, 2));
+        for row in 0..2 {
+            let left = f64::from(c.sigma[row * 4].expect("a width"));
+            let right = f64::from(c.sigma[row * 4 + 3].expect("a width"));
+            assert!(left < 1.3, "sharp cell of row {row}: {left}");
+            assert!((right - soft).abs() < 0.1 * soft, "blurred cell of row {row}: {right}");
+        }
+    }
+
+    /// erf (Abramowitz and Stegun 7.1.26: error below 2e-7).
+    fn libm_erf(x: f64) -> f64 {
+        let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
+        let p = t
+            * (0.254_829_592
+                + t * (-0.284_496_736 + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+        (1.0 - p * (-x * x).exp()).copysign(x)
     }
 }

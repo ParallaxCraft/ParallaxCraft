@@ -1224,6 +1224,7 @@ fn start(
         references: vec![],
         points: BTreeMap::new(),
         principal: BTreeMap::new(),
+        focal: BTreeMap::new(),
     };
     for &i in images {
         let Some(&s) = ctx.image_sensor.get(&i) else { continue };
@@ -1441,6 +1442,7 @@ fn base_start(ctx: &Ctx<'_>, k: usize, images: &BTreeSet<u32>) -> Result<Started
         references: vec![],
         points: BTreeMap::new(),
         principal: BTreeMap::new(),
+        focal: BTreeMap::new(),
     };
     for cam in c.cameras.iter().filter(|c| images.contains(&c.image)) {
         let s = *ctx
@@ -1457,6 +1459,9 @@ fn base_start(ctx: &Ctx<'_>, k: usize, images: &BTreeSet<u32>) -> Result<Started
         recon.component_of.insert(cam.image, 0);
         if cam.principal != [0.0, 0.0] {
             recon.principal.insert(cam.image, nalgebra::Vector2::from(cam.principal));
+        }
+        if cam.focal != 0.0 {
+            recon.focal.insert(cam.image, cam.focal);
         }
     }
     let reference =
@@ -1928,6 +1933,7 @@ fn growing_recon(
             })
             .collect(),
         principal: Recon::principal_from(&rec.principal),
+        focal: Recon::focal_from(&rec.focal),
     })
 }
 

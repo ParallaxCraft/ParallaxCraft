@@ -46,10 +46,18 @@ pub struct ImagePose {
     /// ([`crate::Params::principal_point_per_image`]); zero when it has none.
     #[serde(default, skip_serializing_if = "is_zero_offset")]
     pub principal: [f64; 2],
+    /// The image's own focal-length offset from its sensor's published f, pixels
+    /// ([`crate::Params::focal_length_per_image`]); zero when it has none.
+    #[serde(default, skip_serializing_if = "is_zero_focal")]
+    pub focal: f64,
 }
 
 fn is_zero_offset(d: &[f64; 2]) -> bool {
     *d == [0.0, 0.0]
+}
+
+fn is_zero_focal(d: &f64) -> bool {
+    *d == 0.0
 }
 
 /// A published tie point.
@@ -397,6 +405,7 @@ pub fn merge(ctx: &Ctx<'_>, parts: &[Recon]) -> Recon {
         references: vec![],
         points: BTreeMap::new(),
         principal: BTreeMap::new(),
+        focal: BTreeMap::new(),
     };
     let mut choice: BTreeMap<usize, (bool, usize, usize)> = BTreeMap::new();
     for (k, part) in parts.iter().enumerate() {
@@ -449,6 +458,16 @@ pub fn merge(ctx: &Ctx<'_>, parts: &[Recon]) -> Recon {
             };
             let (a, b) = (own.terms(), group.terms());
             out.principal.insert(i, d + nalgebra::Vector2::new(a.cx - b.cx, a.cy - b.cy));
+        }
+        // Its own focal length too.
+        for (&i, d) in &part.focal {
+            let s = ctx.image_sensor.get(&i);
+            let (Some(own), Some(group)) =
+                (s.and_then(|s| part.cameras.get(s)), s.and_then(|s| out.cameras.get(s)))
+            else {
+                continue;
+            };
+            out.focal.insert(i, d + own.terms().f - group.terms().f);
         }
     }
     out
@@ -810,6 +829,7 @@ fn group_rank(
         let mut single = support.clone();
         single.poses.retain(|i, _| support.component_of.get(i) == Some(&c));
         single.principal.retain(|i, _| support.component_of.get(i) == Some(&c));
+        single.focal.retain(|i, _| support.component_of.get(i) == Some(&c));
         single.component_of.retain(|_, k| *k == c);
         single.points.retain(|k, _| k.1 == c);
         single.prune_short(ctx.params.min_track_length);
@@ -857,6 +877,9 @@ pub struct EndState {
     /// The principal-point offset of each image that has its own ([`Recon::principal`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub principal: Vec<(u32, [f64; 2])>,
+    /// The focal-length offset of each image that has its own ([`Recon::focal`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub focal: Vec<(u32, f64)>,
     pub not_oriented: Vec<(u32, String)>,
     pub solves: Vec<SolveRecord>,
     /// (Track id, image) of the observations that the check after a solve rejected.
@@ -888,6 +911,7 @@ impl Work {
                 })
                 .collect(),
             principal: r.principal_record(),
+            focal: r.focal_record(),
             not_oriented: self.not_oriented.iter().map(|(i, s)| (*i, s.clone())).collect(),
             solves: self.solves.clone(),
             kept_out: self.kept_out.iter().copied().collect(),
@@ -927,6 +951,7 @@ impl Work {
                 references: state.references.clone(),
                 points,
                 principal: Recon::principal_from(&state.principal),
+                focal: Recon::focal_from(&state.focal),
             },
             not_oriented: state.not_oriented.iter().cloned().collect(),
             solves: state.solves.clone(),
@@ -1204,6 +1229,7 @@ fn held_cameras(ctx: &Ctx<'_>, result: &GroupResult) -> Option<Recon> {
             .filter(|(_, x)| x.principal != [0.0, 0.0])
             .map(|(_, x)| (x.image, nalgebra::Vector2::new(x.principal[0], x.principal[1])))
             .collect(),
+        focal: images().filter(|(_, x)| x.focal != 0.0).map(|(_, x)| (x.image, x.focal)).collect(),
     })
 }
 
@@ -1817,6 +1843,7 @@ fn publish(
                     image: *i,
                     pose: recon.poses[i],
                     principal: recon.principal.get(i).map_or([0.0, 0.0], |d| [d.x, d.y]),
+                    focal: recon.focal.get(i).copied().unwrap_or(0.0),
                 })
                 .collect(),
             points,

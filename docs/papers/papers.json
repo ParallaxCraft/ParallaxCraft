@@ -4589,5 +4589,80 @@
   "list": "newer",
   "paper_only": false,
   "verified": true
+ },
+ {
+  "id": "karras2012-parallel-bvh",
+  "cite": "Karras. \"Maximizing parallelism in the construction of BVHs, octrees, and k-d trees.\" High Performance Graphics 2012.",
+  "year": 2012,
+  "doi": "10.2312/EGGH/HPG12/033-037",
+  "url": "https://doi.org/10.2312/EGGH/HPG12/033-037",
+  "pdf": null,
+  "areas": [
+   "texture",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "meister2021-bvh-survey",
+  "cite": "Meister, Ogaki, Benthin, Doyle, Guthe, Bittner. \"A survey on bounding volume hierarchies for ray tracing.\" Computer Graphics Forum 40(2), 2021.",
+  "year": 2021,
+  "doi": "10.1111/cgf.142662",
+  "url": "https://doi.org/10.1111/cgf.142662",
+  "pdf": null,
+  "areas": [
+   "texture",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "moller1997-ray-triangle",
+  "cite": "Möller, Trumbore. \"Fast, minimum storage ray-triangle intersection.\" Journal of Graphics Tools 2(1), 1997.",
+  "year": 1997,
+  "doi": "10.1080/10867651.1997.10487468",
+  "url": "https://doi.org/10.1080/10867651.1997.10487468",
+  "pdf": null,
+  "areas": [
+   "texture",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "wald2007-sah-bvh",
+  "cite": "Wald. \"On fast construction of SAH-based bounding volume hierarchies.\" IEEE Symposium on Interactive Ray Tracing 2007.",
+  "year": 2007,
+  "doi": "10.1109/RT.2007.4342588",
+  "url": "https://doi.org/10.1109/RT.2007.4342588",
+  "pdf": null,
+  "areas": [
+   "texture",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
+ },
+ {
+  "id": "ylitie2017-wide-bvh",
+  "cite": "Ylitie, Karras, Laine. \"Efficient incoherent ray traversal on GPUs through compressed wide BVHs.\" High Performance Graphics 2017.",
+  "year": 2017,
+  "doi": "10.1145/3105762.3105773",
+  "url": "https://doi.org/10.1145/3105762.3105773",
+  "pdf": null,
+  "areas": [
+   "texture",
+   "mesh"
+  ],
+  "list": "sources",
+  "paper_only": false,
+  "verified": false
  }
 ]

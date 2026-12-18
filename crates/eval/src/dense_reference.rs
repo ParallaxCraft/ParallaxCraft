@@ -17,6 +17,8 @@
 //!   makes the photo the map's size.
 //! - **Clouds.** The leaf points of the stored octree, in the chunk's internal frame, mapped by
 //!   the alignment.
+//! - **Surfaces.** The mesh of the stored model container (`doc.xml` and its PLY), in the chunk's
+//!   internal frame, mapped by the alignment; measured as our runs' surfaces.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -163,6 +165,36 @@ pub fn cloud_values(fixture: &Fixture, truth: &Truth, alignment: &Alignment, pat
     let aligned: Vec<Vector3<f64>> =
         points.positions.iter().map(|p| alignment.point(&Vector3::from(*p))).collect();
     cases::cloud_of_points(fixture, truth, &aligned)
+}
+
+/// The surface measure of the stored model container at `path` (its mesh in the chunk's internal
+/// frame, read by `craft-psx`), mapped by `alignment`: [`cases::surface_of_triangles`], the path
+/// of our runs' surfaces.
+pub fn surface_values(fixture: &Fixture, truth: &Truth, alignment: &Alignment, path: &Path) -> Measured {
+    let read = || -> Result<craft_psx::model::Model, String> {
+        let folder = path.parent().ok_or("no folder")?;
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or("not a UTF-8 name")?;
+        let frame = craft_psx::chunk::Frame {
+            folder: String::new(),
+            photos: BTreeMap::new(),
+            products: BTreeMap::from([("model".to_string(), name.to_string())]),
+        };
+        craft_psx::model::read(&Dir(folder), &frame, &craft_psx::Limits::LARGE)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "no model".into())
+    };
+    let model = match read() {
+        Ok(m) => m,
+        Err(e) => return Measured::Failed(format!("the stored surface: {e}")),
+    };
+    let x: Vec<Vector3<f64>> =
+        model.mesh.positions.iter().map(|p| alignment.point(&Vector3::from(p.map(f64::from)))).collect();
+    let tris: Vec<[Vector3<f64>; 3]> = model.mesh.faces.iter().map(|f| f.map(|i| x[i as usize])).collect();
+    let mut measured = cases::surface_of_triangles(fixture, truth, &tris);
+    if let Measured::Values(v) = &mut measured {
+        v.insert("faces".into(), tris.len() as f64);
+    }
+    measured
 }
 
 struct Dir<'a>(&'a Path);

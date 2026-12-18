@@ -12,15 +12,12 @@ use std::sync::{Mutex, OnceLock};
 use parallaxcraft_commands::view::{CutPlane, ViewCamera};
 
 use crate::camera::RenderCamera;
+use crate::camera::{FAR_PART, NEAR_PART};
 use crate::layer::Composition;
 use crate::render::{Renderer, draw_list};
 
 /// The background: the GUI's dark view, so that a drawn pixel is told from it.
 pub const BACKGROUND: [u8; 4] = [30, 30, 34, 255];
-
-/// The near and far planes as parts of the distance from the eye to the target, as the GUI's view.
-const NEAR_PART: f64 = 1.0e-3;
-const FAR_PART: f64 = 1.0e3;
 
 /// The largest side of an image.
 pub const MAX_SIDE: u32 = 4096;

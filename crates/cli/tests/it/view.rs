@@ -14,11 +14,30 @@ use super::{cli, project_arg};
 /// surface in its frame (a curved 4 × 4 grid of cells, two faces each): gives the folder, the project
 /// and the two headers.
 fn view_project() -> (tempfile::TempDir, PathBuf, String, String) {
+    use parallaxcraft_pipeline::stages::c10_orthomosaic::SurfaceMesh;
+    let grid = |n: u32| (0..n).flat_map(move |j| (0..n).map(move |i| [f64::from(i), f64::from(j), 0.0]));
+    let mut triangles = Vec::new();
+    for j in 0..4 {
+        for i in 0..4 {
+            let at = |i: u32, j: u32| j * 5 + i;
+            triangles.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+            triangles.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+        }
+    }
+    let mesh = SurfaceMesh { positions: grid(5).map(|[x, y, _]| [x, y, 0.1 * x * y]).collect(), triangles };
+    project_with_surface(mesh)
+}
+
+/// A project with an orientation of one component (a 5 × 5 grid of tie points, no cameras) and the
+/// surface `mesh` in its frame: gives the folder, the project and the two headers.
+fn project_with_surface(
+    mesh: parallaxcraft_pipeline::stages::c10_orthomosaic::SurfaceMesh,
+) -> (tempfile::TempDir, PathBuf, String, String) {
     use parallaxcraft_artifact::product::{ProductContent, RoleHash};
     use parallaxcraft_engine::harness::publish_product_snapshot;
     use parallaxcraft_engine::{Engine, Execution};
     use parallaxcraft_pipeline::stages::c04_model_frame::{OrientedComponent, put_component};
-    use parallaxcraft_pipeline::stages::c10_orthomosaic::{SURFACE_ROLE, SurfaceMesh, put_surface};
+    use parallaxcraft_pipeline::stages::c10_orthomosaic::{SURFACE_ROLE, put_surface};
     use parallaxcraft_project::OpenMode;
     use parallaxcraft_store::{ArtifactStore, TempScope};
     use parallaxcraft_types::{ContentHash, ContentRef, LocalId, SolutionStatus};
@@ -38,16 +57,8 @@ fn view_project() -> (tempfile::TempDir, PathBuf, String, String) {
         calibrations: vec![],
         observers: vec![],
         principal: vec![],
+        focal: vec![],
     };
-    let mut triangles = Vec::new();
-    for j in 0..4 {
-        for i in 0..4 {
-            let at = |i: u32, j: u32| j * 5 + i;
-            triangles.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
-            triangles.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
-        }
-    }
-    let mesh = SurfaceMesh { positions: grid(5).map(|[x, y, _]| [x, y, 0.1 * x * y]).collect(), triangles };
     let (orientation, surface) = {
         let store = engine.project().store();
         let scope = TempScope::new("test", "snapshot").unwrap();
@@ -191,4 +202,213 @@ fn an_mcp_session_shows_frames_and_renders_its_own_view() {
     assert_eq!(refused["status"], "refused", "{refused:#}");
     assert!(!outside.path().join("x.png").exists());
     assert_eq!(s.end(), 0);
+}
+
+/// What a headless frame loop over a surface drawn by levels of detail saw (M5-08 tier 1).
+#[derive(Debug, Default)]
+struct LoopReport {
+    stored_faces: u64,
+    nodes: usize,
+}
+
+/// The tier-1 frame loop of M5-08 on the published surface `surface` of `project`: the display
+/// tree made and read again, then views from far to near and from inside, each read to its end
+/// as a client with no window draws a frame, with the machine's budget and with a budget below
+/// the surface's own size. Each view stays within its budget; the small budget shows the whole
+/// surface coarser and says so; one frame is drawn to an image.
+fn frame_loop(project: &std::path::Path, surface: &str, label: &str) -> LoopReport {
+    use parallaxcraft_client::{EngineClient, Query, Status};
+    use parallaxcraft_commands::view::{ShownProduct, ViewCamera};
+    use parallaxcraft_engine::{Execution, InProcessClient};
+    use parallaxcraft_view3d::layer::Layer;
+    use parallaxcraft_view3d::lod::{Sight, TiledSurface, read_tree, read_view};
+    use std::time::Instant;
+
+    let mut client = InProcessClient { node: "test".into(), execution: Execution::Threads { slots: 1 } };
+    let mut ask = |q: Query| client.query(q);
+    let shown = ShownProduct { header: surface.into(), kind: "surface".into(), frame: "test".into() };
+    let mut layer = TiledSurface::new(shown.clone());
+    let t = Instant::now();
+    read_tree(&mut layer, project, &mut ask);
+    let made_s = t.elapsed().as_secs_f64();
+    assert!(layer.has_tree(), "{:?}", layer.shows_less());
+    let t = Instant::now();
+    let mut again = TiledSurface::new(shown);
+    read_tree(&mut again, project, &mut ask);
+    let read_s = t.elapsed().as_secs_f64();
+    let tree =
+        ask(Query::SurfaceTiles { project: project.to_path_buf(), surface: surface.into(), node: None });
+    assert_eq!(tree.status, Status::Ok);
+    let tiles = tree.surface_tiles.unwrap();
+    let root = &tiles.nodes[0];
+    let centre: [f64; 3] = std::array::from_fn(|k| (root.lo[k] + root.hi[k]) / 2.0);
+    let radius = (0..3).map(|k| (root.hi[k] - root.lo[k]).powi(2)).sum::<f64>().sqrt() / 2.0;
+    let report = LoopReport { stored_faces: tiles.stored_faces, nodes: tiles.nodes.len() };
+    eprintln!(
+        "{label}: {} stored faces, {} nodes, tree made in {made_s:.2} s, read again in {read_s:.3} s",
+        tiles.stored_faces,
+        tiles.nodes.len()
+    );
+    let machine = parallaxcraft_view3d::memory::ViewMemory::default().vertices();
+    let small = tiles.stored_faces * 3 / 4;
+    let viewport = [1600.0f32, 1000.0];
+    let views: Vec<(&str, ViewCamera)> = vec![
+        (
+            "whole",
+            ViewCamera {
+                eye: [centre[0], centre[1] - 2.5 * radius, centre[2] + 1.2 * radius],
+                target: centre,
+                up: [0.0, 0.0, 1.0],
+                fov_deg: 50.0,
+            },
+        ),
+        (
+            "half",
+            ViewCamera {
+                eye: [centre[0] + 0.7 * radius, centre[1] - 0.7 * radius, centre[2] + 0.6 * radius],
+                target: centre,
+                up: [0.0, 0.0, 1.0],
+                fov_deg: 50.0,
+            },
+        ),
+        (
+            "near",
+            ViewCamera {
+                eye: [centre[0] + 0.2 * radius, centre[1] - 0.2 * radius, centre[2] + 0.2 * radius],
+                target: centre,
+                up: [0.0, 0.0, 1.0],
+                fov_deg: 50.0,
+            },
+        ),
+        (
+            "inside",
+            ViewCamera {
+                eye: centre,
+                target: [centre[0] + radius, centre[1], centre[2]],
+                up: [0.0, 0.0, 1.0],
+                fov_deg: 50.0,
+            },
+        ),
+    ];
+    let mut first_frame = None;
+    for (name, budget) in [("machine", machine), ("small", small)] {
+        for (view, camera) in &views {
+            let d: f64 = (0..3).map(|i| (camera.target[i] - camera.eye[i]).powi(2)).sum::<f64>().sqrt();
+            let sight = Sight::new(camera, viewport, d * 1e-3, d * 1e3, None).unwrap();
+            let t = Instant::now();
+            read_view(&mut layer, project, &sight, budget, &mut ask);
+            let s = t.elapsed().as_secs_f64();
+            let r = layer.report();
+            eprintln!(
+                "{label} {name} budget {budget} vertices, {view}: {s:.3} s, drawn {} of {} faces ({} tiles, {} leaves, depths {:?}), held {} vertices, GPU {} MiB, note {:?}",
+                r.drawn_faces,
+                r.stored_faces,
+                layer.drawn_nodes().len(),
+                r.leaves,
+                r.depths,
+                r.held_vertices,
+                (r.drawn_vertices * parallaxcraft_view3d::render::VERTEX_BYTES) >> 20,
+                layer.shows_less()
+            );
+            assert!(r.drawn_vertices <= budget && r.held_vertices <= budget, "{label} {name} {view}: {r:?}");
+            assert_eq!(r.missing, 0, "{label} {name} {view}: every chosen tile is read");
+            if *view != "inside" {
+                assert!(r.drawn_faces > 0, "{label} {name} {view}: {r:?}");
+            }
+            if name == "small" && *view == "whole" {
+                assert!(r.drawn_faces < r.stored_faces);
+                assert!(
+                    layer.shows_less().is_some_and(|s| s.contains("coarser")) || r.drawn_faces * 3 <= budget
+                );
+            }
+            if first_frame.is_none() {
+                // The first frame: a layer whose tree is read, its tiles for this view, drawn.
+                let t = Instant::now();
+                let mut fresh = again_layer(project, surface, &mut ask);
+                read_view(&mut fresh, project, &sight, budget, &mut ask);
+                let layers: Vec<Box<dyn Layer>> = vec![Box::new(fresh)];
+                let composition = parallaxcraft_view3d::layer::compose(&layers, |a, b| a == b);
+                match parallaxcraft_view3d::offscreen::render(&composition, camera, None, 800, 500, false) {
+                    Ok(image) => {
+                        eprintln!(
+                            "{label}: first frame (tree read, tiles read, drawn) in {:.3} s on {}: {} pixels",
+                            t.elapsed().as_secs_f64(),
+                            image.adapter,
+                            image.drawn_pixels()
+                        );
+                        assert!(image.drawn_pixels() > 0);
+                    }
+                    Err(e) => eprintln!("{label}: no adapter draws here: {e}"),
+                }
+                first_frame = Some(t.elapsed().as_secs_f64());
+            }
+        }
+    }
+    let peak = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).map(str::to_string));
+    eprintln!("{label}: peak memory of the process {peak:?}; budgets {machine} and {small} vertices");
+    report
+}
+
+/// A new layer of `surface` with its tree read.
+fn again_layer(
+    project: &std::path::Path,
+    surface: &str,
+    ask: &mut dyn FnMut(parallaxcraft_client::Query) -> parallaxcraft_client::QueryResult,
+) -> parallaxcraft_view3d::lod::TiledSurface {
+    use parallaxcraft_commands::view::ShownProduct;
+    let shown = ShownProduct { header: surface.into(), kind: "surface".into(), frame: "test".into() };
+    let mut layer = parallaxcraft_view3d::lod::TiledSurface::new(shown);
+    parallaxcraft_view3d::lod::read_tree(&mut layer, project, ask);
+    layer
+}
+
+/// M5-08 tier 1 on a generated surface of `PXC_VIEW_FACES` faces (8,000,000 by default), a wavy
+/// grid: far above the old cap of 1,000,000 faces, shown within the budget by levels of detail.
+/// `cargo test --release -p parallaxcraft-cli --test it surface_tiles_generated -- --ignored --nocapture`.
+#[test]
+#[ignore = "tier 1: a generated surface of millions of faces in a headless view (M5-08)"]
+fn surface_tiles_generated() {
+    use parallaxcraft_pipeline::stages::c10_orthomosaic::SurfaceMesh;
+    let faces: u64 = std::env::var("PXC_VIEW_FACES").ok().and_then(|v| v.parse().ok()).unwrap_or(8_000_000);
+    let n = ((faces / 2) as f64).sqrt().ceil() as u32;
+    let mut positions = Vec::with_capacity(((n + 1) * (n + 1)) as usize);
+    for j in 0..=n {
+        for i in 0..=n {
+            let (x, y) = (f64::from(i) * 0.01, f64::from(j) * 0.01);
+            positions.push([x, y, 0.3 * (x * 0.7).sin() * (y * 0.5).cos() + 0.02 * (x * 13.0).sin()]);
+        }
+    }
+    let mut triangles = Vec::with_capacity(2 * (n * n) as usize);
+    let at = |i: u32, j: u32| j * (n + 1) + i;
+    for j in 0..n {
+        for i in 0..n {
+            triangles.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+            triangles.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+        }
+    }
+    let (_tmp, project, _, surface) = project_with_surface(SurfaceMesh { positions, triangles });
+    let r = frame_loop(&project, &surface, "generated");
+    assert!(r.stored_faces >= faces && r.nodes > 1, "{r:?}");
+}
+
+/// M5-08 tier 1 on phone-28: the C8 surface of a kept project (`PXC_VIEW_PROJECT`), else of a
+/// run of phone-28 through C8 here (the example file up to its mesh step, GPU `PXC_EXIT_GPU`).
+/// `cargo test --release -p parallaxcraft-cli --test it surface_tiles_phone28 -- --ignored --nocapture`.
+#[test]
+#[ignore = "tier 1: phone-28 C1 to C8, then its surface in a headless view by levels of detail (M5-08)"]
+fn surface_tiles_phone28() {
+    use parallaxcraft_client::{EngineClient, Query};
+    use parallaxcraft_engine::{Execution, InProcessClient};
+    let tmp = tempfile::tempdir().unwrap();
+    let project = match std::env::var_os("PXC_VIEW_PROJECT") {
+        Some(p) => PathBuf::from(p),
+        None => super::exit::phone28_through(tmp.path(), "decimate"),
+    };
+    let mut client = InProcessClient { node: "test".into(), execution: Execution::Threads { slots: 1 } };
+    let list = client.query(Query::ProductsList { project: project.clone() });
+    let row = list.products.iter().find(|p| p.kind == "surface" && p.current).expect("a current surface");
+    let r = frame_loop(&project, &row.header, "phone-28");
+    assert!(r.stored_faces > 0 && r.nodes > 1, "{r:?}");
 }

@@ -125,13 +125,19 @@ fn c09_method_bench() {
         for d in divisors.split(',') {
             let d: f64 = d.parse().unwrap();
             let budget = (faces as f64 / d).floor() as u64;
+            // The input as the stage hands it over, then the peak of the run alone from here.
+            let owned = mesh.clone();
+            let _ = std::fs::write("/proc/self/clear_refs", "5");
+            let base_gib = peak_gib();
             let t = Instant::now();
             let run = match method {
                 "ordered" => parallaxcraft_meshproc::decimate(&mesh, budget, volume.as_ref(), &never),
                 "parallel" => {
                     parallaxcraft_meshproc::decimate_parallel(&mesh, budget, volume.as_ref(), &never)
                 }
-                "tiled" => parallaxcraft_meshproc::decimate_tiled(&mesh, budget, volume.as_ref(), &never),
+                "tiled" => {
+                    parallaxcraft_meshproc::decimate_tiled_owned(owned, budget, volume.as_ref(), &never)
+                }
                 other => panic!("no method {other}"),
             };
             let secs = t.elapsed().as_secs_f64();
@@ -146,7 +152,7 @@ fn c09_method_bench() {
             if std::env::var_os("PXC_C9_NO_MEASURE").is_some() {
                 println!(
                     "{}",
-                    serde_json::json!({"method": method, "divisor": d, "seconds": secs, "faces": m.triangles.len(), "hash": format!("{:016x}", hash_of(m)), "peak_gib": peak_gib()})
+                    serde_json::json!({"method": method, "divisor": d, "seconds": secs, "faces": m.triangles.len(), "hash": format!("{:016x}", hash_of(m)), "peak_gib": peak_gib(), "base_gib": base_gib})
                 );
                 continue;
             }
@@ -172,7 +178,7 @@ fn c09_method_bench() {
                     "back_median": b.median, "back_p90": b.p90,
                     "to_source_tail": tail(&to_source, edge), "back_tail": tail(&back, edge),
                     "hash": format!("{:016x}", hash_of(m)),
-                    "peak_gib": peak_gib(),
+                    "peak_gib": peak_gib(), "base_gib": base_gib,
                 })
             );
         }

@@ -15,7 +15,7 @@ craft-colmap = { path = "../shared/colmap" }
 # The camera XML of the reference app: written with craft-xml, read back by craft-psx (the reader of
 # that app's own files, not ours).
 craft-psx = { path = "../shared/psx" }
-craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "6ed339bcb8d39c588227073c6c4901ff0d227b34" }
 nalgebra.workspace = true
 parallaxcraft-camera.workspace = true
 parallaxcraft-types.workspace = true
@@ -26,8 +26,8 @@ thiserror.workspace = true
 tracing.workspace = true
 # craft-libs codecs, at the one rev of the workspace (platform §3.3).
 craft-jpeg.workspace = true
-craft-png = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
-craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-png = { git = "https://github.com/storytold/craft-libs", rev = "6ed339bcb8d39c588227073c6c4901ff0d227b34" }
+craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "6ed339bcb8d39c588227073c6c4901ff0d227b34" }
 # The TIFF compressions of the raster export (craft-tiff stores chunks that the caller compressed):
 # LZW with the TIFF code-size switch, and zlib deflate. Both are already in the lock (png, tiff).
 weezl = { version = "0.1.12", default-features = false, features = ["alloc"] }
@@ -45,4 +45,4 @@ png = "0.18"
 tiff = { version = "0.11", default-features = false, features = ["lzw", "deflate", "jpeg"] }
 jpeg-decoder = "0.3"
 # OBJ, glTF and GLB read back by craft-mesh (its writers are not ours either: formats §7.5).
-craft-mesh = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed", default-features = false, features = ["obj", "gltf"] }
+craft-mesh = { git = "https://github.com/storytold/craft-libs", rev = "6ed339bcb8d39c588227073c6c4901ff0d227b34", default-features = false, features = ["obj", "gltf"] }

@@ -220,6 +220,7 @@ fn review_snapshot(h: &mut StageHarness) -> ContentHash {
                 height: 600,
                 pose: Pose::identity(),
                 principal: [0.0, 0.0],
+                focal: 0.0,
                 features: None,
             })
             .collect(),

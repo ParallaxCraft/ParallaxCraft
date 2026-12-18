@@ -56,38 +56,32 @@ impl Surface {
     /// edges at it, each divided by the square of the local sample size, and a third of the area
     /// of its triangles.
     pub(crate) fn new(mesh: &Mesh, size: &[f64]) -> Self {
-        let n = mesh.vertex_count();
-        let mut start = vec![0u32; n + 1];
-        for v in mesh.triangles.iter().flatten() {
-            start[*v as usize + 1] += 1;
-        }
-        for v in 0..n {
-            start[v + 1] += start[v];
-        }
-        let mut next = start.clone();
-        let mut around = vec![0u32; 3 * mesh.face_count()];
-        for (f, t) in mesh.triangles.iter().enumerate() {
-            for v in t {
-                around[next[*v as usize] as usize] = f as u32;
-                next[*v as usize] += 1;
-            }
-        }
-        let made: Vec<(Quadric, f64, bool)> = (0..n as u32)
-            .into_par_iter()
-            .map(|v| {
-                let faces = &around[start[v as usize] as usize..start[v as usize + 1] as usize];
-                source_vertex(mesh, size, v, faces)
-            })
-            .collect();
+        let (quadric, (weight, fan)) = source_state(mesh, size);
         Self {
             pos: mesh.positions.clone(),
             ids: mesh.ids.clone(),
             support: mesh.support.clone(),
-            quadric: made.iter().map(|m| m.0).collect(),
-            weight: made.iter().map(|m| m.1).collect(),
-            fan: made.iter().map(|m| m.2).collect(),
+            quadric,
+            weight,
+            fan,
             faces: mesh.triangles.clone(),
-            merged: (0..n as u32).collect(),
+            merged: (0..mesh.vertex_count() as u32).collect(),
+        }
+    }
+
+    /// [`Self::new`] of a mesh it takes: its layers become the surface's.
+    pub(crate) fn new_owned(mesh: Mesh, size: &[f64]) -> Self {
+        let (quadric, (weight, fan)) = source_state(&mesh, size);
+        let n = mesh.vertex_count() as u32;
+        Self {
+            pos: mesh.positions,
+            ids: mesh.ids,
+            support: mesh.support,
+            quadric,
+            weight,
+            fan,
+            faces: mesh.triangles,
+            merged: (0..n).collect(),
         }
     }
 
@@ -123,6 +117,38 @@ impl Surface {
     fn corners(&self, f: u32) -> [[f64; 3]; 3] {
         self.faces[f as usize].map(|v| self.pos[v as usize])
     }
+}
+
+/// The state of each source vertex of `mesh`: the quadric of its planes and of the open boundary
+/// edges at it, each divided by the square of the local sample size (`size`), a third of the area
+/// of its triangles, and whether separate fans meet there.
+#[allow(clippy::type_complexity)]
+fn source_state(mesh: &Mesh, size: &[f64]) -> (Vec<Quadric>, (Vec<f64>, Vec<bool>)) {
+    let n = mesh.vertex_count();
+    let mut start = vec![0u32; n + 1];
+    for v in mesh.triangles.iter().flatten() {
+        start[*v as usize + 1] += 1;
+    }
+    for v in 0..n {
+        start[v + 1] += start[v];
+    }
+    let mut next = start.clone();
+    let mut around = vec![0u32; 3 * mesh.face_count()];
+    for (f, t) in mesh.triangles.iter().enumerate() {
+        for v in t {
+            around[next[*v as usize] as usize] = f as u32;
+            next[*v as usize] += 1;
+        }
+    }
+    drop(next);
+    (0..n as u32)
+        .into_par_iter()
+        .map(|v| {
+            let faces = &around[start[v as usize] as usize..start[v as usize + 1] as usize];
+            let (q, w, f) = source_vertex(mesh, size, v, faces);
+            (q, (w, f))
+        })
+        .unzip()
 }
 
 /// What a detail reduction keeps per vertex beyond the mesh, so that another task can go on
@@ -282,6 +308,26 @@ impl Cut {
         }
     }
 
+    /// The place (in the order of [`Self::boxes`]) of the tile that holds the point `p`: on a
+    /// plane, the tile below it, as [`Self::meeting`] gives first.
+    fn tile_of(&self, p: [f32; 3]) -> u32 {
+        let mut cut = self;
+        let mut first = 0;
+        loop {
+            match cut {
+                Self::Tile => return first,
+                Self::Split { axis, at, below, above, below_tiles } => {
+                    if f64::from(p[*axis]) <= *at {
+                        cut = below;
+                    } else {
+                        first += below_tiles;
+                        cut = above;
+                    }
+                }
+            }
+        }
+    }
+
     /// Calls `f` with the place (in the order of [`Self::boxes`], from `first`) of every tile
     /// that the box meets, in that order. Only the cuts the box meets are visited: walking every
     /// tile for every face took 640 CPU-s of a 61.7 M face reduction (pxc-fwz8).
@@ -323,6 +369,10 @@ pub(crate) enum Goal {
     /// the tile holds more than `floor` of the faces it holds whole and more than `rim_times`
     /// the faces it holds and does not hold whole (its fixed rim).
     Cost { limit: f64, floor: f64, rim_times: u64 },
+    /// Every permitted collapse whose raw cost is within `limit`, in that order, until the tile
+    /// has removed `faces` of the faces it holds whole (a quota round of a decimation in tiles;
+    /// one more when the last collapse removes two).
+    Quota { faces: u64, limit: f64 },
 }
 
 /// The collapses of one tile: `faces` are the faces that meet its box (ascending). A face not
@@ -366,6 +416,10 @@ fn run_tile(
             let inside = whole.iter().filter(|w| **w).count() as u64;
             let rim = faces.len() as u64 - inside;
             (limit, false, rim + ((inside as f64 * floor).ceil() as u64).max(rim * rim_times))
+        }
+        Goal::Quota { faces: quota, limit } => {
+            let inside = whole.iter().filter(|w| **w).count() as u64;
+            (limit, false, faces.len() as u64 - quota.min(inside))
         }
     };
     if locked.iter().all(|l| *l) || keep >= faces.len() as u64 {
@@ -610,6 +664,33 @@ pub(crate) struct PassDone {
     pub(crate) whole: Vec<u32>,
 }
 
+impl PassDone {
+    fn new(tiles: u64) -> Self {
+        Self { tiles, removed: 0, collapses: 0, refused: BTreeMap::new(), whole: Vec::new() }
+    }
+
+    /// Writes what a tile changed into the surface.
+    fn write_back(&mut self, s: &mut Surface, t: TileResult) {
+        for (f, new) in t.faces {
+            self.removed += u64::from(new == GONE);
+            self.whole.push(f);
+            s.faces[f as usize] = new;
+        }
+        for (v, pos, id, support, quadric, weight) in t.vertices {
+            let v = v as usize;
+            (s.pos[v], s.ids[v], s.support[v], s.quadric[v], s.weight[v]) =
+                (pos, id, support, quadric, weight);
+        }
+        for (b, a) in t.merged {
+            s.merged[b as usize] = a;
+        }
+        self.collapses += t.collapses;
+        for (r, count) in t.refused {
+            *self.refused.entry(r).or_default() += count;
+        }
+    }
+}
+
 /// One pass of tiles over the surface: space cut at `share` of the faces below each split into
 /// tiles of at most `tile_faces`, each reduced to `goal` in parallel, and their changes written
 /// back. Only the part of a tile inside `region` changes.
@@ -628,40 +709,13 @@ pub(crate) fn tile_pass(
         return Err(DecimateError::Cancelled);
     }
     let frozen = region.map(|r| r.frozen);
-    let mut live: Vec<u32> =
-        (0..s.faces.len() as u32).into_par_iter().filter(|f| s.faces[*f as usize] != GONE).collect();
-    let centre: Vec<[f32; 3]> = s
-        .faces
-        .par_iter()
-        .map(|t| {
-            if *t == GONE {
-                return [0.0; 3];
-            }
-            let p = t.map(|v| s.pos[v as usize]);
-            [0, 1, 2].map(|k| ((p[0][k] + p[1][k] + p[2][k]) / 3.0) as f32)
-        })
-        .collect();
-    let cut = Cut::new(&mut live, &centre, share, tile_faces);
-    drop(centre);
-    let mut boxes = Vec::new();
-    cut.boxes(([f64::NEG_INFINITY; 3], [f64::INFINITY; 3]), &mut boxes);
-    // The faces that meet each tile.
+    let pass = Pass::new(s, share, tile_faces, margin);
     let surface = &*s;
-    let mut held: Vec<(u32, u32)> = live
-        .par_iter()
-        .flat_map_iter(|f| {
-            let mut tiles = Vec::with_capacity(1);
-            cut.meeting(&tri_box(&surface.corners(*f), margin), 0, &mut |t| tiles.push((t, *f)));
-            tiles
-        })
-        .collect();
-    drop(live);
-    held.par_sort_unstable();
-    let tiles: Vec<&[(u32, u32)]> = held.chunk_by(|a, b| a.0 == b.0).collect();
-    let results: Vec<TileResult> = tiles
+    let results: Vec<TileResult> = pass
+        .tiles()
         .par_iter()
         .map(|faces| {
-            let (mut lo, mut hi) = boxes[faces[0].0 as usize];
+            let (mut lo, mut hi) = pass.boxes[faces[0].0 as usize];
             // A piece changes only its region: the tile's box within it.
             if let Some(r) = region {
                 lo = [0, 1, 2].map(|k| lo[k].max(r.lo[k]));
@@ -673,36 +727,235 @@ pub(crate) fn tile_pass(
             run_tile(surface, faces, (lo, hi), margin, goal, volume, frozen, &|| cancelled())
         })
         .collect::<Result<_, _>>()?;
-    let mut done = PassDone {
-        tiles: tiles.len() as u64,
-        removed: 0,
-        collapses: 0,
-        refused: BTreeMap::new(),
-        whole: Vec::new(),
-    };
-    drop(tiles);
-    drop(held);
+    let mut done = PassDone::new(pass.count());
+    drop(pass);
     for t in results {
-        for (f, new) in t.faces {
-            done.removed += u64::from(new == GONE);
-            done.whole.push(f);
-            s.faces[f as usize] = new;
-        }
-        for (v, pos, id, support, quadric, weight) in t.vertices {
-            let v = v as usize;
-            (s.pos[v], s.ids[v], s.support[v], s.quadric[v], s.weight[v]) =
-                (pos, id, support, quadric, weight);
-        }
-        for (b, a) in t.merged {
-            s.merged[b as usize] = a;
-        }
-        done.collapses += t.collapses;
-        for (r, count) in t.refused {
-            *done.refused.entry(r).or_default() += count;
-        }
+        done.write_back(s, t);
     }
     done.whole.par_sort_unstable();
     Ok(done)
+}
+
+/// One quota round of a decimation in tiles (plans/fv/dense.md §5.12 "Decimation to a face
+/// budget", "Parallel and ordered passes"): space cut at `share` as in [`tile_pass`], and the
+/// `need` faces still over the budget shared out to the tiles in proportion to the edges among
+/// the `counted` cheapest of the whole surface that each holds (an edge counted at the
+/// face that goes along it from its lower vertex index to the higher, placed in the tile of that
+/// face's centre; the cost as the ordered pass places it, the hard constraints left out; ties by
+/// the edge's vertex indices; the shares sum to `need`, largest remainders first, ties to the
+/// earlier tile). Each tile then removes its share in the order of the raw quadric cost, within
+/// the cost at which the counted edges end ([`Goal::Quota`]): the round follows the cost order of
+/// the whole surface with no state of the whole.
+///
+/// - In parallel (`sequential` false, and more faces needed than tiles with a share), the need is
+///   shared out less one face for each tile with a share, as a tile removes one face more than
+///   its share when its last collapse removes two: the round never goes past the budget.
+/// - In sequence, the tiles run one after another in their fixed order on the surface the tiles
+///   before them left, each with its share and what the tiles before it could not remove (less
+///   what they removed past theirs): the round meets the need unless the last tiles cannot.
+///
+/// Returns what the round did, and whether it counted every edge (no cost limit).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quota_pass(
+    s: &mut Surface,
+    share: f64,
+    tile_faces: usize,
+    margin: f64,
+    need: u64,
+    counted: u64,
+    sequential: bool,
+    volume: Option<&ConvexVolume>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<(PassDone, bool), DecimateError> {
+    if cancelled() {
+        return Err(DecimateError::Cancelled);
+    }
+    let pass = Pass::new(s, share, tile_faces, margin);
+    let mut done = PassDone::new(pass.count());
+    let (count, limit) = pass.cheapest(s, counted);
+    let mut quotas = shares(&count, need);
+    // Room for the face that each tile with a share may remove past it, in parallel: with no
+    // room, the tiles run in turn.
+    let sharing = quotas.iter().filter(|q| **q > 0).count() as u64;
+    if sequential || need <= sharing {
+        // What the tiles before could not remove goes on to the next (less what they removed
+        // past their goal).
+        let mut carry = 0i64;
+        let mut faces: Vec<(u32, u32)> = Vec::new();
+        for tile in pass.tiles() {
+            let t = tile[0].0 as usize;
+            let aim = quotas[t] as i64 + carry;
+            let goal = aim.max(0) as u64;
+            if goal == 0 {
+                carry = aim;
+                continue;
+            }
+            // A face that a tile before removed (one that only touched this tile's box) is gone.
+            faces.clear();
+            faces.extend(tile.iter().filter(|(_, f)| s.faces[*f as usize] != GONE));
+            let before = done.removed;
+            if !faces.is_empty() {
+                let r = run_tile(
+                    s,
+                    &faces,
+                    pass.boxes[t],
+                    margin,
+                    Goal::Quota { faces: goal, limit },
+                    volume,
+                    None,
+                    &|| cancelled(),
+                )?;
+                done.write_back(s, r);
+            }
+            carry = aim - (done.removed - before) as i64;
+        }
+    } else {
+        quotas = shares(&count, need - sharing);
+        let surface = &*s;
+        // A tile with no share would only build its state.
+        let results: Vec<TileResult> = pass
+            .tiles()
+            .par_iter()
+            .filter(|faces| quotas[faces[0].0 as usize] > 0)
+            .map(|faces| {
+                let t = faces[0].0 as usize;
+                let goal = Goal::Quota { faces: quotas[t], limit };
+                run_tile(surface, faces, pass.boxes[t], margin, goal, volume, None, &|| cancelled())
+            })
+            .collect::<Result<_, _>>()?;
+        drop(pass);
+        for t in results {
+            done.write_back(s, t);
+        }
+    }
+    done.whole.par_sort_unstable();
+    Ok((done, limit == f64::INFINITY))
+}
+
+/// The tiles of one pass: the cut, the box of each tile, and the faces that meet each tile.
+struct Pass {
+    cut: Cut,
+    boxes: Vec<Bounds>,
+    /// (tile, face), ascending: the faces that meet each tile's box with the margin.
+    held: Vec<(u32, u32)>,
+}
+
+impl Pass {
+    fn new(s: &Surface, share: f64, tile_faces: usize, margin: f64) -> Self {
+        let mut live: Vec<u32> =
+            (0..s.faces.len() as u32).into_par_iter().filter(|f| s.faces[*f as usize] != GONE).collect();
+        let centre = centres(s);
+        let cut = Cut::new(&mut live, &centre, share, tile_faces);
+        drop(centre);
+        let mut boxes = Vec::new();
+        cut.boxes(([f64::NEG_INFINITY; 3], [f64::INFINITY; 3]), &mut boxes);
+        let mut held: Vec<(u32, u32)> = live
+            .par_iter()
+            .flat_map_iter(|f| {
+                let mut tiles = Vec::with_capacity(1);
+                cut.meeting(&tri_box(&s.corners(*f), margin), 0, &mut |t| tiles.push((t, *f)));
+                tiles
+            })
+            .collect();
+        drop(live);
+        held.par_sort_unstable();
+        Self { cut, boxes, held }
+    }
+
+    /// The faces of each tile that holds any, in the order of the tiles.
+    fn tiles(&self) -> Vec<&[(u32, u32)]> {
+        self.held.chunk_by(|a, b| a.0 == b.0).collect()
+    }
+
+    fn count(&self) -> u64 {
+        self.held.chunk_by(|a, b| a.0 == b.0).count() as u64
+    }
+
+    /// Per tile, by the place of the tiles: how many of the `k` cheapest edges of the surface it
+    /// holds, and the cost at which they end (infinite when they are all the edges; see
+    /// [`quota_pass`]).
+    fn cheapest(&self, s: &Surface, k: u64) -> (Vec<u64>, f64) {
+        let mut count = vec![0u64; self.boxes.len()];
+        let mut edges: Vec<(f64, u32, u32, u32)> = s
+            .faces
+            .par_iter()
+            .filter(|t| **t != GONE)
+            .flat_map_iter(|t| {
+                let p = t.map(|v| s.pos[v as usize]);
+                let c = [0, 1, 2].map(|k| ((p[0][k] + p[1][k] + p[2][k]) / 3.0) as f32);
+                let tile = self.cut.tile_of(c);
+                (0..3)
+                    .filter(|k| t[*k] < t[(k + 1) % 3])
+                    .map(move |k| (edge_cost(s, t[k], t[(k + 1) % 3]), t[k], t[(k + 1) % 3], tile))
+            })
+            .collect();
+        if edges.is_empty() {
+            return (count, f64::INFINITY);
+        }
+        let k = k.clamp(1, edges.len() as u64) as usize;
+        let mut limit = f64::INFINITY;
+        if k < edges.len() {
+            let (_, kth, _) = edges.select_nth_unstable_by(k - 1, |a, b| {
+                a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+            });
+            limit = kth.0;
+        }
+        for e in &edges[..k] {
+            count[e.3 as usize] += 1;
+        }
+        (count, limit)
+    }
+}
+
+/// `need` shared out in proportion to `count`, the remainders to the largest fractions (ties to
+/// the earlier tile): the shares sum to `need` (none when every count is zero).
+fn shares(count: &[u64], need: u64) -> Vec<u64> {
+    let total: u64 = count.iter().sum();
+    let mut quotas = vec![0u64; count.len()];
+    if total == 0 {
+        return quotas;
+    }
+    let mut given = 0u64;
+    let mut rest: Vec<(u64, u32)> = Vec::with_capacity(count.len());
+    for (t, c) in count.iter().enumerate() {
+        let exact = u128::from(need) * u128::from(*c);
+        quotas[t] = (exact / u128::from(total)) as u64;
+        given += quotas[t];
+        rest.push(((exact % u128::from(total)) as u64, t as u32));
+    }
+    rest.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    for (_, t) in rest.iter().take((need - given) as usize) {
+        quotas[*t as usize] += 1;
+    }
+    quotas
+}
+
+/// The centre of each face of the surface (a removed face: the origin).
+fn centres(s: &Surface) -> Vec<[f32; 3]> {
+    s.faces
+        .par_iter()
+        .map(|t| {
+            if *t == GONE {
+                return [0.0; 3];
+            }
+            let p = t.map(|v| s.pos[v as usize]);
+            [0, 1, 2].map(|k| ((p[0][k] + p[1][k] + p[2][k]) / 3.0) as f32)
+        })
+        .collect()
+}
+
+/// The cost of a collapse of the edge `a`–`b` of the tiles' surface, placed as the ordered pass
+/// places it inside the surface (the hard constraints left out): what orders the shares.
+pub(crate) fn edge_cost(s: &Surface, a: u32, b: u32) -> f64 {
+    let q = s.quadric[a as usize].sum(&s.quadric[b as usize]);
+    match q.optimum() {
+        Some(p) => q.error(p),
+        None => {
+            let (pa, pb) = (s.pos[a as usize], s.pos[b as usize]);
+            let mid = [0, 1, 2].map(|k| (pa[k] + pb[k]) / 2.0);
+            q.error(pa).min(q.error(pb)).min(q.error(mid))
+        }
+    }
 }
 
 /// The live faces and their vertices, in the order of the ids, and the vertices' state.

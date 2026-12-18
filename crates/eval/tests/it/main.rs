@@ -16,6 +16,7 @@ use parallaxcraft_eval::record::{self, State};
 use parallaxcraft_types::Pose;
 
 mod c09_bench;
+mod t_surf_0_phase2;
 
 fn repo() -> PathBuf {
     Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../..")

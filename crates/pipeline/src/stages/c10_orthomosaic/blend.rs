@@ -11,14 +11,17 @@
 //! | `c10.blend` | one per merge task, the same tiles, after its merge and the merges whose tiles meet its windows | its tiles blended ([`Tiles`], with the merge's layered count), which the enhancement or the fill reads in place of the merges' |
 //!
 //! A blend task takes its tiles a block of [`BLOCK_SIDE`] × [`BLOCK_SIDE`] at a time: the box of
-//! the block's tiles widened by the reach of the pyramid ([`reach`] of [`BLEND_LEVELS`], one tile)
-//! is its window, so each value is the whole raster's ([`parallaxcraft_raster::blend`], "The
-//! window and the split") and the bytes do not depend on the split or the task order.
+//! the block's tiles widened by the blend's reach ([`reach`] of [`BLEND_LEVELS`]: the pyramid's,
+//! the estimates of the images' colours past their validity and the ramp's, two rings of tiles)
+//! is its window. With the default seams the window's seams first move off the edges of the
+//! images' data ([`ramp`]; its task parameter `seams` = `content` keeps the seams moved by image
+//! content), so each value is the whole raster's ([`parallaxcraft_raster::blend`], "The window and
+//! the split") and the bytes do not depend on the split or the task order.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use parallaxcraft_raster::BLEND_LEVELS;
-use parallaxcraft_raster::blend::{Second, blend, reach};
+use parallaxcraft_raster::blend::{Second, blend, ramp, reach};
 use parallaxcraft_raster::grid::{Pixels, Reason, Rect};
 use parallaxcraft_raster::product::{TileEntry, TileHeader, TileOutcome, decode_unblended_tile};
 use parallaxcraft_store::{ArtifactStore, READ_BUDGET};
@@ -29,15 +32,19 @@ use super::{
     BLOCK_SIDE, Encoded, MEMORY_BASE, PARAM_MEMORY, RasterPlan, TILES_KIND, Tiles, declared_memory,
     encoded_tile, get_json, kind_info, parse_tile, plan_of, put_tiles, tile_name, wrong_input,
 };
+use crate::info::{CONTENT, SEAMS};
 use crate::stage::PlannedTask;
 use crate::task::{KindInfo, TaskEnv, TaskFailure, TaskInput, TaskKind};
 
-/// The memory of a blend task per pixel of a block's window: the unblended pixels (16), one
-/// image's pyramid at a time (eight planes of `f32` on levels 0 and 1, the colour's three only
-/// there, and five above: 5/4 and 1/12 of the pixels), the mixed levels (seven planes, the
-/// mosaic's three among them, 4/3 of the pixels) and the collapse with its expansions (eight
-/// planes), and the blended block.
-const BLEND_PER_PIXEL: u64 = 16 + 42 + 38 + 43 + 8;
+/// The memory of a blend task per pixel of a block's window: the unblended pixels (16) and their
+/// copy within the pyramid's reach of the block (16), one image's pyramid at a time (nine planes
+/// of `f32` on levels 0 to 2, the colour's three and its weight only there, and five above: 21/16
+/// and 1/48 of the pixels), the mixed levels (seven planes, the mosaic's three among them, 4/3 of
+/// the pixels) and the collapse with its expansions (eight planes), the blended block, the colours
+/// of one image past its validity (20) and the pairs' smoothed cells (14: on `gopro-415`'s 255
+/// windows at most 27.7 bytes per pixel, median 3.6, and 3.1 more while they were summed, with
+/// seven sums per cell, pxc-3a6d; three since pxc-n7n8).
+const BLEND_PER_PIXEL: u64 = 16 + 16 + 48 + 38 + 43 + 8 + 20 + 14;
 
 /// A tile of a block's window as read: its rectangle, its pixels and second sources; none for a
 /// tile with no colour task.
@@ -171,6 +178,7 @@ impl TaskKind for BlendTask {
             return Err(wrong_input("a tile of the blend task is not a tile of its merge"));
         }
         let occupied = plan.occupied_tiles();
+        let ramp_on = input.params.get(SEAMS).is_none_or(|v| v != CONTENT);
         let (nx, _) = plan.grid.tiles(plan.tile_size);
         let mut blocks: BTreeMap<(u32, u32), Vec<(u32, u32)>> = BTreeMap::new();
         for &tile in &mine {
@@ -233,6 +241,11 @@ impl TaskKind for BlendTask {
                 w: last.x0 + last.w - first.x0,
                 h: last.y0 + last.h - first.y0,
             };
+            // With the default seams the seams move off the edges of the images' data before the
+            // blend (the ramp); the seams moved by image content keep their own.
+            if ramp_on {
+                ramp(&window, &mut px, &mut second);
+            }
             let blended = blend(&window, &px, &second, size, BLEND_LEVELS, &target);
             drop((px, second));
             let encoded: Vec<Result<Encoded, TaskFailure>> = tiles

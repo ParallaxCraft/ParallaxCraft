@@ -6,6 +6,11 @@
 
 use parallaxcraft_commands::view::ViewCamera;
 
+/// The near and far planes of a view with no window, as parts of the distance from the eye to
+/// the target (the GUI's view keeps the same).
+pub const NEAR_PART: f64 = 1.0e-3;
+pub const FAR_PART: f64 = 1.0e3;
+
 /// A column-major 4×4 matrix (the layout WGSL reads).
 pub type Mat4 = [[f32; 4]; 4];
 

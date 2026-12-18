@@ -847,6 +847,11 @@ fn check_ortho_params(params: &BTreeMap<String, String>) -> Result<(), String> {
 /// - `principal_point`: `sensor`, one principal point for the images of a sensor; `photo`, each
 ///   image its own, the focal length and distortion shared (sensor-shift stabilisation moves
 ///   the sensor behind the lens from photo to photo; pxc-lpob).
+/// - `focal_length`: `sensor`, one focal length for the images of a sensor; `photo`, each image
+///   its own under a prior about its sensor's, the principal point and distortion its sensor's
+///   (a phone lens changes its focal length with its focus position; pxc-o8uo).
+/// - `focal_length_prior`: under `focal_length` = `photo`, the standard deviation of a photo's
+///   focal length about its sensor's, in percent of it (default 0.1).
 /// - `start`: `new` orients every image from the start calibrations; `continue` takes the
 ///   published orientation of the block as its base and orients only the images that have no
 ///   pose in it (plans/fv/sparse.md §5.5 "Continuing an orientation"). With no published
@@ -910,6 +915,13 @@ const C03_PARAMS: &[ParamSpec] = &[
         written: false,
     },
     ParamSpec {
+        key: FOCAL_LENGTH,
+        kind: ParamKind::Choice(&["sensor", "photo"]),
+        default: "sensor",
+        written: false,
+    },
+    ParamSpec { key: FOCAL_LENGTH_PRIOR, kind: ParamKind::Decimal, default: "0.1", written: false },
+    ParamSpec {
         key: PARTITION,
         kind: ParamKind::Choice(&["auto", "on", "off"]),
         default: "auto",
@@ -939,6 +951,8 @@ const C03_GROUPS: &[ParamGroup] = &[ParamGroup {
         AUTO_TERMS,
         MIN_TRACK_LENGTH,
         PRINCIPAL_POINT,
+        FOCAL_LENGTH,
+        FOCAL_LENGTH_PRIOR,
         PARTITION,
         SUBMODEL_SIZE,
         GLOBAL_ADJUSTMENT,
@@ -954,6 +968,10 @@ pub const AUTO_TERMS: &str = "auto_terms";
 pub const MIN_TRACK_LENGTH: &str = "min_track_length";
 /// The C3 step parameter of the principal point per sensor or per photo ([`C03_PARAMS`]).
 pub const PRINCIPAL_POINT: &str = "principal_point";
+/// The C3 step parameter of the focal length per sensor or per photo ([`C03_PARAMS`]).
+pub const FOCAL_LENGTH: &str = "focal_length";
+/// The C3 step parameter of the prior of a photo's own focal length, percent ([`C03_PARAMS`]).
+pub const FOCAL_LENGTH_PRIOR: &str = "focal_length_prior";
 /// The C3 step parameter of a new or continued orientation ([`C03_PARAMS`]), and its words.
 pub const START: &str = "start";
 pub const START_NEW: &str = "new";
@@ -1434,7 +1452,7 @@ pub static C08: StageInfo = info(
 /// The step parameters of C9 (plans/fv/dense.md §5.12 "Decimation to a face budget"): the face
 /// budget, required (the plan gives no default or range: the bead's proposal), and the method:
 /// `tiled` (the default, pxc-f5tv), tiles on the task's threads each to a share of the budget
-/// and then one ordered pass to it; `ordered`, one total order of collapses (D24); or
+/// and then quota rounds of tiles to it (pxc-4owg); `ordered`, one total order of collapses (D24); or
 /// `parallel`, rounds of collapses that are each the cheapest in their neighbourhood (other
 /// results with the same rules). The decimated surface has at most the budget's faces. The
 /// surface it reads is the binding (`c08`).

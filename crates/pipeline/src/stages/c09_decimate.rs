@@ -4,8 +4,8 @@
 //! decimate", "Vertex colours"). The method is in `parallaxcraft-meshproc`: quadric edge
 //! collapses with the intersection check, in the order of the step's setting `method` (§5.12
 //! "The method of decimation"): `tiled` (the default) reduces tiles of the surface on the task's
-//! threads, each to a share of the budget, and then makes one ordered pass over the whole
-//! surface to the budget; `ordered` is one ordered CPU pass; `parallel` collapses independent
+//! threads, each to a share of the budget, and then takes the rest to the budget in quota rounds
+//! of tiles (the ordered scans of the whole surface only to prove that no collapse is left); `ordered` is one ordered CPU pass; `parallel` collapses independent
 //! edges in rounds on the task's threads; all with the same rules and the same result for any
 //! number of threads. The method is part of the cache key and of the
 //! kernel. The colours are the CPU operation of C8 (its task kinds `c08.colour` and
@@ -17,7 +17,7 @@
 //! | Kind | Split | Failure | Input | Output |
 //! | --- | --- | --- | --- | --- |
 //! | (plan) | the planning round, no task | — | the full surface's header (a bounded read) | decimate, or give the surface back |
-//! | `c09.decimate` | one CPU task: the whole surface of one component; `tiled`: tiles on the task's threads, then one ordered pass (`ordered`: one ordered pass; `parallel`: rounds on the task's threads); memory declared from the surface's faces and the budget ([`decimate_memory`]) | required | the full surface product | [`DecimateOutcome`]: the decimated geometry (`pxc.surface` without colours) with its pass report, "budget not reached" with the achieved count, or a typed refusal |
+//! | `c09.decimate` | one CPU task: the whole surface of one component; `tiled`: tiles on the task's threads, then quota rounds of tiles to the budget (`ordered`: one ordered pass; `parallel`: rounds on the task's threads); memory declared from the surface's faces and the budget ([`decimate_memory`]) | required | the full surface product | [`DecimateOutcome`]: the decimated geometry (`pxc.surface` without colours) with its pass report, "budget not reached" with the achieved count, or a typed refusal |
 //! | `c08.colour` | one per range of [`super::c08_mesh::COLOUR_CHUNK`] vertices | required | the decimated geometry; the colour cameras of the full surface | the colours of the range |
 //! | `c08.finish` | one (reduce) | required | the geometry; the cameras; every range | the coloured decimated surface |
 //!
@@ -90,7 +90,7 @@ use parallaxcraft_artifact::surface::{
 };
 use parallaxcraft_meshproc::{
     ConvexVolume, DecimateError, Decimated, Mesh, Outcome, Refusal, decimate, decimate_parallel,
-    decimate_tiled,
+    decimate_tiled_owned,
 };
 use parallaxcraft_store::{ArtifactStore, TempScope};
 use parallaxcraft_surface::select::{self, CONTAINMENT_TOLERANCE};
@@ -124,8 +124,9 @@ pub const ROLE_REPORT: &str = "report";
 /// The version of the task contract of this package (raised with the kernel or the checks; 3:
 /// the outcome declares its geometry, pxc-tqf8; 4: its surface is stored coded, LZ4 after the
 /// record filter, pxc-0j5a; 5: `tiled` keeps a reserve of the faces over the budget when they
-/// are fewer than the budget, pxc-s5oq).
-pub const KIND_VERSION: u32 = 5;
+/// are fewer than the budget, pxc-s5oq; 6: `tiled` takes the reserve in quota rounds of tiles,
+/// not in an ordered pass over the whole surface, pxc-4owg).
+pub const KIND_VERSION: u32 = 6;
 /// The laps of a `c09.decimate` attempt, in microseconds, as its statistics (beside the result,
 /// never in it; bead pxc-65si): the read of the full surface, the method's passes with their
 /// output check, and the encoding and store of the geometry. A measure gives the decimation's
@@ -138,7 +139,7 @@ pub const DECIMATE_KERNEL: &str = "meshproc.decimate/1";
 /// The kernel of the method `parallel` with its version.
 pub const PARALLEL_KERNEL: &str = "meshproc.decimate_parallel/1";
 /// The kernel of the method `tiled` with its version.
-pub const TILED_KERNEL: &str = "meshproc.decimate_tiled/2";
+pub const TILED_KERNEL: &str = "meshproc.decimate_tiled/3";
 
 /// The method of the step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,8 +149,8 @@ pub enum Method {
     /// Rounds of collapses that are each the cheapest in their neighbourhood, on every CPU slot
     /// of the task; the same bytes at any thread count.
     Parallel,
-    /// Tiles, each with a share of the budget, on every CPU slot of the task, then one ordered
-    /// pass over the whole surface to the budget; the same bytes at any thread count.
+    /// Tiles, each with a share of the budget, on every CPU slot of the task, then quota rounds
+    /// of tiles to the budget; the same bytes at any thread count.
     Tiled,
 }
 
@@ -350,7 +351,7 @@ fn area(p: &[[f64; 3]], f: &[u32; 3]) -> f64 {
 /// record order of `pxc.surface`), the carried support (a face: the smallest of its vertices),
 /// and the header that names the source; the topology is that of the method's output check.
 fn stored_geometry(
-    source: &SurfaceMesh,
+    h: &SurfaceHeader,
     source_product: ContentHash,
     source_surface: ContentHash,
     decimated: &Decimated,
@@ -396,7 +397,6 @@ fn stored_geometry(
         "decimate.ill_conditioned_ratio".to_string(),
         parallaxcraft_meshproc::ILL_CONDITIONED_RATIO.to_string(),
     );
-    let h = &source.header;
     let header = SurfaceHeader {
         frame: h.frame,
         work_volume: h.work_volume,
@@ -443,17 +443,22 @@ fn stored_geometry(
     })
 }
 
-// The memory model of `c09.decimate` (bytes; pxc-f5tv, at or above the peaks measured on the
-// reference surface of `phone-28` and on the surface of `gopro-415`, 12.6 M faces: `tiled` 3.4 GiB
-// at a tenth and 5.8 GiB at a half in the method's bench, 2.8 GB as the task at a tenth with a
-// 12 GiB node; `ordered` 9.0 GiB at a tenth): a base; per face of the source surface its stored form, the
-// method's input and its check, and the method's lasting state of each vertex (`ordered` and
-// `parallel`: the state of the whole surface, its queue and its index); with `tiled` also per face
-// of the budget the last pass's state and queue, and the stored result.
+// The memory model of `c09.decimate` (bytes; at or above the peaks measured on the reference
+// surface of `phone-28` and on the surface of `gopro-415`). `ordered` (pxc-f5tv): 9.0 GiB at a
+// tenth of 12.6 M faces in the method's bench. `tiled` since its quota rounds (pxc-4owg; the
+// method's own peak above the input it is handed, in a bench of the method): `gopro-415`'s C8
+// surface of 12.4 M faces to 10.0 M, 1.83 GiB (5.88 with the last pass over the whole surface),
+// to a tenth 0.76 GiB (1.57), about 53 B per source face and 130 per budget face; `phone-28`'s
+// reference of 1.32 M faces to 1.0 M, 0.26 GiB (0.69); the task held about 0.45 GiB more than
+// the method in the census of pxc-6jb2. A base; per face of the source surface its stored form,
+// the method's input, its check, and the method's state of each vertex (`ordered` and `parallel`:
+// the state of the whole surface, its queue and its index); with `tiled` also per face of the
+// budget the tiles' state that grows with the faces kept, the decimated surface, its check and
+// its stored form.
 const MEMORY_BASE: u64 = 512 << 20;
 const MEMORY_PER_FACE_WHOLE: u64 = 1200;
-const MEMORY_PER_FACE_TILED: u64 = 320;
-const MEMORY_PER_BUDGET_FACE_TILED: u64 = 640;
+const MEMORY_PER_FACE_TILED: u64 = 120;
+const MEMORY_PER_BUDGET_FACE_TILED: u64 = 240;
 
 /// The memory that `c09.decimate` declares for a surface with `method` and `budget`.
 pub fn decimate_memory(h: &SurfaceHeader, budget: u64, method: Method) -> u64 {
@@ -489,12 +494,19 @@ pub fn decimate_surface(
         Ok(v) => v,
         Err(e) => return refused("input_not_valid", format!("the work volume of the surface: {e}")),
     };
-    let input = mesh_of(&source.surface);
+    // The method takes the decoded layers themselves: the surface is not held twice.
+    let SurfaceMesh { header: source_header, positions, ids, faces, vertex_support, .. } = source.surface;
+    let input = Mesh {
+        positions,
+        triangles: faces,
+        ids,
+        support: vertex_support.into_iter().map(u32::from).collect(),
+    };
     let start = Instant::now();
     let run = match method {
         Method::Ordered => decimate(&input, budget, Some(&volume), cancelled),
         Method::Parallel => decimate_parallel(&input, budget, Some(&volume), cancelled),
-        Method::Tiled => decimate_tiled(&input, budget, Some(&volume), cancelled),
+        Method::Tiled => decimate_tiled_owned(input, budget, Some(&volume), cancelled),
     };
     lap(STAT_DECIMATE_US, start.elapsed());
     let out = match run {
@@ -520,7 +532,7 @@ pub fn decimate_surface(
             let start = Instant::now();
             let _geometry = tracing::info_span!("decimate.geometry").entered();
             let geometry = stored_geometry(
-                &source.surface,
+                &source_header,
                 *source_product,
                 source.surface_hash,
                 &d,

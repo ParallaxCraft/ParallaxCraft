@@ -307,3 +307,56 @@ fn the_slab_plan_holds_every_read_of_the_thinning() -> Result<(), String> {
     assert!(banded > 1, "the sizes cut the ground into bands");
     Ok(())
 }
+
+/// The reading of maps and photos in batches holds about three batches whatever the sizes of the
+/// images: small images before large ones once made the next wave as large as a batch of the small
+/// ones, so it read every large image at once (15 GiB of maps on a gopro-415 ground tile,
+/// pxc-fftv). The batches cover the images in order, each within the budget.
+#[test]
+fn batches_hold_a_few_batches_when_small_images_come_first() -> Result<(), String> {
+    use std::sync::atomic::AtomicUsize;
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    static MOST: AtomicUsize = AtomicUsize::new(0);
+    struct Image(u32);
+    impl Drop for Image {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let side = |k: usize| if k < 16 { 1 } else { 100 };
+    let used = vec![true; 216];
+    let load = |k: usize| -> Result<Image, String> {
+        let live = LIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        MOST.fetch_max(live, std::sync::atomic::Ordering::SeqCst);
+        Ok(Image(side(k)))
+    };
+    // A batch holds ten large images.
+    let (threads, budget) = (4, 10 * 100 * 100);
+    let mut runs = Vec::new();
+    in_batches(
+        &used,
+        threads,
+        load,
+        |i: &Image| (i.0, i.0),
+        1,
+        budget,
+        2048,
+        |r, images| {
+            let big = images.iter().flatten().map(|i| u64::from(i.0)).max().unwrap_or(1);
+            runs.push((r, big * big * images.len() as u64));
+            Ok::<_, String>(())
+        },
+    )?;
+    let mut at = 0;
+    for (r, bytes) in &runs {
+        assert_eq!(r.start, at, "batches in order, with no image left out");
+        assert!(*bytes <= budget, "a batch within the budget: {bytes}");
+        at = r.end;
+    }
+    assert_eq!(at, used.len());
+    // The batch being formed, the ones the last wave closed and the next wave: three batches of
+    // ten, and an image a reader past the budget in two waves.
+    let most = MOST.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(most <= 3 * 10 + 2 * threads + 16, "{most} images held at once");
+    Ok(())
+}

@@ -203,6 +203,23 @@ pub trait Layer: Send {
     fn legend(&self) -> Option<Legend> {
         None
     }
+
+    /// The key of its batch `i` when the batch stands for one part of the product whatever its
+    /// place in the list (a tile of a surface drawn by levels of detail): the renderer then holds
+    /// each batch in a buffer of its own and frees it when the batch leaves the list. None: the
+    /// batches are pages that only grow, held by their place.
+    fn batch_key(&self, _i: usize) -> Option<u64> {
+        None
+    }
+
+    /// The layer as a surface drawn by its display tree ([`crate::lod`]), when it is one.
+    fn tiles(&mut self) -> Option<&mut crate::lod::TiledSurface> {
+        None
+    }
+
+    fn tiles_ref(&self) -> Option<&crate::lod::TiledSurface> {
+        None
+    }
 }
 
 /// Layers that are drawn together, and those held back with the reason.

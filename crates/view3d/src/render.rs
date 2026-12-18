@@ -174,11 +174,15 @@ pub struct BatchDraw {
     pub bytes: Option<Arc<Vec<u8>>>,
 }
 
-/// A product layer to draw: its id (product and anchor) and its batches in order.
+/// A product layer to draw: its id (product and anchor) and its batches in order. The batches
+/// of a `tiled` layer are each a part of the product by its key ([`Layer::batch_key`]), held in a
+/// buffer of its own and freed when the list no longer names it; else they are pages that only
+/// grow, packed into shared buffers.
 #[derive(Clone, Debug)]
 pub struct LayerDraw {
     pub id: u64,
     pub batches: Vec<BatchDraw>,
+    pub tiled: bool,
 }
 
 /// What a view draws: the product layers batch by batch and the small geometry, and the
@@ -235,6 +239,7 @@ pub fn draw_list(
                 layer.colour_key().hash(h);
                 anchor.map(f64::to_bits).hash(h);
             });
+            let tiled = layer.batch_key(0).is_some();
             let batches = layer
                 .geometry()
                 .iter()
@@ -242,14 +247,17 @@ pub fn draw_list(
                 .filter(|(_, g)| whole(g) > 0)
                 .map(|(i, g)| {
                     let key = hash(&|h| {
-                        (id, i, per(g.topology), g.vertices.len()).hash(h);
+                        match layer.batch_key(i) {
+                            Some(tile) => (id, tile, per(g.topology), g.vertices.len()).hash(h),
+                            None => (id, i, per(g.topology), g.vertices.len()).hash(h),
+                        }
                         g.vertices[0].position.map(f64::to_bits).hash(h);
                     });
                     let vertices = u32::try_from(whole(g)).unwrap_or(u32::MAX);
                     BatchDraw { key, topology: g.topology, vertices, bytes: bytes(key, g) }
                 })
                 .collect();
-            LayerDraw { id, batches }
+            LayerDraw { id, batches, tiled }
         })
         .collect();
     DrawList { anchor, layers, small, cut: None }
@@ -330,12 +338,13 @@ struct HeldBatch {
     pieces: Vec<(usize, u32, u32)>,
 }
 
-/// A product layer on the device.
+/// A product layer on the device. In a tiled layer, batch `i` is in chunk `i`, alone.
 #[derive(Debug)]
 struct HeldLayer {
     id: u64,
     chunks: Vec<Chunk>,
     batches: Vec<HeldBatch>,
+    tiled: bool,
 }
 
 /// The GPU resources of one view.
@@ -493,14 +502,20 @@ impl Renderer {
         }
         let mut before = std::mem::take(&mut self.layers);
         for draw in &list.layers {
-            let mut layer = match before.iter().position(|l| l.id == draw.id) {
-                Some(i) => before.swap_remove(i),
-                None => HeldLayer { id: draw.id, chunks: Vec::new(), batches: Vec::new() },
+            let held = before.iter().position(|l| l.id == draw.id).map(|i| before.swap_remove(i));
+            if draw.tiled {
+                let old = held.filter(|l| l.tiled);
+                self.layers.push(tiled_layer(device, queue, draw, old));
+                continue;
+            }
+            let mut layer = match held.filter(|l| !l.tiled) {
+                Some(l) => l,
+                None => HeldLayer { id: draw.id, chunks: Vec::new(), batches: Vec::new(), tiled: false },
             };
             let same = layer.batches.len() <= draw.batches.len()
                 && layer.batches.iter().zip(&draw.batches).all(|(h, d)| h.key == d.key);
             if !same {
-                layer = HeldLayer { id: draw.id, chunks: Vec::new(), batches: Vec::new() };
+                layer = HeldLayer { id: draw.id, chunks: Vec::new(), batches: Vec::new(), tiled: false };
             }
             for batch in &draw.batches[layer.batches.len()..] {
                 let Some(bytes) = &batch.bytes else { break };
@@ -559,6 +574,55 @@ impl Renderer {
             }
         }
     }
+}
+
+/// The tiled layer of `draw` on the device: the batches `old` holds that the list names stay
+/// where they are, the others of `old` are freed, and each new batch whose bytes the list carries
+/// goes into a buffer of its own (one without bytes waits for a list that carries them).
+fn tiled_layer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    draw: &LayerDraw,
+    old: Option<HeldLayer>,
+) -> HeldLayer {
+    let mut held: Vec<Option<(Chunk, HeldBatch)>> = match old {
+        Some(l) => l.chunks.into_iter().zip(l.batches).map(Some).collect(),
+        None => Vec::new(),
+    };
+    let mut layer = HeldLayer { id: draw.id, chunks: Vec::new(), batches: Vec::new(), tiled: true };
+    for batch in &draw.batches {
+        let kept = held.iter().position(|h| h.as_ref().is_some_and(|(_, b)| b.key == batch.key));
+        let (chunk, count) = match (kept.and_then(|k| held[k].take()), &batch.bytes) {
+            (Some((chunk, b)), _) => {
+                let count = b.pieces.iter().map(|p| p.2).sum();
+                (chunk, count)
+            }
+            (None, Some(bytes)) => {
+                let count =
+                    batch.vertices.min(u32::try_from(bytes.len() as u64 / VERTEX_BYTES).unwrap_or(u32::MAX));
+                if count == 0 {
+                    continue;
+                }
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("view3d tile vertices"),
+                    size: u64::from(count) * VERTEX_BYTES,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                queue.write_buffer(&buffer, 0, &bytes[..count as usize * VERTEX_BYTES as usize]);
+                (Chunk { topology: batch.topology, buffer, capacity: count, used: count }, count)
+            }
+            (None, None) => continue,
+        };
+        let at = layer.chunks.len();
+        layer.chunks.push(chunk);
+        layer.batches.push(HeldBatch {
+            key: batch.key,
+            topology: batch.topology,
+            pieces: vec![(at, 0, count)],
+        });
+    }
+    layer
 }
 
 /// The vertices of a chunk of at most `bytes`: whole lines and faces (a multiple of 6).

@@ -85,3 +85,65 @@ integration_bytes_per_voxel = 72  # a tile of 128 cells: at most 4913 bricks, 17
 #   second-largest 36,733.
 # - Support: 2 and 3 images gave the same box surfaces.
 # - The optional Poisson comparison was not run.
+
+# ---------------------------------------------------------------------------------------------
+# Phase 2 (M5-06, pxc-romm): the scenes of phase 1 rendered as photos and taken through our own
+# dense stage with the product's defaults (C5: propagation at 1/2, filter keep_detail, the sum
+# vote; C8: method D, threshold 1, detail tolerance 0.07), judged on the checked full surface by
+# the evaluator of parallaxcraft-eval (crates/eval/src/thin.rs, the accuracy and completeness of
+# crates/eval/tests/it/t_surf_0_phase2.rs), which never calls the code under test. Exact depth:
+# the same views with the true depth and normal of every pixel, through the same filter. The
+# trial: `cargo test -p parallaxcraft-eval --release --test it -- --ignored t_surf_0_phase2
+# --nocapture`, in Swarm/jobs.py.
+#
+# Truth units. F is the map pixel footprint at the surface: its distance over the map's focal
+# length (photos of 192 x 192 pixels at f = 240, maps at 1/2: 120). Walls: the two sides 3 units
+# from their cameras, F = 0.025; ledge: the floor 4 units from its cameras, F = 1/30; box: the
+# box top 3.8 units, F = 3.8/120. The target voxel of the fixture is 1.5 F (phase 1's factor);
+# the run's finest cell must be at most it (a coarser lattice never widens a tolerance: the
+# tolerances below are fixed in truth units).
+# - wall: two squares of 4 x 4 back to back, `thickness` apart, normal turned by yaw then pitch;
+#   three cameras on each side. Segments at the 3 x 3 places ±0.25 units on the mid-plane,
+#   reaching 3 target voxels beyond each side.
+# - ledge: the floor z = 4 (6 x 6) and the ledge `gap` above it over x < 0; six cameras above. The
+#   gap volume (as phase 1): the layer between the ledge and the floor less the side tolerance
+#   beside each, over the work volume less 2 target voxels at its sides (a sheet anywhere in that
+#   layer joins the passage). Probes along z: the floor at x = 0.3 and the ledge at x = -0.3, each
+#   at y = -0.2, 0, 0.2.
+# - box: a box of 0.7 x 0.7 x 0.5 on a floor, ten cameras: accuracy and completeness.
+# Each scene runs at lattice offsets 0, 0.33 and 0.5 target voxel (the work volume moved along
+# each axis), walls at (yaw, pitch) (0, 0), (20, 0), (35, 15).
+
+[phase2.required]   # committed 2026-12-18 before the first run that judges them (plans/plan.md §8.7 rule 2)
+target_voxel_footprints = 1.5    # phase 1's voxel factor
+wall_kept_voxels = 6.0           # phase 1's required wall: both sides at every orientation and offset
+gap_kept_voxels = 4.0            # phase 1's required gap: no bridge, floor and ledge present
+side_tolerance_voxels = 1.0      # phase 1's 0.5 voxel on exact depth, doubled for estimated depth
+reach_voxels = 3.0               # each segment beyond each side, as phase 1
+hit_tolerance_units = 1e-9       # hits closer along a segment are one (a shared edge or vertex)
+false_bridge_area = 0.0          # at and above the required gap, always
+accuracy_tolerance_voxels = 2.0  # plans/fv/evaluation.md §8.4 Surface: twice the target voxel
+accuracy_share = 0.90            # box on floor, evaluation §8.4 Surface
+completeness_share = 0.90        # box on floor, evaluation §8.4 Surface
+
+[phase2.result]   # what the trial measured, 2026-12-18 (pxc-romm); the limits above stay as they are
+wall_kept_voxels = 4.0      # both sides, every orientation and offset, estimated and exact depth (3: one case has a third sheet at 2 of 9 places)
+gap_kept_voxels = "none"    # method D bridges the ledge at every gap tried (2.5 to 8): pxc-6lm2
+box_accuracy = 1.0          # within 2 target voxels, every offset, both depth kinds
+box_completeness = 0.905    # the lowest (exact depth, offset 0.33); estimated 0.947 to 0.965
+box_cell_voxels = 1.2       # D's finest cell on the box, over the target voxel: coarser than required (pxc-6lm2)
+
+# Records (2026-12-18, pxc-romm; 162 cases in 24 s on 16 cores after the build). The trial fails:
+# - walls: every required case (6, 8, 10 voxels) keeps both sides at all 9 places, one sheet
+#   each, the separation within 0.03 units of the thickness, the worst side 0.58 voxel; held from
+#   4 voxels in every case; at 3 the (35°, 15°) wall at offset 0.33 fails at 2 of its 9 places (a
+#   third sheet on the segment); 2 holds at every case. C9 at half the faces the same.
+# - ledges: a bridge at every gap, estimated and exact depth alike: 7.5 to 10 voxel² at 2.5, 15
+#   to 18 at 3, 30 to 37 at 4, 56 to 61 at 6, 84 to 88 at 8; floor and ledge both present (6 of
+#   6 probes). The bridge is a sheet hanging from the ledge's edge to the floor (its mean x 0 to
+#   0.6 voxel outside the edge, near vertical at large gaps), and 65 to 100 % of its area is
+#   seen by two or more cameras, whose maps measure the floor behind it. The gap volume at 2 (no
+#   layer left inside the side tolerances) is not judged; the grid starts at 2.5.
+# - box: accuracy and completeness pass; the cell rule fails (1.2).
+# - every surface: no open or non-manifold edge, no degenerate face, the cell at most the target
+#   voxel on walls (0.8) and ledges (0.7).

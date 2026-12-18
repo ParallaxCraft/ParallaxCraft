@@ -152,6 +152,9 @@ fn key_end(image: u32, location: u32, k: &KeyPoint) -> End {
     End { image, location, pixel: [f64::from(k.x), f64::from(k.y)], scale: f64::from(k.sigma) }
 }
 
+/// A camera's own principal-point and focal-length offsets.
+type OwnTerms = ([f64; 2], f64);
+
 /// Runs the step on the published result of a group: `input` is the input of its end sequence.
 /// Returns the input with the joins (`None` when nothing joined, or no sensor changed) and the
 /// record. `cancel` is checked between the reads.
@@ -170,11 +173,12 @@ pub fn verify_again(
     if changed.is_empty() {
         return Ok((None, record));
     }
-    // Each camera of the published components: its component, pose and own principal offset.
-    let mut camera: HashMap<u32, (usize, Pose, [f64; 2])> = HashMap::new();
+    // Each camera of the published components: its component, pose and own principal and
+    // focal-length offsets.
+    let mut camera: HashMap<u32, (usize, Pose, OwnTerms)> = HashMap::new();
     for (c, comp) in result.components.iter().enumerate() {
         for p in &comp.images {
-            camera.insert(p.image, (c, p.pose, p.principal));
+            camera.insert(p.image, (c, p.pose, (p.principal, p.focal)));
         }
     }
     let sensor_of = |i: u32| input.images.get(i as usize).map(|x| x.sensor);

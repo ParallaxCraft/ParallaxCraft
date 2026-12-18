@@ -331,7 +331,20 @@ impl Default for OctreeParams {
             // the area 0.4 adds is coarse surface in space no map saw, far from the reference
             // mesh (area within 2 cells of it 41.58 -> 42.10): 0.2 keeps the threshold near the
             // reference's (level 7.5 against its 8).
-            trim_softness: 0.2,
+            // 0.1 since pxc-iq8u, the reference's value: on gopro-415 the field closes space no
+            // photo saw (sheets under kept surface, no map agrees or sees through them) at coarse
+            // levels, and 0.2 kept them; no solve rule tried removed them (inside 8, lambda_tgv
+            // 0.05, coarsest 8: -6 % to +1.5 %). Measured (area / accuracy / completeness within 2
+            // cells by area): gopro-415 our maps, the trimming replayed on the dual of a default
+            // run, 1289.56 / 0.5076 / 0.5243 -> 1125.63 / 0.5708 / 0.5147 (removed 12.1 near the
+            // reference mesh, 151.9 far; threshold 8.32 -> 9.36). phone-28, C8 alone: our maps
+            // 53.62 / 0.7522 / 0.7076 -> 50.24 / 0.7952 / 0.7013 (threshold 7.52 -> 8.46; where
+            // near maps fix the reference mesh 0.8791 -> 0.8779); the reference's maps 52.20 /
+            // 0.8389 / 0.7654 -> 47.51 / 0.8959 / 0.7446 (near-fixed 0.9465 -> 0.9399).
+            // phone-42-checker: board area RMS 0.3696 -> 0.3698 mm, bias -0.120 -> -0.120 mm;
+            // globe area -2.1 %, its RMS 0.677 -> 0.651 mm. 0.15 keeps phone-28 the same and takes
+            // only 33 of gopro-415's far area (vertex levels are half steps).
+            trim_softness: 0.1,
             trim_quantile: 0.01,
             // Measured: phone-28, C8 on the reference run's depth maps (pxc-p0iv): without rings
             // the level threshold cut a thin strip of coarse cells that joined two halves of the

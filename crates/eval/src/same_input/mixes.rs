@@ -95,7 +95,7 @@ fn mix_level(mix: &str, ours: &DepthMap, theirs: &DepthMap) -> Result<DepthLevel
 
 /// The product of `base` (a C5 product) with each map's level 0 replaced by `levels` (by image)
 /// and the coarser levels emptied (C6 reads level 0); its valid samples.
-fn put_levels(
+pub(super) fn put_levels(
     h: &StageHarness,
     base: ContentHash,
     mut levels: BTreeMap<u64, DepthLevel>,

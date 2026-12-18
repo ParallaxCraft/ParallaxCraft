@@ -255,37 +255,42 @@ fn content_seams_truth_case() {
     let surface = scene_kit([11.4, 6.3, 0.0], false);
     let (index, cameras, _) = surface.render(&q);
     let volume = Kit::volume(&q, [-1.0, -1.0, -1.0], [17.0, 13.0, 4.0]);
-    let scene = Scene::new(&index, Kit::frame(&q), volume, &cameras);
-    let extent = plan_extent(&surface.internal_positions(&q), &scene.frame, &volume).unwrap();
+    let frame = Scene::new(&index, Kit::frame(&q), volume, &cameras).frame;
+    let extent = plan_extent(&surface.internal_positions(&q), &frame, &volume).unwrap();
     let grid = Grid::new(&extent, 0.05).unwrap();
     let all = Rect { x0: 0, y0: 0, w: grid.width, h: grid.height };
-    let t = std::time::Instant::now();
-    let (px0, st) = stack_rect(&scene, &grid, all, |c| {
-        let (w, h) = surface.cameras[c].size;
-        Some(Image { width: w, height: h, bands: 3, data: &photos[c] })
-    })
-    .unwrap();
-    eprintln!(
-        "raster {} x {}, stack {:.1} s, {} sources",
-        grid.width,
-        grid.height,
-        t.elapsed().as_secs_f64(),
-        st.sources.len()
-    );
+    // The stack of the score of each seam setting: its height error.
+    let stack = |height_error: f64| {
+        let scene = Scene::new(&index, Kit::frame(&q), volume, &cameras).with_height_error(height_error);
+        let t = std::time::Instant::now();
+        let (px, st) = stack_rect(&scene, &grid, all, |c| {
+            let (w, h) = surface.cameras[c].size;
+            Some(Image { width: w, height: h, bands: 3, data: &photos[c] })
+        })
+        .unwrap();
+        eprintln!(
+            "raster {} x {}, height error {height_error}, stack {:.1} s, {} sources",
+            grid.width,
+            grid.height,
+            t.elapsed().as_secs_f64(),
+            st.sources.len()
+        );
+        (px, st)
+    };
     let at = |i: usize| grid.centre((i % grid.width as usize) as u32, (i / grid.width as usize) as u32);
     let on_box = |p: [f64; 2]| p[0] > 7.3 && p[0] < 9.7 && p[1] > 2.3 && p[1] < 4.2;
     let on_dome = |p: [f64; 2]| (p[0] - 11.2).hypot(p[1] - 6.15) < 2.0;
-    // The default seams as a label field of level 0: each pixel's first source (the targets of
-    // the blend's second source are then those of the colour step's pass).
-    let first = Labels {
-        rect: SeamRect { x0: 0, y0: 0, w: grid.width, h: grid.height },
-        label: (0..st.w as usize * st.h as usize)
-            .map(|p| st.of(p).first().map_or(NO_SOURCE, |s| s.image))
-            .collect(),
-    };
-    let measure = |labels: Option<(&Labels, u32)>| {
+    let measure = |(px0, st): &(Pixels, Stack), labels: Option<(&Labels, u32)>| {
+        // The default seams as a label field of level 0: each pixel's first source (the targets of
+        // the blend's second source are then those of the colour step's pass).
+        let first = Labels {
+            rect: SeamRect { x0: 0, y0: 0, w: grid.width, h: grid.height },
+            label: (0..st.w as usize * st.h as usize)
+                .map(|p| st.of(p).first().map_or(NO_SOURCE, |s| s.image))
+                .collect(),
+        };
         let (labels, level) = labels.unwrap_or((&first, 0));
-        let chosen = choose(&st, &grid, &all, level, labels);
+        let chosen = choose(st, &grid, &all, level, labels);
         let n = chosen.len();
         let mut px = px0.clone();
         let mut second = Second::none(n);
@@ -343,18 +348,20 @@ fn content_seams_truth_case() {
         );
         b[0][0]
     };
-    let score = show("score", 0.0, measure(None));
+    let score = show("score", 0.0, measure(&stack(crate::SCORE_HEIGHT_ERROR), None));
+    let content = stack(crate::CONTENT_SCORE_HEIGHT_ERROR);
+    let st = &content.1;
     for level in 0..4 {
         for stay in [1.0, 0.25] {
             let settings = SeamSettings { level, stay };
             let t = std::time::Instant::now();
-            let inputs = SeamInputs::of_stack(&st, (0, 0), level);
+            let inputs = SeamInputs::of_stack(st, (0, 0), level);
             let size = settings.lattice((grid.width, grid.height));
             let (_, labels, sums) =
                 solve_lattice(&settings, size, SEAM_BLOCK, |r| SeamInputs::assemble(r, [&inputs]));
             let secs = t.elapsed().as_secs_f64();
             let name = format!("content {} {stay}", SeamSettings::scale_word(level));
-            let mean = show(&name, secs, measure(Some((&labels, level))));
+            let mean = show(&name, secs, measure(&content, Some((&labels, level))));
             eprintln!(
                 "    sum {} -> {}, seam pairs {} -> {}",
                 sums[0].energy,

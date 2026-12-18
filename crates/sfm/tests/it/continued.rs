@@ -35,7 +35,7 @@ fn published(o: &Orientation) -> Vec<BasePublished> {
             out.push(BasePublished {
                 id: out.len() as u32,
                 reference: c.reference,
-                cameras: c.images.iter().map(|p| (p.image, p.pose, p.principal)).collect(),
+                cameras: c.images.iter().map(|p| (p.image, p.pose, p.principal, p.focal)).collect(),
                 points: c.points.iter().map(|p| (p.track, p.x, p.support.clone())).collect(),
             });
         }
@@ -153,7 +153,9 @@ fn truth_base(scene: &Scene, input: &SfmInput, parts: &[(Vec<u32>, Vector3<f64>)
                 reference: images[0],
                 cameras: images
                     .iter()
-                    .map(|&i| (i, look_at(scene.poses[i as usize - 1].centre() + shift, *shift), [0.0, 0.0]))
+                    .map(|&i| {
+                        (i, look_at(scene.poses[i as usize - 1].centre() + shift, *shift), [0.0, 0.0], 0.0)
+                    })
                     .collect(),
                 points: input
                     .tracks
@@ -304,7 +306,7 @@ fn continued_orientation_fails_honestly() {
         r.not_oriented
     );
     let published = &r.components[0];
-    for (i, pose, _) in &truth_base(&scene, &full, &[(kept, Vector3::zeros())])[0].cameras {
+    for (i, pose, ..) in &truth_base(&scene, &full, &[(kept, Vector3::zeros())])[0].cameras {
         let p = published.images.iter().find(|p| p.image == *i).expect("a kept camera stays");
         assert_eq!(pose_bits(&p.pose), pose_bits(pose), "kept camera {i} moved");
     }

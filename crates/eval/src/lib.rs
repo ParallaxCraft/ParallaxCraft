@@ -83,6 +83,7 @@ pub mod record;
 pub mod same_input;
 pub mod stage_measure;
 pub mod surface;
+pub mod thin;
 pub mod tier2r;
 pub mod truth;
 

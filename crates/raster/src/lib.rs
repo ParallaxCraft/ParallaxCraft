@@ -89,24 +89,33 @@
 //! heights of its top points) is not wholly behind: a conservative test, which removes no camera
 //! that can see the tile. Per pixel the candidates are taken by the plan error of their sample in
 //! output pixels, `hypot(e · t, max(r, 1))` ([`surface::Scene::by_score`]), with exact ties broken
-//! by the lower image id (the score trial of dense §5.14a "Default seams"). `t` is the tangent of
-//! the view ray's angle from up at the top point (the plan distance to the camera over the
-//! camera's height above the point): the plan displacement of the sample per unit of height error
-//! of the surface, weighed with a height error `e` of [`SCORE_HEIGHT_ERROR`] output pixels. `r`
+//! by the lower image id (the score trial of dense §5.14a "Default seams"). `t` is the plan
+//! displacement of the sample per unit of error of the surface along its normal (the plan distance
+//! to the camera over the camera's distance from the plane of the smoothed slope below), weighed
+//! with a height error `e` of [`SCORE_HEIGHT_ERROR`] output pixels ([`CONTENT_SCORE_HEIGHT_ERROR`]
+//! with the seams moved by image content, whose cut keeps a small patch of a photo a few pixels
+//! off from where the photos disagree, pxc-mnxv); on a level surface it is the
+//! tangent of the view ray's angle from up. `r`
 //! is the plan length that one photo pixel covers at the point, along the direction where it is
 //! longest, over the output pixel: a photo coarser than the output, or one that sees a slope at a
 //! grazing angle, smears it; below one output pixel the output cannot show the difference. `r`
 //! takes the slope of the top surface at the scale of a lattice of [`SLOPE_STEP`] pixels
 //! ([`surface::Slopes`]), not the face's own normal, which breaks the choice into single pixels
-//! on a rough surface. The start score, the plan distance to the nadir point, took a low camera
-//! near in plan that saw the floor at a grazing angle, and the pieces of a flat board did not
-//! line up across its seams (`phone-42-checker`, pxc-fol5); the angle from up alone then took a
-//! camera above the globe there that saw its side at a grazing angle, and its text smeared
-//! (pxc-dce2). A score of the angle to the normal of the surface was tried and dropped: it takes
+//! on a rough surface; `t` takes it on a coarser lattice of [`NORMAL_STEP`] pixels. With the focus
+//! of the photos ([`focus`]) `r` is multiplied by how much more the photo is blurred at the point's
+//! depth than a sharp photo of the set: a close photo focused on an object in front no longer wins
+//! the ground behind it, which it shows a few pixels soft (pxc-mzeu). The start
+//! score, the plan distance to the nadir point, took a low camera near in plan that saw the floor
+//! at a grazing angle, and the pieces of a flat board did not line up across its seams
+//! (`phone-42-checker`, pxc-fol5); the angle from up alone then took a camera above the globe there
+//! that saw its side at a grazing angle, and its text smeared (pxc-dce2). The height error is taken
+//! along the normal (pxc-6n37): a surface's error lies across it, and taken as vertical it let a
+//! camera that sees a steep side at a grazing angle (its ray nearly along the side, so the error
+//! moves its sample far) outscore the one that faces the side; the board's pieces, level, keep
+//! their cameras. A score of the angle to the normal of the surface was tried and dropped: it takes
 //! oblique, farther cameras on slopes, which moved the synthetic aerial scene's shifts (95 %) by
-//! about a quarter. The first candidate with
-//! a valid sample gives the colour (the selected image, which the product records). There is no
-//! seam setting.
+//! about a quarter. The first candidate with a valid sample gives the colour (the selected image,
+//! which the product records). There is no seam setting.
 //!
 //! With the blend each pixel also has a second source ([`colour::Sources`]): the image selected
 //! across the nearest seam when it has a valid sample at the pixel, else the next candidate after
@@ -144,15 +153,28 @@
 //! of the second sources are mixed by a masked Laplacian pyramid in linear light of
 //! [`BLEND_LEVELS`] levels above the raster (dense §5.14a, DP-093): low frequencies across a wide
 //! band about each seam, fine ones across a narrow one, so a step of exposure between photos is
-//! spread and the detail stays sharp. Above the finest level the pyramid works on each image's
+//! spread and the detail stays sharp. Before the blend the default seams move off the edges of the
+//! images' data (the ramp of dense §5.14a "Default seams", DP-090; [`blend::ramp`]): a seam where
+//! one image's data ends (a frame edge, a mask, a hole the surface hides) moves [`blend::RAMP`]
+//! pixels into that image's region, where the image across has data, so the blend has both images
+//! on both sides; there the pixel takes its second source, which takes its selected image (on
+//! `gopro-415` the specks of other photos along ridges and rims, each a ring of such steps, grow
+//! into patches whose seams blend). Above the two finest levels the pyramid works on each image's
 //! difference to the mosaic of the selected colours, so photos that agree give that mosaic; the
-//! finest level takes each image's own colours, so the mosaic's step across a seam where an
-//! image's validity ends does not come back in its sharpest band. Near the edge of an image's
-//! validity (a photo's frame edge) its weights fade and the second source takes the pixel at the
-//! finest level, so a seam along a frame edge is blended on the photo's side. A pixel with one
-//! valid source keeps its colour; states, reasons and sources do not change. A blended pixel reads the input
-//! less than [`blend::reach`] pixels away on one lattice for the whole raster, so a window of
-//! tiles with that ring gives the bytes of the whole raster blended at once.
+//! two finest levels take each image's own colours, so the mosaic's step across a seam where an
+//! image's validity ends does not come back in its sharpest bands, and at the finest level a seam
+//! is soft over three pixels on each side. Past its validity, at a pixel
+//! with two sources, an image takes the colour of a source at its gain over that source, low-passed
+//! where both are sources, so a photo's exposure carries past its frame edge and the coarse bands
+//! blend the seam there too. Near the edge of an image's validity its weights fade and the second
+//! source takes the pixel at the finest level, so a seam along a frame edge is blended on the
+//! photo's side. A blended colour with a channel below 0 (photos that differ much, mixed with
+//! other weights per level, are not a convex mix) takes each channel within the span of the
+//! pixel's two sources. A pixel with one
+//! valid source keeps its colour; states and reasons do not change, and the recorded source is the
+//! selected image after the ramp. A blended pixel reads the input less than [`blend::reach`] pixels away on one lattice for
+//! the whole raster, so a window of tiles with that ring gives the bytes of the whole raster
+//! blended at once.
 //!
 //! # The ray tests on the device ([`gpu`])
 //!
@@ -235,6 +257,7 @@ pub mod colour;
 pub mod content_seams;
 pub mod enhance;
 pub mod fill;
+pub mod focus;
 pub mod ghost;
 pub mod gpu;
 pub mod grid;
@@ -257,14 +280,38 @@ mod tests;
 /// (pxc-dce2). 8: the fill closes the enclosed holes of `fill = holes` (pxc-re03). 9: the blend
 /// (its second valid sources and pyramid, pxc-erho). 10: the second source is the image across the
 /// nearest seam, and the blend fades an image's mixing weight by its validity's share (pxc-0z1r).
-pub const KERNEL_VERSION: u32 = 10;
+/// 11: the score's height error lies along the normal of the smoothed slope (pxc-6n37). 12: the
+/// default seams move off the edges of the images' data before the blend (the ramp, pxc-01kg). 13:
+/// the score's resolution takes the blur of each photo at the point's depth, and the height error
+/// is 6 (pxc-mzeu). 14: with the seams moved by image content the score's height error is
+/// [`CONTENT_SCORE_HEIGHT_ERROR`] (pxc-mnxv).
+pub const KERNEL_VERSION: u32 = 14;
 /// The height error of the surface that the source score weighs against the resolution of the
-/// photo, in output pixels (ours; measured on `phone-42-checker` in pxc-dce2: at 4 or less the
-/// board's pieces no longer line up across seams, at 16 the globe's text smears again).
-pub const SCORE_HEIGHT_ERROR: f64 = 8.0;
+/// photo, in output pixels (ours; measured on `phone-42-checker`: in pxc-dce2 at 4 or less the
+/// board's pieces no longer line up across seams, at 16 the globe's text smears again; in pxc-mzeu,
+/// with the focus of the photos, the tiles under 0.7 of the reference's sharpness fell from 18.3 %
+/// at 8 to about 16 % at 6 with the board as level, while at 4 small patches of a close photo
+/// that is a few pixels off there broke the board's lines at some norms of the focus and not at
+/// others: 6 keeps a margin).
+pub const SCORE_HEIGHT_ERROR: f64 = 6.0;
+/// The height error of the score with the seams moved by image content (`seams` = `content`,
+/// [`content_seams`]), in output pixels, in place of [`SCORE_HEIGHT_ERROR`] (ours, pxc-mnxv). The
+/// cut puts a seam where the images at its sides agree and pays for its length, so a small patch
+/// of a photo that sits a few pixels off, whose seams cross edges the photos place apart, goes to
+/// its neighbour, and the score can trade further toward resolution. Measured on
+/// `phone-42-checker` (one fixed frame for the judge): the tiles under 0.7 of the reference's
+/// sharpness were 15.6 % at 6, 14.4 % at 5 and 13.9 % at 4 with content seams (16.2 % with the
+/// default seams at 6), the board's worst line 0.158, 0.154 and 0.294 mm (0.31 allowed): 5 keeps
+/// a margin; with the default seams at 4 the line was 0.97 mm.
+pub const CONTENT_SCORE_HEIGHT_ERROR: f64 = 5.0;
 /// The pixels between two nodes of the lattice of the slope of the top surface
 /// ([`surface::Slopes`]; ours).
 pub const SLOPE_STEP: u32 = 16;
+/// The pixels between two nodes of the lattice of the slope whose normal carries the score's height
+/// error ([`surface::Scene::ranked`]; ours, measured on `phone-42-checker` in pxc-6n37: at
+/// [`SLOPE_STEP`] the floor's small bumps move the score, and the seam pixels grew by a third; at
+/// 128 the globe's sides lose part of the gain).
+pub const NORMAL_STEP: u32 = 64;
 /// The side of a tile, pixels.
 pub const TILE_SIZE: u32 = 256;
 /// The pixels between two points of the lattice on which the seams of the second sources are taken
@@ -273,8 +320,10 @@ pub const TILE_SIZE: u32 = 256;
 /// points around a colour task's 4 × 4 tiles is 8 % of its pixels).
 pub const SEAM_LATTICE: u32 = 4;
 /// The levels of the blend's pyramid above level 0 ([`blend`]; Proposal: the depth of the
-/// reference's push–pull fill, DP-094; its blend's band count is not known, DP-093). Its reach,
-/// `4 · 2^6 − 4` = 252 pixels, stays within one tile.
+/// reference's push–pull fill, DP-094; its blend's band count is not known, DP-093). The
+/// pyramid's reach, `4 · 2^6 − 4` = 252 pixels, stays within one tile; with the colours of the
+/// images past their validity ([`blend::reach`], pxc-3a6d) a window reads 282 pixels about its
+/// tiles, into a second ring of tiles.
 pub const BLEND_LEVELS: u32 = 6;
 /// The sample places of the automatic pixel size per side of the plan extent, on the first
 /// lattice (Proposal).

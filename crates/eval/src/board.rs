@@ -440,7 +440,7 @@ impl BoardFit {
     }
 
     /// Whether `x` lies over the inner corners' rectangle, within [`BOARD_SLAB_MM`] of the plane.
-    fn on_board(&self, x: &Vector3<f64>) -> bool {
+    pub(crate) fn on_board(&self, x: &Vector3<f64>) -> bool {
         let inside = self.board_coords(x).is_some_and(|(s, t)| {
             (0.0..=(COLS - 1) as f64).contains(&s) && (0.0..=(ROWS - 1) as f64).contains(&t)
         });

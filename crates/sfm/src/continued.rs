@@ -20,8 +20,8 @@ pub struct BasePublished {
     pub id: u32,
     /// The gauge reference image.
     pub reference: u32,
-    /// Its cameras: image, pose, own principal-point offset.
-    pub cameras: Vec<(u32, Pose, [f64; 2])>,
+    /// Its cameras: image, pose, own principal-point offset, own focal-length offset.
+    pub cameras: Vec<(u32, Pose, [f64; 2], f64)>,
     /// Its tie points on the tracks of the continued input: track id, position, support images.
     /// A base point whose track the input does not hold is left out.
     pub points: Vec<(u32, [f64; 3], Vec<u32>)>,
@@ -70,12 +70,13 @@ pub fn base_in(
             .cameras
             .iter()
             .filter(|(i, ..)| kept.contains(i))
-            .map(|(i, pose, principal)| {
+            .map(|(i, pose, principal, focal)| {
                 let (n, cells) = support.get(i).copied().unwrap_or_default();
                 BaseCamera {
                     image: *i,
                     pose: pose_bits(pose),
                     principal: *principal,
+                    focal: *focal,
                     kept_support: n,
                     kept_cells: cells,
                 }

@@ -53,5 +53,7 @@ tobj = "4"
 [dev-dependencies]
 cap-std.workspace = true
 parallaxcraft-meshproc = { path = "../meshproc" }
+# The rendered test scenes of the T-SURF-0 phase 2 trial (tests/it/t_surf_0_phase2.rs).
+parallaxcraft-mvs = { path = "../mvs", features = ["testkit"] }
 parallaxcraft-surface = { path = "../surface" }
 tempfile.workspace = true

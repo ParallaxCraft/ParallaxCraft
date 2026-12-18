@@ -493,6 +493,24 @@ enum ProjectCommand {
     },
 }
 
+/// The terms of `images orient` that a photo may have of its own.
+#[derive(Debug, Args)]
+struct OwnTermArgs {
+    /// One principal point per sensor (`sensor`) or one per photo, the focal length and
+    /// distortion shared (`photo`: for phones with sensor-shift stabilisation).
+    #[arg(long)]
+    principal_point: Option<String>,
+    /// One focal length per sensor (`sensor`) or one per photo under a prior about its
+    /// sensor's, the principal point and distortion shared (`photo`: for photos taken at
+    /// another focus).
+    #[arg(long)]
+    focal_length: Option<String>,
+    /// Under `--focal-length photo`: the standard deviation of a photo's focal length about
+    /// its sensor's, percent (default 0.1).
+    #[arg(long)]
+    focal_length_prior: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 enum ImagesCommand {
     /// Add a folder of photos to the block: the whole folder, or only the files named after it.
@@ -611,10 +629,8 @@ enum ImagesCommand {
         /// The fewest images that support a published tie point, 2 to 1000 (default 2).
         #[arg(long)]
         min_track_length: Option<u32>,
-        /// One principal point per sensor (`sensor`) or one per photo, the focal length and
-        /// distortion shared (`photo`: for phones with sensor-shift stabilisation).
-        #[arg(long)]
-        principal_point: Option<String>,
+        #[command(flatten)]
+        own: OwnTermArgs,
         /// `new` (the default) orients every image again; `continue` orients the images that the
         /// current orientation has no pose for on it (with none, a new orientation).
         #[arg(long)]
@@ -1237,6 +1253,16 @@ enum SurfaceCommand {
         #[arg(long, default_value_t = 1000)]
         limit: u64,
     },
+    /// Show the display tree of a surface for the 3D view's levels of detail (made the first time
+    /// it is asked: ask again while it says making), or with `--node` the faces of one node.
+    Tiles {
+        project: PathBuf,
+        /// The product header of the surface.
+        surface: String,
+        /// The node whose faces to show.
+        #[arg(long)]
+        node: Option<u32>,
+    },
     /// Export a surface with vertex colours as a PLY, OBJ, or glTF file with a side file, to a
     /// new folder of that name. The positions are in the model frame (glTF: Y up); the scale is
     /// not known.
@@ -1602,7 +1628,7 @@ fn request_of(top: Top) -> Result<Request, ExitCode> {
                     terms,
                     auto_terms,
                     min_track_length,
-                    principal_point,
+                    own: OwnTermArgs { principal_point, focal_length, focal_length_prior },
                     start,
                     base,
                     partition,
@@ -1616,6 +1642,8 @@ fn request_of(top: Top) -> Result<Request, ExitCode> {
             auto_terms,
             min_track_length,
             principal_point,
+            focal_length,
+            focal_length_prior,
             start,
             base,
             partition,
@@ -1897,6 +1925,9 @@ fn request_of(top: Top) -> Result<Request, ExitCode> {
                 max,
                 bins,
             }));
+        }
+        Top::Surface { command: SurfaceCommand::Tiles { project, surface, node } } => {
+            return Ok(Request::Query(Query::SurfaceTiles { project: absolute(project), surface, node }));
         }
         Top::Surface { command: SurfaceCommand::Mesh { project, surface, from, limit } } => {
             return Ok(Request::Query(Query::SurfaceMesh {

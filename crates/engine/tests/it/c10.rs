@@ -134,6 +134,7 @@ fn c10_orthomosaic_of_a_known_floor() {
         calibrations: vec![],
         observers: vec![],
         principal: vec![],
+        focal: vec![],
     };
     for (n, c) in k.cameras.iter().enumerate() {
         let record = inventory.images.iter().find(|r| r.source.path.ends_with(&format!("p{n}.jpg"))).unwrap();
@@ -353,8 +354,10 @@ fn c10_orthomosaic_of_a_known_floor() {
     }
 
     // The blend (FV-01, dense §5.14a): `off` takes each pixel from its selected photo alone, the
-    // default pyramid mixes the photos' colours; both have the same states and sources, and each
-    // value reaches the method and the key.
+    // default pyramid mixes the photos' colours; both have the same states, the pyramid's sources
+    // are `off`'s moved by the ramp near the edges of the images' data (a pixel that moves takes
+    // an image that `off` selects within the ramp's reach of it), and each value reaches the
+    // method and the key.
     let unblended =
         h.run_with_params("c10", &pins(("c08", holed)), &[("pixel_size", "0.1"), ("blend", "off")]).unwrap();
     match (published(&unblended), manifests.first()) {
@@ -366,7 +369,20 @@ fn c10_orthomosaic_of_a_known_floor() {
                 r_on.read_rows(0, r_on.manifest.grid.height).unwrap(),
             );
             check(b != *on_h, "blend off made the product of the pyramid".into());
-            check(a.state == p.state && a.source == p.source, "the blend changed a state or a source".into());
+            let (w, h) = (r_off.manifest.grid.width as usize, r_off.manifest.grid.height as usize);
+            let r = parallaxcraft_raster::blend::ramp_reach() as usize;
+            let near = |i: usize, image: u32| {
+                let (x, y) = (i % w, i / w);
+                (y.saturating_sub(r)..(y + r + 1).min(h))
+                    .any(|v| (x.saturating_sub(r)..(x + r + 1).min(w)).any(|u| a.source[v * w + u] == image))
+            };
+            let stray = (0..w * h).filter(|&i| a.source[i] != p.source[i] && !near(i, p.source[i])).count();
+            check(
+                a.state == p.state && stray == 0,
+                format!(
+                    "the blend changed a state, or the source of {stray} pixels to an image not selected near them"
+                ),
+            );
             check(a.rgb != p.rgb, "the blend changed no colour".into());
         }
         _ => check(false, format!("blend off: no product: {:?}", outcome(&unblended))),

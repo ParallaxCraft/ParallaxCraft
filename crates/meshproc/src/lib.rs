@@ -102,23 +102,25 @@
 //! 4.8–6.1 s against 5.5–6.4 s on the terrain), with three quarters of its time in parallel
 //! sections; its quadric error is within 2 % (plans/speed.md S4, "C9 decimation").
 //!
-//! # The method `tiled` (pxc-f5tv)
+//! # The method `tiled` (pxc-f5tv, pxc-4owg)
 //!
 //! [`decimate_tiled`] keeps every rule above and the plan's order of work for a face budget
 //! (plans/fv/dense.md §5.12 "Decimation to a face budget"): tile passes, each tile with a share
-//! of the budget, then the last pass over the whole surface in the fixed cost order. The tiles
-//! are those of the detail reduction below, in parallel; a tile makes the permitted collapses
-//! under a cost limit that each pass takes from the costs of the whole current surface, so its
-//! share follows the cost as the ordered pass's order does. The tiles leave a tenth of the budget
-//! more faces, or a tenth of the faces over it when those are fewer ([`TILE_SLACK`]); the last
-//! pass is the ordered pass on that surface, with the quadrics carried from the source. The same
-//! bytes for any number of threads. [`tiled`] has the passes and how the limits are chosen.
-//!
-//! Measured on the reference surface of `phone-28` (1,339,060 faces, 32 threads, release; to the
-//! source and from it, in mean source edges, median and 90 %): the same distances as the ordered
-//! pass within 2 % at a half, a tenth and a hundredth of the faces, in 2.6 to 3.2 s against 19.7
-//! to 28.7 s. The checks of the input ([`Mesh::check`]) and the first placement of every edge of a
-//! scan run on the threads too, with the same result as on one.
+//! of the budget, then the rest to the budget in bounded blocks. The tiles are those of the
+//! detail reduction below, in parallel; a tile makes the permitted collapses under a cost limit
+//! that each pass takes from the costs of the whole current surface, so its share follows the
+//! cost as the ordered pass's order does. The tiles leave a tenth of the budget more faces, or a
+//! tenth of the faces over it when those are fewer ([`TILE_SLACK`]). Quota rounds take that
+//! reserve: the surface cut again each round, each tile given a share of the faces still over in
+//! proportion to the globally cheapest edges it holds, collapsing in its own cost order to its
+//! share; the last rounds run the tiles in turn, to the budget. Only when no tile of three cuts
+//! can collapse anything do the ordered scans of the whole surface run, the proof of "none left".
+//! The same bytes for any number of threads. [`tiled`] has the passes and how the limits and the
+//! shares are chosen. Measured (pxc-4owg, against the last pass over the whole surface, the same
+//! input in one job on a loaded host): `gopro-415`'s 12.4 M faces to 10.0 M, the method's own
+//! peak 1.83 GiB against 5.88, CPU time 131 s against 103, the same distances of the source to
+//! the result (p99 0.042 mean edges, the largest 0.27); to a tenth 0.76 GiB against 1.57, CPU
+//! 244 s against 221, p99 0.51 against 0.49.
 //!
 //! # The detail reduction of a full surface (pxc-j5h6)
 //!
@@ -150,6 +152,7 @@
 
 pub mod decimate;
 pub mod detail;
+pub mod display;
 mod index;
 pub mod intersect;
 pub mod mesh;
@@ -161,7 +164,7 @@ pub mod volume;
 
 pub use decimate::{
     BORDER_WEIGHT, DEGENERATE_SHAPE, DecimateError, Decimated, Outcome, Refusal, Report, TURN_OVER_COS,
-    decimate,
+    decimate, decimate_locked,
 };
 pub use detail::{
     Carried, DetailReport, PASS_SPLITS, Region, TILE_FACES, reduce, reduce_carried, reduce_carried_owned,
@@ -169,7 +172,7 @@ pub use detail::{
 pub use mesh::{Mesh, MeshError, Topology};
 pub use parallel::{ROUND_SHARE, decimate_parallel};
 pub use quadric::ILL_CONDITIONED_RATIO;
-pub use tiled::{TILE_SLACK, decimate_tiled};
+pub use tiled::{TILE_SLACK, decimate_tiled, decimate_tiled_owned};
 pub use volume::{ConvexVolume, VolumeError};
 
 #[cfg(test)]

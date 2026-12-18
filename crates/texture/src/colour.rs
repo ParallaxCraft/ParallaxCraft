@@ -3,7 +3,8 @@
 //! For each vertex and each camera of the surface's orientation, in the stable physical-image
 //! order: the camera sees the vertex when the vertex faces it (the angle between the vertex
 //! normal and the ray to the camera centre at most [`ColourParams::max_facing_deg`]), its
-//! projection through the full lens model at the colour level is in the raster, and the shared
+//! projection through the camera's own lens model (a frame or a fisheye camera: a fisheye sees
+//! past 90° from its axis) at the vertex's level is in the raster, and the shared
 //! visibility operation ([`parallaxcraft_visibility::SurfaceIndex::face_point_visible`], with a
 //! face around the vertex as the target) finds it visible: only faces that share a vertex with
 //! the target are self-hits, any earlier hit hides the vertex, and an undecided case gives no
@@ -11,7 +12,7 @@
 //! [`ColourParams::border_cells`] voxels wide: a near surface that the extraction ended short of
 //! its true outline still hides what lies behind its edge, so a depth edge does not leave a
 //! halo of the near surface's colour on the far one.
-//! The colour is read bilinearly from the photo at the colour level in linear light. Each of the
+//! The colour is read bilinearly from the photo at the vertex's level in linear light. Each of the
 //! four texels is back-projected through the lens model; a texel counts only when the first
 //! face its ray meets is a face of the surface (not a fin) and lies near the vertex (within one
 //! voxel plus [`ColourParams::tap_footprints`] pixel footprints, widened by the facing angle):
@@ -51,29 +52,46 @@
 //!
 //! The ray of a texel in the camera frame depends on the camera and the pixel only, and its
 //! back-projection through the lens is an iterative solve (`parallaxcraft_camera`). Images of one
-//! camera (the same calibration at the colour level, to the bit) share a table of those rays
+//! camera (the same calibration at the same level, to the bit) share a table of those rays
 //! ([`PixelRays`]), filled in blocks of [`RAY_BLOCK`]² pixels the first time a texel of the block
 //! is asked: each pixel is back-projected once per camera, not once per texel of every vertex in
 //! every image (pxc-he26: gopro-415's C9 colour task asked 1.39 G texels of 0.90 G distinct
 //! pixels of one camera, and the solves were a third of its CPU time). A camera of one image keeps
 //! no table. The ray is the same either way, so are the colours.
 //!
-//! # The spatial order and the block cull
+//! # The level of a vertex in an image
+//!
+//! Each vertex reads each image at the pyramid level that fits its footprint there (M5-07,
+//! [`footprint_level`]): its side is the vertex spacing (the square root of a third of the area
+//! of the faces around it), in pixels at the finest level that side times the focal length over
+//! the distance to the camera centre; the level is the finest at which it covers less than two
+//! pixels, so the 2 × 2 texels of the bilinear sample span the footprint and no texel is skipped.
+//! The levels run from [`ColourSource::levels`]' finest (the stage gives the depth maps' level: a
+//! vertex is no finer than its depth samples) to the coarsest level of the photo, so a close
+//! camera reads a coarser level than a far one. The texel tests run at the vertex's level, so a
+//! coarse texel that straddles a depth edge counts by its centre ray: along such an edge the band
+//! of about one vertex spacing can mix the two surfaces. The samples of each level are reported
+//! ([`Observed::levels`]).
+//!
+//! # The spatial order and the broad test
 //!
 //! The pass takes the vertices of its range in a spatial order (Morton order of their
-//! positions, [`Ordered`]), in blocks of [`BLOCK`], each with a ball around its positions and a
-//! cone around its normals. Before the facing test and the projection of each vertex, an image
-//! leaves out a block none of whose vertices can pass them (pxc-b02m: gopro-415's colour task
-//! projected every vertex in every image, 415 × 6.85 M, and 22 % were seen): the block's
-//! normals all lie further than the facing angle from the direction to the camera centre
-//! ([`Block::faces_away`]), or its ball lies outside the cone of the camera's valid disc
-//! ([`FrameCamera::valid_radius`], outside which [`CameraModel::project`] gives no projection;
-//! behind the camera is outside it). Each bound adds to the angles a slack of `10⁻⁶` rad and to
-//! the ball's radius `10⁻⁹` of the magnitudes it meets, far above the rounding of the
-//! per-vertex tests in `f64` (some `10⁻¹⁶` of them): a vertex of a block left out fails its own
-//! tests too, so the set of vertices seen is the same. A vertex's sum is over the images in
-//! image order whatever the order of the vertices, so the colours are the same; the spatial
-//! order also keeps the texel, photo and device reads of nearby vertices together.
+//! positions, [`Ordered`]), in blocks of [`BLOCK`] and tiles of 64 blocks, each with a ball
+//! around its positions and a cone around its normals ([`parallaxcraft_visibility::reach`], the
+//! broad test that the orthomosaic shares; dense §5.13 "Visibility budget"). Before the facing
+//! test and the projection of each vertex, an image leaves out a tile, then a block, none of
+//! whose vertices can pass them (pxc-b02m: gopro-415's colour task projected every vertex in
+//! every image, 415 × 6.85 M, and 22 % were seen): its normals all lie further than the facing
+//! angle from the direction to the camera centre, or its ball lies outside the cone of the
+//! camera's valid region (the frame model's `atan` of its valid radius, the fisheye model's field
+//! angle, which can pass 90°; outside it [`CameraModel::project`] gives no projection). An image
+//! that keeps a block of a range is a candidate of it ([`Observed::candidates`]). Each bound adds
+//! to the angles a slack of `10⁻⁶` rad and to the ball's radius `10⁻⁹` of the magnitudes it
+//! meets, far above the rounding of the per-vertex tests in `f64` (some `10⁻¹⁶` of them): a
+//! vertex of a part left out fails its own tests too, so the set of vertices seen is the same. A
+//! vertex's sum is over the images in image order whatever the order of the vertices, so the
+//! colours are the same; the spatial order also keeps the texel, photo and device reads of
+//! nearby vertices together.
 //!
 //! # Start values
 //!
@@ -86,12 +104,12 @@
 //! | neutral | sRGB (128, 128, 128) | Mid grey for display |
 
 use std::collections::BTreeMap;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use nalgebra::{Vector2, Vector3};
-use parallaxcraft_camera::{CameraModel, FrameCamera, Projection};
+use parallaxcraft_camera::{Camera, CameraModel, Projection};
 use parallaxcraft_fusion::colour::{ColourImage, WindowBounds, linear_to_srgb8, srgb_to_linear};
 use parallaxcraft_types::Pose;
 use parallaxcraft_types::canonical::format_es_number;
@@ -102,13 +120,14 @@ use parallaxcraft_gpu::GpuError;
 use parallaxcraft_visibility::rays::{
     Beam, FIRST_WORDS, FirstAnswer, Ray, RayService, Segment, SegmentAnswer, Target,
 };
+use parallaxcraft_visibility::reach::{Bound, Reach};
 use parallaxcraft_visibility::{Hit, Seen, SurfaceIndex};
 
 use crate::index::HidingIndex;
 use crate::taps::{FAR, LISTED, NEAR, PRESENT, TapImage, TapVertex, Taps, texel_bits};
 
 /// The id and version of the colour kernel.
-pub const COLOUR_KERNEL: &str = "texture.cpu_vertex_colour/1";
+pub const COLOUR_KERNEL: &str = "texture.cpu_vertex_colour/2";
 
 /// The colour of a vertex with no observed neighbour (sRGB, display only).
 pub const NEUTRAL: [u8; 3] = [128, 128, 128];
@@ -149,14 +168,21 @@ pub trait ColourSource {
     type Error;
     /// The colour cameras, in the stable physical-image order.
     fn images(&self) -> usize;
-    /// The lens model at the colour level and the pose (internal frame to camera) of image `i`.
-    fn view(&self, i: usize) -> Result<(FrameCamera, Pose), Self::Error>;
-    /// The photo at the colour level in linear light, at least the part that bilinear reads at
-    /// the raster positions of `seen` need (`WindowBounds::window` with no margin): a source may
-    /// give the whole raster or only that window (pxc-118o: a range of vertices sees a part of
-    /// most photos, and the whole level of hundreds of photos does not fit a cache); the colours
-    /// are the same. None when it cannot be decoded.
-    fn photo(&self, i: usize, seen: &WindowBounds) -> Result<Option<ColourImage>, Self::Error>;
+    /// The pyramid levels of image `i` that the pass may sample, finest first (level 0 is the
+    /// photo, level `l` its `2^l` times smaller raster): each vertex takes the level that fits its
+    /// footprint, within these ([`footprint_level`]).
+    fn levels(&self, i: usize) -> RangeInclusive<u32>;
+    /// The lens model of image `i` at `level` (one of [`ColourSource::levels`]) and its pose
+    /// (internal frame to camera, the same at every level).
+    fn view(&self, i: usize, level: u32) -> Result<(Camera, Pose), Self::Error>;
+    /// The photo of image `i` at each level of `seen`, in that order, in linear light: at least
+    /// the part that bilinear reads at the raster positions of its bounds need
+    /// (`WindowBounds::window` with no margin). A source may give the whole raster or only that
+    /// window (pxc-118o: a range of vertices sees a part of most photos, and the whole level of
+    /// hundreds of photos does not fit a cache), and may decode the photo once for all levels;
+    /// the colours are the same. None when it cannot be decoded.
+    fn photos(&self, i: usize, seen: &[(u32, WindowBounds)])
+    -> Result<Option<Vec<ColourImage>>, Self::Error>;
     fn cancelled(&self) -> bool;
 }
 
@@ -390,6 +416,9 @@ pub struct RangeVertices {
     pub(crate) normals: Vec<Vector3<f64>>,
     /// The first face around each vertex (in face order); `u32::MAX`: none.
     pub(crate) faces: Vec<u32>,
+    /// The side of the vertex's footprint on the surface: the square root of its area, a third
+    /// of the area of each face around it ([`footprint_level`]).
+    pub(crate) spacing: Vec<f64>,
 }
 
 impl RangeVertices {
@@ -404,6 +433,7 @@ impl RangeVertices {
         let n = range.len();
         let mut sums = vec![Vector3::zeros(); n];
         let mut around = vec![u32::MAX; n];
+        let mut area = vec![0f64; n];
         let at = |v: u32| (v as usize).checked_sub(first).filter(|k| *k < n);
         for (k, f) in faces.iter().enumerate() {
             if f.iter().all(|v| at(*v).is_none()) {
@@ -411,9 +441,11 @@ impl RangeVertices {
             }
             let [a, b, c]: [Vector3<f64>; 3] = f.map(|i| positions[i as usize].into());
             let w = (b - a).cross(&(c - a));
+            let third = w.norm() / 6.0;
             for v in f {
                 if let Some(i) = at(*v) {
                     sums[i] += w;
+                    area[i] += third;
                     if around[i] == u32::MAX {
                         around[i] = k as u32;
                     }
@@ -428,6 +460,7 @@ impl RangeVertices {
                 .map(|v| if v.norm() > 0.0 { v.normalize() } else { Vector3::zeros() })
                 .collect(),
             faces: around,
+            spacing: area.into_iter().map(f64::sqrt).collect(),
         }
     }
 
@@ -448,6 +481,74 @@ pub struct Observed {
     /// The ray tests that the pass asked (the segments and the texel rays): the same on both
     /// paths, for the task's statistics, never for its result.
     pub ray_queries: u64,
+    /// The candidate images: those that the broad test kept for a block of the range
+    /// ([`parallaxcraft_visibility::reach`]; dense §5.13 "Visibility budget"), for the report.
+    pub candidates: u64,
+    /// The samples taken at each pyramid level ([`footprint_level`]), for the report.
+    pub levels: BTreeMap<u32, u64>,
+    /// Busy time per step, summed over the threads (statistics only, never compared).
+    pub busy: Busy,
+}
+
+/// The busy time of the steps of the colour pass, in nanoseconds, summed over the threads
+/// (pxc-oj58): statistics beside the result. Two are always equal, so a result compares by its
+/// colours.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Busy {
+    /// The block cull, the facing test and the projection.
+    pub facing: u64,
+    /// The photo read and decode.
+    pub photo: u64,
+    /// The queries and the tap vertices made for a batch.
+    pub build: u64,
+    /// The device batch (or, on the CPU path, the ray tests), wall time of the calling thread.
+    pub rays: u64,
+    /// The answers: the segment confirm, the texel decisions and the colour reads (tap path), or
+    /// the sums of a batch (CPU path).
+    pub answers: u64,
+    /// Of `answers`, the segment confirms, from every 64th call scaled.
+    pub confirm: u64,
+    /// Of `answers`, the texel decisions of the CPU (the ray walk of `decide`).
+    pub decide: u64,
+    /// Of `answers`, the texel directions of the CPU's texels (the table's fills included).
+    pub direction: u64,
+}
+
+impl PartialEq for Busy {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Busy {
+    fn add(&mut self, o: &Busy) {
+        self.facing += o.facing;
+        self.photo += o.photo;
+        self.build += o.build;
+        self.rays += o.rays;
+        self.answers += o.answers;
+        self.confirm += o.confirm;
+        self.decide += o.decide;
+        self.direction += o.direction;
+    }
+
+    /// The steps by name, in milliseconds.
+    pub fn millis(&self) -> [(&'static str, u64); 8] {
+        [
+            ("facing", self.facing / 1_000_000),
+            ("photo", self.photo / 1_000_000),
+            ("build", self.build / 1_000_000),
+            ("rays", self.rays / 1_000_000),
+            ("answers", self.answers / 1_000_000),
+            ("confirm", self.confirm / 1_000_000),
+            ("decide", self.decide / 1_000_000),
+            ("direction", self.direction / 1_000_000),
+        ]
+    }
+}
+
+fn since(t: std::time::Instant) -> u64 {
+    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// What one image gives the vertices of a range.
@@ -462,26 +563,58 @@ enum Taken {
 /// A sample of an image: the rank of the spatial order, the weighted colour term, and the weight.
 type Sample = (usize, [f64; 3], f64);
 
-/// What one image gives, and the ray tests it asked for.
+/// What one image gives, the ray tests it asked for, whether the broad test kept it, and its
+/// samples by level.
 struct Sampled {
     taken: Taken,
     queries: u64,
+    busy: Busy,
+    candidate: bool,
+    levels: Vec<(u32, u64)>,
 }
 
 /// The side of a block of a [`PixelRays`] table, in pixels.
 pub const RAY_BLOCK: u32 = 32;
 
 /// The bytes a [`PixelRays`] table of `camera` holds when every block is filled.
-pub fn ray_table_bytes(camera: &FrameCamera) -> u64 {
+pub fn ray_table_bytes(camera: &Camera) -> u64 {
     let (w, h) = camera.size();
     let pad = |n: u32| u64::from(n.div_ceil(RAY_BLOCK) * RAY_BLOCK);
     pad(w) * pad(h) * std::mem::size_of::<[f64; 3]>() as u64
 }
 
-/// The cameras that get a [`PixelRays`] table: those of two images or more, the same to the bit
+/// The levels of image `i` (from its finest) that a vertex of a tile the image does not leave out
+/// can take: each tile's least and largest footprint from its ball (the distance within the
+/// radius, widened by `10⁻⁹`) and its spacings. A superset of the levels the vertices take; none
+/// when the image's view fails (its pass fails in its turn).
+fn levels_needed<S: ColourSource>(ordered: &Ordered, source: &S, i: usize) -> Option<Vec<bool>> {
+    let (fine, coarse) = level_range(source.levels(i));
+    let (camera, pose) = source.view(i, fine).ok()?;
+    let (centre, f, valid) = (pose.centre(), camera.terms().f, valid_cone(&camera));
+    let mut out = vec![false; (coarse - fine) as usize + 1];
+    for (tile, &(lo, hi)) in ordered.tiles.iter().zip(&ordered.spacings) {
+        if tile.faces_away(&centre) || outside(tile, &pose, &valid) {
+            continue;
+        }
+        let (d, r) = ((centre - tile.centre()).norm(), tile.radius());
+        let (near, far) = ((d - r) * (1.0 - 1e-9), (d + r) * (1.0 + 1e-9));
+        let first = if far.is_finite() { footprint_level(lo, far, f, fine, coarse) } else { fine };
+        let last = if near > 0.0 && near.is_finite() && hi.is_finite() {
+            footprint_level(hi, near, f, fine, coarse)
+        } else {
+            coarse
+        };
+        for k in first.min(last)..=last.max(first) {
+            out[(k - fine) as usize] = true;
+        }
+    }
+    Some(out)
+}
+
+/// The cameras that get [`PixelRays`] tables: those of two images or more, the same to the bit
 /// (the module document). Returns the table of each image (`None`: its own camera, or no
 /// camera) and the cameras of the tables.
-pub fn shared_cameras(cameras: &[Option<FrameCamera>]) -> (Vec<Option<usize>>, Vec<FrameCamera>) {
+pub fn shared_cameras<C: std::fmt::Debug + Clone>(cameras: &[Option<C>]) -> (Vec<Option<usize>>, Vec<C>) {
     // The debug form of a camera gives each of its numbers to the bit (and -0 apart from 0).
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, c) in cameras.iter().enumerate() {
@@ -497,15 +630,46 @@ pub fn shared_cameras(cameras: &[Option<FrameCamera>]) -> (Vec<Option<usize>>, V
         for &i in &g {
             table[i] = Some(shared.len());
         }
-        shared.extend(cameras[g[0]]);
+        shared.extend(cameras[g[0]].clone());
     }
     (table, shared)
+}
+
+/// The lens models of an image at each of its levels, from the finest ([`ColourSource::levels`]):
+/// images of one physical camera share them, and the [`PixelRays`] tables of each level.
+#[derive(Clone, Debug)]
+pub struct Chain {
+    pub fine: u32,
+    pub cameras: Vec<Camera>,
+}
+
+/// The finest and the coarsest level of a source's range (an empty range: its first level only).
+pub fn level_range(levels: RangeInclusive<u32>) -> (u32, u32) {
+    let (fine, coarse) = levels.into_inner();
+    (fine, coarse.max(fine))
+}
+
+/// The level of a vertex whose footprint side is `spacing` at `dist` from the camera centre, in an
+/// image whose focal length at the level `fine` is `f`, within `fine..=coarse`: the finest level at
+/// which the footprint covers less than two pixels, so the bilinear sample of its 2 × 2 texels
+/// spans it (dense §5.13 "Vertex colours": the level that fits the footprint). The footprint in
+/// pixels is `spacing · f / dist` at the level `fine`, halved at each coarser level, the halving
+/// exact in `f64`, so the level does not depend on a logarithm's rounding. A footprint that is
+/// not finite or not positive takes `fine`.
+pub fn footprint_level(spacing: f64, dist: f64, f: f64, fine: u32, coarse: u32) -> u32 {
+    let mut px = spacing * f / dist;
+    let mut level = fine;
+    while level < coarse && px >= 2.0 {
+        px *= 0.5;
+        level += 1;
+    }
+    level
 }
 
 /// The camera-frame directions of the texel rays of one camera ([`RAY_BLOCK`]² pixels a block,
 /// each block filled the first time one of its pixels is asked): `back_project` once a pixel.
 pub(crate) struct PixelRays {
-    camera: FrameCamera,
+    camera: Camera,
     width: u32,
     height: u32,
     across: u32,
@@ -514,7 +678,7 @@ pub(crate) struct PixelRays {
 }
 
 impl PixelRays {
-    pub(crate) fn new(camera: FrameCamera) -> Self {
+    pub(crate) fn new(camera: Camera) -> Self {
         let (width, height) = camera.size();
         let across = width.div_ceil(RAY_BLOCK);
         let blocks =
@@ -548,28 +712,32 @@ impl PixelRays {
 
 /// The direction of the ray of the pixel (x, y) in the camera frame; None where it has none. A
 /// frame camera's rays start at the centre (origin zero).
-pub(crate) fn texel_direction(camera: &FrameCamera, x: f64, y: f64) -> Option<Vector3<f64>> {
+pub(crate) fn texel_direction(camera: &Camera, x: f64, y: f64) -> Option<Vector3<f64>> {
     camera.back_project(&Vector2::new(x, y)).ok().map(|r| r.direction.into_inner())
 }
 
 /// The vertices of a block of the spatial order (the module document).
 pub const BLOCK: usize = 64;
 
-/// The slack of the block cull's angles, in radians (the module document).
-const ANGLE_SLACK: f64 = 1e-6;
+/// The blocks of a tile of the spatial order (the module document): an image tests a tile's
+/// bound before its blocks'.
+pub const TILE_BLOCKS: usize = 64;
 
-/// The slack of the block cull's ball, per unit of the magnitudes it meets.
-const BALL_SLACK: f64 = 1e-9;
-
-/// The vertices of a range in the spatial order, each rank with its vertex, position, normal and
-/// first face around it, and the blocks of [`BLOCK`] ranks (the module document).
+/// The vertices of a range in the spatial order, each rank with its vertex, position, normal,
+/// footprint side and first face around it, the blocks of [`BLOCK`] ranks and the tiles of
+/// [`TILE_BLOCKS`] blocks (the module document).
 pub(crate) struct Ordered {
     pub(crate) vertex: Vec<u32>,
     pub(crate) position: Vec<Vector3<f64>>,
     pub(crate) normal: Vec<Vector3<f64>>,
+    spacing: Vec<f64>,
     /// The first face around the vertex; `u32::MAX` when it has none.
     face: Vec<u32>,
-    pub(crate) blocks: Vec<Block>,
+    pub(crate) blocks: Vec<Bound>,
+    pub(crate) tiles: Vec<Bound>,
+    /// The least and the largest vertex spacing of each tile (the least 0 when a spacing is not
+    /// finite: that vertex takes the finest level).
+    spacings: Vec<(f64, f64)>,
 }
 
 impl Ordered {
@@ -577,7 +745,7 @@ impl Ordered {
     /// positions by vertex number, at the end), with the facing angle whose cosine is
     /// `cos_max`; each layer of `vertices` is let go once it is in that order.
     pub(crate) fn new(vertices: RangeVertices, cos_max: f64) -> Self {
-        let RangeVertices { first, positions, normals, faces } = vertices;
+        let RangeVertices { first, positions, normals, faces, spacing } = vertices;
         let finite = |p: &Vector3<f64>| p.iter().all(|c| c.is_finite());
         let (mut lo, mut hi) = (Vector3::repeat(f64::INFINITY), Vector3::repeat(f64::NEG_INFINITY));
         for p in positions.iter().filter(|p| finite(p)) {
@@ -611,124 +779,44 @@ impl Ordered {
         drop(normals);
         let face = vertex.iter().map(|v| faces[at(v)]).collect();
         drop(faces);
+        let spacing: Vec<f64> = vertex.iter().map(|v| spacing[at(v)]).collect();
         let blocks = position
             .par_chunks(BLOCK)
             .zip(normal.par_chunks(BLOCK))
-            .map(|(p, n)| Block::new(p, n, cos_max))
+            .map(|(p, n)| Bound::new(p, n, cos_max))
             .collect();
-        Self { vertex, position, normal, face, blocks }
+        let tiles = position
+            .par_chunks(BLOCK * TILE_BLOCKS)
+            .zip(normal.par_chunks(BLOCK * TILE_BLOCKS))
+            .map(|(p, n)| Bound::new(p, n, cos_max))
+            .collect();
+        let spacings = spacing
+            .par_chunks(BLOCK * TILE_BLOCKS)
+            .map(|s: &[f64]| {
+                s.iter().fold((f64::INFINITY, 0f64), |(lo, hi), &v| {
+                    if v.is_finite() { (lo.min(v), hi.max(v)) } else { (0.0, hi) }
+                })
+            })
+            .collect();
+        Self { vertex, position, normal, spacing, face, blocks, tiles, spacings }
     }
 }
 
-/// A ball around the positions of a block and a cone around the normals that may face a camera
+/// Whether no vertex of a block (or of a tile of blocks) has a projection in `pose`'s camera,
+/// whose valid region is `valid` ([`parallaxcraft_visibility::reach`]).
+pub(crate) fn outside(bound: &Bound, pose: &Pose, valid: &Reach) -> bool {
+    bound.outside(&pose.scene_to_camera(&bound.ball_of().0), &pose.translation, valid)
+}
+
+/// The cone test of a camera's valid disc: its angle from the optical axis (`atan(r)` of the frame
+/// model's radius, the fisheye model's field angle θ itself, which may pass 90°) and the slack
 /// (the module document).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Block {
-    centre: Vector3<f64>,
-    radius: f64,
-    /// The unit axis of the cone.
-    axis: Vector3<f64>,
-    /// The cosine and sine of the facing angle plus the cone's half-angle and the slack, and the
-    /// largest sine of the ball's half-angle seen from a camera for which the cull holds.
-    facing: Reach,
-    /// No vertex of the block faces any camera (every normal is zero and the facing angle is
-    /// below 90°).
-    never: bool,
-}
-
-/// An angle `A` of a cone test ([`Reach::beyond`]): its cosine and sine, and the largest
-/// sine `s` of a ball's half-angle `β` for which `A + β` stays below `π − 10⁻³` (0: none).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Reach {
-    cos: f64,
-    sin: f64,
-    limit: f64,
-}
-
-impl Reach {
-    /// The test of an angle `a` (in radians; none when `a` is not below `π − 10⁻³`).
-    fn of(a: f64) -> Self {
-        const MARGIN: f64 = 1e-3;
-        let limit = if a <= std::f64::consts::FRAC_PI_2 - MARGIN {
-            1.0
-        } else if a < std::f64::consts::PI - MARGIN {
-            (std::f64::consts::PI - MARGIN - a).sin()
-        } else {
-            0.0
-        };
-        Self { cos: a.cos(), sin: a.sin(), limit }
-    }
-
-    /// Whether every direction within the half-angle `asin(s)` of a unit direction whose cosine
-    /// to the axis is `dot` lies beyond the angle `A` from the axis: `angle > A + asin(s)`.
-    /// False for any NaN.
-    fn beyond(&self, dot: f64, s: f64) -> bool {
-        s < self.limit && dot < self.cos * (1.0 - s * s).sqrt() - self.sin * s
-    }
-}
-
-impl Block {
-    fn new(positions: &[Vector3<f64>], normals: &[Vector3<f64>], cos_max: f64) -> Self {
-        let (mut lo, mut hi) = (positions[0], positions[0]);
-        for p in positions {
-            lo = lo.inf(p);
-            hi = hi.sup(p);
-        }
-        let centre = (lo + hi) * 0.5;
-        let radius = positions.iter().map(|p| (p - centre).norm()).fold(0.0, f64::max);
-        let radius = if positions.iter().flatten().all(|c| c.is_finite()) { radius } else { f64::NAN };
-        // A zero normal gives the facing value 0: it never passes when the facing angle is below
-        // 90°, else the block has no facing cull.
-        let zero = |n: &&Vector3<f64>| n.x == 0.0 && n.y == 0.0 && n.z == 0.0;
-        let nonzero: Vec<&Vector3<f64>> = normals.iter().filter(|n| !zero(n)).collect();
-        let none = Reach::of(f64::INFINITY);
-        if nonzero.is_empty() {
-            return Self { centre, radius, axis: Vector3::zeros(), facing: none, never: cos_max > 0.0 };
-        }
-        let sum: Vector3<f64> = nonzero.iter().copied().sum();
-        let norm = sum.norm();
-        if norm.is_nan() || norm <= 0.0 || (nonzero.len() < normals.len() && cos_max <= 0.0) {
-            return Self { centre, radius, axis: Vector3::zeros(), facing: none, never: false };
-        }
-        let axis = sum / norm;
-        let half =
-            nonzero.iter().map(|n| (n.dot(&axis) / n.norm()).clamp(-1.0, 1.0).acos()).fold(0.0, f64::max);
-        let theta = cos_max.clamp(-1.0, 1.0).acos();
-        Self { centre, radius, axis, facing: Reach::of(theta + half + ANGLE_SLACK), never: false }
-    }
-
-    /// The radius of the ball grown for the rounding of the vertices' tests from `centre` (a
-    /// camera centre, or the ball's centre in the camera frame).
-    fn grown(&self, centre: &Vector3<f64>, other: &Vector3<f64>) -> f64 {
-        self.radius + 2.0 * BALL_SLACK * (self.centre.norm() + self.radius + centre.norm() + other.norm())
-    }
-
-    /// Whether no vertex of the block faces the camera at `centre`: every normal lies further
-    /// than the facing angle from the direction to the camera.
-    pub(crate) fn faces_away(&self, centre: &Vector3<f64>) -> bool {
-        if self.never {
-            return true;
-        }
-        let d = centre - self.centre;
-        let dist = d.norm();
-        let s = self.grown(centre, &Vector3::zeros()) / dist;
-        self.facing.beyond(self.axis.dot(&d) / dist, s)
-    }
-
-    /// Whether no vertex of the block has a projection in `pose`'s camera, whose valid disc lies
-    /// within the angle of `valid` from the optical axis: the ball lies beyond it.
-    pub(crate) fn outside(&self, pose: &Pose, valid: &Reach) -> bool {
-        let c = pose.scene_to_camera(&self.centre);
-        let dist = c.norm();
-        let s = self.grown(&pose.translation, &c) / dist;
-        valid.beyond(c.z / dist, s)
-    }
-}
-
-/// The cone test of a frame camera's valid disc: the angle `atan(r)` from the optical axis and
-/// the slack (the module document).
-pub(crate) fn valid_cone(camera: &FrameCamera) -> Reach {
-    Reach::of(camera.valid_radius().atan() + ANGLE_SLACK)
+pub(crate) fn valid_cone(camera: &Camera) -> Reach {
+    let angle = match camera {
+        Camera::Frame(c) => c.valid_radius().atan(),
+        Camera::Fisheye(c) => c.valid_radius(),
+    };
+    Reach::valid(angle)
 }
 
 /// The colour samples of the vertices of a range of a surface (see the module text). `hiding`
@@ -757,20 +845,56 @@ where
 {
     let n = source.images();
     let range = vertices.range();
-    // The ray tables of the cameras that images share. An image whose view fails gets none: its
-    // failure comes in image order from its own pass.
-    let views: Vec<Option<FrameCamera>> =
-        (0..n).into_par_iter().map(|i| source.view(i).ok().map(|(c, _)| c)).collect();
-    let (table_of, shared) = shared_cameras(&views);
-    drop(views);
-    // The tables on the device of the tap path (crate::taps), by the number of the shared camera.
-    let on_device = match rays {
-        Rays::Taps(t) => t.tables(&shared).map_err(ColourError::Gpu)?,
-        _ => vec![None; shared.len()],
-    };
-    let tables: Vec<PixelRays> = shared.into_iter().map(PixelRays::new).collect();
+    // The ray tables of the cameras that images share, at each of their levels. An image whose
+    // view fails gets none: its failure comes in image order from its own pass.
+    let chains: Vec<Option<Chain>> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let (fine, coarse) = level_range(source.levels(i));
+            let cameras: Option<Vec<Camera>> =
+                (fine..=coarse).map(|l| source.view(i, l).ok().map(|(c, _)| c)).collect();
+            cameras.map(|cameras| Chain { fine, cameras })
+        })
+        .collect();
+    let (table_of, shared) = shared_cameras(&chains);
+    drop(chains);
     let cos_max = params.max_facing_deg.to_radians().cos();
     let ordered = Ordered::new(vertices, cos_max);
+    // The tables on the device of the tap path (crate::taps), by shared camera and level: only
+    // at the levels a vertex can take in an image of the camera (a table back-projects every
+    // pixel of its level). A level without one reads its rays on the CPU, the same rays.
+    let on_device: Vec<Vec<Option<usize>>> = match rays {
+        Rays::Taps(t) => {
+            let mut needed: Vec<Vec<bool>> = shared.iter().map(|c| vec![false; c.cameras.len()]).collect();
+            let per_image: Vec<Option<(usize, Vec<bool>)>> = (0..n)
+                .into_par_iter()
+                .map(|i| {
+                    let g = table_of[i]?;
+                    Some((g, levels_needed(&ordered, source, i)?))
+                })
+                .collect();
+            for (g, levels) in per_image.into_iter().flatten() {
+                for (k, on) in levels.into_iter().enumerate() {
+                    if let Some(n) = needed[g].get_mut(k) {
+                        *n |= on;
+                    }
+                }
+            }
+            let flat: Vec<Camera> = shared
+                .iter()
+                .zip(&needed)
+                .flat_map(|(c, need)| c.cameras.iter().zip(need).filter(|(_, n)| **n).map(|(c, _)| *c))
+                .collect();
+            let mut on = t.tables(&flat).map_err(ColourError::Gpu)?.into_iter();
+            needed
+                .iter()
+                .map(|need| need.iter().map(|n| if *n { on.next().flatten() } else { None }).collect())
+                .collect()
+        }
+        _ => shared.iter().map(|c| vec![None; c.cameras.len()]).collect(),
+    };
+    let tables: Vec<Vec<PixelRays>> =
+        shared.into_iter().map(|c| c.cameras.into_iter().map(PixelRays::new).collect()).collect();
     let threads = rayon::current_num_threads().max(1);
     let ahead = AHEAD * threads;
     let sums = Mutex::new(Sums {
@@ -781,6 +905,9 @@ where
         images: 0,
         undecodable: 0,
         ray_queries: 0,
+        candidates: 0,
+        levels: BTreeMap::new(),
+        busy: Busy::default(),
         failed: None,
         spare: Vec::new(),
     });
@@ -806,7 +933,7 @@ where
                     return;
                 }
             }
-            let table = table_of[i].map(|t| (&tables[t], on_device[t]));
+            let table = table_of[i].map(|t| (tables[t].as_slice(), on_device[t].as_slice()));
             let sampled = image_samples(&surface, params, source, i, table, rays, &mut scratch);
             let mut s = lock();
             s.done.insert(i, sampled);
@@ -831,7 +958,15 @@ where
     for ((s, w), v) in s.sum.iter().zip(&s.weight).zip(&ordered.vertex) {
         colours[*v as usize - range.start] = (*w > 0.0).then(|| s.map(|c| c / w));
     }
-    Ok(Observed { colours, images: s.images, undecodable: s.undecodable, ray_queries: s.ray_queries })
+    Ok(Observed {
+        colours,
+        images: s.images,
+        undecodable: s.undecodable,
+        ray_queries: s.ray_queries,
+        candidates: s.candidates,
+        levels: s.levels,
+        busy: s.busy,
+    })
 }
 
 /// The images per thread that the colour pass samples ahead of its sums ([`observe`]).
@@ -846,6 +981,9 @@ struct Sums<E> {
     images: u64,
     undecodable: u64,
     ray_queries: u64,
+    candidates: u64,
+    levels: BTreeMap<u32, u64>,
+    busy: Busy,
     failed: Option<ColourError<E>>,
     /// The sample vectors summed, emptied for the next images (their capacity kept).
     spare: Vec<Vec<Sample>>,
@@ -857,7 +995,7 @@ impl<E> Sums<E> {
         while self.failed.is_none() {
             let Some(t) = self.done.remove(&self.next) else { return };
             self.next += 1;
-            let Sampled { taken, queries } = match t {
+            let Sampled { taken, queries, busy, candidate, levels } = match t {
                 Ok(t) => t,
                 Err(e) => {
                     self.failed = Some(e);
@@ -866,6 +1004,11 @@ impl<E> Sums<E> {
                 }
             };
             self.ray_queries += queries;
+            self.candidates += u64::from(candidate);
+            for (l, n) in levels {
+                *self.levels.entry(l).or_default() += n;
+            }
+            self.busy.add(&busy);
             match taken {
                 Taken::Nothing => {}
                 Taken::Undecodable => self.undecodable += 1,
@@ -918,7 +1061,7 @@ fn bilinear(px: &Vector2<f64>) -> (f64, f64, [(f64, f64, f64); 4]) {
 struct Scratch {
     /// The vertices that pass the facing test and project into the raster: the rank, the
     /// raster position, the facing value and the distance to the camera centre.
-    seen: Vec<(usize, Vector2<f64>, f64, f64)>,
+    seen: Vec<SeenVertex>,
     tested: Vec<usize>,
     queries: Vec<Segment>,
     visible: Vec<usize>,
@@ -940,30 +1083,177 @@ struct Scratch {
     listed: Vec<(u32, [u32; FIRST_WORDS])>,
 }
 
+/// A vertex that an image sees in its raster: the rank, the raster position at its level, the
+/// facing value, the distance to the camera centre, and the level.
+type SeenVertex = (usize, Vector2<f64>, f64, f64, u32);
+
 /// The samples that image `i` gives the vertices of the range, by rank of the spatial order.
+/// Each vertex is sampled at the level that fits its footprint ([`footprint_level`]); the
+/// vertices of one level are tested and read together, with the camera, the photo and the ray
+/// table of that level. A vertex takes one sample of an image at most, so the sums do not depend
+/// on the order of the levels.
 fn image_samples<S: ColourSource>(
     surface: &Surface<'_>,
     params: &ColourParams,
     source: &S,
     i: usize,
-    table: Option<(&PixelRays, Option<usize>)>,
+    table: Option<(&[PixelRays], &[Option<usize>])>,
     rays: Rays<'_>,
     scratch: &mut Scratch,
 ) -> Result<Sampled, ColourError<S::Error>> {
-    let none = |taken| Ok(Sampled { taken, queries: 0 });
-    let Surface { hiding, ordered, resolution } = *surface;
+    let mut busy = Busy::default();
+    let none = |taken, busy| Ok(Sampled { taken, queries: 0, busy, candidate: false, levels: Vec::new() });
+    let Surface { ordered, .. } = *surface;
     let positions = &ordered.position;
-    let index = hiding.index();
     let cos_max = params.max_facing_deg.to_radians().cos();
     if source.cancelled() {
         return Err(ColourError::Cancelled);
     }
-    let (camera, pose) = source.view(i).map_err(ColourError::Source)?;
+    let (fine, coarse) = level_range(source.levels(i));
+    let (camera, pose) = source.view(i, fine).map_err(ColourError::Source)?;
     let centre = pose.centre();
     let f = camera.terms().f;
+    // The valid region does not change with the level.
     let valid = valid_cone(&camera);
+    // The lens model at each level, made when a vertex first needs it.
+    let mut cameras: Vec<Option<Camera>> = vec![None; (coarse - fine) as usize + 1];
+    cameras[0] = Some(camera);
+    let mut seen = std::mem::take(&mut scratch.seen);
+    seen.clear();
+    let mut candidate = false;
+    let t0 = std::time::Instant::now();
+    for (t, tile) in ordered.tiles.iter().enumerate() {
+        if tile.faces_away(&centre) || outside(tile, &pose, &valid) {
+            continue;
+        }
+        let blocks = t * TILE_BLOCKS..((t + 1) * TILE_BLOCKS).min(ordered.blocks.len());
+        for (b, block) in
+            ordered.blocks[blocks.clone()].iter().enumerate().map(|(k, b)| (blocks.start + k, b))
+        {
+            if block.faces_away(&centre) || outside(block, &pose, &valid) {
+                continue;
+            }
+            candidate = true;
+            let ranks = b * BLOCK..((b + 1) * BLOCK).min(positions.len());
+            for v in ranks {
+                let (p, n) = (&positions[v], &ordered.normal[v]);
+                let d = centre - p;
+                let dist = d.norm();
+                let facing = n.dot(&d) / dist;
+                if !(dist > 0.0 && facing >= cos_max) {
+                    continue;
+                }
+                let level = footprint_level(ordered.spacing[v], dist, f, fine, coarse);
+                let at = &mut cameras[(level - fine) as usize];
+                if at.is_none() {
+                    let (c, _) = match source.view(i, level) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            scratch.seen = seen;
+                            return Err(ColourError::Source(e));
+                        }
+                    };
+                    *at = Some(c);
+                }
+                let Some(camera) = at else { continue };
+                if let Projection::InRaster(px) = camera.project(&pose.scene_to_camera(p)) {
+                    seen.push((v, px, facing, dist, level));
+                }
+            }
+        }
+    }
+    busy.facing = since(t0);
+    if seen.is_empty() {
+        scratch.seen = seen;
+        return Ok(Sampled { taken: Taken::Nothing, queries: 0, busy, candidate, levels: Vec::new() });
+    }
+    // The vertices of a level together, in rank order within it.
+    seen.sort_by_key(|s| s.4);
+    let mut groups: Vec<(u32, Range<usize>)> = Vec::new();
+    let mut bounds: Vec<(u32, WindowBounds)> = Vec::new();
+    for (k, s) in seen.iter().enumerate() {
+        match groups.last_mut() {
+            Some((l, r)) if *l == s.4 => r.end = k + 1,
+            _ => {
+                groups.push((s.4, k..k + 1));
+                bounds.push((s.4, WindowBounds::default()));
+            }
+        }
+        if let Some((_, b)) = bounds.last_mut() {
+            b.add(&s.1);
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let photos = source.photos(i, &bounds);
+    busy.photo = since(t0);
+    let photos = match photos {
+        Ok(Some(p)) if p.len() == groups.len() => p,
+        Ok(_) => {
+            scratch.seen = seen;
+            return none(Taken::Undecodable, busy);
+        }
+        Err(e) => {
+            scratch.seen = seen;
+            return Err(ColourError::Source(e));
+        }
+    };
+    scratch.samples.clear();
+    let mut asked = 0u64;
+    let mut levels = Vec::with_capacity(groups.len());
+    for ((level, ranks), photo) in groups.iter().zip(&photos) {
+        let k = (level - fine) as usize;
+        let Some(camera) = cameras[k].as_ref() else { continue };
+        let before = scratch.samples.len();
+        let at = Level { camera, pose: &pose, photo, table: table.map(|(t, d)| (&t[k], d[k])) };
+        let level_asked =
+            level_samples(surface, params, source, &at, &seen[ranks.clone()], rays, scratch, &mut busy);
+        match level_asked {
+            Ok(n) => asked += n,
+            Err(e) => {
+                scratch.seen = seen;
+                return Err(e);
+            }
+        }
+        let taken = (scratch.samples.len() - before) as u64;
+        if taken > 0 {
+            levels.push((*level, taken));
+        }
+    }
+    scratch.seen = seen;
+    let samples = &mut scratch.samples;
+    let taken = if samples.is_empty() { Taken::Nothing } else { Taken::Samples(std::mem::take(samples)) };
+    Ok(Sampled { taken, queries: asked, busy, candidate, levels })
+}
+
+/// What the vertices of one level of an image are tested and read with.
+struct Level<'a> {
+    camera: &'a Camera,
+    pose: &'a Pose,
+    photo: &'a ColourImage,
+    /// The camera's table at the level, and its table on the device.
+    table: Option<(&'a PixelRays, Option<usize>)>,
+}
+
+/// The samples of the vertices `seen` of one level of an image into `scratch.samples`; returns
+/// the ray tests asked.
+#[allow(clippy::too_many_arguments)]
+fn level_samples<S: ColourSource>(
+    surface: &Surface<'_>,
+    params: &ColourParams,
+    source: &S,
+    at: &Level<'_>,
+    seen: &[SeenVertex],
+    rays: Rays<'_>,
+    scratch: &mut Scratch,
+    busy: &mut Busy,
+) -> Result<u64, ColourError<S::Error>> {
+    let Surface { hiding, ordered, resolution } = *surface;
+    let positions = &ordered.position;
+    let index = hiding.index();
+    let Level { camera, pose, photo, table } = *at;
+    let centre = pose.centre();
+    let f = camera.terms().f;
     let Scratch {
-        seen,
         tested,
         queries,
         visible,
@@ -976,36 +1266,8 @@ fn image_samples<S: ColourSource>(
         tap_vertices,
         words,
         listed,
+        ..
     } = scratch;
-    seen.clear();
-    for (b, block) in ordered.blocks.iter().enumerate() {
-        if block.faces_away(&centre) || block.outside(&pose, &valid) {
-            continue;
-        }
-        let ranks = b * BLOCK..((b + 1) * BLOCK).min(positions.len());
-        for (v, (p, n)) in ranks.clone().zip(positions[ranks.clone()].iter().zip(&ordered.normal[ranks])) {
-            let d = centre - p;
-            let dist = d.norm();
-            let facing = n.dot(&d) / dist;
-            if !(dist > 0.0 && facing >= cos_max) {
-                continue;
-            }
-            if let Projection::InRaster(px) = camera.project(&pose.scene_to_camera(p)) {
-                seen.push((v, px, facing, dist));
-            }
-        }
-    }
-    if seen.is_empty() {
-        return none(Taken::Nothing);
-    }
-    let mut bounds = WindowBounds::default();
-    for (_, px, ..) in seen.iter() {
-        bounds.add(px);
-    }
-    let Some(photo) = source.photo(i, &bounds).map_err(ColourError::Source)? else {
-        return none(Taken::Undecodable);
-    };
-    samples.clear();
     let mut asked = 0u64;
     let to_scene = pose.rotation.inverse();
     let origin = pose.camera_to_scene(&Vector3::zeros());
@@ -1020,10 +1282,11 @@ fn image_samples<S: ColourSource>(
             if source.cancelled() {
                 return Err(ColourError::Cancelled);
             }
+            let t0 = std::time::Instant::now();
             tested.clear();
             queries.clear();
             tap_vertices.clear();
-            for (k, &(v, px, facing, dist)) in batch.iter().enumerate() {
+            for (k, &(v, px, facing, dist, _)) in batch.iter().enumerate() {
                 let face = ordered.face[v];
                 if face == u32::MAX {
                     continue;
@@ -1052,19 +1315,31 @@ fn image_samples<S: ColourSource>(
                     mask,
                 });
             }
+            busy.build += since(t0);
             words.clear();
             listed.clear();
+            let t0 = std::time::Instant::now();
             t.batch(&image, queries, tap_vertices, words, listed).map_err(gpu)?;
             listed.sort_unstable_by_key(|e| e.0);
+            busy.rays += since(t0);
             asked += queries.len() as u64;
+            let t_answers = std::time::Instant::now();
             for (j, &k) in tested.iter().enumerate() {
                 let word = words[j];
                 let answer = SegmentAnswer::from_words([word & 0xf, 0]).map_err(gpu)?;
                 cpu += u64::from(answer == SegmentAnswer::Close);
-                if index.confirm_segment(&queries[j], answer) != Seen::Visible {
+                let confirmed = if j % 64 == 0 {
+                    let t0 = std::time::Instant::now();
+                    let c = index.confirm_segment(&queries[j], answer);
+                    busy.confirm += 64 * since(t0);
+                    c
+                } else {
+                    index.confirm_segment(&queries[j], answer)
+                };
+                if confirmed != Seen::Visible {
                     continue;
                 }
-                let (v, px, facing, _) = batch[k];
+                let (v, px, facing, ..) = batch[k];
                 let tv = &tap_vertices[j];
                 let near_v = Near::new(&origin, positions[v], tv.tolerance);
                 let (x0, y0, corners) = bilinear(&px);
@@ -1089,11 +1364,17 @@ fn image_samples<S: ColourSource>(
                                 }
                                 _ => FirstAnswer::Close,
                             };
-                            pixels.direction(x, y).is_some_and(|direction| {
+                            let t0 = std::time::Instant::now();
+                            let direction = pixels.direction(x, y);
+                            busy.direction += since(t0);
+                            let t0 = std::time::Instant::now();
+                            let near = direction.is_some_and(|direction| {
                                 let d = to_scene * direction;
                                 let r = Ray { origin, dir: d, t_max: reach_along(tv.distance, &d) };
                                 decide(hiding, &r, &near_v, a)
-                            })
+                            });
+                            busy.decide += since(t0);
+                            near
                         }
                     };
                     if near {
@@ -1112,10 +1393,10 @@ fn image_samples<S: ColourSource>(
                 let w = facing * facing;
                 samples.push((v, colour.map(|c| w * c / valid), w));
             }
+            busy.answers += since(t_answers);
         }
         t.decided_on_cpu(cpu);
-        let taken = if samples.is_empty() { Taken::Nothing } else { Taken::Samples(std::mem::take(samples)) };
-        return Ok(Sampled { taken, queries: asked });
+        return Ok(asked);
     }
     let table = table.map(|t| t.0);
     // A texel is its vertex's place in the batch times 4 plus its corner.
@@ -1125,6 +1406,7 @@ fn image_samples<S: ColourSource>(
             return Err(ColourError::Cancelled);
         }
         // The vertex itself, on a face around it: no other face or fin before it.
+        let t0 = std::time::Instant::now();
         tested.clear();
         queries.clear();
         for (k, &(v, ..)) in batch.iter().enumerate() {
@@ -1135,7 +1417,11 @@ fn image_samples<S: ColourSource>(
                 tested.push(k);
             }
         }
+        busy.build += since(t0);
+        let t0 = std::time::Instant::now();
         let seen_now = rays.visible(index, queries).map_err(gpu)?;
+        busy.rays += since(t0);
+        let t0 = std::time::Instant::now();
         visible.clear();
         visible.extend(tested.iter().zip(seen_now).filter_map(|(&k, seen)| seen.then_some(k)));
         // The texels of the bilinear sample of each visible vertex and their rays.
@@ -1144,7 +1430,7 @@ fn image_samples<S: ColourSource>(
         vertex.clear();
         vertex.resize(batch.len(), Near::new(&origin, Vector3::zeros(), 0.0));
         for &k in visible.iter() {
-            let (v, px, facing, dist) = batch[k];
+            let (v, px, facing, dist, _) = batch[k];
             let tolerance = resolution + params.tap_footprints * (dist / f) / facing;
             let distance = reach_distance(&origin, &positions[v], tolerance);
             vertex[k] = Near::new(&origin, positions[v], tolerance);
@@ -1161,7 +1447,7 @@ fn image_samples<S: ColourSource>(
                 }
                 let direction = match table {
                     Some(t) => t.direction(x, y),
-                    None => texel_direction(&camera, x, y),
+                    None => texel_direction(camera, x, y),
                 };
                 let Some(direction) = direction else { continue };
                 let d = to_scene * direction;
@@ -1169,13 +1455,17 @@ fn image_samples<S: ColourSource>(
                 taps.push((k * 4 + c) as u32);
             }
         }
+        busy.build += since(t0);
+        let t0 = std::time::Instant::now();
         rays.near_hits(hiding, &origin, tap_rays, |j| vertex[taps[j] as usize / 4], answers, near)
             .map_err(gpu)?;
+        busy.rays += since(t0);
+        let t0 = std::time::Instant::now();
         asked += (queries.len() + tap_rays.len()) as u64;
         // The sums in the order of the vertices and of their texels.
         let mut next = taps.iter().zip(near.iter().copied()).peekable();
         for &k in visible.iter() {
-            let (v, px, facing, _) = batch[k];
+            let (v, px, facing, ..) = batch[k];
             let (x0, y0, corners) = bilinear(&px);
             let mut colour = [0f64; 3];
             let mut valid = 0f64;
@@ -1199,9 +1489,9 @@ fn image_samples<S: ColourSource>(
             let w = facing * facing;
             samples.push((v, colour.map(|c| w * c / valid), w));
         }
+        busy.answers += since(t0);
     }
-    let taken = if samples.is_empty() { Taken::Nothing } else { Taken::Samples(std::mem::take(samples)) };
-    Ok(Sampled { taken, queries: asked })
+    Ok(asked)
 }
 
 /// The stored colours: sRGB, the "observed" marks, and the area of the unobserved vertices.

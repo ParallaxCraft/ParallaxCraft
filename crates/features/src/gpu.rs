@@ -26,9 +26,10 @@
 //!
 //! The images of an octave are storage buffers, one per Gaussian level, read by index (rule 4 of
 //! the form of every kernel: no sampler): a level is limited by the baseline's storage binding
-//! (128 MiB, 33.5 million pixels), not by its side. A photo whose source samples or whose
-//! largest level does not fit is refused as [`GpuError::TooLarge`] (the task's CPU variant
-//! runs, and the report says why), never reduced. One task is one image (the task structure
+//! (128 MiB, 33.5 million pixels), not by its side. The source samples are bound in row bands
+//! within that binding, one grey dispatch each ([`source_bands`], pxc-f6oz: a 53.5 MP RGB photo
+//! has 160 MB of them). A photo whose largest level does not fit is refused as
+//! [`GpuError::TooLarge`] (the task's CPU variant runs, and the report says why), never reduced. One task is one image (the task structure
 //! and the CPU variant's key stay as they were). Within the image each step is one submission
 //! with its read-back, and the host waits once for both ([`Runner::submit_and_read`]): the start
 //! image and its first blur; per octave its levels, extrema and candidate count, then the
@@ -122,6 +123,9 @@ struct Params {
     f: [f32; 8],
     /// 1: the taint rules of a masked detection act.
     mask: u32,
+    /// `grey`: the first source row in the bound row band, and the first output row it writes.
+    src_row: u32,
+    out_row: u32,
 }
 
 impl Params {
@@ -135,7 +139,7 @@ impl Params {
             .iter()
             .flat_map(|w| w.to_le_bytes())
             .chain(self.f.iter().flat_map(|v| v.to_le_bytes()))
-            .chain([self.mask, 0, 0, 0].iter().flat_map(|w| w.to_le_bytes()))
+            .chain([self.mask, self.src_row, self.out_row, 0].iter().flat_map(|w| w.to_le_bytes()))
             .collect()
     }
 }
@@ -576,19 +580,35 @@ impl<'r> Detection<'r> {
         }
         let taps = dev.upload("sift.taps", &taps)?;
 
-        // The source samples on the device: copied from their staging ([`stage`], written
-        // before the hold) with the first submission, else written through the queue.
+        // The source samples on the device, in row bands within the storage binding
+        // ([`source_bands`]): copied from their staging ([`stage`], written before the hold) with
+        // the first submission, else written through the queue.
         let sixteen = matches!(image.samples, Samples::U16(_));
-        let (source, copy) = match staged {
+        let (rows, source, copy) = match staged {
             Some(st) => {
-                let source = dev.runner.buffer(
-                    "sift.source",
-                    st.len.max(4),
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                )?;
-                (source, Some(st))
+                let source = st
+                    .bands
+                    .iter()
+                    .map(|(_, len)| {
+                        dev.runner.buffer(
+                            "sift.source",
+                            (*len).max(4),
+                            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                (st.rows.clone(), source, Some(st))
             }
-            None => (dev.upload("sift.source", &source_bytes(image))?, None),
+            None => {
+                let bytes = source_bytes(image);
+                let rows = bands_of(image, bytes.len(), dev.runner.limits().max_storage_buffer_binding_size)?;
+                let row_bytes = bytes.len() / h0.max(1);
+                let source = rows
+                    .iter()
+                    .map(|&(a, b)| dev.upload("sift.source", &bytes[a * row_bytes..b * row_bytes]))
+                    .collect::<Result<Vec<_>, _>>()?;
+                (rows, source, None)
+            }
         };
         let grey_params = |ow: usize, oh: usize, half: bool| Params {
             first: u32::from(half),
@@ -628,12 +648,26 @@ impl<'r> Detection<'r> {
         let mut base = dev.storage("sift.level", px(w, h))?;
         {
             let (grey, gw, gh) = &chain[0];
-            let mut steps = vec![Step {
-                pipeline: dev.k.grey.clone(),
-                params: dev.uniform(&grey_params(*gw, *gh, s.reduction > 0))?,
-                bind: vec![(1, &source), (3, grey)],
-                groups: Device::image_groups(*gw, *gh)?,
-            }];
+            // One grey dispatch per row band: band starts are multiples of 4 rows, so a 2 × 2
+            // mean reads one band.
+            let half = s.reduction > 0;
+            let mut steps = Vec::with_capacity(rows.len() + chain.len() + 2);
+            for (&(a, b), band) in rows.iter().zip(&source) {
+                let (o0, o1) = if half { (a / 2, (b / 2).min(*gh)) } else { (a, b) };
+                if o1 <= o0 {
+                    continue;
+                }
+                steps.push(Step {
+                    pipeline: dev.k.grey.clone(),
+                    params: dev.uniform(&Params {
+                        src_row: a as u32,
+                        out_row: o0 as u32,
+                        ..grey_params(*gw, o1, half)
+                    })?,
+                    bind: vec![(1, band), (3, grey)],
+                    groups: Device::image_groups(*gw, o1 - o0)?,
+                });
+            }
             for pair in chain.windows(2) {
                 let ((from, fw, fh), (to, tw, th)) = (&pair[0], &pair[1]);
                 let pipeline = if s.reduction < 0 { dev.k.double_size.clone() } else { dev.k.halve.clone() };
@@ -646,8 +680,15 @@ impl<'r> Detection<'r> {
             }
             let start = chain.last().map(|c| &c.0).unwrap_or(grey);
             steps.extend(dev.blur(start, &tmp, &base, &taps, tap_at[0], (w, h))?);
-            let copies: Vec<(&Buffer, &Buffer, u64)> =
-                copy.iter().map(|c| (&c.staging, &source, c.len.max(4).next_multiple_of(4))).collect();
+            let copies: Vec<(&Buffer, &Buffer, u64)> = copy
+                .iter()
+                .flat_map(|c| {
+                    c.bands
+                        .iter()
+                        .zip(&source)
+                        .map(|((st, len), to)| (st, to, (*len).max(4).next_multiple_of(4)))
+                })
+                .collect();
             dev.run_with(&copies, &steps, &[])?;
         }
         drop((chain, source, tmp, copy));
@@ -982,13 +1023,38 @@ impl<'r> Detection<'r> {
     }
 }
 
-/// The source samples of an image in a staging buffer of a runner, written before the task
-/// holds the device: the host's copy into the mapped memory runs outside the hold, and the copy to
-/// the device with the first submission under it.
+/// The source samples of an image in staging buffers of a runner, one per row band
+/// ([`source_bands`]), written before the task holds the device: the host's copy into the mapped
+/// memory runs outside the hold, and the copy to the device with the first submission under it.
 #[derive(Debug)]
 pub struct Staged {
-    staging: Buffer,
-    len: u64,
+    /// Each band's staging and its bytes.
+    bands: Vec<(Buffer, u64)>,
+    /// Each band's source rows.
+    rows: Vec<(usize, usize)>,
+}
+
+/// The row bands of a source of `height` rows of `row_bytes` bytes each, every band at most
+/// `limit` bytes (the storage binding: pxc-f6oz, a 53.5 MP RGB photo has 160 MB of samples
+/// where the baseline binds 128 MiB). The whole source when it fits; else bands of a multiple of
+/// 4 rows, so each band starts on a word for any sample width and a 2 × 2 mean of the grey pass
+/// reads within one band. None when 4 rows do not fit. Where the bands fall does not change a
+/// sample the kernels read, so the result does not depend on the device's limit.
+fn source_bands(height: usize, row_bytes: u64, limit: u64) -> Option<Vec<(usize, usize)>> {
+    if height as u64 * row_bytes <= limit {
+        return Some(vec![(0, height)]);
+    }
+    let rows = (limit / row_bytes.max(1)) as usize / 4 * 4;
+    (rows > 0).then(|| (0..height).step_by(rows).map(|a| (a, (a + rows).min(height))).collect())
+}
+
+/// [`source_bands`] of `image` with `len` bytes of samples, refused past the dispatch limit.
+fn bands_of(image: &DecodedImage, len: usize, limit: u64) -> Result<Vec<(usize, usize)>, GpuError> {
+    let height = image.height as usize;
+    let row_bytes = (len / height.max(1)) as u64;
+    source_bands(height, row_bytes, limit).ok_or_else(|| {
+        Device::too_large(format!("a sift.source row has {row_bytes} bytes, the baseline binds {limit}"))
+    })
 }
 
 /// The source samples of `image` as the kernels read them (16-bit samples little-endian).
@@ -999,23 +1065,32 @@ fn source_bytes(image: &DecodedImage) -> std::borrow::Cow<'_, [u8]> {
     }
 }
 
-/// The device bytes of [`Staged`] samples of `samples` bytes (the pool's size class).
+/// The device bytes of [`Staged`] samples of `samples` bytes (the pool's size classes): one
+/// band's rounding for each 64 MiB, the least a band of the baseline's 128 MiB binding holds
+/// unless 4 rows are over 64 MiB.
 pub fn staged_bytes(samples: u64) -> u64 {
-    samples.max(4).next_multiple_of(1 << 16)
+    samples.max(4).next_multiple_of(1 << 16) + (samples >> 26 << 16)
 }
 
-/// [`Staged`] of `image` on `runner`; refused as the upload is when the samples do not fit one
-/// storage binding.
+/// [`Staged`] of `image` on `runner`, in row bands within its storage binding
+/// ([`source_bands`]).
 pub fn stage(runner: &Runner, image: &DecodedImage) -> Result<Staged, GpuError> {
+    stage_within(runner, image, runner.limits().max_storage_buffer_binding_size)
+}
+
+/// [`stage`] in bands of at most `limit` bytes.
+fn stage_within(runner: &Runner, image: &DecodedImage, limit: u64) -> Result<Staged, GpuError> {
     let bytes = source_bytes(image);
-    let limit = runner.limits().max_storage_buffer_binding_size;
-    if bytes.len() as u64 > limit {
-        return Err(Device::too_large(format!(
-            "sift.source has {} bytes, the baseline binds {limit}",
-            bytes.len()
-        )));
-    }
-    Ok(Staged { staging: runner.staging_with("sift.source", &bytes)?, len: bytes.len() as u64 })
+    let rows = bands_of(image, bytes.len(), limit)?;
+    let row_bytes = bytes.len() / (image.height as usize).max(1);
+    let bands = rows
+        .iter()
+        .map(|&(a, b)| {
+            let band = &bytes[a * row_bytes..b * row_bytes];
+            Ok((runner.staging_with("sift.source", band)?, band.len() as u64))
+        })
+        .collect::<Result<Vec<_>, GpuError>>()?;
+    Ok(Staged { bands, rows })
 }
 
 /// Compiles the pipelines of the GPU variant on `runner` (kept while it lives), before a task
@@ -1087,8 +1162,12 @@ mod tests {
             let limit = FeatureLimit::Count(10);
             let mask = check::synthetic_mask(83, 67);
             for options in [Options::default(), Options { mask: Some(&mask), local_contrast: false }] {
-                // The samples written through the queue, and staged before the hold.
-                for staged in [None, Some(stage(&runner, &image).unwrap())] {
+                // The samples written through the queue, staged before the hold, and staged in
+                // row bands.
+                let row = (source_bytes(&image).len() / 67) as u64;
+                let banded = stage_within(&runner, &image, row * 8).unwrap();
+                assert_eq!(banded.rows.len(), 9);
+                for staged in [None, Some(stage(&runner, &image).unwrap()), Some(banded)] {
                     let (set, stats) =
                         extract_gpu(&runner, &image, staged, hash, hash, limit, size, &options, 7, &cancel)
                             .unwrap();
@@ -1128,6 +1207,79 @@ mod tests {
             dev.submit(&steps).unwrap();
         }
         assert_eq!(dev.stats.passes, 4);
+    }
+
+    /// The row bands of the source cover every row once, each within the limit, each start a
+    /// multiple of 4 rows (a word for any sample width, and an even row for the 2 × 2 mean).
+    #[test]
+    fn source_bands_cover_the_rows_within_the_limit() {
+        assert_eq!(source_bands(6336, 8448 * 3, 160_579_584), Some(vec![(0, 6336)]));
+        let bands = source_bands(6336, 8448 * 3, 128 << 20).unwrap();
+        assert_eq!(bands.len(), 2);
+        for (rows, row_bytes, limit) in [(6336, 8448 * 3, 128u64 << 20), (67, 83, 83 * 8), (13, 5, 21)] {
+            let bands = source_bands(rows, row_bytes, limit).unwrap();
+            assert_eq!(bands.first().map(|b| b.0), Some(0));
+            assert_eq!(bands.last().map(|b| b.1), Some(rows));
+            for w in bands.windows(2) {
+                assert_eq!(w[0].1, w[1].0);
+            }
+            for &(a, b) in &bands {
+                assert!(a % 4 == 0 && a < b && (b - a) as u64 * row_bytes <= limit, "{a}..{b}");
+            }
+        }
+        assert_eq!(source_bands(13, 6, 21), None);
+    }
+
+    /// Tier 1, a real GPU: the features of a photo whose source is bound in row bands equal,
+    /// to the byte, those of the same photo bound whole (8 and 16 bit, grey and RGB, the start
+    /// image at full size and at 1/2 and 1/4, with a mask).
+    #[test]
+    #[ignore = "tier 1: a real GPU"]
+    fn banded_source_gives_the_whole_sources_features() {
+        let runner = Runner::open(&parallaxcraft_gpu::GpuSetting::Auto).unwrap();
+        let cancel = AtomicBool::new(false);
+        let hash = parallaxcraft_types::ContentHash::from_bytes([1; 32]);
+        let (w, h) = (1203, 901);
+        let mask = check::synthetic_mask(w, h);
+        // RGB 8 bit, grey 16 bit, and RGB 16 bit.
+        for (bands, sixteen) in [(3u8, false), (1, true), (3, true)] {
+            let mut image = check::synthetic(w, h, bands, 5);
+            if let (true, Samples::U8(v)) = (sixteen, &image.samples) {
+                image.samples = Samples::U16(v.iter().map(|&s| u16::from(s) * 257 + 3).collect());
+            }
+            let row = (source_bytes(&image).len() / h as usize) as u64;
+            for size in [DetectionSize::Full, DetectionSize::Half, DetectionSize::Quarter] {
+                for options in [Options::default(), Options { mask: Some(&mask), local_contrast: false }] {
+                    let run = |staged| {
+                        extract_gpu(
+                            &runner,
+                            &image,
+                            Some(staged),
+                            hash,
+                            hash,
+                            FeatureLimit::Count(0),
+                            size,
+                            &options,
+                            97,
+                            &cancel,
+                        )
+                        .unwrap()
+                        .0
+                    };
+                    let whole = run(stage(&runner, &image).unwrap());
+                    let banded = stage_within(&runner, &image, row * 100).unwrap();
+                    assert!(banded.rows.len() > 8);
+                    let banded = run(banded);
+                    assert!(whole.keypoints.len() > 20, "{size:?}: {}", whole.keypoints.len());
+                    assert!(
+                        whole.keypoints == banded.keypoints && whole.descriptors == banded.descriptors,
+                        "{bands} bands, 16 bit {sixteen}, {size:?}: {} against {} key points",
+                        whole.keypoints.len(),
+                        banded.keypoints.len()
+                    );
+                }
+            }
+        }
     }
 
     /// The start size follows the CPU kernel's checks: double gives 2n − 1, each reduction

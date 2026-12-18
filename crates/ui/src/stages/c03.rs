@@ -13,8 +13,8 @@ use std::path::Path;
 use parallaxcraft_client::{Command, ProductRow, WorkflowSource};
 use parallaxcraft_commands::enabled::OUTSIDE_COUNT;
 use parallaxcraft_pipeline::info::{
-    AUTO_TERMS, BASE, C01, C02, C03, GLOBAL_ADJUSTMENT, MIN_TRACK_LENGTH, PARTITION, PRINCIPAL_POINT, START,
-    START_CONTINUE, SUBMODEL_SIZE, TERMS,
+    AUTO_TERMS, BASE, C01, C02, C03, FOCAL_LENGTH, FOCAL_LENGTH_PRIOR, GLOBAL_ADJUSTMENT, MIN_TRACK_LENGTH,
+    PARTITION, PRINCIPAL_POINT, START, START_CONTINUE, SUBMODEL_SIZE, TERMS,
 };
 
 use super::{ProductUi, StageUi, Values};
@@ -46,6 +46,8 @@ fn command_of(project: &Path, values: &Values, _: &[ProductRow], request_id: Str
         auto_terms: values.get(AUTO_TERMS).cloned(),
         min_track_length: values.get(MIN_TRACK_LENGTH).and_then(|v| v.parse().ok()),
         principal_point: values.get(PRINCIPAL_POINT).cloned(),
+        focal_length: values.get(FOCAL_LENGTH).cloned(),
+        focal_length_prior: values.get(FOCAL_LENGTH_PRIOR).filter(|_| focal_per_photo(values)).cloned(),
         start: values.get(START).cloned(),
         base: values.get(BASE).filter(|_| continued(values)).cloned(),
         partition: values.get(PARTITION).cloned(),
@@ -59,6 +61,10 @@ fn continued(values: &Values) -> bool {
     values.get(START).is_some_and(|s| s == START_CONTINUE)
 }
 
+fn focal_per_photo(values: &Values) -> bool {
+    values.get(FOCAL_LENGTH).is_some_and(|s| s == "photo")
+}
+
 /// What to do with the base is a setting of a continued orientation only; the sub-model size
 /// has no effect with the partition off.
 fn orient_inert(values: &Values) -> Vec<(&'static str, String)> {
@@ -68,6 +74,9 @@ fn orient_inert(values: &Values) -> Vec<(&'static str, String)> {
     }
     if values.get(PARTITION).is_some_and(|p| p == "off") {
         inert.push((SUBMODEL_SIZE, "no effect with partition off".into()));
+    }
+    if !focal_per_photo(values) {
+        inert.push((FOCAL_LENGTH_PRIOR, "a setting of a focal length per photo only".into()));
     }
     inert
 }
@@ -114,6 +123,10 @@ fn notes(values: &Values, products: &[ProductRow]) -> Vec<String> {
         "Principal point: one per sensor, or one per photo with the focal length and distortion shared (for \
          phones whose stabilisation moves the sensor between photos)."
             .into(),
+        "Focal length: one per sensor, or one per photo held near its sensor's by the prior (percent of it), \
+         the principal point and distortion shared (for photos taken at another focus: a phone lens changes \
+         its focal length with the focus)."
+            .into(),
         if continued(values) {
             "Start: continue orients the images that the current orientation has no pose for on it, and keeps \
              its cameras whose photo, features and sensor did not change; with no current orientation it \
@@ -159,7 +172,7 @@ pub(crate) static ORIENT: StageUi = StageUi {
     command: "images.orient",
     label: "Orient matched images",
     stage: &C03,
-    advanced: &[AUTO_TERMS, PRINCIPAL_POINT],
+    advanced: &[AUTO_TERMS, PRINCIPAL_POINT, FOCAL_LENGTH, FOCAL_LENGTH_PRIOR],
     inert: orient_inert,
     command_of,
     notes,
@@ -273,8 +286,8 @@ mod tests {
         let cmd = d.command(Path::new("/p/p"), &[], "r".into());
         // Untouched terms are not sent (each sensor keeps its saved states); the rest are.
         assert!(
-            matches!(&cmd, Ok(Command::ImagesOrient { project, terms: None, auto_terms: Some(a), min_track_length: Some(2), principal_point: Some(pp), start: Some(st), base: None, partition: Some(p), submodel_size: Some(n), global_adjustment: Some(g), request_id })
-                if project == Path::new("/p/p") && request_id == "r" && a == "on" && pp == "sensor" && st == "new" && p == "auto" && n == "auto" && g == "on"),
+            matches!(&cmd, Ok(Command::ImagesOrient { project, terms: None, auto_terms: Some(a), min_track_length: Some(2), principal_point: Some(pp), focal_length: Some(fl), focal_length_prior: None, start: Some(st), base: None, partition: Some(p), submodel_size: Some(n), global_adjustment: Some(g), request_id })
+                if project == Path::new("/p/p") && request_id == "r" && a == "on" && pp == "sensor" && fl == "sensor" && st == "new" && p == "auto" && n == "auto" && g == "on"),
             "{cmd:?}"
         );
         // The base is sent with a continued orientation only.
@@ -282,6 +295,14 @@ mod tests {
         let cmd = d.command(Path::new("/p/p"), &[], "r".into());
         assert!(matches!(&cmd, Ok(Command::ImagesOrient { base: Some(b), .. }) if b == "keep"), "{cmd:?}");
         d.set(START, "new");
+        // The prior of a focal length per photo is sent with a focal length per photo only.
+        d.set(FOCAL_LENGTH, "photo");
+        let cmd = d.command(Path::new("/p/p"), &[], "r".into());
+        assert!(
+            matches!(&cmd, Ok(Command::ImagesOrient { focal_length_prior: Some(p), .. }) if p == "0.1"),
+            "{cmd:?}"
+        );
+        d.set(FOCAL_LENGTH, "sensor");
         d.set(TERMS, "f,k1");
         d.set(MIN_TRACK_LENGTH, "3");
         let cmd = d.command(Path::new("/p/p"), &[], "r".into());

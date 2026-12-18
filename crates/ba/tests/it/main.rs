@@ -60,6 +60,8 @@ fn scene_of(spec: &Spec, model: CameraModelKind) -> (Problem, Problem) {
             component: 0,
             principal: Vector2::zeros(),
             principal_free: false,
+            focal: 0.0,
+            focal_prior: None,
         })
         .collect();
     let mut points = Vec::new();
@@ -122,13 +124,21 @@ fn ring(n: usize, radius: f64) -> Vec<Vector3<f64>> {
         .collect()
 }
 
+/// The whitened residuals of the observations, then the prior residual `focal / σ` of each
+/// free focal-length offset in camera order (the rows of [`jacobian`]).
 fn whitened(problem: &Problem) -> Option<DVector<f64>> {
     let res = residuals(problem);
-    let mut out = DVector::zeros(2 * res.len());
+    let priors: Vec<f64> =
+        problem.cameras.iter().filter_map(|c| c.focal_free().map(|sigma| c.focal / sigma)).collect();
+    let n = 2 * res.len();
+    let mut out = DVector::zeros(n + priors.len());
     for (i, (r, o)) in res.iter().zip(&problem.observations).enumerate() {
         let r = (*r)?;
         out[2 * i] = r.x / o.sigma;
         out[2 * i + 1] = r.y / o.sigma;
+    }
+    for (k, r) in priors.into_iter().enumerate() {
+        out[n + k] = r;
     }
     Some(out)
 }
@@ -153,6 +163,7 @@ fn perturbed(problem: &Problem, u: Unknown, h: f64) -> Option<Problem> {
         }
         Unknown::Point { point, axis } => p.points[point][axis] += h,
         Unknown::Principal { camera, axis } => p.cameras[camera].principal[axis] += h,
+        Unknown::Focal { camera } => p.cameras[camera].focal += h,
     }
     Some(p)
 }
@@ -190,6 +201,13 @@ fn jacobian_agrees_with_finite_differences() {
         for (j, c) in offsets.cameras.iter_mut().enumerate() {
             c.principal = Vector2::new(3.0 - j as f64, 0.5 * j as f64);
             c.principal_free = true;
+        }
+        jacobian_columns_agree(&offsets, n_terms);
+        // A focal-length offset per camera under its prior, beside the principal-point
+        // offsets (the columns of the offsets and the prior rows; f stays free).
+        for (j, c) in offsets.cameras.iter_mut().enumerate() {
+            c.focal = 4.0 - 3.0 * j as f64;
+            c.focal_prior = Some(2.0 + j as f64);
         }
         jacobian_columns_agree(&offsets, n_terms);
         // The robust gradient is exact: the reweighted `Jᵀr` against central differences of
@@ -653,6 +671,64 @@ fn principal_point_per_camera_is_recovered() {
     assert!(cov.is_ok_and(|c| c[0].poses.iter().all(|(_, m)| m.iter().all(|v| v.is_finite()))));
 }
 
+/// A focal length per camera (pxc-o8uo: a phone lens changes its focal length with its focus
+/// position, so photos taken at another focus have another f): with an offset per camera under
+/// its prior and the sensor's f free, the solve finds each camera's focal length (the sensor's
+/// plus its offset) with the rank established; one shared f leaves a residual that no shared
+/// term explains. A tight prior holds the offsets near zero.
+#[test]
+fn focal_length_per_camera_is_recovered() {
+    let spec = Spec {
+        cameras: ring(12, 5.0),
+        points: 150,
+        noise: 0.3,
+        terms: FrameTerms { f: 700.0, k1: -0.05, ..FrameTerms::default() },
+        free: vec![FrameTerm::F, FrameTerm::K1],
+        seed: 11,
+    };
+    let (truth, mut start) = scene(&spec);
+    // Four cameras at another focus: their f 1.5 % to 3 % longer.
+    let offsets: Vec<f64> =
+        (0..truth.cameras.len()).map(|j| if j % 3 == 1 { 10.5 + 1.5 * j as f64 } else { 0.0 }).collect();
+    let mut focused = truth.clone();
+    for (c, d) in focused.cameras.iter_mut().zip(&offsets) {
+        c.focal = *d;
+    }
+    let (plain, moved) = (residuals(&truth), residuals(&focused));
+    for ((o, a), b) in start.observations.iter_mut().zip(&plain).zip(&moved) {
+        if let (Some(a), Some(b)) = (a, b) {
+            o.pixel += b - a;
+        }
+    }
+    let options = SolveOptions::default();
+    let rms = |cost: f64| (cost / start.observations.len() as f64).sqrt();
+    let mut shared = start.clone();
+    let shared_report = solve(&mut shared, &options).unwrap_or_else(|e| unreachable_report(&e.to_string()));
+    let with_prior = |sigma: f64| {
+        let mut p = start.clone();
+        for c in p.cameras.iter_mut() {
+            c.focal_prior = Some(sigma);
+        }
+        let report = solve(&mut p, &options).unwrap_or_else(|e| unreachable_report(&e.to_string()));
+        (p, report)
+    };
+    let (free, report) = with_prior(20.0);
+    assert_eq!(report.stop, StopReason::Converged, "{report:?}");
+    let rank = rank_check(&free, &CheckLimits::default());
+    assert!(rank.as_ref().is_ok_and(|r| r.established), "{rank:?}");
+    let f = free.sensors[0].camera.terms().f;
+    for (j, c) in free.cameras.iter().enumerate() {
+        let err = (f + c.focal) - (700.0 + offsets[j]);
+        assert!(err.abs() < 1.5, "camera {j}: f {} against {}", f + c.focal, 700.0 + offsets[j]);
+    }
+    let (per_camera, one) = (rms(report.final_cost), rms(shared_report.final_cost));
+    assert!(per_camera < 0.35 && one > 1.5 * per_camera, "RMS {per_camera} per camera, {one} shared");
+    // A prior far tighter than the offsets: they stay small, the fit near the shared one.
+    let (tight, tight_report) = with_prior(0.01);
+    assert!(tight.cameras.iter().all(|c| c.focal.abs() < 0.1), "{:?}", tight.cameras.iter().map(|c| c.focal));
+    assert!(rms(tight_report.final_cost) > 0.8 * one);
+}
+
 /// A Huber solve with many gross outliers converges within the iteration limit: in Huber's
 /// linear zone an observation has no curvature along its residual, and plain reweighting by
 /// `ρ′` gave it some, so each step went about half the way (pxc-hbfn: the start pairs of the
@@ -938,6 +1014,8 @@ fn one_point(centres: &[Vector3<f64>]) -> Problem {
             component: 0,
             principal: Vector2::zeros(),
             principal_free: false,
+            focal: 0.0,
+            focal_prior: None,
         })
         .collect();
     let observations = (0..cameras.len())
@@ -1207,6 +1285,8 @@ fn nadir_block(path: &[Vector3<f64>], per_camera: usize, free: Vec<FrameTerm>, s
             component: 0,
             principal: Vector2::zeros(),
             principal_free: false,
+            focal: 0.0,
+            focal_prior: None,
         })
         .collect();
     let mut by_x: Vec<(f64, usize)> = path.iter().enumerate().map(|(j, c)| (c.x, j)).collect();

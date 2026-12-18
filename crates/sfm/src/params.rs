@@ -144,6 +144,17 @@ pub struct Params {
     /// sensor.
     #[serde(default)]
     pub principal_point_per_image: bool,
+    /// Step setting `focal_length` = `photo`: each image has its own focal length, the principal
+    /// point and distortion its sensor's (a phone lens changes its focal length with its focus
+    /// position: photos focused nearer have a longer f; pxc-o8uo). Where a solve frees a
+    /// sensor's f, it frees each image's offset from it too, under a prior about the sensor's
+    /// f of standard deviation [`Params::focal_length_prior`]. Off, one focal length per sensor.
+    #[serde(default)]
+    pub focal_length_per_image: bool,
+    /// The prior of an image's own focal length ([`Params::focal_length_per_image`]): the
+    /// standard deviation of its offset from its sensor's f, as a fraction of that f.
+    #[serde(default = "focal_length_prior")]
+    pub focal_length_prior: f64,
     /// The kept-base check of a continued run under `base` = `keep` (plans/fv/sparse.md §5.5
     /// "Kept-base check"): a kept camera with at least this many base support observations on
     /// changed tracks (Proposal: 10) disagrees with the added images when more than
@@ -231,6 +242,8 @@ impl Default for Params {
             start_again: true,
             uncertainty_ratio_cap: 1000.0,
             principal_point_per_image: false,
+            focal_length_per_image: false,
+            focal_length_prior: focal_length_prior(),
             kept_base_min_observations: 10,
             kept_base_failing_share: 0.30,
             link: LinkParams::default(),
@@ -383,6 +396,13 @@ fn yes() -> bool {
 
 fn thousand() -> f64 {
     1000.0
+}
+
+/// The default prior of an image's own focal length: 0.1 % of its sensor's f. Measured (pxc-o8uo,
+/// sensor -> photo): at 0.1 % the refocused close-ups of phone-42-checker keep their own f and the
+/// synthetic truth sets lose least (0.5 % worsened ring24 rotations 0.007 -> 0.125 deg).
+fn focal_length_prior() -> f64 {
+    0.001
 }
 
 fn two() -> usize {

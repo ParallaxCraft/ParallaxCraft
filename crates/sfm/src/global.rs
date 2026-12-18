@@ -273,6 +273,7 @@ fn part(
         references: vec![images[held]],
         points: BTreeMap::new(),
         principal: BTreeMap::new(),
+        focal: BTreeMap::new(),
     };
     revive_points(ctx, &mut recon);
     // The hard criteria of a start, on the part (plans/fv/sparse.md §5.5 "Start pair").

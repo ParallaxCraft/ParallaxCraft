@@ -50,8 +50,17 @@
 //! gives no false sheet when thinner; a ledge 4 voxels above a floor is not bridged (3 before the
 //! robust value of disagreeing voxels, pxc-qojm). The support
 //! rule with 2 and with 3 images gave the same surfaces (the box is seen by 10 cameras, every
-//! patch kept had at least 5); phase 2 (M5-06) compares them with filtered depth and makes the
-//! choice.
+//! patch kept had at least 5).
+//!
+//! **T-SURF-0 phase 2** (M5-06, pxc-romm, 2026-12-18; the trial `t_surf_0_phase2` of
+//! `parallaxcraft-eval`, the manifest's `[phase2.*]` tables). The same scenes rendered as photos,
+//! through our depth stage with its defaults (and with exact depth through the same filter), meshed
+//! by the default method D and judged by an evaluator that never calls this crate. A wall keeps
+//! both sides from 4 target voxels (1.5 footprints each) at every orientation and lattice offset.
+//! Method D bridges the ledge at every gap tried, 2.5 to 8 voxels: a sheet hangs from the ledge's
+//! depth edge to the floor, mostly in space that two or more cameras see through (pxc-6lm2). On
+//! the box, D's finest cell is 1.2 target voxels. Option A's support rule was not compared again:
+//! the trial judges the product's method.
 //!
 //! **Selection and topology** ([`select`]). The threshold (1 to 255, inclusive) keeps the
 //! candidate patches whose support reaches it. The kept faces are checked: an edge has at most

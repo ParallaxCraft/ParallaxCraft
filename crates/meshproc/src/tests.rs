@@ -161,7 +161,7 @@ fn tiled(
     v: Option<&ConvexVolume>,
     _: &dyn Fn() -> bool,
 ) -> Result<Outcome, DecimateError> {
-    decimate_tiled_with(m, budget, v, &|| false, 24)
+    decimate_tiled_with(m.clone(), budget, v, &|| false, 24)
 }
 
 #[test]
@@ -246,9 +246,10 @@ fn cases(decimate: Method) {
     }
 
     // Nothing leaves the work volume: a box whose top is at the apex of a bump. Without the
-    // volume, collapses put vertices above the apex (so the case can fail).
+    // volume, the ordered pass puts vertices above the apex (so the case can fail; the tiles of
+    // a few faces keep their new vertices inside their boxes and need not).
     let cap = sheet(16, 16, 1.0, 1.0, 0, bump(0.2));
-    let unbound = decimated(decimate(&cap, 30, None, NEVER).unwrap());
+    let unbound = decimated(crate::decimate::decimate(&cap, 30, None, NEVER).unwrap());
     assert!(
         unbound.mesh.positions.iter().any(|p| p[2] > 0.2 + 1e-9),
         "the case does not provoke leaving the box"
@@ -462,4 +463,17 @@ fn conditioning_bounds_agree_with_eigenvalues() {
         if fast { well += 1 } else { ill += 1 }
     }
     assert!(well > 1000 && ill > 1000 && decided > 10_000, "{well} well, {ill} ill of 20000");
+}
+
+/// The quota rounds of the tiled method end at the budget: each tile removes its share and at
+/// most one face more, and the last rounds run the tiles in turn to the need, so the result is
+/// not far under the budget (a share of the need given twice, or shares summing over it, would
+/// be).
+#[test]
+fn tiled_quota_rounds_end_at_the_budget() {
+    let src = sheet(24, 24, 1.0, 1.0, 0, bump(0.3));
+    for budget in [800u64, 301, 97] {
+        let d = decimated(decimate_tiled_with(src.clone(), budget, None, &|| false, 64).unwrap());
+        assert!(d.report.faces <= budget && d.report.faces + 2 >= budget, "{:?}", d.report);
+    }
 }

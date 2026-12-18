@@ -433,6 +433,7 @@ impl EngineClient for ConfinedClient {
             Query::OrthomosaicRegion { project, .. } => ("orthomosaic.region", project),
             Query::ProductsList { project } => ("products.list", project),
             Query::SurfaceMesh { project, .. } => ("surface.mesh", project),
+            Query::SurfaceTiles { project, .. } => ("surface.tiles", project),
             Query::OrientationPoints { project, .. } => ("orientation.points", project),
             Query::OrientationReview { project, .. } => ("orientation.review", project),
             Query::OrientationCameras { project, .. } => ("orientation.cameras", project),

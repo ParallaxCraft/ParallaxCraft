@@ -255,6 +255,7 @@ fn with_base(input: &SfmInput, c: usize, r: &mut ReconRecord) {
     let sensor_of: BTreeMap<u32, usize> = input.images.iter().map(|i| (i.id, i.sensor)).collect();
     let mut poses: BTreeMap<u32, parallaxcraft_types::Pose> = r.poses.iter().copied().collect();
     let mut principal: BTreeMap<u32, [f64; 2]> = r.principal.iter().copied().collect();
+    let mut focal: BTreeMap<u32, f64> = r.focal.iter().copied().collect();
     let mut sensors: BTreeMap<usize, parallaxcraft_types::sensor::FrameTerms> =
         r.sensors.iter().copied().collect();
     let mut images: BTreeSet<u32> = r.images.iter().copied().collect();
@@ -272,6 +273,9 @@ fn with_base(input: &SfmInput, c: usize, r: &mut ReconRecord) {
         if cam.principal != [0.0, 0.0] {
             principal.insert(cam.image, cam.principal);
         }
+        if cam.focal != 0.0 {
+            focal.insert(cam.image, cam.focal);
+        }
     }
     if let Some(reference) = b.reference.filter(|i| poses.contains_key(i)) {
         r.reference = Some(reference);
@@ -279,6 +283,7 @@ fn with_base(input: &SfmInput, c: usize, r: &mut ReconRecord) {
     r.not_oriented.retain(|(i, _)| !poses.contains_key(i));
     r.poses = poses.into_iter().collect();
     r.principal = principal.into_iter().collect();
+    r.focal = focal.into_iter().collect();
     r.sensors = sensors.into_iter().collect();
     r.images = images.into_iter().collect();
 }
@@ -604,6 +609,7 @@ pub fn merge(
             }
             r.points.retain(|_, p| p.active.len() >= 2);
             r.principal.retain(|i, _| r.poses.contains_key(i));
+            r.focal.retain(|i, _| r.poses.contains_key(i));
             if r.poses.is_empty() {
                 continue;
             }
@@ -646,6 +652,7 @@ pub fn merge(
                 reference: None,
                 points: vec![],
                 principal: vec![],
+                focal: vec![],
                 start: first.start.clone(),
                 not_oriented: not_oriented.into_iter().collect(),
                 growth: None,
@@ -703,6 +710,7 @@ pub fn merge(
                 })
                 .collect(),
             principal: merged.principal_record(),
+            focal: merged.focal_record(),
             start: parts[moved[0].0].start.clone(),
             not_oriented: not_oriented.into_iter().collect(),
             growth: None,
@@ -781,6 +789,11 @@ pub fn hold_calibration(input: &SfmInput, params: &Params, parts: &mut [ReconRec
                     *d += Vector2::new(own.cx - group.cx, own.cy - group.cy);
                 }
             }
+            for (i, d) in recon.focal.iter_mut() {
+                if ctx.image_sensor.get(i) == Some(s) {
+                    *d += own.f - group.f;
+                }
+            }
             *cam = *c;
         }
         if !differs {
@@ -797,6 +810,7 @@ pub fn hold_calibration(input: &SfmInput, params: &Params, parts: &mut [ReconRec
         r.sensors = recon.cameras.iter().map(|(s, c)| (*s, *c.terms())).collect();
         r.poses = recon.poses.iter().map(|(i, p)| (*i, *p)).collect();
         r.principal = recon.principal_record();
+        r.focal = recon.focal_record();
         for p in &mut r.points {
             if let Some(x) = points.get(&(p.track, p.component)) {
                 p.x = *x;

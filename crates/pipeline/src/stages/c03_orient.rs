@@ -113,8 +113,9 @@ use super::c01_ingest::{Inventory, read_inventory};
 use super::c02_match::read_matches;
 use super::method_values;
 use crate::info::{
-    AUTO_TERMS, BASE, BASE_ADJUST, BASE_KEEP, C03 as INFO, GLOBAL_ADJUSTMENT, MIN_TRACK_LENGTH, PARTITION,
-    PRINCIPAL_POINT, START, START_CONTINUE, SUBMODEL_SIZE, TERM_WORDS, TERMS, VERIFY_AGAIN, word_set,
+    AUTO_TERMS, BASE, BASE_ADJUST, BASE_KEEP, C03 as INFO, FOCAL_LENGTH, FOCAL_LENGTH_PRIOR,
+    GLOBAL_ADJUSTMENT, MIN_TRACK_LENGTH, PARTITION, PRINCIPAL_POINT, START, START_CONTINUE, SUBMODEL_SIZE,
+    TERM_WORDS, TERMS, VERIFY_AGAIN, word_set,
 };
 use crate::sizing::Room;
 use crate::stage::{
@@ -126,7 +127,7 @@ use crate::workflow::TIE_POINT_LIMIT;
 
 /// The version of the three kinds: the method of `parallaxcraft-sfm`, its parameters, and the
 /// checks. Raise it when any of them changes.
-pub const KERNEL_VERSION: u32 = 41;
+pub const KERNEL_VERSION: u32 = 42;
 /// The reservation of a segment of either chain: its poses, points and solves run side by side,
 /// with the same result on any number of threads, so it declares the whole node
 /// ([`Resources::TASK_PARALLEL`]; plans/fv/platform.md §3.10 rule 4). The chains of a block of
@@ -1330,6 +1331,11 @@ pub struct Settings {
     pub min_track_length: usize,
     /// Each image has its own principal point (`principal_point` = `photo`).
     pub principal_point_per_image: bool,
+    /// Each image has its own focal length (`focal_length` = `photo`).
+    pub focal_length_per_image: bool,
+    /// The prior of an image's own focal length, percent of its sensor's, in canonical text
+    /// (`focal_length_prior`).
+    pub focal_length_prior: String,
     /// `start` = `continue`: the published orientation is the base of the run.
     pub continued: bool,
     /// `base` = `adjust`: a continued run adjusts every image (else it keeps its base).
@@ -1380,6 +1386,8 @@ impl Settings {
         let auto = text(AUTO_TERMS)?.unwrap_or_else(|| default(AUTO_TERMS));
         let min = text(MIN_TRACK_LENGTH)?.unwrap_or_else(|| default(MIN_TRACK_LENGTH));
         let principal = text(PRINCIPAL_POINT)?.unwrap_or_else(|| default(PRINCIPAL_POINT));
+        let focal = text(FOCAL_LENGTH)?.unwrap_or_else(|| default(FOCAL_LENGTH));
+        let focal_prior = text(FOCAL_LENGTH_PRIOR)?.unwrap_or_else(|| default(FOCAL_LENGTH_PRIOR));
         let start = text(START)?.unwrap_or_else(|| default(START));
         let base = text(BASE)?.unwrap_or_else(|| default(BASE));
         let partition = text(PARTITION)?.unwrap_or_else(|| default(PARTITION));
@@ -1400,6 +1408,8 @@ impl Settings {
             },
             global_adjustment: global == "on",
             principal_point_per_image: principal == "photo",
+            focal_length_per_image: focal == "photo",
+            focal_length_prior: focal_prior,
             terms,
             auto_terms: auto == "on",
             min_track_length: min
@@ -1419,11 +1429,19 @@ impl Settings {
                 PRINCIPAL_POINT.to_string(),
                 if self.principal_point_per_image { "photo" } else { "sensor" }.to_string(),
             ),
+            (
+                FOCAL_LENGTH.to_string(),
+                if self.focal_length_per_image { "photo" } else { "sensor" }.to_string(),
+            ),
             (PARTITION.to_string(), self.partition.word().to_string()),
             (SUBMODEL_SIZE.to_string(), self.submodel_size.map_or("auto".to_string(), |n| n.to_string())),
             (GLOBAL_ADJUSTMENT.to_string(), if self.global_adjustment { "on" } else { "off" }.to_string()),
             (VERIFY_AGAIN.to_string(), if self.verify_again { "on" } else { "off" }.to_string()),
         ]);
+        // The prior only matters, and is only a parameter, with a focal length per photo.
+        if self.focal_length_per_image {
+            out.insert(FOCAL_LENGTH_PRIOR.to_string(), self.focal_length_prior.clone());
+        }
         if let Some(terms) = &self.terms {
             let words: Vec<&str> = terms.iter().map(|t| TERM_WORDS[t.index()]).collect();
             let text = if words.is_empty() { crate::info::NO_WORDS.to_string() } else { words.join(",") };
@@ -1440,6 +1458,8 @@ impl Settings {
             auto_terms: self.auto_terms,
             min_track_length: self.min_track_length,
             principal_point_per_image: self.principal_point_per_image,
+            focal_length_per_image: self.focal_length_per_image,
+            focal_length_prior: self.focal_length_prior.parse::<f64>().map_or(0.001, |p| p / 100.0),
             submodel_size: if self.partition == PartitionMode::Off {
                 0
             } else {
@@ -3495,6 +3515,7 @@ fn component_of(
             height: i.height,
             pose: p.pose,
             principal: p.principal,
+            focal: p.focal,
             features: i.features,
         });
     }
@@ -3889,6 +3910,7 @@ mod tests {
             reference: Some(1),
             points: points[..10].to_vec(),
             principal: vec![],
+            focal: vec![],
             start: None,
             not_oriented: vec![(9, "no_start".into())],
             growth: None,
@@ -3925,6 +3947,7 @@ mod tests {
             references: vec![1],
             points: state_points,
             principal: vec![(2, [0.5, -0.25])],
+            focal: vec![(2, 1.5)],
             not_oriented: vec![],
             solves: vec![],
             kept_out: vec![(4, 1), (8, 2)],

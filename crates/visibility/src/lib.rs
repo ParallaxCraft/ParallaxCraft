@@ -25,6 +25,20 @@
 //! are in it ("all geometry of the component" means the one bound surface, never the union of
 //! the stored surfaces, so a full surface never hides its decimated copy).
 //!
+//! The index is our own (M5-07, T-IDX-0 of plans/fv/platform.md §3.2.6, 2026-12-17): the `bvh`
+//! crate (0.11.0) as the broad phase gave the same hits with this crate's triangle test and tie
+//! rule, its first-hit queries 1.2 to 1.6 times faster (an SAH tree) at 3.4 to 4.2 times the
+//! build's peak memory, and it was not adopted: it does not build for the web target, and it
+//! brings a second `nalgebra` and `rand`. The node layout here is also the device's
+//! ([`gpu`]).
+//!
+//! # The broad test
+//!
+//! [`reach`] is the conservative test of which cameras may see a part of the surface, from the
+//! part's ball and normal cone and the camera's valid region (a fisheye's passes 90°): the vertex
+//! colours cull their tiles and blocks with it, the orthomosaic its rectangles (dense §5.13
+//! "Visibility budget").
+//!
 //! # Ray tests
 //!
 //! A face is tested from both sides (Möller and Trumbore 1997, the ray–triangle test with
@@ -457,17 +471,45 @@ impl SurfaceIndex {
         t_min: f64,
         t_max: f64,
     ) -> Option<Hit> {
+        if self.nodes.is_empty() || t_min.partial_cmp(&t_max).is_none_or(|o| o.is_gt()) {
+            return None;
+        }
+        // The same hit as the visit of every hit: the least `t`, of equal `t` the lowest face. The
+        // range shrinks to the best `t` found (a box that holds only `t` above it, or a face
+        // there, cannot change the result; the tests are inclusive, so equal `t` is kept), and the
+        // child whose box centre is nearer along the ray goes first (pxc-oj58).
         let mut best: Option<Hit> = None;
-        self.for_each_hit(origin, dir, t_min, t_max, |h| {
-            let better = match best {
-                None => true,
-                Some(b) => h.t < b.t || (h.t == b.t && h.face < b.face),
-            };
-            if better {
-                best = Some(h);
+        let mut reach = t_max;
+        let inv = dir.map(|d| 1.0 / d);
+        let mut stack = vec![0usize];
+        while let Some(i) = stack.pop() {
+            let node = self.nodes[i];
+            if !slab(&node, origin, &inv, t_min, reach) {
+                continue;
             }
-            true
-        });
+            if node.count == 0 {
+                let (l, r) = (node.first as usize, node.right as usize);
+                let along = |n: &Node| (0..3).map(|k| (n.min[k] + n.max[k]) * dir[k]).sum::<f64>();
+                if along(&self.nodes[l]) <= along(&self.nodes[r]) {
+                    stack.push(r);
+                    stack.push(l);
+                } else {
+                    stack.push(l);
+                    stack.push(r);
+                }
+                continue;
+            }
+            for &f in &self.order[node.first as usize..(node.first + node.count) as usize] {
+                if let Some(t) = self.intersect(f, origin, dir)
+                    && t >= t_min
+                    && t <= reach
+                    && best.is_none_or(|b| t < b.t || (t == b.t && f < b.face))
+                {
+                    best = Some(Hit { face: f, t });
+                    reach = t;
+                }
+            }
+        }
         best
     }
 
@@ -534,6 +576,7 @@ fn slab(node: &Node, origin: &Vector3<f64>, inv: &Vector3<f64>, t_min: f64, t_ma
 
 pub mod gpu;
 pub mod rays;
+pub mod reach;
 
 #[cfg(test)]
 mod tests;

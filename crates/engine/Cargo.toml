@@ -25,6 +25,8 @@ parallaxcraft-jobs.workspace = true
 parallaxcraft-meta.workspace = true
 parallaxcraft-pipeline = { workspace = true, features = ["adapters"] }
 parallaxcraft-pointcloud = { path = "../pointcloud" }
+# The display tree of a surface for the 3D view (surface.tiles).
+parallaxcraft-meshproc = { path = "../meshproc" }
 parallaxcraft-project.workspace = true
 # The region rectangle of the orthomosaic reader (orthomosaic.region).
 parallaxcraft-raster = { path = "../raster" }
@@ -44,7 +46,7 @@ tracing.workspace = true
 [dev-dependencies]
 craft-jpeg.workspace = true
 parallaxcraft-synth.workspace = true
-craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }  # the craft-libs rev of the workspace
+craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "6ed339bcb8d39c588227073c6c4901ff0d227b34" }  # the craft-libs rev of the workspace
 nalgebra.workspace = true
 parallaxcraft-image.workspace = true
 parallaxcraft-pipeline = { workspace = true, features = ["adapters", "test-stages"] }

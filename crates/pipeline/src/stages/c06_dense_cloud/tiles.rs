@@ -147,9 +147,8 @@ pub struct GpuSizes {
 /// quarter of that for a batch of maps or of photos and a quarter for a slab buffer's share of a
 /// slab; the slabs that stay on the device between batches take half the task (the task sets
 /// that from its GPU memory), the last quarter is for the tables and what the estimate misses.
-/// A batch of maps holds at most half `threads` layers of `view_pixels` (pxc-g5f7: the support
-/// step holds two waves of a map a thread and the batch being formed, [`FuseShape::steps`]; a
-/// larger batch adds maps on the host), and a batch of photos, whose host part follows its
+/// A batch of maps holds at most half `threads` layers of `view_pixels` (pxc-g5f7; the support
+/// step holds a few batches on the host, [`FuseShape::steps`]), and a batch of photos, whose host part follows its
 /// device bytes, at most an eighth of `room`. `None` for a node without a GPU.
 pub fn gpu_sizes(
     node: &parallaxcraft_types::Resources,
@@ -207,10 +206,20 @@ pub const STEP_SLACK: [u64; FUSE_STEPS] = [448 << 20, 704 << 20, 1600 << 20, 2 <
 /// grouping what the allocator keeps of them.
 pub const GATHER_MAP_BYTES_PER_PIXEL: u64 = 66;
 pub const GROUP_MAP_BYTES_PER_PIXEL: u64 = 17;
-/// The support holds two waves of a map a thread and the batch being formed (`2·max(T, L) + L`
-/// maps of `T` threads and `L` layers a batch), for each pixel of their footprints; on the CPU two
-/// waves.
+/// The CPU support holds two waves of maps, a map a thread, for each pixel of their footprints.
 pub const SUPPORT_MAP_BYTES_PER_PIXEL: u64 = 52;
+/// The GPU support holds its maps packed (9 bytes a pixel, pxc-oii8) in batches of
+/// [`GpuSizes::batch_bytes`], each laid out at its largest map, and reads the next wave of them
+/// until it holds a batch's bytes (pxc-fftv): the batches that run, the one being formed, the wave
+/// being read and the staging of a batch, whatever the tile's footprints. Bytes held for each
+/// byte of a batch; and, for each pixel of a wave of footprints (a map a thread), a map as its
+/// reader reads and packs it. Fitted on 15 gopro-415 tiles (6.7 to 25.8 M samples) replayed with
+/// the GPU sizes and threads of nodes of 8, 12, 37.2 and 117 GiB, the step's high-water mark
+/// against `5·batch + 48·wave` with the per-sample and per-cube bytes above: at most 0.89 of it
+/// (pxc-q6n9, kit /data/pxc-bench/q6n9-kit; the former `52·(2·max(T, L) + L)` footprints were 0.45
+/// to 1.40 on them: past its declaration where a 117 GiB node's batches outgrew the footprints).
+pub const SUPPORT_GPU_BATCHES: u64 = 5;
+pub const SUPPORT_GPU_READ_BYTES_PER_PIXEL: u64 = 48;
 /// The colour holds its photo batches: host bytes `PHOTO_HOST_NUM / PHOTO_HOST_DEN` of the
 /// device's (the decoded parts, in linear light, and as texels).
 pub const PHOTO_HOST_NUM: u64 = 8;
@@ -233,11 +242,10 @@ impl FuseShape {
         let threads = self.threads.max(1);
         let wave = consecutive(footprints, threads);
         let (support, colour) = match self.gpu {
-            Some(g) => {
-                let layers = (g.batch_bytes / (MAP_TEXEL_BYTES * self.view_pixels.max(1))).max(1);
-                let maps = consecutive(footprints, 2 * threads.max(layers) + layers);
-                (SUPPORT_MAP_BYTES_PER_PIXEL * maps, g.photo_bytes * PHOTO_HOST_NUM / PHOTO_HOST_DEN)
-            }
+            Some(g) => (
+                SUPPORT_GPU_BATCHES * g.batch_bytes + SUPPORT_GPU_READ_BYTES_PER_PIXEL * wave,
+                g.photo_bytes * PHOTO_HOST_NUM / PHOTO_HOST_DEN,
+            ),
             // The CPU kernel holds a wave of maps, and a photo a thread.
             None => (
                 SUPPORT_MAP_BYTES_PER_PIXEL * consecutive(footprints, 2 * threads),

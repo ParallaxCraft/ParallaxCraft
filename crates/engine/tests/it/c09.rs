@@ -160,8 +160,7 @@ fn full_surface(h: &mut StageHarness, dir: &Path, s: &TestScene, status: Solutio
             pose: view_geometry(&c.physical(), c.pose, 0).unwrap().pose,
         })
         .collect();
-    let cameras =
-        ColourCameras { frame: frame(1), level: 0, cameras, undecodable: vec![], other_lens: vec![] };
+    let cameras = ColourCameras { frame: frame(1), level: 0, cameras, undecodable: vec![] };
     let cameras = put_json(store, &scope, CAMERAS_KIND, &cameras, &Names::NONE).unwrap();
     let limits = match status {
         SolutionStatus::Partial => {

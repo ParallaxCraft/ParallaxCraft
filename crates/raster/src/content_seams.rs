@@ -24,7 +24,8 @@
 //! every term a whole number of [`UNIT`] per stop:
 //!
 //! - `D_P(l) = seam_stay · k · 4^s · loss`, the loss of image `l` at P: its mean score less the
-//!   start image's, over the score's height error ([`crate::SCORE_HEIGHT_ERROR`] output pixels),
+//!   start image's, over the score's height error ([`crate::CONTENT_SCORE_HEIGHT_ERROR`] output
+//!   pixels, the score's with these seams),
 //!   at least 0, at most [`LOSS_MAX`]. The score of the default seams is the plan error of a
 //!   sample in output pixels, `hypot(e · t, max(r, 1))`; over `e` it is the tangent `t` of the
 //!   nadir score where the photo resolves the output pixel, a number with no unit.
@@ -505,7 +506,7 @@ impl Prepared {
                     if c.valid == observed && c.valid > 0 {
                         wanted.push((c.image, out.allowed.len() as u32, x, y));
                     }
-                    let loss = (mean_score(c) - start_score) / crate::SCORE_HEIGHT_ERROR;
+                    let loss = (mean_score(c) - start_score) / crate::CONTENT_SCORE_HEIGHT_ERROR;
                     let loss = if loss.is_nan() { LOSS_MAX } else { loss.clamp(0.0, LOSS_MAX) };
                     let data = (stay * loss * UNIT as f64).round() as i64;
                     out.allowed.push(Allowed { image: c.image, feature: None, data });

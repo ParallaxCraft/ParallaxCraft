@@ -34,6 +34,24 @@ pub struct CameraBlock {
     /// pose). Free offsets together with a free cx or cy of their sensor leave a null
     /// direction (their mean against the sensor's term): the caller holds one of the two.
     pub principal_free: bool,
+    /// The focal-length offset of this image, pixels: added to its sensor's f, so the image's
+    /// focal length is the sensor's plus this (a focal length per image, the principal point
+    /// and distortion its sensor's: a phone lens changes its focal length with its focus
+    /// position, pxc-o8uo). Zero for the sensor's focal length.
+    pub focal: f64,
+    /// The prior of the focal-length offset: its standard deviation, pixels, about zero (the
+    /// sensor's f). `Some` adjusts the offset under that prior (ignored for a fixed camera,
+    /// whose offset is held with its pose); `None` holds it. The prior is one more residual
+    /// `focal / σ` of the cost, so free offsets and a free f of their sensor leave no null
+    /// direction.
+    pub focal_prior: Option<f64>,
+}
+
+impl CameraBlock {
+    /// The prior standard deviation of the focal-length offset when the offset is adjusted.
+    pub fn focal_free(&self) -> Option<f64> {
+        self.focal_prior.filter(|s| !self.fixed && s.is_finite() && *s > 0.0)
+    }
 }
 
 /// An image observation of a point.
@@ -90,11 +108,17 @@ pub(crate) enum CameraRole {
 pub(crate) struct Layout {
     pub roles: Vec<CameraRole>,
     /// The first reduced index of each camera's parameters: its pose unknowns
-    /// (`pose_width`), then its two principal-point offsets when they are free.
+    /// (`pose_width`), then its two principal-point offsets when they are free, then its
+    /// focal-length offset when it is free.
     pub camera_offset: Vec<usize>,
     pub camera_width: Vec<usize>,
     /// The pose unknowns of each camera (0, 5 or 6), the first of its `camera_width`.
     pub pose_width: Vec<usize>,
+    /// The reduced index of each camera's first principal-point offset, when they are free.
+    pub principal_at: Vec<Option<usize>>,
+    /// The reduced index of each camera's focal-length offset and its prior standard deviation,
+    /// when it is free.
+    pub focal_at: Vec<Option<(usize, f64)>>,
     pub sensor_offset: Vec<usize>,
     /// Indices of the free terms in [`FrameTerm::ALL`] order.
     pub sensor_free: Vec<Vec<usize>>,
@@ -290,13 +314,23 @@ impl Layout {
         let mut camera_offset = Vec::with_capacity(roles.len());
         let mut camera_width = Vec::with_capacity(roles.len());
         let mut pose_width = Vec::with_capacity(roles.len());
+        let mut principal_at = Vec::with_capacity(roles.len());
+        let mut focal_at = Vec::with_capacity(roles.len());
         for (r, c) in roles.iter().zip(&problem.cameras) {
             let pw = match r {
                 CameraRole::Held => 0,
                 CameraRole::Free => 6,
                 CameraRole::Scale { .. } => 5,
             };
-            let w = pw + if c.principal_free && !c.fixed { 2 } else { 0 };
+            let mut w = pw;
+            principal_at.push((c.principal_free && !c.fixed).then(|| {
+                w += 2;
+                offset + pw
+            }));
+            focal_at.push(c.focal_free().map(|sigma| {
+                w += 1;
+                (offset + w - 1, sigma)
+            }));
             camera_offset.push(offset);
             camera_width.push(w);
             pose_width.push(pw);
@@ -347,6 +381,8 @@ impl Layout {
             camera_offset,
             camera_width,
             pose_width,
+            principal_at,
+            focal_at,
             sensor_offset,
             sensor_free,
             reduced: offset,

@@ -10,6 +10,7 @@ use parallaxcraft_types::Pose;
 use parallaxcraft_visibility::rays::{Facing, FrontHits, OrientedBox, Ray};
 use parallaxcraft_visibility::{Seen, SurfaceIndex};
 
+use crate::focus::CameraFocus;
 use crate::grid::{PlanFrame, Volume};
 
 /// Which face of a plan ray is the top surface (crate document, "The top surface"; the step
@@ -113,6 +114,12 @@ pub struct Scene<'a> {
     pub cameras: &'a [Camera],
     /// Which face is the top of a plan ray.
     pub top_surface: TopSurface,
+    /// The focus of the cameras' photos, which the score's resolution takes ([`crate::focus`]);
+    /// none: every photo counts as sharp.
+    pub focus: Option<&'a CameraFocus>,
+    /// The height error of the score, output pixels ([`crate::SCORE_HEIGHT_ERROR`], or
+    /// [`crate::CONTENT_SCORE_HEIGHT_ERROR`] with the seams moved by image content).
+    pub height_error: f64,
     /// The model z above the volume where the plan rays start, and their length.
     ray_start: f64,
     ray_length: f64,
@@ -142,6 +149,8 @@ impl<'a> Scene<'a> {
             volume,
             cameras,
             top_surface: TopSurface::default(),
+            focus: None,
+            height_error: crate::SCORE_HEIGHT_ERROR,
             ray_start: hi.z + margin,
             ray_length: hi.z - lo.z + 2.0 * margin,
         }
@@ -151,6 +160,27 @@ impl<'a> Scene<'a> {
     pub fn with_top_surface(mut self, top_surface: TopSurface) -> Self {
         self.top_surface = top_surface;
         self
+    }
+
+    /// The same scene with the focus of the photos ([`crate::focus`]).
+    pub fn with_focus(mut self, focus: Option<&'a CameraFocus>) -> Self {
+        self.focus = focus;
+        self
+    }
+
+    /// The same scene with another height error of the score ([`Scene::by_score`]).
+    pub fn with_height_error(mut self, height_error: f64) -> Self {
+        self.height_error = height_error;
+        self
+    }
+
+    /// The factor of camera `c`'s resolution at a point for its photo's blur there
+    /// ([`CameraFocus::factor`]; 1 without the focus).
+    pub fn focus_factor(&self, c: usize, point: &Vector3<f64>) -> f64 {
+        self.focus.map_or(1.0, |f| {
+            let cam = &self.cameras[c];
+            f.factor(c, (cam.rotation() * point + cam.pose.translation).z)
+        })
     }
 
     /// The faces that a plan ray takes as hits.
@@ -226,33 +256,50 @@ impl<'a> Scene<'a> {
 
     /// The cameras by score at a top point (crate document, "Colour"), for an output pixel of
     /// `pixel` model units: the plan error of the camera's sample in output pixels,
-    /// `hypot(e · t, max(r, 1))` with `e` the height error of
-    /// [`crate::SCORE_HEIGHT_ERROR`]. `t` is the tangent of the view ray's angle
-    /// from up (the plan distance from the point to the camera over the camera's height above
-    /// the point): the plan shift per unit of height error of the surface. `r` is the plan
+    /// `hypot(e · t, max(r, 1))` with `e` the scene's height error ([`Scene::height_error`]). `t` is the plan shift of the sample per unit of error of
+    /// the surface along `normal` (the unit normal of the smoothed slope, [`Scene::slope_normal`]
+    /// on the lattice of [`crate::NORMAL_STEP`]): the plan distance from the point to the camera
+    /// over the camera's distance from the slope's plane, the tangent of the view ray's angle
+    /// from up on a level surface. `r` is the plan
     /// length of one photo pixel ([`Scene::plan_pixel`] on the plane of `tangents`, the smoothed
     /// slope of [`Slopes`]) over the output pixel: a photo coarser
     /// than the output, or one that sees the face at a grazing angle, smears it. A camera level
     /// with the point or below it, or behind the face, comes last. A top face that faces down
     /// (`topmost`) is seen from below, so there down takes the place of up. Exact ties by the
     /// lower image id. `cams` are indices into the cameras.
-    pub fn by_score(&self, top: &Top, tangents: &Matrix3x2<f64>, cams: &[usize], pixel: f64) -> Vec<usize> {
-        let mut ranked = self.ranked(top, tangents, cams, pixel);
+    pub fn by_score(
+        &self,
+        top: &Top,
+        tangents: &Matrix3x2<f64>,
+        normal: &Vector3<f64>,
+        cams: &[usize],
+        pixel: f64,
+    ) -> Vec<usize> {
+        let mut ranked = self.ranked(top, tangents, normal, cams, pixel);
         std::iter::from_fn(|| ranked.next(self)).collect()
     }
 
     /// The cameras of [`Scene::by_score`] one at a time ([`Ranked`]): the same order, with the
     /// resolution of a camera worked out only when it can still come next.
-    pub fn ranked(&self, top: &Top, tangents: &Matrix3x2<f64>, cams: &[usize], pixel: f64) -> Ranked {
+    pub fn ranked(
+        &self,
+        top: &Top,
+        tangents: &Matrix3x2<f64>,
+        normal: &Vector3<f64>,
+        cams: &[usize],
+        pixel: f64,
+    ) -> Ranked {
         let up = self.frame.up();
         let up = if top.normal.dot(&up) < 0.0 { -up } else { up };
+        let normal = if normal.dot(&up) < 0.0 { -normal } else { *normal };
         let mut by_bound: Vec<(f64, f64, u64, usize)> = cams
             .iter()
             .map(|&c| {
                 let v = self.cameras[c].centre() - top.point;
                 let height = up.dot(&v);
-                let shift = if height > 0.0 {
-                    crate::SCORE_HEIGHT_ERROR * (v - up * height).norm() / height
+                let across = normal.dot(&v);
+                let shift = if height > 0.0 && across > 0.0 {
+                    self.height_error * (v - up * height).norm() / across
                 } else {
                     f64::INFINITY
                 };
@@ -261,6 +308,12 @@ impl<'a> Scene<'a> {
             .collect();
         by_bound.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
         Ranked { top: *top, tangents: *tangents, pixel, by_bound, next: 0, keyed: BinaryHeap::new() }
+    }
+
+    /// The internal unit normal, on the side of up, of a surface of plan gradient `g` (dz/dx,
+    /// dz/dy of the model).
+    pub fn slope_normal(&self, g: [f64; 2]) -> Vector3<f64> {
+        self.frame.q() * Vector3::new(-g[0], -g[1], 1.0).normalize()
     }
 
     /// The internal directions of a unit step of plan x and of plan y on a surface of plan
@@ -365,7 +418,9 @@ impl Ranked {
             self.next += 1;
             let key = if bound.is_finite() {
                 match scene.plan_pixel(c, &self.top, &self.tangents) {
-                    Some(r) => shift.hypot((r / self.pixel).max(1.0)),
+                    Some(r) => {
+                        shift.hypot((scene.focus_factor(c, &self.top.point) * r / self.pixel).max(1.0))
+                    }
                     None => f64::INFINITY,
                 }
             } else {
@@ -378,17 +433,20 @@ impl Ranked {
 }
 
 /// The slope of the top surface at the scale of a lattice (crate document, "Colour"), for the
-/// resolution term of the score: the top surface seen from above is a height field; its gradient
-/// at a node of a lattice every [`crate::SLOPE_STEP`] pixels from the raster's corner is the
-/// minmod of the two one-sided differences of the heights of the top points at the nodes (the
+/// resolution term of the score (and on a coarser lattice for its height error's normal): the top
+/// surface seen from above is a height field; its gradient at a node of a lattice every
+/// [`crate::SLOPE_STEP`] pixels (or the step of [`Slopes::with_step`]) from the raster's corner is
+/// the minmod of the two one-sided differences of the heights of the top points at the nodes (the
 /// one of smaller size when both have one sign, else zero; one alone when a neighbour has no top
-/// point), so a node beside a step of the surface (the edge of an object on the floor) keeps
-/// the slope of its own side. A pixel takes the bilinear interpolation of the gradients of the
-/// four nodes around its centre. A node's value depends on the raster only, never on the
-/// rectangle that asks for it, so a split of the raster into rectangles changes nothing; faces
+/// point), so a node beside a step of the surface (the edge of an object on the floor) keeps the
+/// slope of its own side. A pixel takes the bilinear interpolation of the gradients of the four
+/// nodes around its centre. A node's value depends on the raster only, never on the rectangle that
+/// asks for it, so a split of the raster into rectangles changes nothing; faces
 /// smaller than the lattice no longer break the choice into single pixels.
 #[derive(Clone, Debug)]
 pub struct Slopes {
+    /// The pixels between two nodes.
+    step: u32,
     /// The first node (column, row) and the nodes per row.
     n0: i64,
     m0: i64,
@@ -400,7 +458,17 @@ pub struct Slopes {
 impl Slopes {
     /// The lattice nodes around the pixels of `rect`.
     pub fn new(scene: &Scene<'_>, grid: &crate::grid::Grid, rect: &crate::grid::Rect) -> Self {
-        let b = f64::from(crate::SLOPE_STEP);
+        Self::with_step(scene, grid, rect, crate::SLOPE_STEP)
+    }
+
+    /// The nodes of a lattice every `every` pixels around the pixels of `rect`.
+    pub fn with_step(
+        scene: &Scene<'_>,
+        grid: &crate::grid::Grid,
+        rect: &crate::grid::Rect,
+        every: u32,
+    ) -> Self {
+        let b = f64::from(every);
         let cell = |c: u32| ((f64::from(c) + 0.5) / b).floor() as i64;
         let (n0, n1) = (cell(rect.x0), cell(rect.x0 + rect.w.max(1) - 1) + 1);
         let (m0, m1) = (cell(rect.y0), cell(rect.y0 + rect.h.max(1) - 1) + 1);
@@ -443,7 +511,7 @@ impl Slopes {
                 gradient.push([gx, gy]);
             }
         }
-        Self { n0, m0, width, gradient }
+        Self { step: every, n0, m0, width, gradient }
     }
 
     /// The plan gradient of the top surface at the centre of pixel (i, j) of the rectangle.
@@ -454,7 +522,7 @@ impl Slopes {
     /// The plan gradient at a point of the rectangle given in pixel units from the raster's
     /// corner ([`crate::grid::Grid::plan_at`]).
     pub fn gradient_at(&self, x: f64, y: f64) -> [f64; 2] {
-        let b = f64::from(crate::SLOPE_STEP);
+        let b = f64::from(self.step);
         let (ci, cj) = (x / b, y / b);
         let (n, m) = (ci.floor(), cj.floor());
         let (fx, fy) = (ci - n, cj - m);
@@ -479,11 +547,13 @@ mod tests {
     use super::*;
     use crate::testkit::{Kit, Material, rotation_q};
 
-    /// Guards the resolution in the score (pxc-dce2): a camera high above a steep face sees it at
-    /// a grazing angle, so one photo pixel covers a long plan length up the slope (smeared text
-    /// on the globe of `phone-42-checker`). For a fine output pixel the camera that faces the
-    /// slope comes first, though its view is further from up; for a coarse one, where the photo
-    /// of the high camera is still finer than the output, the angle from up decides.
+    /// Guards the score on a slope (pxc-dce2, pxc-6n37): a camera high above a steep face sees it
+    /// at a grazing angle, so one photo pixel covers a long plan length up the slope (smeared text
+    /// on the globe of `phone-42-checker`), and a height error along the face's normal moves its
+    /// sample further in plan than the facing camera's (0.73 against 0.57 of the error), though
+    /// its view is nearer to up. The camera that faces the slope comes first, for a fine output
+    /// pixel and for a coarse one, where the photo of the high camera is still finer than the
+    /// output and the height error alone decides.
     #[test]
     fn grazing_camera_yields_to_a_facing_one_at_fine_pixels() {
         let mut kit = Kit::default();
@@ -502,13 +572,14 @@ mod tests {
         );
         let top = scene.top_at([4.5, 4.0]).unwrap();
         assert!((scene.height(&top.point) - 1.5).abs() < 1e-9);
-        // The high camera (tangent 0.14) covers about 0.21 of plan up the slope with one photo
-        // pixel, the facing one (tangent 0.4) about 0.10.
+        // The high camera covers about 0.21 of plan up the slope with one photo pixel, the facing
+        // one about 0.10.
         let tangents = scene.plan_tangents([3.0, 0.0]);
         let r: Vec<f64> = (0..2).map(|c| scene.plan_pixel(c, &top, &tangents).unwrap()).collect();
         assert!(r[0] > 0.18 && r[0] < 0.24 && r[1] < 0.12, "{r:?}");
-        assert_eq!(scene.by_score(&top, &tangents, &[0, 1], 0.04), vec![1, 0]);
-        assert_eq!(scene.by_score(&top, &tangents, &[0, 1], 0.2), vec![0, 1]);
+        let normal = scene.slope_normal([3.0, 0.0]);
+        assert_eq!(scene.by_score(&top, &tangents, &normal, &[0, 1], 0.04), vec![1, 0]);
+        assert_eq!(scene.by_score(&top, &tangents, &normal, &[0, 1], 0.2), vec![1, 0]);
     }
 
     /// Guards the lazy order of [`Ranked`]: it gives the cameras in the order of the full sort by
@@ -525,42 +596,74 @@ mod tests {
         }
         let q = rotation_q();
         let (index, cameras, _) = kit.render(&q);
-        let scene = Scene::new(
-            &index,
-            Kit::frame(&q),
-            Kit::volume(&q, [-1.0, -1.0, -1.0], [13.0, 11.0, 8.0]),
-            &cameras,
-        );
-        let cams: Vec<usize> = (0..cameras.len()).collect();
-        let up = scene.frame.up();
+        // Without the focus, and with photos blurred 1 to 2.6 times the sharp blur, whose
+        // factor only raises their keys (the lazy order's bound holds).
+        let blurred = crate::focus::Focus {
+            models: cameras
+                .iter()
+                .map(|c| {
+                    (
+                        c.image,
+                        crate::focus::Defocus {
+                            base: 1.0 + 0.8 * (c.image % 3) as f64,
+                            gain: 0.0,
+                            focus: 0.0,
+                        },
+                    )
+                })
+                .collect(),
+            norm: Some(1.0),
+        };
+        let blurred = blurred.for_cameras(&cameras);
         let mut points = 0;
-        for (x, y) in [(6.0, 5.0), (7.9, 5.3), (4.4, 6.1), (6.2, 2.9), (1.0, 1.0), (10.5, 8.5)] {
-            let top = scene.top_at([x, y]).unwrap();
-            for (g, pixel) in [([0.0, 0.0], 0.02), ([1.5, -0.7], 0.02), ([0.3, 0.2], 0.3)] {
-                let tangents = scene.plan_tangents(g);
-                let mut full: Vec<(f64, u64, usize)> = cams
-                    .iter()
-                    .map(|&c| {
-                        let v = cameras[c].centre() - top.point;
-                        let h = up.dot(&v);
-                        let t = (v - up * h).norm() / h;
-                        let key = match scene.plan_pixel(c, &top, &tangents) {
-                            Some(r) if h > 0.0 => (crate::SCORE_HEIGHT_ERROR * t).hypot((r / pixel).max(1.0)),
-                            _ => f64::INFINITY,
-                        };
-                        (key, cameras[c].image, c)
-                    })
-                    .collect();
-                full.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                let full: Vec<usize> = full.into_iter().map(|k| k.2).collect();
-                assert_eq!(
-                    scene.by_score(&top, &tangents, &cams, pixel),
-                    full,
-                    "at ({x}, {y}), {g:?}, {pixel}"
-                );
-                points += 1;
+        // And with the height error of the seams moved by image content.
+        for (focus, e) in [
+            (None, crate::SCORE_HEIGHT_ERROR),
+            (blurred.as_ref(), crate::SCORE_HEIGHT_ERROR),
+            (blurred.as_ref(), crate::CONTENT_SCORE_HEIGHT_ERROR),
+        ] {
+            let scene = Scene::new(
+                &index,
+                Kit::frame(&q),
+                Kit::volume(&q, [-1.0, -1.0, -1.0], [13.0, 11.0, 8.0]),
+                &cameras,
+            )
+            .with_focus(focus)
+            .with_height_error(e);
+            let cams: Vec<usize> = (0..cameras.len()).collect();
+            let up = scene.frame.up();
+            for (x, y) in [(6.0, 5.0), (7.9, 5.3), (4.4, 6.1), (6.2, 2.9), (1.0, 1.0), (10.5, 8.5)] {
+                let top = scene.top_at([x, y]).unwrap();
+                for (g, pixel) in [([0.0, 0.0], 0.02), ([1.5, -0.7], 0.02), ([0.3, 0.2], 0.3)] {
+                    let tangents = scene.plan_tangents(g);
+                    let n = scene.slope_normal(g);
+                    let mut full: Vec<(f64, u64, usize)> = cams
+                        .iter()
+                        .map(|&c| {
+                            let v = cameras[c].centre() - top.point;
+                            let h = up.dot(&v);
+                            let t = (v - up * h).norm() / n.dot(&v);
+                            let key = match scene.plan_pixel(c, &top, &tangents) {
+                                Some(r) if h > 0.0 && n.dot(&v) > 0.0 => {
+                                    let f = focus.map_or(1.0, |_| 1.0 + 0.8 * (cameras[c].image % 3) as f64);
+                                    (e * t).hypot((f * r / pixel).max(1.0))
+                                }
+                                _ => f64::INFINITY,
+                            };
+                            (key, cameras[c].image, c)
+                        })
+                        .collect();
+                    full.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    let full: Vec<usize> = full.into_iter().map(|k| k.2).collect();
+                    assert_eq!(
+                        scene.by_score(&top, &tangents, &n, &cams, pixel),
+                        full,
+                        "at ({x}, {y}), {g:?}, {pixel}"
+                    );
+                    points += 1;
+                }
             }
         }
-        assert_eq!(points, 18);
+        assert_eq!(points, 54);
     }
 }

@@ -12,8 +12,8 @@ workspace = true
 [dependencies]
 clap.workspace = true
 # The MCP server machinery and the roots of `mcp` (craft-libs, at the rev of the workspace).
-craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
-craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "6ed339bcb8d39c588227073c6c4901ff0d227b34" }
+craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "6ed339bcb8d39c588227073c6c4901ff0d227b34" }
 # The trace file of `--trace` (plans/fv/platform.md §3.10 rule 7).
 craft-trace-event.workspace = true
 parallaxcraft-client.workspace = true

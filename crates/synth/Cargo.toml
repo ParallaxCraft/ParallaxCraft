@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 blake3.workspace = true
 craft-jpeg.workspace = true
-craft-png = { git = "https://github.com/storytold/craft-libs", rev = "157b024ae1a16324712da6000e53287b01c191ed" }
+craft-png = { git = "https://github.com/storytold/craft-libs", rev = "6ed339bcb8d39c588227073c6c4901ff0d227b34" }
 nalgebra.workspace = true
 parallaxcraft-camera.workspace = true
 parallaxcraft-eval.workspace = true

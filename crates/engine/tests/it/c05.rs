@@ -79,6 +79,7 @@ fn component(scene: &TestScene, inventory: &Inventory, with_images: bool) -> Ori
         calibrations: if with_images { calibrations } else { vec![] },
         observers: if with_images { points.iter().map(|p| p.cameras.clone()).collect() } else { vec![] },
         principal: vec![],
+        focal: vec![],
     }
 }
 
@@ -876,6 +877,7 @@ pub(super) fn phone28_component(inventory: &Inventory) -> OrientedComponent {
         images,
         calibrations,
         principal: vec![],
+        focal: vec![],
     }
 }
 

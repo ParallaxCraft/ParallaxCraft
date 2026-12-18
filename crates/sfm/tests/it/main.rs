@@ -296,6 +296,51 @@ fn a_principal_point_per_image_follows_shifted_photos() {
     assert!(rms(&own) < 0.2 && rms(&one) > 1.5 * rms(&own), "RMS {} per image, {} one", rms(&own), rms(&one));
 }
 
+/// The step setting focal_length_per_image (pxc-o8uo): photos focused nearer have a longer
+/// focal length (focus breathing). With the setting each image's focal length (its sensor's f
+/// plus its own offset) follows the truth and the residuals fall to the noise; without it they
+/// stay above it.
+#[test]
+fn a_focal_length_per_image_follows_refocused_photos() {
+    let scene = Scene::ring(6, 150, 1);
+    // Images 2 and 5 at another focus: f 2 % longer. The scene has no principal-point offset
+    // and no affinity, so a longer f scales each pixel about the principal point.
+    let longer = |image: u32| if image == 2 || image == 5 { 1.02 } else { 1.0 };
+    let pp = Vector2::new(f64::from(scene.width) / 2.0 - 0.5, f64::from(scene.height) / 2.0 - 0.5);
+    let mut tracks = scene.tracks();
+    for o in tracks.iter_mut().flat_map(|t| t.obs.iter_mut()) {
+        let p = pp + (Vector2::from(o.pixel) - pp) * longer(o.image);
+        o.pixel = [p.x, p.y];
+    }
+    let input = scene.input_with(tracks);
+    let run = |per_image: bool| {
+        // A prior of 2 %: the refocused photos are 2 % longer, far outside the default's 0.1 %.
+        let params =
+            Params { focal_length_per_image: per_image, focal_length_prior: 0.02, ..Params::default() };
+        let o = orient(&input, &params, 7);
+        assert!(o.not_oriented.is_empty(), "per image {per_image}: not oriented {:?}", o.not_oriented);
+        let g = o.groups[0].1.clone();
+        assert!(g.failure.is_none(), "per image {per_image}: {:?}", g.failure);
+        g
+    };
+    let (one, own) = (run(false), run(true));
+    let rms = |g: &parallaxcraft_sfm::GroupResult| g.components[0].residuals.rms_px;
+    assert!(one.components[0].images.iter().all(|p| p.focal == 0.0));
+    let f = own.sensors[0].terms.f;
+    for p in &own.components[0].images {
+        let want = scene.truth.f * longer(p.image);
+        assert!((f + p.focal - want).abs() < 2.0, "image {}: f {} against {want}", p.image, f + p.focal);
+    }
+    // The noise is 0.12 px per coordinate; the poses of one shared f take up part of the
+    // longer focal lengths, not all.
+    assert!(
+        rms(&own) < 0.16 && rms(&one) > 1.3 * rms(&own),
+        "RMS {} per image, {} one",
+        rms(&own),
+        rms(&one)
+    );
+}
+
 /// The admissible decompositions of the homography of a plane between two cameras (Ma, Soatto,
 /// Košecká, Sastry, "An Invitation to 3-D Vision", §5.3): each `x_b = R x_a + t` with |t| = 1
 /// and every point in front of both cameras.
@@ -1192,6 +1237,8 @@ fn calibration_term_states_hold() {
                 component: 0,
                 principal: nalgebra::Vector2::zeros(),
                 principal_free: false,
+                focal: 0.0,
+                focal_prior: None,
             })
             .collect();
         let mut observations = Vec::new();
@@ -1239,6 +1286,8 @@ fn calibration_term_states_hold() {
                 component: 0,
                 principal: nalgebra::Vector2::zeros(),
                 principal_free: false,
+                focal: 0.0,
+                focal_prior: None,
             }
         })
         .collect();

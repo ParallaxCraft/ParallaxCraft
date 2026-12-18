@@ -115,7 +115,6 @@ use parallaxcraft_artifact::surface::{
     Candidates, CandidatesHeader, ColourInfo, ColoursHeader, SurfaceHeader, SurfaceMesh, VertexColours,
     VoxelCounts, VoxelTile,
 };
-use parallaxcraft_camera::FrameCamera;
 use parallaxcraft_fusion::FusionError;
 use parallaxcraft_fusion::colour::{ColourImage, Window, WindowBounds};
 use parallaxcraft_fusion::lattice::Lattice;
@@ -138,12 +137,11 @@ use parallaxcraft_surface::select::{
 };
 use parallaxcraft_surface::support::{PatchSamples, Tally};
 use parallaxcraft_texture::colour::{
-    COLOUR_KERNEL, ColourError, ColourParams, ColourSource, NEUTRAL, RangeVertices, Rays, finish, observe,
-    to_srgb,
+    COLOUR_KERNEL, Chain, ColourError, ColourParams, ColourSource, NEUTRAL, RangeVertices, Rays, finish,
+    observe, to_srgb,
 };
 use parallaxcraft_texture::gpu::GpuTaps;
 use parallaxcraft_texture::index::HidingIndex;
-use parallaxcraft_types::sensor::CameraModelKind;
 use parallaxcraft_types::{
     CONFIDENCE_THRESHOLD_KEY, ConfidenceThreshold, ContentHash, ContentRef, Pose, Resources, SolutionStatus,
 };
@@ -166,8 +164,8 @@ use crate::stage::{
     get_json, put_json,
 };
 use crate::task::{
-    KindInfo, STAT_RAY_CPU_DECIDED, STAT_RAY_QUERIES, STAT_WORK_FACES, TaskEnv, TaskFailure, TaskInput,
-    TaskKind,
+    KindInfo, STAT_COLOUR_CANDIDATES, STAT_COLOUR_LEVEL_SAMPLES, STAT_RAY_CPU_DECIDED, STAT_RAY_QUERIES,
+    STAT_WORK_FACES, TaskEnv, TaskFailure, TaskInput, TaskKind,
 };
 
 /// The product kind and its version.
@@ -343,27 +341,12 @@ pub struct ColourCamera {
 #[serde(deny_unknown_fields)]
 pub struct ColourCameras {
     pub frame: ContentRef,
-    /// The pyramid level of the colour samples (the depth-map size).
+    /// The finest pyramid level of the colour samples (the depth-map size): each vertex takes
+    /// the level that fits its footprint, this or coarser ([`colour_levels`]).
     pub level: u32,
     pub cameras: Vec<ColourCamera>,
     /// Images that the depth stage could not decode: not read.
     pub undecodable: Vec<PhysicalImage>,
-    /// Images whose lens model the colour pass does not read in this version (a fisheye: vertex
-    /// colours read the frame model, M5-07): no colour camera.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub other_lens: Vec<PhysicalImage>,
-}
-
-/// The limit of a surface with colours whose colour cameras leave images out by their lens
-/// ([`ColourCameras::other_lens`]).
-pub(crate) fn other_lens_limit(cameras: &ColourCameras) -> Option<Limit> {
-    (!cameras.other_lens.is_empty()).then(|| Limit {
-        code: "colours_without_fisheye".into(),
-        detail: format!(
-            "{} fisheye images give no vertex colour in this version (M5-07); the colours come from the others",
-            cameras.other_lens.len()
-        ),
-    })
 }
 
 /// The frozen plan of the stage.
@@ -921,8 +904,8 @@ fn coverage(
 
 /// The colour cameras of a depth plan ([`ColourCameras`], stored): the cameras of the orientation,
 /// one per physical image at the pose of the photo (its views of the plan are virtual views of
-/// one camera), less the undecodable images and those of a lens the colour pass does not read, at
-/// the plan's size level.
+/// one camera; the colour pass reads the photo through its own lens model, a fisheye too), less
+/// the undecodable images, at the plan's size level.
 pub(crate) fn put_colour_cameras(
     store: &dyn ArtifactStore,
     scope: &TempScope,
@@ -933,20 +916,16 @@ pub(crate) fn put_colour_cameras(
     let mut views: Vec<_> = stage_plan.plan.views.iter().collect();
     views.sort_by_key(|v| v.image);
     views.dedup_by_key(|v| v.image);
-    let (mut cameras, mut other_lens) = (Vec::new(), Vec::new());
+    let mut cameras = Vec::new();
     for v in views.into_iter().filter(|v| !undecodable.contains(&v.image)) {
         if !stage_plan.sources.iter().any(|s| s.image == v.image) {
             return Err(wrong_input(format!("the depth plan has no source for image {}", v.image.image)));
-        }
-        if v.camera.model != CameraModelKind::Frame {
-            other_lens.push(v.image);
-            continue;
         }
         let pose = parallaxcraft_mvs::view::physical_pose(&v.view);
         cameras.push(ColourCamera { image: v.image, camera: v.camera, pose });
     }
     let level = stage_plan.plan.size_level;
-    let cameras = ColourCameras { frame, level, cameras, undecodable, other_lens };
+    let cameras = ColourCameras { frame, level, cameras, undecodable };
     put_json(store, scope, CAMERAS_KIND, &cameras, &Names::provenance([cameras.frame.payload]))
 }
 
@@ -2118,6 +2097,24 @@ struct Photos<'a> {
     env: &'a dyn TaskEnv,
     input: &'a TaskInput,
     cameras: &'a ColourCameras,
+    /// The lens model of each image at full size, made when first asked.
+    full: Vec<std::sync::OnceLock<Result<parallaxcraft_camera::Camera, String>>>,
+}
+
+impl<'a> Photos<'a> {
+    fn new(env: &'a dyn TaskEnv, input: &'a TaskInput, cameras: &'a ColourCameras) -> Self {
+        let full = cameras.cameras.iter().map(|_| std::sync::OnceLock::new()).collect();
+        Self { env, input, cameras, full }
+    }
+}
+
+/// The pyramid levels of a colour camera's photo that the colour pass samples ([`ColourSource::levels`]):
+/// from the depth maps' level (the finest; a vertex is no finer than the depth samples it was
+/// made from, dense §5.13 "Vertex colours") to the coarsest whose raster has a pixel a side.
+pub(crate) fn colour_levels(camera: &PhysicalCamera, finest: u32) -> std::ops::RangeInclusive<u32> {
+    let side = camera.width.min(camera.height).max(1);
+    let coarsest = 31 - side.leading_zeros();
+    finest..=coarsest.max(finest)
 }
 
 impl ColourSource for Photos<'_> {
@@ -2127,37 +2124,60 @@ impl ColourSource for Photos<'_> {
         self.cameras.cameras.len()
     }
 
-    fn view(&self, i: usize) -> Result<(FrameCamera, Pose), TaskFailure> {
+    fn levels(&self, i: usize) -> std::ops::RangeInclusive<u32> {
+        let finest = self.cameras.level;
+        self.cameras.cameras.get(i).map_or(finest..=finest, |c| colour_levels(&c.camera, finest))
+    }
+
+    /// The lens model of any kind (a fisheye too, M5-07: the colours are read along the actual
+    /// ray), at the level.
+    fn view(&self, i: usize, level: u32) -> Result<(parallaxcraft_camera::Camera, Pose), TaskFailure> {
         let c = &self.cameras.cameras[i];
-        let camera = parallaxcraft_mvs::view::level_camera(&c.camera, self.cameras.level)
-            .map_err(|e| wrong_input(e.to_string()))?;
+        let full = self.full[i].get_or_init(|| {
+            parallaxcraft_mvs::view::level_model_camera(&c.camera, 0).map_err(|e| e.to_string())
+        });
+        let (w, h) = parallaxcraft_mvs::view::level_size(c.camera.width, c.camera.height, level);
+        let camera = full.as_ref().map_err(|e| wrong_input(e.clone()))?;
+        let camera = camera.at_level(level, w, h).map_err(|e| wrong_input(e.to_string()))?;
         Ok((camera, c.pose))
     }
 
-    /// The task decodes the photo under the window and converts only that part to linear light,
-    /// keeping nothing: the colour tasks never write the whole levels (pxc-118o:
-    /// on gopro-415 a colour task wrote the whole level of 415 photos, 34 GB, to a cache that
-    /// held 29, and waited on the disk; pxc-xycw: where the cache held them all, the first task
-    /// wrote 61 GB with the decoded photos in 204 s, against 34 s for the window reads, and the
-    /// later tasks read them no faster). The same pixels either way (pxc-ick6).
-    fn photo(&self, i: usize, seen: &WindowBounds) -> Result<Option<ColourImage>, TaskFailure> {
+    /// The task decodes the photo under the windows of all its levels once and converts only
+    /// those parts to linear light, keeping nothing: the colour tasks never write the whole levels
+    /// (pxc-118o: on gopro-415 a colour task wrote the whole level of 415 photos, 34 GB, to a
+    /// cache that held 29, and waited on the disk; pxc-xycw: where the cache held them all, the
+    /// first task wrote 61 GB with the decoded photos in 204 s, against 34 s for the window reads,
+    /// and the later tasks read them no faster). The same pixels either way (pxc-ick6).
+    fn photos(
+        &self,
+        i: usize,
+        seen: &[(u32, WindowBounds)],
+    ) -> Result<Option<Vec<ColourImage>>, TaskFailure> {
         let c = &self.cameras.cameras[i];
         let at = photo::locate(self.env, self.input, c.image.hash)?;
         let photo = at.pinned(c.image.hash, PHOTO_LIMIT);
         let size = (c.camera.width, c.camera.height);
-        let level = self.cameras.level;
-        let (width, height) = parallaxcraft_mvs::view::level_size(size.0, size.1, level);
-        let window = seen.window(width, height, 0).unwrap_or(Window::full(width, height));
-        let (camera, pose) = self.view(i)?;
-        let made =
-            photo::linear_colour_window(self.env, &photo, &DecodeLimits::default(), size, level, &window);
-        match made {
-            Ok(made) => made
-                .map(|rgb| Some(ColourImage { camera: camera.into(), pose, width, height, window, rgb }))
-                .map_err(wrong_input),
-            Err(PhotoError::Failure(f)) => Err(f),
-            Err(PhotoError::Decode(_)) => Ok(None),
+        let windows: Vec<(u32, Window)> = seen
+            .iter()
+            .map(|(level, bounds)| {
+                let (width, height) = parallaxcraft_mvs::view::level_size(size.0, size.1, *level);
+                (*level, bounds.window(width, height, 0).unwrap_or(Window::full(width, height)))
+            })
+            .collect();
+        let made = photo::linear_colour_windows(self.env, &photo, &DecodeLimits::default(), size, &windows);
+        let rgbs = match made {
+            Ok(Ok(rgbs)) => rgbs,
+            Ok(Err(e)) => return Err(wrong_input(e)),
+            Err(PhotoError::Failure(f)) => return Err(f),
+            Err(PhotoError::Decode(_)) => return Ok(None),
+        };
+        let mut out = Vec::with_capacity(windows.len());
+        for ((level, window), rgb) in windows.into_iter().zip(rgbs) {
+            let (camera, pose) = self.view(i, level)?;
+            let (width, height) = parallaxcraft_mvs::view::level_size(size.0, size.1, level);
+            out.push(ColourImage { camera, pose, width, height, window, rgb });
         }
+        Ok(Some(out))
     }
 
     fn cancelled(&self) -> bool {
@@ -2259,7 +2279,7 @@ impl TaskKind for ColourTask {
         let vertices = RangeVertices::new(&mesh.positions, &mesh.faces, range.clone());
         let res = mesh.header.resolution;
         drop(mesh);
-        let source = Photos { env, input, cameras: &cameras };
+        let source = Photos::new(env, input, &cameras);
         // The GPU variant: the index of this task on the device (once per task; the scratch
         // cache keeps its tree), the ray tests there, the close ones and the rest on the CPU.
         // The colours, and so the bytes of the range, are those of the CPU variant; the share of
@@ -2316,6 +2336,16 @@ impl TaskKind for ColourTask {
         let stored = put(env, &bytes)?;
         env.count(STAT_RAY_QUERIES, seen.ray_queries);
         env.count(STAT_RAY_CPU_DECIDED, cpu_decided);
+        // The candidate images of the range (dense §5.13 "Visibility budget"), and the samples
+        // taken at each pyramid level (the level that fits each vertex's footprint).
+        env.count(STAT_COLOUR_CANDIDATES, seen.candidates);
+        for (level, n) in &seen.levels {
+            env.count(&format!("{STAT_COLOUR_LEVEL_SAMPLES}{level}"), *n);
+        }
+        // The busy time of the steps, summed over the threads (pxc-oj58).
+        for (step, ms) in seen.busy.millis() {
+            env.count(&format!("colour.busy_ms.{step}"), ms);
+        }
         Ok(stored)
     }
 }
@@ -2670,14 +2700,20 @@ struct ColourMemory {
 
 impl ColourMemory {
     fn new(cameras: &ColourCameras, bytes: u64, node: &Resources) -> Self {
+        // The photo, and its levels from the finest that the pass may read: each vertex takes one
+        // of them, so the windows of an image hold at most the pixels of all its level rasters.
         let photo = cameras
             .cameras
             .iter()
             .map(|c| {
-                let (w, h) =
-                    parallaxcraft_mvs::view::level_size(c.camera.width, c.camera.height, cameras.level);
+                let levels: u64 = colour_levels(&c.camera, cameras.level)
+                    .map(|l| {
+                        let (w, h) = parallaxcraft_mvs::view::level_size(c.camera.width, c.camera.height, l);
+                        u64::from(w) * u64::from(h)
+                    })
+                    .sum();
                 COLOUR_BYTES_PER_PHOTO_PIXEL * u64::from(c.camera.width) * u64::from(c.camera.height)
-                    + COLOUR_BYTES_PER_LEVEL_PIXEL * u64::from(w) * u64::from(h)
+                    + COLOUR_BYTES_PER_LEVEL_PIXEL * levels
             })
             .max()
             .unwrap_or(0);
@@ -2708,22 +2744,35 @@ impl ColourMemory {
     }
 }
 
-/// The ray tables of the cameras that the colour pass's images share, every block filled
-/// (`parallaxcraft_texture::colour::shared_cameras`, the same rule as the pass): a physical
-/// camera gives the same level camera to each of its images.
+/// The ray tables of the cameras that the colour pass's images share, at each level the pass may
+/// read, every block filled (`parallaxcraft_texture::colour::shared_cameras`, the same rule as
+/// the pass): a physical camera gives the same level cameras to each of its images.
 fn ray_tables_memory(cameras: &ColourCameras) -> u64 {
-    let mut level: BTreeMap<String, Option<FrameCamera>> = BTreeMap::new();
-    let views: Vec<Option<FrameCamera>> = cameras
+    let mut chains: BTreeMap<String, Option<Chain>> = BTreeMap::new();
+    let views: Vec<Option<Chain>> = cameras
         .cameras
         .iter()
         .map(|c| {
-            *level
+            chains
                 .entry(format!("{:?}", c.camera))
-                .or_insert_with(|| parallaxcraft_mvs::view::level_camera(&c.camera, cameras.level).ok())
+                .or_insert_with(|| {
+                    let full = parallaxcraft_mvs::view::level_model_camera(&c.camera, 0).ok()?;
+                    let levels = colour_levels(&c.camera, cameras.level);
+                    let fine = *levels.start();
+                    let cameras: Option<Vec<_>> = levels
+                        .map(|l| {
+                            let (w, h) =
+                                parallaxcraft_mvs::view::level_size(c.camera.width, c.camera.height, l);
+                            full.at_level(l, w, h).ok()
+                        })
+                        .collect();
+                    cameras.map(|cameras| Chain { fine, cameras })
+                })
+                .clone()
         })
         .collect();
     let (_, shared) = parallaxcraft_texture::colour::shared_cameras(&views);
-    shared.iter().map(parallaxcraft_texture::colour::ray_table_bytes).sum()
+    shared.iter().flat_map(|c| &c.cameras).map(parallaxcraft_texture::colour::ray_table_bytes).sum()
 }
 
 /// The checks of a surface against its plan before publication: coloured, or with no colour
@@ -3112,10 +3161,6 @@ impl StagePackage for SurfacePackage {
             },
             limits: plan.limits.clone(),
         };
-        if colours {
-            let cameras = read_cameras(inputs.store, &plan.cameras, &plan.frame)?;
-            content.limits.extend(other_lens_limit(&cameras));
-        }
         content.normalise();
         let (_, bytes) = content.encode().map_err(|e| StageError::Invalid(e.to_string()))?;
         let header = inputs

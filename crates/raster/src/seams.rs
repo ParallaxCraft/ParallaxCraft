@@ -17,8 +17,8 @@
 //! (Euclidean on the lattice, an exact distance transform with its nearest points, Felzenszwalb
 //! and Huttenlocher 2012, ties to the lower index), the label of `y` when it is not `a`, else the
 //! label of its first 4-neighbour that differs (left, right, up, down); none when `y` is farther
-//! than the blend's reach. A pixel with no seam within the reach has no target: the blend of such
-//! a pixel is its own colour whatever its second source.
+//! than the reach of the blend's pyramid. A pixel with no seam within the reach has no target: the
+//! blend of such a pixel is its own colour whatever its second source.
 //!
 //! Every target is a function of the labels of the lattice points within the reach and one step,
 //! a fixed neighbourhood of the raster, so the targets of a rectangle do not depend on the
@@ -33,9 +33,11 @@ use crate::grid::{Grid, Rect};
 /// A label: the selected camera of a lattice point's pixel.
 pub type Label = Option<u32>;
 
-/// The lattice steps within which a seam point gives a target: the blend's reach.
+/// The lattice steps within which a seam point gives a target: the reach of the blend's pyramid (a
+/// pixel farther from every seam has only its selected image's weight on every level; the pairs'
+/// estimates of the blend read farther, but give no pixel a weight).
 fn reach_steps() -> u32 {
-    crate::blend::reach(crate::BLEND_LEVELS) / SEAM_LATTICE
+    crate::blend::pyramid_reach(crate::BLEND_LEVELS) / SEAM_LATTICE
 }
 
 /// The pixels by which the lattice points that the targets of a rectangle read ([`ring`]) reach

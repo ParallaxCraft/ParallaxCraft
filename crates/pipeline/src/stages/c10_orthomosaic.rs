@@ -43,6 +43,8 @@
 //! | Kind | Split | Failure | Output |
 //! | --- | --- | --- | --- |
 //! | `c10.plan` | one CPU task | required | [`PlanOutcome`]: the plan frame, the pixel size (automatic, given, or from a largest side), the grid and its tiles; or a typed end with no grid |
+//! | `c10.blur` | one CPU task per [`WINDOW_PHOTOS`] photos of the component, in camera order, beside the plan: each photo decoded whole, one at a time ([`focus`]) | required | the blur width of each 64-pixel cell of its photos |
+//! | `c10.focus` | one CPU task after the plan, over the blur tasks' cells: the depth of each cell by a ray, a model of blur against depth per photo | required | the photos' models and the blur that counts as sharp (`parallaxcraft_raster::focus::Focus`), which the colour and ghosting cells tasks read after the plan |
 //! | `c10.colour` | one task per square block of [`BLOCK_SIDE`] × [`BLOCK_SIDE`] occupied tiles, blocks in row order, the occupied tiles of partly empty blocks joined in that order up to a block's count; a GPU variant (`raster.colour`: the ray queries on the device, the same tiles) | required | the geometry pass of its tiles ([`Geometry`]): each tile with its states, reasons and sources (with the blend, each pixel's second valid source too: an unblended tile) but no colours, and per window the samples its pixels ask of the window's photos ([`encode_requests`]) |
 //! | `c10.window` | one CPU task per [`WINDOW_PHOTOS`] photos of the component, in camera order, after every colour task: each photo decoded once (the part under all its requests) and sampled for every colour task | required | per colour task, the colours of its pixels that chose these photos ([`Window`], [`encode_colours`]) |
 //! | `c10.merge` | one CPU task per colour task, after it and every window: its tiles with their colours | required | the outcome of each owned tile ([`Tiles`]): a payload (with the blend an unblended tile, with both sources' colours), or valid empty |
@@ -55,7 +57,8 @@
 //! declares its peak memory (plans/fv/jobs.md §4.3 "Memory bound"; the parameter `memory`, set by
 //! the stage): the plan task the scene (the surface and its index, from the surface payload's
 //! size), a colour task the scene, the geometry pass of its tiles and its requests, a window one
-//! photo at a time at its size and the requests of its photos, a merge its tiles, a blend the
+//! photo at a time at its size and the requests of its photos, a blur task one photo at a time with
+//! its luma, the focus task the scene, a merge its tiles, a blend the
 //! pyramids of a block's window, the fill the scene and the rows it holds (a row of tiles and the halo of the width
 //! check), the index the rows of the reduced levels (two rows of tiles of each level above). A
 //! task whose memory no budget of the workstation holds pauses the job before it starts, with the
@@ -63,7 +66,7 @@
 //! stage declares the bytes of the level tiles it writes once its plan exists
 //! ([`StagePackage::storage`]).
 //!
-//! The plan runs first (a planning round): the colour, window, merge, fill, and index tasks are planned from
+//! The plan runs first (a planning round, with the blur tasks): the focus, colour, window, merge, fill, and index tasks are planned from
 //! its grid and its occupied tiles ([`RasterPlan::occupied`]): only those get a colour task. A
 //! tile that no face of the surface meets in plan has no top point, so the fill gives it the
 //! valid empty outcome of a surface gap with no ray asked (the outcome its colour task would
@@ -170,11 +173,12 @@ use super::stub::{StubKind, StubStage};
 mod blend;
 mod content_seams;
 mod enhance;
+mod focus;
 mod ghost;
 use crate::info::C10 as INFO;
 use crate::info::{
-    BLEND, BLEND_OFF, FILL, FRONT_FACING, LONG_SIDE, PROJECTION, REGION, TOP_SURFACE, TOPMOST, VIEW,
-    parse_region, parse_rotation,
+    BLEND, BLEND_OFF, CONTENT, FILL, FRONT_FACING, LONG_SIDE, PROJECTION, REGION, SEAMS, TOP_SURFACE,
+    TOPMOST, VIEW, parse_region, parse_rotation,
 };
 use crate::photo::PhotoError;
 use crate::stage::{
@@ -508,7 +512,9 @@ fn load(env: &dyn TaskEnv, input: &TaskInput) -> Result<Loaded, TaskFailure> {
 }
 
 impl Loaded {
-    /// The scene with the top surface rule of the task's parameters (absent: the default).
+    /// The scene with the top surface rule of the task's parameters (absent: the default), and the
+    /// score's height error of their seams (with the seams moved by image content,
+    /// [`parallaxcraft_raster::CONTENT_SCORE_HEIGHT_ERROR`]).
     fn scene(&self, input: &TaskInput) -> Result<Scene<'_>, TaskFailure> {
         let top_surface = match input.params.get(TOP_SURFACE).map(String::as_str) {
             None => TopSurface::default(),
@@ -516,7 +522,14 @@ impl Loaded {
             Some(TOPMOST) => TopSurface::Topmost,
             Some(other) => return Err(wrong_input(format!("top surface {other:?}"))),
         };
-        Ok(Scene::new(&self.index, self.frame, self.volume, &self.cameras).with_top_surface(top_surface))
+        let height_error = if content_seams::content(&input.params) {
+            parallaxcraft_raster::CONTENT_SCORE_HEIGHT_ERROR
+        } else {
+            parallaxcraft_raster::SCORE_HEIGHT_ERROR
+        };
+        Ok(Scene::new(&self.index, self.frame, self.volume, &self.cameras)
+            .with_top_surface(top_surface)
+            .with_height_error(height_error))
     }
 }
 
@@ -733,7 +746,7 @@ static INDEX: IndexTask = IndexTask;
 static STUB_KIND: StubKind = StubKind { id: "stub.c10", per_image: false, export: false };
 static STUB_KINDS: [&dyn TaskKind; 1] = [&STUB_KIND];
 static STUB: StubStage = StubStage { info: &INFO, kinds: &STUB_KINDS, kind: &STUB_KIND };
-static KINDS: [&dyn TaskKind; 19] = [
+static KINDS: [&dyn TaskKind; 21] = [
     &PLAN,
     &COLOUR,
     &WINDOW,
@@ -753,6 +766,8 @@ static KINDS: [&dyn TaskKind; 19] = [
     &content_seams::STACK,
     &content_seams::PASS,
     &content_seams::APPLY,
+    &focus::BLUR,
+    &focus::FOCUS,
 ];
 
 /// The version of the stage's own outputs beside the method's (the plan's fields): raised when
@@ -1291,7 +1306,9 @@ impl TaskKind for ColourTask {
             Some((l, device)) => (l, device),
             None => (Arc::new(tracing::info_span!("load").in_scope(|| load(env, input))?), None),
         };
-        let scene = l.scene(input)?;
+        let focus = focus::focus_of(env.store(), input)?;
+        let focus = focus.for_cameras(&l.cameras);
+        let scene = l.scene(input)?.with_focus(focus.as_ref());
         // The GPU variant: the index of the scene on the device (once per scene in a runner; the
         // scratch cache keeps its tree), the ray queries of the geometry pass there, the close
         // ones and the rest on the CPU. The tiles, and so the bytes, are those of the CPU
@@ -1325,8 +1342,9 @@ impl TaskKind for ColourTask {
         let rects: Vec<_> =
             tiles.iter().map(|&(tx, ty)| plan.grid.tile_rect(plan.tile_size, tx, ty)).collect();
         let sources = sources_of(&input.params);
-        // With the ghosting filter, the masks of the judges it reads (its inputs after the plan).
-        let masks = ghost::masks_for(env.store(), &plan, input.inputs.get(5..).unwrap_or(&[]))?;
+        // With the ghosting filter, the masks of the judges it reads (its inputs after the plan and
+        // the focus).
+        let masks = ghost::masks_for(env.store(), &plan, input.inputs.get(6..).unwrap_or(&[]))?;
         let geometries: Vec<_> = tracing::info_span!("geometry")
             .in_scope(|| {
                 tiles_geometry_with(&scene, &plan.grid, &rects, rays, ROUND_WALKS, sources, masks.as_ref())
@@ -2076,6 +2094,22 @@ impl StagePackage for OrthomosaicPackage {
             shared.insert(HAND_FRAME_PARAM.to_string(), rotation);
         }
         let scene = scene_memory(inputs.store, &b.mesh)?;
+        // The photos of the component, and the largest, which a window task reads one at a time.
+        let (photos, photo_pixels) = {
+            let inventory = read_inventory(inputs.store, &b.inventory)?;
+            let component = read_component(inputs.store, &b.component)?;
+            let excluded = ExcludedImages::of_settings(inputs.settings).map_err(invalid)?;
+            let (cameras, _) = read_cameras(&inventory, &excluded, &component).map_err(invalid)?;
+            let largest = cameras
+                .iter()
+                .map(|c| {
+                    let (w, h) = parallaxcraft_camera::CameraModel::size(&c.model);
+                    u64::from(w) * u64::from(h)
+                })
+                .max()
+                .unwrap_or(0);
+            (cameras.len(), largest)
+        };
         let Some(planned) = inputs.tasks.iter().find(|t| t.name == "plan") else {
             let mut params = shared.clone();
             params.insert(PARAM_MEMORY.to_string(), (MEMORY_BASE + scene).to_string());
@@ -2098,7 +2132,15 @@ impl StagePackage for OrthomosaicPackage {
                 after_items: vec![],
                 params,
             };
-            return Ok(Planned { tasks: vec![task], complete: false });
+            // The blur of the photos' cells beside the plan, for the focus of the second round.
+            let mut tasks = vec![task];
+            tasks.extend(focus::blur_tasks(
+                b.inventory,
+                b.component,
+                &excluded_params(inputs)?,
+                (photos, photo_pixels),
+            ));
+            return Ok(Planned { tasks, complete: false });
         };
         let output = planned.output.ok_or_else(|| invalid("the plan task has no output"))?;
         let outcome: PlanOutcome = get_json(inputs.store, &output, PLAN_KIND)?;
@@ -2106,22 +2148,6 @@ impl StagePackage for OrthomosaicPackage {
             return Ok(Planned { tasks: vec![], complete: true });
         };
         let (nx, ny) = plan.grid.tiles(plan.tile_size);
-        // The photos of the component, and the largest, which a window task reads one at a time.
-        let (photos, photo_pixels) = {
-            let inventory = read_inventory(inputs.store, &b.inventory)?;
-            let component = read_component(inputs.store, &b.component)?;
-            let excluded = ExcludedImages::of_settings(inputs.settings).map_err(invalid)?;
-            let (cameras, _) = read_cameras(&inventory, &excluded, &component).map_err(invalid)?;
-            let largest = cameras
-                .iter()
-                .map(|c| {
-                    let (w, h) = parallaxcraft_camera::CameraModel::size(&c.model);
-                    u64::from(w) * u64::from(h)
-                })
-                .max()
-                .unwrap_or(0);
-            (cameras.len(), largest)
-        };
         let seam = content_seams::settings_of(inputs.settings).map_err(invalid)?;
         let sources = if seam.is_some() { Sources::Seams } else { Sources::Two };
         let memory = GridMemory::of(&plan, scene, photo_pixels, sources);
@@ -2135,21 +2161,42 @@ impl StagePackage for OrthomosaicPackage {
         // photos once and samples it for every colour task; a merge task per colour task puts
         // the colours in its tiles. The values do not depend on the split (dense §5.14a).
         let window_photos = WINDOW_PHOTOS.to_string();
-        let mut tasks = Vec::new();
+        // The focus of the photos from the blur tasks' cells, which every scoring task reads after
+        // the plan ([`focus`]).
+        let blurs = (0..photos.div_ceil(WINDOW_PHOTOS as usize))
+            .map(|w| {
+                let name = focus::blur_name(w);
+                inputs
+                    .tasks
+                    .iter()
+                    .find(|t| t.name == name)
+                    .and_then(|t| t.output)
+                    .ok_or_else(|| invalid(format!("the blur task {name} has no output")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tasks = vec![focus::focus_task(scene_inputs(&b), blurs, &shared, scene)];
         // The blend off goes to the colour and merge tasks only when set (pyramid is the default).
         let blend_off = inputs.settings.get(BLEND).is_some_and(|v| v == BLEND_OFF);
         let blend_param = || blend_off.then(|| (BLEND.to_string(), BLEND_OFF.to_string()));
+        // The seams moved by image content (FV-01): their settings go to the colour tasks (which
+        // walk every valid source), to the seam tasks, which take the place of the merges, and to
+        // the judges of the ghosting filter, whose cameras come in the same score order (its
+        // height error is that of the seams, [`Loaded::scene`]).
+        let seam_params: BTreeMap<String, String> =
+            seam.as_ref().map(content_seams::params_of).unwrap_or_default();
         // The ghosting filter before the colour tasks (FV-08): each colour task reads the masks of
         // the judge of its tiles, and with the blend those of the judges about them.
         let ghosting = ghost::settings_of(inputs.settings).map_err(invalid)?;
         let judges = match &ghosting {
             Some(filter) => {
+                let mut judge_params = shared.clone();
+                judge_params.extend(seam_params.clone());
                 let (more, judges) = ghost::plan_tasks(
                     &plan,
                     output,
                     &geometry,
                     &order,
-                    &shared,
+                    &judge_params,
                     filter,
                     (photos, photo_pixels),
                     scene,
@@ -2159,10 +2206,6 @@ impl StagePackage for OrthomosaicPackage {
             }
             None => Vec::new(),
         };
-        // The seams moved by image content (FV-01): their settings go to the colour tasks (which
-        // walk every valid source) and to the seam tasks, which take the place of the merges.
-        let seam_params: BTreeMap<String, String> =
-            seam.as_ref().map(content_seams::params_of).unwrap_or_default();
         let per_task = (BLOCK_SIDE * BLOCK_SIDE) as usize;
         for (k, (group, at)) in tiles.chunks(per_task).zip(order.chunks(per_task)).enumerate() {
             let mut params = shared.clone();
@@ -2193,7 +2236,9 @@ impl StagePackage for OrthomosaicPackage {
                 items: group.to_vec(),
                 item_specs: vec![],
                 inputs: geometry.clone(),
-                after: ghost::judges_read(&judges, &order, per_task, k, radius),
+                after: std::iter::once(focus::FOCUS_TASK.to_string())
+                    .chain(ghost::judges_read(&judges, &order, per_task, k, radius))
+                    .collect(),
                 after_items: vec![],
                 params,
             });
@@ -2259,7 +2304,12 @@ impl StagePackage for OrthomosaicPackage {
         let (tiles_from, blended) = match blend_off {
             true => ("merge", merges),
             false => {
-                let (more, names) = blend::plan_tasks(&plan, output, &order, &BTreeMap::new());
+                // The seams moved by image content keep their own: no ramp in their blend.
+                let params = match seam {
+                    Some(_) => BTreeMap::from([(SEAMS.to_string(), CONTENT.to_string())]),
+                    None => BTreeMap::new(),
+                };
+                let (more, names) = blend::plan_tasks(&plan, output, &order, &params);
                 tasks.extend(more);
                 ("blend", names)
             }

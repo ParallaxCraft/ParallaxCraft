@@ -92,10 +92,11 @@ pub fn run(
             let records = parallaxcraft_eval::accuracy::run_model_frame(repo, out, gpu.as_deref())?;
             Ok(summary(out, &records))
         }
-        "tier2r-orientation" | "tier2r-depth" | "tier2r-cloud" => {
+        "tier2r-orientation" | "tier2r-depth" | "tier2r-cloud" | "tier2r-surface" => {
             let stage = match suite {
                 "tier2r-orientation" => "c03",
                 "tier2r-depth" => "c05",
+                "tier2r-surface" => "c08",
                 _ => "c06",
             };
             let options = tier2r::SuiteOptions {
@@ -109,14 +110,14 @@ pub fn run(
         }
         "tier2r-reference" => {
             let mut text = String::new();
-            for stage in ["c03", "c05", "c06"] {
+            for stage in ["c03", "c05", "c06", "c08"] {
                 text.push_str(&tier2r::reference_text(repo, stage)?);
             }
             let path = write("reference.toml", &text)?;
             Ok(format!("the reference values to freeze: {}", path.display()))
         }
         other => Err(format!(
-            "no suite {other} (m1-dev-study, m1-gate, m4-dev-study, m4-gate, blendedmvs-dev-study, blendedmvs-eval, c4-frame, tier2r-orientation, tier2r-depth, tier2r-cloud, tier2r-reference)"
+            "no suite {other} (m1-dev-study, m1-gate, m4-dev-study, m4-gate, blendedmvs-dev-study, blendedmvs-eval, c4-frame, tier2r-orientation, tier2r-depth, tier2r-cloud, tier2r-surface, tier2r-reference)"
         )),
     }
 }

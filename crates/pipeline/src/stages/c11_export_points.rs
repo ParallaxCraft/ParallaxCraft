@@ -476,10 +476,12 @@ fn tie_point_plan(
 }
 
 /// The colour of each tie point: the mean, rounded, of the colours of its support observations
-/// (`colour_of(image index of the tracks, location)`), found through its track; a tie point whose
-/// track the matches do not hold (one that the orientation made, plans/fv/sparse.md §5.5
-/// "Verification again after a calibration change") through its own support locations. A tie
-/// point with no such observation is a wrong input.
+/// (`colour_of(image index of the tracks, location)`), each found by the location that the
+/// orientation product states for it (`TiePoint::locations`). The product's own observations are
+/// the one source: the matches product's track of the same id lacks those of a joined track, a
+/// loop or link match, an attached image and the track extension, and may hold another
+/// observation in the same image (pxc-lhdp). A tie point whose support has no location each, or a
+/// support image outside the matches, is a wrong input.
 pub fn tie_point_colours(
     tracks: &Tracks,
     points: &[TiePoint],
@@ -489,38 +491,24 @@ pub fn tie_point_colours(
         tracks.header.images.iter().enumerate().map(|(i, im)| (im.image, i as u32)).collect();
     let mut out = Vec::with_capacity(points.len());
     for p in points {
-        let Some(&(first, len)) = tracks.spans.get(p.track as usize) else {
-            let (mut sum, mut n) = ([0u32; 3], 0u32);
-            for (image, &location) in p.support.iter().zip(&p.locations) {
-                let Some(&at) = index.get(image) else { continue };
-                for (s, v) in sum.iter_mut().zip(colour_of(at, location)?) {
-                    *s += u32::from(v);
-                }
-                n += 1;
-            }
-            if n == 0 {
-                return Err(wrong_input(format!("track {} is not in the matches", p.track)));
-            }
-            out.push(sum.map(|s| ((s + n / 2) / n) as u8));
-            continue;
-        };
-        let observations =
-            tracks.observations.get(first as usize..(first as usize + len as usize)).ok_or_else(|| {
-                wrong_input(format!("the span of track {} is outside the observations", p.track))
+        if p.support.is_empty() || p.locations.len() != p.support.len() {
+            return Err(wrong_input(format!(
+                "tie point {} has {} support images and {} locations",
+                p.track,
+                p.support.len(),
+                p.locations.len()
+            )));
+        }
+        let mut sum = [0u32; 3];
+        for (image, &location) in p.support.iter().zip(&p.locations) {
+            let &at = index.get(image).ok_or_else(|| {
+                wrong_input(format!("tie point {}: image {image} is not in the matches", p.track))
             })?;
-        let (mut sum, mut n) = ([0u32; 3], 0u32);
-        for image in &p.support {
-            let Some(&at) = index.get(image) else { continue };
-            let Some(o) = observations.iter().find(|o| o.image == at) else { continue };
-            let c = colour_of(o.image, o.location)?;
-            for (s, v) in sum.iter_mut().zip(c) {
+            for (s, v) in sum.iter_mut().zip(colour_of(at, location)?) {
                 *s += u32::from(v);
             }
-            n += 1;
         }
-        if n == 0 {
-            return Err(wrong_input(format!("tie point {} has no observation in its track", p.track)));
-        }
+        let n = p.support.len() as u32;
         out.push(sum.map(|s| ((s + n / 2) / n) as u8));
     }
     Ok(out)
@@ -910,11 +898,13 @@ mod tests {
         }
     }
 
-    /// The colour of a tie point is the rounded mean over its support observations only (an
-    /// observation of its track outside the support set does not count), found by track span,
-    /// image index and location; a tie point with no support observation is refused.
+    /// The colour of a tie point is the rounded mean over its support observations only, each
+    /// found by the location the orientation product states for it, not through the matches
+    /// track of its id (pxc-lhdp): that track lacks the observations a join, a link match or the
+    /// track extension added, and may hold another observation in the same image. A support
+    /// without a location each, or an image outside the matches, is refused.
     #[test]
-    fn tie_point_colour_is_the_mean_of_its_support_observations() {
+    fn tie_point_colour_is_the_mean_of_its_own_support_observations() {
         let image = |id: u64| TrackImage {
             image: ImageId(id),
             width: 1,
@@ -959,13 +949,19 @@ mod tests {
                 (i, l) => [i as u8, l as u8, 7],
             })
         };
-        let points = [tie_point(1, &[10, 20]), tie_point(0, &[20])];
-        let got = tie_point_colours(&tracks, &points, colour).unwrap();
-        assert_eq!(got, [[11, 1, 255], [1, 1, 7]]);
-        assert!(tie_point_colours(&tracks, &[tie_point(0, &[30])], colour).is_err());
-        assert!(tie_point_colours(&tracks, &[tie_point(5, &[10])], colour).is_err());
-        // A track that the orientation made (not in the matches): through its own locations.
-        let made = TiePoint { locations: vec![1, 1], ..tie_point(5, &[10, 30]) };
-        assert_eq!(tie_point_colours(&tracks, &[made], colour).unwrap(), [[105, 100, 228]]);
+        let with = |track: u32, support: &[u64], locations: &[u32]| TiePoint {
+            locations: locations.to_vec(),
+            ..tie_point(track, support)
+        };
+        // Track 1 of the matches holds (image 10, location 1) and (20, 0); the point, joined with
+        // another track, uses location 0 in image 10 and adds image 30 at location 1.
+        let joined = with(1, &[10, 20, 30], &[0, 0, 1]);
+        let plain = with(0, &[20], &[1]);
+        // A track the orientation made, not in the matches at all.
+        let made = with(5, &[10, 30], &[1, 1]);
+        let got = tie_point_colours(&tracks, &[joined, plain, made], colour).unwrap();
+        assert_eq!(got, [[70, 67, 154], [1, 1, 7], [105, 100, 228]]);
+        assert!(tie_point_colours(&tracks, &[tie_point(0, &[20])], colour).is_err());
+        assert!(tie_point_colours(&tracks, &[with(0, &[40], &[0])], colour).is_err());
     }
 }

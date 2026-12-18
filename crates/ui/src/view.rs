@@ -32,8 +32,8 @@ use crate::shell::Shell;
 
 /// The near and far planes as parts of the distance from the eye to the target: the view keeps
 /// its depth precision at any scale of the frame.
-const NEAR_PART: f64 = 1.0e-3;
-const FAR_PART: f64 = 1.0e3;
+pub(crate) const NEAR_PART: f64 = 1.0e-3;
+pub(crate) const FAR_PART: f64 = 1.0e3;
 
 /// How far from the pointer (screen pixels) a click finds the item to select, and a double click
 /// the point to re-centre on.
@@ -82,6 +82,10 @@ pub(crate) fn show(shell: &mut Shell, ui: &mut Ui) {
         }
     }
     let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+    // The surfaces drawn by levels of detail ask for the tiles this view needs (off this thread).
+    if shell.read_tiles(ui.input(|i| i.time), [rect.width(), rect.height()]) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
     let response = response.accessible_name(shell.tr.t("3D view"));
     let aspect = f64::from(rect.width() / rect.height().max(1.0));
     // The handles of the work volume box, or the rings of the model frame's rotate tool, take
@@ -104,17 +108,34 @@ pub(crate) fn show(shell: &mut Shell, ui: &mut Ui) {
     let moved = if dragging_box {
         None
     } else {
-        navigation(
-            ui,
-            rect,
-            &response,
-            &shell.view.camera,
-            &mut shell.view_drag,
-            &composition,
-            axes,
-            shell.navigation,
-            (shell.view.inside, shell.view.cut.as_ref()),
-        )
+        let now = ui.input(|i| i.time);
+        // A double click that waited for stored tiles of a surface (picks read the stored faces):
+        // done when they are held, dropped when the camera moved or it waited too long.
+        let resumed = shell.pending_pick.take().and_then(|p| {
+            if p.camera != shell.view.camera || now > p.until {
+                return None;
+            }
+            match pick(rect, p.at, &p.camera, &composition, shell.view.cut.as_ref()) {
+                Ok(point) => point.map(|point| navigate::recentre(&p.camera, point)),
+                Err(needs) => {
+                    shell.pending_pick = Some(PendingPick { needs, ..p });
+                    None
+                }
+            }
+        });
+        resumed.or_else(|| {
+            navigation(
+                ui,
+                rect,
+                &response,
+                &shell.view.camera,
+                (&mut shell.view_drag, &mut shell.pending_pick, now),
+                &composition,
+                axes,
+                shell.navigation,
+                (shell.view.inside, shell.view.cut.as_ref()),
+            )
+        })
     };
     if let Some(camera) = moved {
         shell.view.apply(ViewAction::Camera { camera });
@@ -550,7 +571,7 @@ fn navigation(
     rect: egui::Rect,
     response: &egui::Response,
     camera: &ViewCamera,
-    drag: &mut Option<(ViewCamera, egui::Pos2)>,
+    (drag, waiting, now): (&mut Option<(ViewCamera, egui::Pos2)>, &mut Option<PendingPick>, f64),
     composition: &Composition<'_>,
     axes: Option<[[f64; 3]; 3]>,
     mode: navigate::Mode,
@@ -603,23 +624,42 @@ fn navigation(
     }
     if response.double_clicked()
         && let Some(at) = pointer
-        && let Some(point) = pick(rect, at, camera, composition, cut)
     {
-        return Some(navigate::recentre(camera, point));
+        match pick(rect, at, camera, composition, cut) {
+            Ok(Some(point)) => return Some(navigate::recentre(camera, point)),
+            Ok(None) => {}
+            Err(needs) => {
+                *waiting = Some(PendingPick { camera: *camera, at, until: now + PICK_WAIT_S, needs })
+            }
+        }
     }
     None
 }
 
-/// The point under the pointer: the first surface the pointer's ray meets after the section cut,
-/// or the drawn point nearest to the pointer within [`PICK_PX`] (on a line, its nearest point),
-/// whichever is nearer the eye; none when there is neither.
+/// The longest a double click waits for the stored tiles of a surface under the pointer.
+const PICK_WAIT_S: f64 = 10.0;
+
+/// A double click on a surface drawn by levels of detail whose ray passes through stored tiles
+/// the view does not hold: the camera and pointer it was made with, the tiles it needs (the shell
+/// reads them first) and until when it waits.
+pub(crate) struct PendingPick {
+    camera: ViewCamera,
+    at: egui::Pos2,
+    until: f64,
+    pub(crate) needs: select::Needs,
+}
+
+/// The point under the pointer: the first surface the pointer's ray meets after the section cut
+/// (on the stored faces: [`select::first_hit`]), or the drawn point nearest to the pointer within
+/// [`PICK_PX`] (on a line, its nearest point), whichever is nearer the eye; none when there is
+/// neither; the stored tiles to read first when the surface's are not all held.
 fn pick(
     rect: egui::Rect,
     at: egui::Pos2,
     camera: &ViewCamera,
     composition: &Composition<'_>,
     cut: Option<&CutPlane>,
-) -> Option<[f64; 3]> {
+) -> Result<Option<[f64; 3]>, select::Needs> {
     let aspect = f64::from(rect.width() / rect.height().max(1.0));
     let d = [
         camera.target[0] - camera.eye[0],
@@ -627,17 +667,19 @@ fn pick(
         camera.target[2] - camera.eye[2],
     ];
     let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    let render = RenderCamera::new(camera, aspect, distance * NEAR_PART, distance * FAR_PART)?;
+    let Some(render) = RenderCamera::new(camera, aspect, distance * NEAR_PART, distance * FAR_PART) else {
+        return Ok(None);
+    };
     let at = [at.x - rect.min.x, at.y - rect.min.y];
     let viewport = [rect.width(), rect.height()];
     let point = select::pick(composition, &render, viewport, at, PICK_PX, cut).map(|h| h.position);
-    let ray = parallaxcraft_view3d::gizmo::ray_at(camera, viewport, at)?;
-    let surface = select::first_hit(composition, &ray, cut);
+    let Some(ray) = parallaxcraft_view3d::gizmo::ray_at(camera, viewport, at) else { return Ok(point) };
+    let surface = select::first_hit(composition, &ray, cut)?;
     let along = |p: &[f64; 3]| (0..3).map(|i| (p[i] - ray.origin[i]) * ray.dir[i]).sum::<f64>();
-    match (point, surface) {
+    Ok(match (point, surface) {
         (Some(p), Some(s)) => Some(if along(&p) <= along(&s) { p } else { s }),
         (p, s) => p.or(s),
-    }
+    })
 }
 
 /// The temp data of the renderer's held batch keys ([`install_renderer`] puts them there).

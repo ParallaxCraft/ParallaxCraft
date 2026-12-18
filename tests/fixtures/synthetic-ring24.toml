@@ -81,6 +81,11 @@ name = "depth-quarter"
 note = "C2 detection at full size, C5 at 1/4: the condition of the reference's stored depth maps and clouds (downscale 4 on a full-size alignment), the tier 2R rows depth-ring24 and cloud-ring24"
 steps = { match = { size = "full" }, depth = { size = "1/4" } }
 
+[[profile]]
+name = "surface"
+note = "C2 at full size, C5 at 1/4, C8 at its defaults: the condition of the reference's stored meshes of the tier 2R row surface-ring24 (depth maps at downscale 4 on full-size alignments)"
+steps = { match = { size = "full" }, depth = { size = "1/4" } }
+
 # The orientation bars (plans/fv/evaluation.md §8.4 Proposed targets, "Frozen fixtures of the
 # reference" and "Synthetic sets"; ring radius 11 m): tier 2 truth thresholds, judged with the tier
 # 2R bars of the same three runs. The shipped default profile (detection at 1/2) is held to the

@@ -92,6 +92,13 @@ impl StageHarness {
         self.engine.set_admission(admission);
     }
 
+    /// Sets the machine whose memory the worker reads ([`Engine::set_machine`]) and how long
+    /// ready work waits for memory that other programs use before its job pauses.
+    pub fn set_machine(&mut self, machine: parallaxcraft_worker::MachineWatch, wait: std::time::Duration) {
+        self.engine.set_machine(machine);
+        self.engine.coord.set_memory_wait_limit(wait);
+    }
+
     /// Sets a stated disk budget of the project store ([`Engine::set_store_budget`]).
     pub fn set_store_budget(&mut self, bytes: Option<u64>) {
         self.engine.set_store_budget(bytes);

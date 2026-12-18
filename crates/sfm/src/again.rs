@@ -77,19 +77,20 @@ pub fn start_camera(input: &SfmInput, sensor: usize) -> Option<Camera> {
     Camera::new(s.model, s.width, s.height, s.terms).ok()
 }
 
-/// The adjusted camera of a sensor of a group result, with an image's own principal-point
-/// offset (`principal`).
+/// The adjusted camera of a sensor of a group result, with an image's own principal-point and
+/// focal-length offsets (`principal`, `focal`).
 pub fn adjusted_camera(
     input: &SfmInput,
     result: &GroupResult,
     sensor: usize,
-    principal: [f64; 2],
+    (principal, focal): ([f64; 2], f64),
 ) -> Option<Camera> {
     let s = input.sensors.get(sensor)?;
     let r = result.sensors.iter().find(|r| r.sensor == sensor)?;
     let mut terms = r.terms;
     terms.cx += principal[0];
     terms.cy += principal[1];
+    terms.f += focal;
     Camera::new(s.model, s.width, s.height, terms).ok()
 }
 
@@ -98,7 +99,7 @@ pub fn changed_sensors(input: &SfmInput, result: &GroupResult, p: &AgainParams) 
     let mut out = Vec::new();
     for r in &result.sensors {
         let (Some(start), Some(adjusted)) =
-            (start_camera(input, r.sensor), adjusted_camera(input, result, r.sensor, [0.0, 0.0]))
+            (start_camera(input, r.sensor), adjusted_camera(input, result, r.sensor, ([0.0, 0.0], 0.0)))
         else {
             continue;
         };

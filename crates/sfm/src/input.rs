@@ -258,6 +258,9 @@ pub struct BaseCamera {
     /// Its own principal-point offset (C3 `principal_point` = `photo`).
     #[serde(default, skip_serializing_if = "is_zero_offset")]
     pub principal: [f64; 2],
+    /// Its own focal-length offset (C3 `focal_length` = `photo`).
+    #[serde(default, skip_serializing_if = "is_zero_focal")]
+    pub focal: f64,
     /// Its support observations on kept points, and the cells of a 4 × 4 image grid that they
     /// cover: the part of its final support that is outside the state (the pose-validity rule
     /// counts both parts).
@@ -267,6 +270,10 @@ pub struct BaseCamera {
 
 fn is_zero_offset(d: &[f64; 2]) -> bool {
     *d == [0.0, 0.0]
+}
+
+fn is_zero_focal(d: &f64) -> bool {
+    *d == 0.0
 }
 
 /// The base point of a changed track.

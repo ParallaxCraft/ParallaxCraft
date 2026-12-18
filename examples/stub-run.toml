@@ -72,7 +72,9 @@ params = { size = "1/2", feature_limit = "auto", tie_point_limit = 4000 }
 # estimates every free term, default on; min_track_length: the fewest images of a tie point,
 # 2 to 1000, default 2; principal_point: "sensor", one principal point per sensor, or "photo",
 # one per photo with the focal length and distortion shared, for phones whose stabilisation
-# moves the sensor between photos, default sensor).
+# moves the sensor between photos, default sensor; focal_length: "sensor", one focal length per
+# sensor, or "photo", one per photo held near its sensor's by focal_length_prior, percent of it,
+# default 0.1, for photos taken at another focus, default sensor).
 [[step]]
 id = "orient"
 kind = "orient"

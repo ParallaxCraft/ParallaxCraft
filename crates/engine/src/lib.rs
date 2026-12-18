@@ -39,6 +39,7 @@ pub mod relink;
 mod review;
 pub mod rights;
 mod sensors;
+mod surface_tiles;
 mod surface_view;
 mod switched_off;
 
@@ -137,6 +138,8 @@ pub struct Engine {
     resolved: Option<Resolved>,
     /// Tests only: the `gpu` setting of tasks in threads ([`Engine::set_gpu_in_threads`]).
     threads_gpu: Option<GpuSetting>,
+    /// Where its worker reads the machine's memory now (tests: a given machine).
+    machine: parallaxcraft_worker::MachineWatch,
     /// The scratch cache of its worker (decoded photos, views, the surface index); `None`: none.
     scratch: Option<parallaxcraft_worker::Scratch>,
     /// A stated disk budget of the project store ([`Engine::set_store_budget`]).
@@ -237,6 +240,7 @@ impl Engine {
             gpu_offer: None,
             resolved: None,
             threads_gpu: None,
+            machine: parallaxcraft_worker::MachineWatch::default(),
             scratch,
             store_budget: None,
             dry: None,
@@ -288,6 +292,12 @@ impl Engine {
     /// Sets the budget of the node and its workstation record (plans/fv/jobs.md §4.7).
     pub fn set_admission(&mut self, admission: Admission) {
         self.admission = Some(admission);
+    }
+
+    /// Tests only: its worker reads the machine's memory from `machine` (a given machine whose
+    /// available memory changes as another program's use).
+    pub fn set_machine(&mut self, machine: parallaxcraft_worker::MachineWatch) {
+        self.machine = machine;
     }
 
     /// Tests only (tier 1 on a real GPU): tasks in threads use the GPU of `setting`. Without it
@@ -859,7 +869,8 @@ impl Engine {
             }
             Execution::Threads { slots } => Worker::threads(&self.node, &store_path, *slots),
         }
-        .with_admission(with_gpu(self.admission_for(project.path())));
+        .with_admission(with_gpu(self.admission_for(project.path())))
+        .with_machine(self.machine.clone());
         let run_settings = run_settings(&setting, offer.as_deref(), &node_budget, slots, &self.execution);
         let worker = worker.with_gpu(setting);
         let worker = worker.with_scratch(self.scratch.clone());
@@ -978,6 +989,7 @@ impl Engine {
         twin.admission = self.admission.clone();
         twin.rights = self.rights.clone();
         twin.threads_gpu = self.threads_gpu.clone();
+        twin.machine = self.machine.clone();
         twin.scratch = self.scratch.clone();
         twin.store_budget = self.store_budget;
         twin.run_workflow(workflow, request_id, hash, &AtomicBool::new(false))?;
@@ -2649,6 +2661,8 @@ impl InProcessClient {
                 auto_terms,
                 min_track_length,
                 principal_point,
+                focal_length,
+                focal_length_prior,
                 start,
                 base,
                 partition,
@@ -2657,8 +2671,8 @@ impl InProcessClient {
                 request_id,
             } => {
                 use parallaxcraft_pipeline::info::{
-                    AUTO_TERMS, BASE, GLOBAL_ADJUSTMENT, MIN_TRACK_LENGTH, PARTITION, PRINCIPAL_POINT, START,
-                    SUBMODEL_SIZE, TERMS,
+                    AUTO_TERMS, BASE, FOCAL_LENGTH, FOCAL_LENGTH_PRIOR, GLOBAL_ADJUSTMENT, MIN_TRACK_LENGTH,
+                    PARTITION, PRINCIPAL_POINT, START, SUBMODEL_SIZE, TERMS,
                 };
                 // The values are checked before the project is opened: a refusal makes no edit.
                 let given = terms
@@ -2667,6 +2681,8 @@ impl InProcessClient {
                     .chain(auto_terms.map(|t| (AUTO_TERMS.to_string(), t)))
                     .chain(min_track_length.map(|n| (MIN_TRACK_LENGTH.to_string(), n.to_string())))
                     .chain(principal_point.map(|p| (PRINCIPAL_POINT.to_string(), p)))
+                    .chain(focal_length.map(|p| (FOCAL_LENGTH.to_string(), p)))
+                    .chain(focal_length_prior.map(|p| (FOCAL_LENGTH_PRIOR.to_string(), p)))
                     .chain(start.map(|p| (START.to_string(), p)))
                     .chain(base.map(|p| (BASE.to_string(), p)))
                     .chain(partition.map(|p| (PARTITION.to_string(), p)))
@@ -3514,6 +3530,7 @@ impl EngineClient for InProcessClient {
             | Query::OrthomosaicRegion { .. }
             | Query::ProductsList { .. } => browse::answer(&self.node, &self.execution, query),
             Query::SurfaceMesh { .. } => surface_view::answer(&self.node, query),
+            Query::SurfaceTiles { .. } => surface_tiles::answer(&self.node, query),
             Query::OrientationPoints { .. } => orientation_view::answer(&self.node, query),
             Query::OrientationReview { .. }
             | Query::OrientationCameras { .. }

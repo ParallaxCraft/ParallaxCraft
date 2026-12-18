@@ -1049,7 +1049,8 @@ impl RunMeter {
         }
         // A class whose attempts all ended for memory has no time, but the memory it needs.
         for (class, used) in uses {
-            if out.classes.contains_key(class) || used.own_per_reserved_milli == 0 {
+            if out.classes.contains_key(class) || (used.own_per_reserved_milli == 0 && used.memory_ends == 0)
+            {
                 continue;
             }
             if let Some(version) = version_of_class(class) {

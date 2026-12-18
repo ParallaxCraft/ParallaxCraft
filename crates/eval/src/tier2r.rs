@@ -329,7 +329,7 @@ pub fn compute_reference(
 ) -> Result<Vec<RowMeasure>, ArtifactError> {
     let per_repeat = match row.case.as_str() {
         "orientation" => orientation_repeats(row, fixture, root)?,
-        "depth" | "dense_cloud" => dense_repeats(table, row, fixture, root)?,
+        "depth" | "dense_cloud" | "surface" => dense_repeats(table, row, fixture, root)?,
         other => {
             return Err(ArtifactError::Changed(format!("{}: no reference reader for case {other}", row.id)));
         }
@@ -377,7 +377,7 @@ fn orientation_repeats(row: &Row, fixture: &Fixture, root: &Path) -> Result<Repe
     Ok(per_repeat)
 }
 
-/// The depth or cloud measure of each eligible repeat's stored maps or cloud
+/// The depth, cloud or surface measure of each eligible repeat's stored maps, cloud or mesh
 /// ([`crate::dense_reference`]), through the one alignment of the chunk that its `cameras` names.
 fn dense_repeats(table: &Table, row: &Row, fixture: &Fixture, root: &Path) -> Result<Repeats, ArtifactError> {
     let truth =
@@ -400,10 +400,10 @@ fn dense_repeats(table: &Table, row: &Row, fixture: &Fixture, root: &Path) -> Re
         let chunk = read_chunk_file(&check_artifact(root, cameras)?).map_err(changed)?;
         let path = check_artifact(root, a)?;
         let alignment = crate::dense_reference::chunk_alignment(&chunk, &truth, &spec).map_err(changed)?;
-        let measured = if row.case == "depth" {
-            crate::dense_reference::depth_values(fixture, &truth, &chunk, &alignment, &path)
-        } else {
-            crate::dense_reference::cloud_values(fixture, &truth, &alignment, &path)
+        let measured = match row.case.as_str() {
+            "depth" => crate::dense_reference::depth_values(fixture, &truth, &chunk, &alignment, &path),
+            "surface" => crate::dense_reference::surface_values(fixture, &truth, &alignment, &path),
+            _ => crate::dense_reference::cloud_values(fixture, &truth, &alignment, &path),
         };
         match measured {
             Measured::Values(v) => per_repeat.push((a.id.clone(), v)),
@@ -716,6 +716,7 @@ fn last_kind(stage: &str) -> Option<&'static str> {
         "c03" => Some("orient"),
         "c05" => Some("depth"),
         "c06" => Some("dense_cloud"),
+        "c08" => Some("mesh"),
         _ => None,
     }
 }

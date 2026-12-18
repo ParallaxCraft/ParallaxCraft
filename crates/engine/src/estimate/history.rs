@@ -19,6 +19,10 @@ pub const SPEEDS_FILE: &str = "speeds.toml";
 
 /// The runs kept of each class and size.
 const KEPT_RUNS: usize = 8;
+
+/// The least share of a class's attempts that ended for memory for those ends to raise the
+/// reservations of the whole class ([`SpeedHistory::memory_factor`]).
+const MEMORY_END_SHARE: f64 = 0.1;
 /// What a run counts against the one after it, and the days after which it counts half. The
 /// newest of three runs counts for less than the two others together, so that one run on a busy
 /// machine is never the middle one by its weight alone.
@@ -301,9 +305,26 @@ impl SpeedHistory {
     }
 
     /// How far the class's memory went past its reservations in its kept runs: the largest
-    /// factor (`None`: it kept within them, or nothing was measured).
+    /// factor (`None`: it kept within them, or nothing was measured). Its committed attempts
+    /// count always; its attempts that ended for memory only where they are at least
+    /// [`MEMORY_END_SHARE`] of its attempts in those runs: a few tasks whose size model missed are
+    /// retried at their measured use, and raising every other task of the class by them made a
+    /// stage serial for good (pxc-fftv: one gopro-415 fuse tile of 65 raised them all to the
+    /// node's budget).
     pub fn memory_factor(&self, class: &str) -> Option<f64> {
-        self.classes.get(class).into_iter().flatten().filter_map(|r| r.used.memory_factor()).reduce(f64::max)
+        let runs = self.classes.get(class).map_or(&[][..], Vec::as_slice);
+        let (attempts, ends) = runs.iter().fold((0u64, 0u64), |(a, e), r| {
+            (a.saturating_add(r.used.attempts), e.saturating_add(r.used.memory_ends))
+        });
+        let ended = ends > 0 && ends as f64 >= MEMORY_END_SHARE * (attempts + ends) as f64;
+        let milli = runs
+            .iter()
+            .map(|r| {
+                r.used.own_per_reserved_milli.max(if ended { r.used.ended_per_reserved_milli } else { 0 })
+            })
+            .max()
+            .unwrap_or(0);
+        (milli > 1000).then_some(milli as f64 / 1000.0)
     }
 
     /// The measured cold start of one runner: the start-up the attempts of the classes on
@@ -384,7 +405,7 @@ mod tests {
         let runs = &h.classes["k|cpu|cpu"];
         assert_eq!(runs.len(), 2, "the first run, and run 7 once");
         assert!((runs[1].held_ms / runs[1].work - 4.0).abs() < 1e-9, "its last write");
-        let used = KindUse { own_per_reserved_milli: 2500, ..KindUse::default() };
+        let used = KindUse { memory_ends: 1, ended_per_reserved_milli: 2500, ..KindUse::default() };
         let memory = Measured {
             memory: BTreeMap::from([("k|cpu|cpu".to_string(), (1, used.clone()))]),
             ..Measured::default()
@@ -398,5 +419,38 @@ mod tests {
         let mut fresh = SpeedHistory::default();
         fresh.join(&memory, 3 * DAY);
         assert_eq!(fresh.memory_factor("k|cpu|cpu"), Some(2.5), "the first record of a class");
+    }
+
+    /// Attempts that ended for memory raise their class only where they are a share of its
+    /// attempts (pxc-fftv): one gopro-415 fuse tile of 65 that ended twice at 1.6 times its
+    /// reservation raised every tile to the node's budget, and the stage ran one tile at a time.
+    /// Committed attempts over their reservations raise it always.
+    #[test]
+    fn a_few_memory_ends_do_not_raise_their_class() {
+        let factor = |attempts, ends, own| {
+            let used = KindUse {
+                attempts,
+                memory_ends: ends,
+                ended_per_reserved_milli: 1635,
+                own_per_reserved_milli: own,
+                ..KindUse::default()
+            };
+            let mut h = SpeedHistory::default();
+            h.join(
+                &Measured {
+                    classes: BTreeMap::from([(
+                        "k|gpu|d".to_string(),
+                        ClassRun { version: 1, used, ..ClassRun::default() },
+                    )]),
+                    ..Measured::default()
+                },
+                DAY,
+            );
+            h.memory_factor("k|gpu|d")
+        };
+        assert_eq!(factor(63, 2, 600), None, "two ends of 65 attempts");
+        assert_eq!(factor(63, 2, 1200), Some(1.2), "the committed attempts' own factor");
+        assert_eq!(factor(10, 10, 600), Some(1.635), "half the attempts ended for memory");
+        assert_eq!(factor(0, 1, 0), Some(1.635), "every attempt ended for memory");
     }
 }

@@ -66,11 +66,11 @@
 
 mod undistorted;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use parallaxcraft_artifact::orientation::{Component, Review};
+use parallaxcraft_artifact::orientation::{Component, Review, TiePoint};
 use parallaxcraft_artifact::product::ProductContent;
 use parallaxcraft_formats::ExportError;
 use parallaxcraft_formats::camera::{
@@ -375,25 +375,7 @@ pub fn build_export(
     }
     let mut points = Vec::with_capacity(component.points.len());
     for p in component.points.iter().filter(|_| request.tie_points) {
-        // A track that the orientation made (the verification again after a calibration
-        // change) is not in the matches: all its observations are added ones.
-        let observations = tracks.get(&p.track).map_or(&[][..], |o| &o[..]);
-        let mut seen = BTreeSet::new();
-        let mut obs = Vec::with_capacity(p.support.len());
-        for (image, pixel) in observations {
-            if p.support.contains(image) && seen.insert(*image) {
-                obs.push(Observation { image: *image, pixel: *pixel });
-            }
-        }
-        // The observations that the orientation added to the track, with their pixel.
-        for a in &p.added {
-            if p.support.contains(&a.image) && seen.insert(a.image) {
-                obs.push(Observation { image: a.image, pixel: a.pixel });
-            }
-        }
-        if obs.len() != p.support.len() {
-            return Err(wrong_input(format!("track {} has no observation in a support image", p.track)));
-        }
+        let obs = point_observations(p, tracks.get(&p.track).map_or(&[][..], |o| &o[..]))?;
         points.push(ExportPoint { track: p.track, x: p.x, observations: obs });
     }
     let export = CameraExport {
@@ -413,8 +395,8 @@ pub fn build_export(
         Err(ExportError::Refused(r)) => return refuse(r),
         Err(e) => return Err(wrong_input(e.to_string())),
     };
-    // A partial orientation makes the export partial, with its limits; so do principal points per
-    // photo, which the files cannot hold yet.
+    // A partial orientation makes the export partial, with its limits; so do principal points and
+    // focal lengths per photo, which the files cannot hold yet.
     let mut limits = Vec::new();
     if content.solution_status != SolutionStatus::Complete {
         limits.extend(content.limits.iter().map(|l| l.code.clone()));
@@ -430,13 +412,53 @@ pub fn build_export(
             "principal_point_per_photo_not_written: {own} cameras have their own principal point; the files give each its sensor's mean"
         ));
     }
+    // A photo's own focal length (C3 `focal_length` = `photo`) likewise: its sensor's f.
+    let own = component.cameras.iter().filter(|k| k.focal != 0.0).count();
+    if own > 0 {
+        limits.push(format!(
+            "focal_length_per_photo_not_written: {own} cameras have their own focal length; the files give each its sensor's"
+        ));
+    }
     Ok(PlanOutcome::Planned { export: Box::new(export), plan, photos, limits })
 }
 
-/// The observations of each track by track id: image and stored-grid pixel.
-pub type Tracks = BTreeMap<u32, Vec<(ImageId, [f64; 2])>>;
+/// The observations of a tie point, one per support image: the one the product names
+/// (pxc-lhdp). Its pixel is the product's own where the orientation added it to the track (a join
+/// of tracks, a loop or link match, an attached image, the track extension), else that of the
+/// matches track's observation at its location. The matches track of the id may lack it, or hold
+/// another observation in the same image (one of a joined track's); a track the orientation made
+/// is not in the matches at all (`track` empty).
+fn point_observations(
+    p: &TiePoint,
+    track: &[(ImageId, u32, [f64; 2])],
+) -> Result<Vec<Observation>, TaskFailure> {
+    if p.locations.len() != p.support.len() {
+        return Err(wrong_input(format!(
+            "track {} has {} support images and {} locations",
+            p.track,
+            p.support.len(),
+            p.locations.len()
+        )));
+    }
+    p.support
+        .iter()
+        .zip(&p.locations)
+        .map(|(image, &location)| {
+            let added = p.added.iter().find(|a| a.image == *image).map(|a| a.pixel);
+            added
+                .or_else(|| track.iter().find(|o| o.0 == *image && o.1 == location).map(|o| o.2))
+                .map(|pixel| Observation { image: *image, pixel })
+                .ok_or_else(|| {
+                    wrong_input(format!("track {} has no observation in a support image", p.track))
+                })
+        })
+        .collect()
+}
 
-/// The observations of every track of a matches product: image and stored-grid pixel.
+/// The observations of each track by track id: image, location and stored-grid pixel.
+pub type Tracks = BTreeMap<u32, Vec<(ImageId, u32, [f64; 2])>>;
+
+/// The observations of every track of a matches product: image, location and stored-grid pixel.
 fn read_tracks(store: &dyn ArtifactStore, matches: &ContentHash) -> Result<Tracks, TaskFailure> {
     let tracks = read_match_tracks(store, matches)?;
     let images = &tracks.header.images;
@@ -452,7 +474,7 @@ fn read_tracks(store: &dyn ArtifactStore, matches: &ContentHash) -> Result<Track
             let image = images
                 .get(o.image as usize)
                 .ok_or_else(|| wrong_input(format!("{matches}: image index {}", o.image)))?;
-            obs.push((image.image, [f64::from(o.x), f64::from(o.y)]));
+            obs.push((image.image, o.location, [f64::from(o.x), f64::from(o.y)]));
         }
         out.insert(k as u32, obs);
     }
@@ -727,7 +749,48 @@ impl StagePackage for CamerasPackage {
 
 #[cfg(test)]
 mod tests {
+    use parallaxcraft_artifact::orientation::AddedObservation;
+
     use super::*;
+
+    /// A tie point's observations are the ones the product names (pxc-lhdp): an added one by its
+    /// own pixel, the others by image and location in the matches track, never another
+    /// observation of that track in the same image (a joined track's). A support image with
+    /// neither is refused, as is a support without a location each.
+    #[test]
+    fn tie_point_observations_are_the_products_own() {
+        let point = |support: &[u64], locations: &[u32], added: &[(u64, [f64; 2])]| TiePoint {
+            track: 3,
+            x: [0.0; 3],
+            support: support.iter().map(|&i| ImageId(i)).collect(),
+            solved: vec![],
+            max_error_px: 0.0,
+            max_error_normalised: 0.0,
+            angle_deg: 0.0,
+            mean_scale: 0.0,
+            uncertainty_ratio: None,
+            uncertainty_capped: false,
+            locations: locations.to_vec(),
+            others: vec![],
+            added: added.iter().map(|&(i, pixel)| AddedObservation { image: ImageId(i), pixel }).collect(),
+        };
+        // The matches track: image 1 at location 4, image 2 at locations 5 and 6.
+        let track = [(ImageId(1), 4, [1.0, 1.0]), (ImageId(2), 5, [2.0, 2.0]), (ImageId(2), 6, [3.0, 3.0])];
+        let pixels = |p: &TiePoint, track: &[(ImageId, u32, [f64; 2])]| {
+            point_observations(p, track).map(|o| o.iter().map(|o| (o.image.0, o.pixel)).collect::<Vec<_>>())
+        };
+        // Image 2 by its location 6, image 9 (a joined track's, not in this track) added.
+        let joined = point(&[1, 2, 9], &[4, 6, 0], &[(9, [9.0, 9.5])]);
+        assert_eq!(pixels(&joined, &track).unwrap(), [(1, [1.0, 1.0]), (2, [3.0, 3.0]), (9, [9.0, 9.5])]);
+        // An added observation in an image the matches track also holds: the product's pixel.
+        let moved = point(&[1, 2], &[4, 7], &[(2, [7.0, 7.5])]);
+        assert_eq!(pixels(&moved, &track).unwrap(), [(1, [1.0, 1.0]), (2, [7.0, 7.5])]);
+        // A track the orientation made: all added.
+        let made = point(&[4, 5], &[1, 2], &[(4, [4.0, 4.0]), (5, [5.0, 5.0])]);
+        assert_eq!(pixels(&made, &[]).unwrap(), [(4, [4.0, 4.0]), (5, [5.0, 5.0])]);
+        assert!(pixels(&point(&[1, 2], &[4, 7], &[]), &track).is_err());
+        assert!(pixels(&point(&[1, 2], &[4], &[]), &track).is_err());
+    }
 
     /// Every C12 setting reaches the request that the task reads, and so the task's
     /// parameters (its cache key): another value gives other parameters, and the parameters

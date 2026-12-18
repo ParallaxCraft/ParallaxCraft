@@ -1796,6 +1796,7 @@ fn join_parts(
         .collect();
     let mut points: BTreeMap<PointKey, Point> = BTreeMap::new();
     let principal = merged.principal_record();
+    let focal = merged.focal_record();
     for ((track, _), p) in merged.points {
         let key = (rep_of(track), 0);
         match points.get_mut(&key) {
@@ -1830,6 +1831,7 @@ fn join_parts(
             })
             .collect(),
         principal,
+        focal,
         start: first.and_then(|r| r.start.clone()),
         not_oriented: not_oriented.into_iter().collect(),
         growth: None,

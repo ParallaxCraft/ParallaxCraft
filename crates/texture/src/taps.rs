@@ -42,7 +42,7 @@
 //! same order; a change of one is made in the other.
 
 use nalgebra::{Matrix3, Vector3};
-use parallaxcraft_camera::FrameCamera;
+use parallaxcraft_camera::Camera;
 use parallaxcraft_gpu::GpuError;
 use parallaxcraft_visibility::rays::{FIRST_WORDS, Mirror, RayService, Segment};
 use rayon::iter::{IndexedParallelIterator, ParallelIterator};
@@ -112,7 +112,7 @@ pub const PIXEL_BYTES: usize = 16;
 impl RayTable {
     /// The table of `camera`, each pixel back-projected once ([`texel_direction`]), the rows in
     /// parallel.
-    pub fn of(camera: &FrameCamera) -> Self {
+    pub fn of(camera: &Camera) -> Self {
         let (width, height) = camera.size_of();
         let (bytes, sum) = Self::rows(camera, 0..height);
         Self { width, height, bytes, sum }
@@ -120,7 +120,7 @@ impl RayTable {
 
     /// The bytes of rows `rows` of the table of `camera` and their largest `‖t‖₁`, the rows in
     /// parallel.
-    pub fn rows(camera: &FrameCamera, rows: std::ops::Range<u32>) -> (Vec<u8>, f32) {
+    pub fn rows(camera: &Camera, rows: std::ops::Range<u32>) -> (Vec<u8>, f32) {
         let (width, _) = camera.size_of();
         let mut bytes = vec![0u8; width as usize * rows.len() * PIXEL_BYTES];
         let row = (width as usize * PIXEL_BYTES).max(1);
@@ -177,7 +177,7 @@ trait SizeOf {
     fn size_of(&self) -> (u32, u32);
 }
 
-impl SizeOf for FrameCamera {
+impl SizeOf for Camera {
     fn size_of(&self) -> (u32, u32) {
         use parallaxcraft_camera::CameraModel;
         self.size()
@@ -216,7 +216,7 @@ pub trait Taps: Sync {
     fn rays(&self) -> &dyn RayService;
     /// The tables of `cameras` on the device, by number; None for a camera the device does not
     /// take (its raster is beyond the device's texture side).
-    fn tables(&self, cameras: &[FrameCamera]) -> Result<Vec<Option<usize>>, GpuError>;
+    fn tables(&self, cameras: &[Camera]) -> Result<Vec<Option<usize>>, GpuError>;
     /// The size of table `table`.
     fn table_size(&self, table: usize) -> (u32, u32);
     /// The most vertices of one batch.
@@ -414,7 +414,7 @@ impl Taps for MirrorTaps {
         &self.mirror
     }
 
-    fn tables(&self, cameras: &[FrameCamera]) -> Result<Vec<Option<usize>>, GpuError> {
+    fn tables(&self, cameras: &[Camera]) -> Result<Vec<Option<usize>>, GpuError> {
         let mut t = self.tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(cameras
             .iter()

@@ -722,6 +722,32 @@ fn admission_counts_the_reservations_of_the_workstation() {
     );
 }
 
+/// A ready task never waits for ever (pxc-7x6w; plans/fv/jobs.md §4.7, §4.12): with nothing of
+/// its job running and no reservation of another process to wait for, memory that another program
+/// holds may never come back (a phone-42 C6 waited 56 h on a Mac beside a browser): after the
+/// limit the job pauses with the shortfall and the note, and continues when the memory is back.
+#[test]
+fn ready_work_that_waits_for_other_programs_memory_pauses_its_job() {
+    use parallaxcraft_worker::{MachineMemory, MachineWatch};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = StageHarness::new(tmp.path()).unwrap();
+    h.set_admission(budget(8 * GIB, None));
+    // Another program holds 12 of the machine's 16 GiB: the tasks may use about 3 GiB now.
+    let machine = Arc::new(std::sync::Mutex::new(MachineMemory { total: 16 * GIB, available: 4 * GIB }));
+    h.set_machine(MachineWatch::Given(Arc::clone(&machine)), std::time::Duration::from_millis(300));
+    let job = heavy(&mut h, 4 * GIB, 4 * GIB);
+    let state = h.finish(job).unwrap();
+    let pause = state.pause.clone().expect("the job pauses, it does not wait for ever");
+    assert_eq!(pause.reason, PauseReason::ResourceShortfall);
+    assert!(pause.detail.contains("other programs") && pause.detail.contains("16.0 GiB"), "{}", pause.detail);
+    assert!(state.attempts.is_empty(), "no grant while the memory was taken");
+
+    machine.lock().unwrap().available = 15 * GIB;
+    h.engine_mut().resume_job(job).unwrap();
+    let state = h.finish(job).unwrap();
+    assert_eq!(state.status(), JobStatus::Ok, "{:?}", state.pause);
+}
+
 /// The reservation cases of `worker_stop_at_each_crash_point_is_safe`: a reservation is in
 /// the workstation record before the runner gets the task and stays after a cancel until the
 /// runner reports its end; a grant that does not fit goes back with `no_fit`.

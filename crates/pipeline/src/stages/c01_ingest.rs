@@ -849,7 +849,7 @@ fn read_item(
 
 impl TaskKind for Read {
     fn info(&self) -> KindInfo {
-        KindInfo { id: "c01.read", version: 7, required: false, input_errors: &[], variants: 1 }
+        KindInfo { id: "c01.read", version: 9, required: false, input_errors: &[], variants: 1 }
     }
 
     /// One CPU slot per file (the scheduler grants at most the node's slots): the files are

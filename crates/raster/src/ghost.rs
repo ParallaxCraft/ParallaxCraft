@@ -343,13 +343,15 @@ pub fn cell_geometry(scene: &Scene<'_>, grid: &Grid, level: u32, rect: Rect) -> 
     let pixels = Rect { x0: rect.x0 << level, y0: rect.y0 << level, w: rect.w << level, h: rect.h << level };
     let cams = crate::colour::candidates(scene, grid, &pixels, &tops);
     let slopes = Slopes::new(scene, grid, &pixels);
+    let normals = Slopes::with_step(scene, grid, &pixels, crate::NORMAL_STEP);
     let found: Vec<(Vec<(usize, Footprint)>, u64)> = (0..n)
         .into_par_iter()
         .map(|k| {
             let Some(top) = &tops[k] else { return (Vec::new(), 0) };
             let (x, y) = corner(k);
             let tangents = scene.plan_tangents(slopes.gradient_at(x + side / 2.0, y + side / 2.0));
-            let mut ranked = scene.ranked(top, &tangents, &cams, grid.pixel);
+            let normal = scene.slope_normal(normals.gradient_at(x + side / 2.0, y + side / 2.0));
+            let mut ranked = scene.ranked(top, &tangents, &normal, &cams, grid.pixel);
             let (mut out, mut queries) = (Vec::new(), 0);
             while let Some(c) = ranked.next(scene) {
                 let Some(fp) = cell_footprint(scene, grid, c, top, (x, y), side) else { continue };

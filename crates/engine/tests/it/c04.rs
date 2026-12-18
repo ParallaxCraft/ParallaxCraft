@@ -42,6 +42,7 @@ pub(super) fn component(turn: &UnitQuaternion<f64>, points: usize) -> OrientedCo
         calibrations: vec![],
         observers: vec![],
         principal: vec![],
+        focal: vec![],
     }
 }
 

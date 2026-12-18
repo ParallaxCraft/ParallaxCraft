@@ -921,6 +921,9 @@ struct MemoryNow {
     ours: u64,
     /// What idle runners keep beyond their floors: reclaimable.
     kept: u64,
+    /// The resident memory of this process (the coordinator, the GUI) where no reservation
+    /// covers it ([`LiveMemory::of`]).
+    own: u64,
 }
 
 impl Runner {
@@ -1131,8 +1134,11 @@ impl Worker {
     fn live_budget(&self, holders: &[(u32, u64)], strict: bool) -> Resources {
         let full = self.admission.budget;
         let Some(now) = self.memory_now(holders, None) else { return full };
-        let live =
-            LiveMemory::of(now.machine, if strict { now.ours } else { now.ours.saturating_add(now.kept) });
+        let live = LiveMemory::of(
+            now.machine,
+            if strict { now.ours } else { now.ours.saturating_add(now.kept) },
+            now.own,
+        );
         if strict {
             return live.limit(&full);
         }
@@ -1178,16 +1184,24 @@ impl Worker {
         for r in &own {
             covered.remove(&r.pid);
         }
-        // One query of the system for all (pxc-mdif).
+        // One query of the system for all (pxc-mdif), this process last where no reservation
+        // covers it.
+        let me = std::process::id();
         let mut pids: Vec<u32> = covered.keys().copied().collect();
         if !given {
             pids.extend(own.iter().map(|m| m.pid));
         }
+        let measure_me = !covered.contains_key(&me);
+        if measure_me {
+            pids.push(me);
+        }
         let residents = memory::resident_each(&pids);
-        let (held, mine) = residents.split_at(covered.len());
+        let (held, rest) = residents.split_at(covered.len());
+        let (mine, me_now) = rest.split_at(rest.len() - usize::from(measure_me));
         for (m, resident) in own.iter_mut().zip(mine) {
             m.holding.resident = resident.unwrap_or(0);
         }
+        let this_process = me_now.first().copied().flatten().unwrap_or(0);
         let mut ours = covered
             .values()
             .zip(held)
@@ -1201,7 +1215,7 @@ impl Worker {
             ours = ours.saturating_add(r.holding.resident.saturating_sub(beyond));
             kept = kept.saturating_add(r.kept());
         }
-        Some(MemoryNow { machine, ours, kept })
+        Some(MemoryNow { machine, ours, kept, own: this_process })
     }
 
     /// The reservations of the workstation now with their holders and memory (no record, or one
@@ -1248,7 +1262,7 @@ impl Worker {
         let Some(now) = self.memory_now(&holders, Some(&snapshot)) else { return Vec::new() };
         let full = self.admission.budget;
         let room = |freed: u64| {
-            LiveMemory::of(now.machine, now.ours.saturating_add(freed))
+            LiveMemory::of(now.machine, now.ours.saturating_add(freed), now.own)
                 .limit(&full)
                 .memory
                 .saturating_sub(used.memory)
@@ -2208,10 +2222,28 @@ fn process_cpu() -> Option<Duration> {
     Some(Duration::new(secs, nanos))
 }
 
-/// No process clock here: the record leaves the CPU time out.
+/// No process clock here: the CPU time comes from `sysinfo` (Windows).
 #[cfg(not(unix))]
 fn process_cpu() -> Option<Duration> {
-    None
+    sysinfo_cpu()
+}
+
+/// The CPU time of this process so far, through `sysinfo`: one refresh of this pid, CPU only (a
+/// query of every process would cost a snapshot on Windows, pxc-mdif).
+#[cfg(any(test, not(unix)))]
+fn sysinfo_cpu() -> Option<Duration> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    if !sysinfo::IS_SUPPORTED_SYSTEM {
+        return None;
+    }
+    let pid = Pid::from_u32(std::process::id());
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        false,
+        ProcessRefreshKind::nothing().with_cpu(),
+    );
+    system.process(pid).map(|p| Duration::from_millis(p.accumulated_cpu_time()))
 }
 
 /// The runner process: answers the handshake, runs tasks one after the other, stops a task on
@@ -2318,6 +2350,19 @@ pub fn runner_main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `sysinfo` CPU time (the non-unix source of the record's `cpu_ms`) grows with a busy loop.
+    #[test]
+    fn sysinfo_cpu_grows_with_work() {
+        let Some(before) = sysinfo_cpu() else { return };
+        let start = Instant::now();
+        let mut x = 0u64;
+        while start.elapsed() < Duration::from_millis(400) {
+            x = std::hint::black_box(x.wrapping_add(1));
+        }
+        let after = sysinfo_cpu().expect("second reading");
+        assert!(after.saturating_sub(before) >= Duration::from_millis(100), "{before:?} -> {after:?}");
+    }
 
     /// A runner gets malloc's huge pages and fixed mmap threshold beside the tunables the worker
     /// was given, and a user's own choice of either (also `hugetlb=0`, off) is kept (pxc-tyd3,

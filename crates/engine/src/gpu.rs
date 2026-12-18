@@ -425,14 +425,33 @@ pub fn stage_stats(job: &JobState, tasks: &[&TaskState]) -> BTreeMap<String, u64
 }
 
 /// The cost lines of the statistics for the report's `ran_on` (plans/speed.md §S4: the share of
-/// close queries is reported): `; ray queries decided on the CPU: 1.2 % of 81 920`, or nothing.
+/// close queries is reported): `; ray queries decided on the CPU: 1.2 % of 81 920`, and for the
+/// colour tasks the candidate images and the samples by pyramid level (plans/fv/dense.md §5.13
+/// "Visibility budget"): `; colour candidates: 28; samples by level: 1: 9 120, 2: 30 211`; or
+/// nothing.
 pub fn stats_line(stats: &BTreeMap<String, u64>) -> String {
-    use parallaxcraft_pipeline::task::{STAT_RAY_CPU_DECIDED, STAT_RAY_QUERIES};
+    use parallaxcraft_pipeline::task::{
+        STAT_COLOUR_CANDIDATES, STAT_COLOUR_LEVEL_SAMPLES, STAT_RAY_CPU_DECIDED, STAT_RAY_QUERIES,
+    };
     let Some(&queries) = stats.get(STAT_RAY_QUERIES).filter(|q| **q > 0) else { return String::new() };
     let cpu = stats.get(STAT_RAY_CPU_DECIDED).copied().unwrap_or(0);
     #[allow(clippy::cast_precision_loss)]
     let share = 100.0 * cpu as f64 / queries as f64;
-    format!("; ray queries decided on the CPU: {share:.2} % of {queries}")
+    let mut line = format!("; ray queries decided on the CPU: {share:.2} % of {queries}");
+    if let Some(n) = stats.get(STAT_COLOUR_CANDIDATES) {
+        line.push_str(&format!("; colour candidates: {n}"));
+        let levels: Vec<(u32, u64)> = stats
+            .iter()
+            .filter_map(|(k, n)| Some((k.strip_prefix(STAT_COLOUR_LEVEL_SAMPLES)?.parse().ok()?, *n)))
+            .collect();
+        let mut levels = levels;
+        levels.sort_unstable();
+        let text: Vec<String> = levels.iter().map(|(l, n)| format!("{l}: {n}")).collect();
+        if !text.is_empty() {
+            line.push_str(&format!("; samples by level: {}", text.join(", ")));
+        }
+    }
+    line
 }
 
 /// The task kinds of a stage package of the job, by package id, that have a GPU kernel.

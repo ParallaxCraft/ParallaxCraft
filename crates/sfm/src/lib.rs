@@ -280,6 +280,9 @@ pub struct ReconRecord {
     /// The principal-point offset of each image that has its own ([`Recon::principal`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub principal: Vec<(u32, [f64; 2])>,
+    /// The focal-length offset of each image that has its own ([`Recon::focal`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub focal: Vec<(u32, f64)>,
     pub start: Option<StartInfo>,
     pub not_oriented: Vec<(u32, String)>,
     /// The state of growth while the reconstruction chain goes on (a segment that ends with
@@ -331,6 +334,7 @@ impl ReconRecord {
             reference,
             points,
             principal: r.recon.as_ref().map(Recon::principal_record).unwrap_or_default(),
+            focal: r.recon.as_ref().map(Recon::focal_record).unwrap_or_default(),
             start: r.start.clone(),
             not_oriented: r.not_oriented.iter().map(|(i, s)| (*i, s.clone())).collect(),
             growth: None,
@@ -382,6 +386,7 @@ impl ReconRecord {
                 })
                 .collect(),
             principal: Recon::principal_from(&self.principal),
+            focal: Recon::focal_from(&self.focal),
         })
     }
 }
@@ -475,6 +480,7 @@ pub fn published_records(result: &GroupResult) -> Vec<ReconRecord> {
                 .filter(|x| x.principal != [0.0, 0.0])
                 .map(|x| (x.image, x.principal))
                 .collect(),
+            focal: c.images.iter().filter(|x| x.focal != 0.0).map(|x| (x.image, x.focal)).collect(),
             start: None,
             not_oriented: vec![],
             growth: None,

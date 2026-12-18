@@ -46,6 +46,10 @@ pub struct Recon {
     /// setting [`Params::principal_point_per_image`]): pixels added to its sensor's cx, cy.
     /// Absent: zero, the sensor's principal point.
     pub principal: BTreeMap<u32, Vector2<f64>>,
+    /// The focal-length offset of an image whose focal length is its own (the step setting
+    /// [`Params::focal_length_per_image`]): pixels added to its sensor's f. Absent: zero, the
+    /// sensor's focal length.
+    pub focal: BTreeMap<u32, f64>,
 }
 
 /// Indices of the input, built once.
@@ -261,17 +265,27 @@ impl Recon {
         record.iter().map(|(i, d)| (*i, Vector2::new(d[0], d[1]))).collect()
     }
 
+    /// The focal-length offsets in their stored form.
+    pub fn focal_record(&self) -> Vec<(u32, f64)> {
+        self.focal.iter().map(|(i, d)| (*i, *d)).collect()
+    }
+
+    /// The focal-length offsets from their stored form.
+    pub fn focal_from(record: &[(u32, f64)]) -> BTreeMap<u32, f64> {
+        record.iter().copied().collect()
+    }
+
     /// The calibration of an image: its sensor's copy, with the image's own principal-point
-    /// offset when it has one.
+    /// and focal-length offsets when it has them.
     pub fn camera_of(&self, ctx: &Ctx<'_>, image: u32) -> Option<Camera> {
         let camera = self.cameras.get(ctx.image_sensor.get(&image)?)?;
-        match self.principal.get(&image) {
-            Some(d) if *d != Vector2::zeros() => {
-                let t = camera.terms();
-                camera.with_terms(FrameTerms { cx: t.cx + d.x, cy: t.cy + d.y, ..*t }).ok()
-            }
-            _ => Some(*camera),
+        let d = self.principal.get(&image).copied().unwrap_or_else(Vector2::zeros);
+        let f = self.focal.get(&image).copied().unwrap_or(0.0);
+        if d == Vector2::zeros() && f == 0.0 {
+            return Some(*camera);
         }
+        let t = camera.terms();
+        camera.with_terms(FrameTerms { f: t.f + f, cx: t.cx + d.x, cy: t.cy + d.y, ..*t }).ok()
     }
 
     /// The key of the point of a track that an image sees: the one of the image's component.
@@ -735,6 +749,7 @@ impl Recon {
     pub fn remove_image(&mut self, image: u32) {
         self.poses.remove(&image);
         self.principal.remove(&image);
+        self.focal.remove(&image);
         self.component_of.remove(&image);
         for p in self.points.values_mut() {
             p.active.remove(&image);
@@ -853,6 +868,10 @@ pub fn build(
     // null direction); write_back moves the mean offset into the sensor's terms, but not into
     // a sensor whose terms a kept base holds (sparse §5.5 "`base` = `keep`").
     let mut per_image: BTreeSet<usize> = BTreeSet::new();
+    // A focal length per image: where a solve frees (or a held base saved free) the sensor's f,
+    // it frees each free image's offset too, under its prior about the sensor's f (the prior
+    // leaves no null direction, so the sensor's f stays free).
+    let mut focal_per_image: BTreeSet<usize> = BTreeSet::new();
     for s in &sensors {
         let camera = recon.cameras[s];
         let mut free = free_terms.get(s).cloned().unwrap_or_default();
@@ -861,6 +880,9 @@ pub fn build(
         let free_or_held = |t: FrameTerm| {
             free.contains(&t) || (ctx.hold.sensors.contains(s) && ctx.stated_free(*s).contains(&t))
         };
+        if ctx.params.focal_length_per_image && free_or_held(FrameTerm::F) {
+            focal_per_image.insert(*s);
+        }
         if ctx.params.principal_point_per_image && free_or_held(FrameTerm::Cx) && free_or_held(FrameTerm::Cy)
         {
             free.retain(|t| !matches!(t, FrameTerm::Cx | FrameTerm::Cy));
@@ -878,6 +900,10 @@ pub fn build(
             component: recon.component_of.get(i).and_then(|c| slot_of_component.get(c)).copied().unwrap_or(0),
             principal: recon.principal.get(i).copied().unwrap_or_else(Vector2::zeros),
             principal_free: is_free(*i) && s.is_some_and(|s| per_image.contains(&s)),
+            focal: recon.focal.get(i).copied().unwrap_or(0.0),
+            focal_prior: s
+                .filter(|s| is_free(*i) && focal_per_image.contains(s))
+                .and_then(|s| Some(ctx.params.focal_length_prior * recon.cameras.get(&s)?.terms().f)),
         });
     }
     // The observations of each point on its own (on the threads of the task), then numbered in
@@ -927,6 +953,9 @@ pub fn write_back(recon: &mut Recon, built: &Built) {
             recon.poses.insert(*i, cam.pose);
             if cam.principal_free {
                 recon.principal.insert(*i, cam.principal);
+            }
+            if cam.focal_free().is_some() {
+                recon.focal.insert(*i, cam.focal);
             }
         }
     }

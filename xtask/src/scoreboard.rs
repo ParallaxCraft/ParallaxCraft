@@ -82,6 +82,8 @@ fn run_folder(fixture: &str) -> String {
 pub const DOC: &str = "docs/scoreboard.md";
 
 /// The line of the document below which the text is kept when it is written again.
+pub const ABOUT_HEAD: &str = "## About these numbers";
+
 pub const KEPT_MARK: &str = "<!-- Kept by hand below this line: cargo xtask scoreboard keeps it. -->";
 
 /// The version of the run file.
@@ -1280,72 +1282,23 @@ fn host_line(run: &Run) -> String {
 pub fn render(reference: &Reference, runs: &[Run], checker: Option<&Run>, kept: &str) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "# Scoreboard: each function against the reference run on `phone-28`\n");
+    // The rows with a reference step count; a row of ours alone is never ahead or behind.
+    // Nor does a step that had nothing to do on either side.
+    let idle = |u: &Unit| runs.first().is_some_and(|r| verdict(u, reference, r).no_work);
+    let compared: Vec<&Unit> =
+        UNITS.iter().filter(|u| u.reference_seconds(reference).is_some() && !idle(u)).collect();
+    let ahead =
+        runs.first().map_or(0, |r| compared.iter().filter(|u| verdict(u, reference, r).ahead()).count());
+    let tally = if runs.first().is_some_and(|r| r.invalid(workflow_steps()).is_some()) {
+        "no verdicts: the run is invalid".to_string()
+    } else {
+        format!("{ahead} of {} compared rows ahead", compared.len())
+    };
     let _ = writeln!(
         s,
-        "Written by `cargo xtask scoreboard` (bead pxc-mvkw) from the reference run in \
-         `{REFERENCE}/` and our run files; do not edit above the kept line. The refine phase \
-         (`plans/plan.md` §10, epic pxc-e7b) ends when every row is ahead. The reference run is a \
-         comparison, never a truth (D18): a different value shows where to look, not an error.\n"
-    );
-    let _ = writeln!(
-        s,
-        "The reference ran twice with the same settings on the same hardware as our development \
-         host. Every time is judged against its run with 32 CPU threads, as many as our runs have \
-         (`{REFERENCE}/{BAR_RUN}/run.log`; owner, 2026-12-10, pxc-p1f7); its run with 6 threads \
-         (`{REFERENCE}/run.log`) is the last column of the time table and judges nothing. Its \
-         summary times the depth maps and the dense cloud as one step: the log times the making \
-         and the filtering of the maps, which is the C5 row, and the C6 row is the rest of the \
-         step (inferred). The values in the result table are those of the run with 6 threads, \
-         except the correct samples and points, the mesh covered and the rows \"on its maps\", \
-         \"on our maps\" and \"on its surface and pixel\": those are measured on the project of \
-         the run with 32, where the same length is 1.083 times the number (an area 1.173 times). Nothing is \
-         converted between the two. Its depth maps' valid share ({:.1} %) is measured from its \
-         stored maps, because the log counts samples before its last filter. Its dense cloud used \
-         downstream is the points that two or more views support, as ours below. The result of \
-         the C5 and C6 rows is their correct depth samples and points, within {FAR_CELLS} of the reference's cloud cells \
-         of its mesh, then the share of that mesh they cover; the share that is correct and the raw \
-         counts are shown. Both sides are measured by `cargo xtask scoreboard --c5` (our C5 and C6 \
-         on the reference's orientation, not the run below), and a row without them is not judged. \
-         A row's time is judged only after its result is level or better. Our run: the `phone-28` workflow of `cargo \
-         xtask speed` with our defaults on the GPU (`--gpu auto`), cold, from the photos to the \
-         exports, through the CLI in release, alone on the machine. Our stages run side by side \
-         where their inputs allow it: a row's time is the time in which its stage worked, without \
-         its waits for other stages; stages that overlap still share the cores and the GPU, so it \
-         is an upper bound of the stage alone. The C5 size is our default \
-         1/2, the confidence threshold is 2 (the reference run's split) and the C9 face budget is \
-         the reference run's 10,000,000. Both sides match at the \
-         reference run's detection size 1/4 (our run sets it; our product default is 1/2, a \
-         setting of its own) and make the depth maps at 1/2, like for like. Lengths and areas in reference units are ours times the \
-         scale of the camera fit. \
-         The CPU path is the fallback of a node without a GPU and has no column: the bar is with \
-         the GPU. The verdict is on our first run below: behind on time when our time for the \
-         same steps is longer, behind on result when a compared value is worse than the \
-         reference's by more than {:.0} %. The camera rotations of C2+C3 are judged in units of \
-         the uncertainty of their difference (owner, 2026-12-09): each photo's rotation difference \
-         to the reference's, after a similarity fit weighted by our rotation information (1/σ²), \
-         as a Mahalanobis distance under our 3 × 3 rotation covariance (scaled by σ0²) times k², \
-         where k (at least 1) takes in the reference's own pose error, taken as proportional to \
-         ours and set by the median distance over the photos. The row is behind when a photo \
-         lies beyond the chi-square bound of 3 degrees of freedom that 99 % of correct runs keep \
-         (per run, not per photo: 4.29 for 28 photos). The plain-angle RMS is information; weakly \
-         tied photos (sigma over 4 × the median) are named, still judged. A row behind on result has no verdict on time, and \
-         every later row is not comparable. A run that is partial only because a photo is not \
-         oriented or has few tie points, with every step's result, is judged; any other run that \
-         did not complete gives no verdicts, and one that did not start idle gives no row as \
-         ahead. A row whose values judge nothing yet is not ahead. \
-         C8 and C10 are judged on the reference's own input, in the `--c5` run: C8 on its depth \
-         maps against its mesh by the owner's bar (pxc-b7i0: accuracy at least {:.0} % of our \
-         vertices within 2 of its cloud cells of its mesh, area at least {:.0} % of its, largest \
-         part at least {:.0} % of the faces), and by the bar's area and largest part on our own \
-         maps and in the full run (there inside its region); C10 on its mesh, plane and pixel size, \
-         by the pixels coloured from a photo. A step that changes nothing on either side (C9 at \
-         this face budget) is not compared. \
-         Reference settings: `fixtures/phone-28/README.md`.\n",
-        REFERENCE_VALID_SHARE * 100.0,
-        RESULT_MARGIN * 100.0,
-        SURFACE_ACCURACY_BAR * 100.0,
-        SURFACE_AREA_BAR * 100.0,
-        SURFACE_PART_BAR * 100.0
+        "Each function against the reference run, by `cargo xtask scoreboard` (bead pxc-mvkw; do \
+         not edit above the kept line): {tally}. How to read the numbers: [About these \
+         numbers](#about-these-numbers), below the tables.\n"
     );
     let _ = writeln!(
         s,
@@ -1457,19 +1410,94 @@ pub fn render(reference: &Reference, runs: &[Run], checker: Option<&Run>, kept: 
             s.push('\n');
         }
     }
-    // The rows with a reference step count; a row of ours alone is never ahead or behind.
-    // Nor does a step that had nothing to do on either side.
-    let idle = |u: &Unit| runs.first().is_some_and(|r| verdict(u, reference, r).no_work);
-    let compared: Vec<&Unit> =
-        UNITS.iter().filter(|u| u.reference_seconds(reference).is_some() && !idle(u)).collect();
-    let ahead =
-        runs.first().map_or(0, |r| compared.iter().filter(|u| verdict(u, reference, r).ahead()).count());
-    if runs.first().is_some_and(|r| r.invalid(workflow_steps()).is_some()) {
-        let _ = writeln!(s, "\nNo verdicts: the run is invalid.\n");
-    } else {
-        let _ = writeln!(s, "\n{ahead} of {} compared rows ahead.\n", compared.len());
-    }
     render_checker(&mut s, checker);
+    let _ = writeln!(s, "{ABOUT_HEAD}\n");
+    let _ = writeln!(
+        s,
+        "Written by `cargo xtask scoreboard` (bead pxc-mvkw) from the reference run in \
+         `{REFERENCE}/` and our run files; do not edit above the kept line. The refine phase \
+         (`plans/plan.md` §10, epic pxc-e7b) ends when every row is ahead. The reference run is a \
+         comparison, never a truth (D18): a different value shows where to look, not an error. \
+         Reference settings: `fixtures/phone-28/README.md`.\n"
+    );
+    let _ = writeln!(s, "### The reference's two runs\n");
+    let _ = writeln!(
+        s,
+        "- The reference ran twice with the same settings on the same hardware as our development \
+         host.\n\
+         - Every time is judged against its run with 32 CPU threads, as many as our runs have \
+         (`{REFERENCE}/{BAR_RUN}/run.log`; owner, 2026-12-10, pxc-p1f7). Its run with 6 threads \
+         (`{REFERENCE}/run.log`) is the last column of the time table and judges nothing.\n\
+         - The values in the result table are those of the run with 6 threads, except the correct \
+         samples and points, the mesh covered and the rows \"on its maps\", \"on our maps\" and \
+         \"on its surface and pixel\": those are measured on the project of the run with 32, where \
+         the same length is 1.083 times the number (an area 1.173 times). Nothing is converted \
+         between the two.\n\
+         - Its summary times the depth maps and the dense cloud as one step: the log times the \
+         making and the filtering of the maps, which is the C5 row, and the C6 row is the rest of \
+         the step (inferred).\n\
+         - Its depth maps' valid share ({:.1} %) is measured from its stored maps, because the log \
+         counts samples before its last filter.\n\
+         - Its dense cloud used downstream is the points that two or more views support, as ours \
+         below.\n",
+        REFERENCE_VALID_SHARE * 100.0
+    );
+    let _ = writeln!(s, "### Our run\n");
+    let _ = writeln!(
+        s,
+        "- Our run: the `phone-28` workflow of `cargo xtask speed` with our defaults on the GPU \
+         (`--gpu auto`), cold, from the photos to the exports, through the CLI in release, alone \
+         on the machine.\n\
+         - Our stages run side by side where their inputs allow it: a row's time is the time in \
+         which its stage worked, without its waits for other stages. Stages that overlap still \
+         share the cores and the GPU, so it is an upper bound of the stage alone.\n\
+         - The C5 size is our default 1/2, the confidence threshold is 2 (the reference run's \
+         split) and the C9 face budget is the reference run's 10,000,000.\n\
+         - Both sides match at the reference run's detection size 1/4 (our run sets it; our \
+         product default is 1/2, a setting of its own) and make the depth maps at 1/2, like for \
+         like.\n\
+         - Lengths and areas in reference units are ours times the scale of the camera fit.\n\
+         - The CPU path is the fallback of a node without a GPU and has no column: the bar is \
+         with the GPU.\n"
+    );
+    let _ = writeln!(s, "### How the verdicts are decided\n");
+    let _ = writeln!(
+        s,
+        "- The verdict is on our first run: behind on time when our time for the same steps is \
+         longer, behind on result when a compared value is worse than the reference's by more \
+         than {:.0} %.\n\
+         - The result of the C5 and C6 rows is their correct depth samples and points, within \
+         {FAR_CELLS} of the reference's cloud cells of its mesh, then the share of that mesh they \
+         cover; the share that is correct and the raw counts are shown. Both sides are measured \
+         by `cargo xtask scoreboard --c5` (our C5 and C6 on the reference's orientation, not the \
+         run below), and a row without them is not judged.\n\
+         - A row's time is judged only after its result is level or better. A row behind on \
+         result has no verdict on time, and every later row is not comparable.\n\
+         - The camera rotations of C2+C3 are judged in units of the uncertainty of their \
+         difference (owner, 2026-12-09): each photo's rotation difference to the reference's, \
+         after a similarity fit weighted by our rotation information (1/σ²), as a Mahalanobis \
+         distance under our 3 × 3 rotation covariance (scaled by σ0²) times k², where k (at \
+         least 1) takes in the reference's own pose error, taken as proportional to ours and set \
+         by the median distance over the photos. The row is behind when a photo lies beyond the \
+         chi-square bound of 3 degrees of freedom that 99 % of correct runs keep (per run, not \
+         per photo: 4.29 for 28 photos). The plain-angle RMS is information; weakly tied photos \
+         (sigma over 4 × the median) are named, still judged.\n\
+         - A run that is partial only because a photo is not oriented or has few tie points, \
+         with every step's result, is judged; any other run that did not complete gives no \
+         verdicts, and one that did not start idle gives no row as ahead.\n\
+         - A row whose values judge nothing yet is not ahead.\n\
+         - C8 and C10 are judged on the reference's own input, in the `--c5` run: C8 on its depth \
+         maps against its mesh by the owner's bar (pxc-b7i0: accuracy at least {:.0} % of our \
+         vertices within 2 of its cloud cells of its mesh, area at least {:.0} % of its, largest \
+         part at least {:.0} % of the faces), and by the bar's area and largest part on our own \
+         maps and in the full run (there inside its region); C10 on its mesh, plane and pixel \
+         size, by the pixels coloured from a photo.\n\
+         - A step that changes nothing on either side (C9 at this face budget) is not compared.\n",
+        RESULT_MARGIN * 100.0,
+        SURFACE_ACCURACY_BAR * 100.0,
+        SURFACE_AREA_BAR * 100.0,
+        SURFACE_PART_BAR * 100.0
+    );
     let _ = writeln!(s, "{KEPT_MARK}\n");
     s.push_str(kept.trim_start_matches('\n'));
     if !s.ends_with('\n') {
@@ -1931,7 +1959,7 @@ pub fn run(o: &Options) -> Result<PathBuf, String> {
     let doc = render(&reference, &runs, checker.as_ref(), kept_part(&old));
     // The C5 section (bead pxc-8jlz) before the kept text.
     let c5 = crate::c5_judge::render(c5_run.as_ref());
-    let doc = doc.replacen(KEPT_MARK, &format!("{c5}{KEPT_MARK}"), 1);
+    let doc = doc.replacen(ABOUT_HEAD, &format!("{c5}{ABOUT_HEAD}"), 1);
     std::fs::write(&o.doc, doc).map_err(|e| format!("{}: {e}", o.doc.display()))?;
     match c5_missing {
         Some(why) => Err(format!("{why}; {} is written", o.doc.display())),

@@ -41,6 +41,7 @@ fn record(r: &Recon, images: impl IntoIterator<Item = u32>) -> ReconRecord {
             })
             .collect(),
         principal: vec![],
+        focal: vec![],
         start: None,
         not_oriented: vec![],
         growth: None,
@@ -77,6 +78,7 @@ fn state(
         references: vec![images[0]],
         points,
         principal: BTreeMap::new(),
+        focal: BTreeMap::new(),
     }
 }
 
@@ -238,6 +240,7 @@ fn a_link_to_an_unposed_image_poses_it() {
         reference: None,
         points: vec![],
         principal: vec![],
+        focal: vec![],
         start: None,
         not_oriented: (7..=12).map(|i| (i, "no_valid_start".to_string())).collect(),
         growth: None,

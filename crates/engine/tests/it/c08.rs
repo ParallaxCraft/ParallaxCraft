@@ -755,6 +755,81 @@ fn colours_off_makes_the_surface_without_colours() {
     assert!(d.surface.faces.len() <= m.faces.len() / 2 && d.surface.colours.is_none());
 }
 
+/// The 3D view's levels of detail of a published surface (`surface.tiles`, M5-08): the first ask
+/// answers at once that the tree is being made, a later one gives it, kept in the data folder's
+/// `view/`; its leaves hold the stored faces, with the stored positions and colours that
+/// `surface.mesh` gives (the tree is a display cache, never another product); a surface that is
+/// not published here is refused.
+#[test]
+fn a_surface_is_drawn_by_the_tiles_of_its_display_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = StageHarness::new(tmp.path()).unwrap();
+    let s = scene(3, 4.0);
+    let sources = ingest(&mut h, &photos(tmp.path(), &s));
+    let depth = depth_product(&h, &s, &sources, frame(1), &[Item::Depth; 3], &|_| frame(1));
+    let state = h.run("c08", &[("c05", depth)]).unwrap();
+    let header = published(&state, "c08").unwrap().to_string();
+    let project = tmp.path().join("harness.pxc");
+    let mut client = InProcessClient { node: "test".into(), execution: Execution::Threads { slots: 1 } };
+    let mut ask = |surface: &str, node: Option<u32>| {
+        client.query(Query::SurfaceTiles { project: project.clone(), surface: surface.into(), node })
+    };
+    let tiles = loop {
+        let r = ask(&header, None);
+        assert_eq!(r.status, Status::Ok, "{:?}", r.reasons);
+        let t = r.surface_tiles.unwrap();
+        if !t.making {
+            break t;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let key = |f: &parallaxcraft_client::SurfaceFace| {
+        let mut k: Vec<([u64; 3], Option<[u8; 3]>)> =
+            (0..3).map(|i| (f.positions[i].map(f64::to_bits), f.colours[i])).collect();
+        k.sort_unstable();
+        k
+    };
+    let mut leaves = Vec::new();
+    for (i, n) in tiles.nodes.iter().enumerate().filter(|(_, n)| n.children.is_none()) {
+        let r = ask(&header, Some(i as u32));
+        assert_eq!((r.status, r.faces.len() as u64), (Status::Ok, n.faces));
+        leaves.extend(r.faces.iter().map(key));
+    }
+    let stored = ask_mesh(&project, &header);
+    let mut stored: Vec<_> = stored.iter().map(key).collect();
+    assert_eq!((tiles.stored_faces, leaves.len()), (stored.len() as u64, stored.len()));
+    leaves.sort_unstable();
+    stored.sort_unstable();
+    assert!(leaves == stored, "the leaves are the stored faces");
+    let view = tmp.path().join("harness.files").join("view");
+    let files: Vec<_> = fs::read_dir(&view).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert!(files.iter().any(|f| f.to_string_lossy().starts_with(&format!("surface-{header}"))), "{files:?}");
+    let other = ContentHash::from_bytes([3; 32]).to_string();
+    assert_eq!(ask(&other, None).status, Status::Refused);
+}
+
+/// Every face of a published surface by `surface.mesh`.
+fn ask_mesh(project: &Path, surface: &str) -> Vec<parallaxcraft_client::SurfaceFace> {
+    let mut client = InProcessClient { node: "test".into(), execution: Execution::Threads { slots: 1 } };
+    let mut faces = Vec::new();
+    let mut from = None;
+    loop {
+        let page = client.query(Query::SurfaceMesh {
+            project: project.to_path_buf(),
+            surface: surface.into(),
+            from: from.take(),
+            limit: 100_000,
+            spread: None,
+        });
+        assert_eq!(page.status, Status::Ok, "{:?}", page.reasons);
+        faces.extend(page.faces);
+        match page.next {
+            Some(n) => from = Some(n),
+            None => return faces,
+        }
+    }
+}
+
 /// Method D (the octree, pxc-b7i0) through the stage: its own task makes the candidates, the
 /// selection and the colours follow, the stage's output checks pass (every vertex in the work
 /// volume, colours on every vertex), and the plane is one part; a change of the threshold or of the
@@ -811,9 +886,8 @@ fn method_d_makes_the_surface_through_the_stage() {
 /// 15° to each side about its centre, each with the true depth of all its pixels, so both measure
 /// where they overlap. The surface is made, in one task and in blocks alike; no patch has more
 /// supporting images than the three photos (each view counted as an image gives 4 where they
-/// overlap); option A refuses the views. A wide frame photo is a colour camera at its own pose;
-/// a fisheye is left out of the colours (the colour pass reads the frame model, M5-07), with the
-/// surface's limit.
+/// overlap); option A refuses the views. A wide frame photo is a colour camera at its own pose,
+/// and so is a fisheye (the colour pass reads its own lens model, M5-07).
 #[test]
 fn method_d_reads_the_virtual_views_of_a_photo_as_one_image() {
     let s = scene(3, 4.0);
@@ -880,10 +954,12 @@ fn method_d_reads_the_virtual_views_of_a_photo_as_one_image() {
             let one = t.spec.resources.iter().map(|r| r.memory).max().unwrap_or(0);
             memory = Some((one - 1) / 7 * 8);
         } else {
-            assert_eq!(d.cameras.other_lens, [sources[0].image], "the fisheye left out of the colours");
-            assert_eq!(d.cameras.cameras.len(), 2);
+            // M5-07: the fisheye is a colour camera, read through its own lens model.
+            assert_eq!(d.cameras.cameras.len(), 3, "the fisheye gives colour");
+            let first = d.cameras.cameras.iter().find(|c| c.image == sources[0].image).unwrap();
+            assert_eq!(first.camera.model, CameraModelKind::Fisheye);
             assert!(
-                d.content.limits.iter().any(|l| l.code == "colours_without_fisheye"),
+                d.content.limits.iter().all(|l| l.code != "colours_without_fisheye"),
                 "{:?}",
                 d.content.limits
             );

@@ -19,6 +19,8 @@
 //! - [`memory`]: the memory budget of a view: the vertices it holds follow the GPU and CPU
 //!   memory of the machine, never a fixed count.
 //! - [`products`]: the drawn form of each product kind a view shows, read page by page.
+//! - [`lod`]: a surface drawn by the levels of detail of its display tree, the tiles the screen
+//!   needs within the memory budget; the level rule is written there.
 //! - [`select`]: the item under a screen point or in a rectangle, by its key, and the drawn form
 //!   of a selection.
 //! - [`scene`]: the view commands of a client with no window (the CLI and MCP).
@@ -32,6 +34,7 @@
 pub mod camera;
 pub mod gizmo;
 pub mod layer;
+pub mod lod;
 pub mod memory;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod offscreen;

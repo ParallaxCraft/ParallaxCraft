@@ -353,7 +353,7 @@ pub fn continue_plan(
             cameras: comp
                 .cameras
                 .iter()
-                .filter_map(|c| Some((*local.get(&c.image)?, c.pose, c.principal)))
+                .filter_map(|c| Some((*local.get(&c.image)?, c.pose, c.principal, c.focal)))
                 .filter(|(k, ..)| in_run.contains(k))
                 .collect(),
             points,

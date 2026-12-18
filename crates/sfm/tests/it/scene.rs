@@ -223,6 +223,7 @@ impl Scene {
             references: vec![images[0]],
             points,
             principal: BTreeMap::new(),
+            focal: BTreeMap::new(),
         }
     }
 }

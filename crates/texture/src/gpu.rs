@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use nalgebra::{UnitQuaternion, Vector2, Vector3};
-use parallaxcraft_camera::{CameraModel, FrameCamera};
+use parallaxcraft_camera::{Camera, CameraModel, FisheyeCamera, FrameCamera};
 use parallaxcraft_fusion::colour::{ColourImage, WindowBounds};
 use parallaxcraft_gpu::check::{KernelCheck, Output, Run, Tolerance, Values};
 use parallaxcraft_gpu::runner::{Buffer, PassStats, Runner};
@@ -34,8 +34,9 @@ use crate::taps::{
 
 /// The kernel id of the GPU variant of the colour task.
 pub const KERNEL_ID: &str = "texture.vertex_colour";
-/// The kernel version. 2: the texel rays made and decided on the device ([`crate::taps`]).
-pub const KERNEL_VERSION: u32 = 2;
+/// The kernel version. 2: the texel rays made and decided on the device ([`crate::taps`]); 3: the
+/// level of each vertex that fits its footprint, and the fisheye model (M5-07).
+pub const KERNEL_VERSION: u32 = 3;
 
 /// The CPU slots of both variants: the photos are read and sampled in parallel on the GPU
 /// variant too (the C8 colour task's `COLOUR_THREADS`). A grant is at most the node's budget.
@@ -62,16 +63,42 @@ pub fn entry() -> Result<KernelEntry, RegistryError> {
 
 /// A test scene of the colour pass: a front square hides the middle of a larger back square;
 /// the photo of each camera is red where its ray first meets the true front square, blue where
-/// it meets the back one, green elsewhere. The surface's front square ends short of the true
-/// one by less than a voxel (0.48 against 0.56, voxel 0.1), as an extraction ends at an open
-/// border; the hiding index has its border fins.
+/// it meets the back one (or, with [`Paint::Checker`], a fine red and blue checker there), green
+/// elsewhere. The surface's front square ends short of the true one by less than a voxel (0.48
+/// against 0.56, voxel 0.1), as an extraction ends at an open border; the hiding index has its
+/// border fins. Each photo comes with its pyramid levels, each pixel the mean of 2 × 2 pixels of
+/// the level below in linear light, as the store's levels are.
 pub(crate) struct Scene {
     /// The front square's vertices (z = 0), then the back square's (z = 1).
     pub positions: Vec<Vector3<f64>>,
     pub faces: Vec<[u32; 3]>,
     pub hiding: HidingIndex,
     pub resolution: f64,
-    pub views: Vec<(FrameCamera, Pose, ColourImage)>,
+    pub views: Vec<SceneView>,
+}
+
+/// A camera of a [`Scene`]: its pose, and its photo at each level (with the lens model there).
+pub(crate) struct SceneView {
+    pub pose: Pose,
+    pub levels: Vec<ColourImage>,
+}
+
+/// A camera of [`scene_of`]: its centre, its rotation as roll, pitch, yaw, its lens model at
+/// level 0, and the levels of its photo.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shot {
+    pub centre: [f64; 3],
+    pub turn: [f64; 3],
+    pub camera: Camera,
+    pub levels: u32,
+}
+
+/// What the back square looks like in the photos.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Paint {
+    Plain,
+    /// Red and blue squares of this side, finer than the vertex spacing.
+    Checker(f64),
 }
 
 /// A square grid in the plane z = `z`, facing −z (towards the cameras).
@@ -93,8 +120,24 @@ fn grid(half: f64, step: usize, z: f64, positions: &mut Vec<[f64; 3]>, faces: &m
     }
 }
 
-/// The scene with a photo for each camera: its centre, and its rotation as roll, pitch, yaw.
+/// The frame camera of the plain scenes: 200 × 200 pixels, f = 100 px, no distortion.
+pub(crate) fn plain_camera() -> Result<Camera, String> {
+    FrameCamera::new(200, 200, FrameTerms::pinhole(100.0)).map(Camera::Frame).map_err(|e| e.to_string())
+}
+
+/// The plain scene with a photo of one level for each camera: its centre, and its rotation as
+/// roll, pitch, yaw.
 pub(crate) fn scene(cameras: &[([f64; 3], [f64; 3])]) -> Result<Scene, String> {
+    let camera = plain_camera()?;
+    let shots: Vec<Shot> = cameras
+        .iter()
+        .map(|(centre, turn)| Shot { centre: *centre, turn: *turn, camera, levels: 1 })
+        .collect();
+    scene_of(&shots, Paint::Plain)
+}
+
+/// The scene with the photos of `shots`, painted with `paint`.
+pub(crate) fn scene_of(shots: &[Shot], paint: Paint) -> Result<Scene, String> {
     let (mut truth, mut truth_faces) = (Vec::new(), Vec::new());
     grid(0.56, 10, 0.0, &mut truth, &mut truth_faces);
     let front_faces = truth_faces.len() as u32;
@@ -106,28 +149,57 @@ pub(crate) fn scene(cameras: &[([f64; 3], [f64; 3])]) -> Result<Scene, String> {
     let resolution = 0.1;
     let hiding = HidingIndex::new(&positions, &faces, ColourParams::default().border_cells * resolution)
         .map_err(|e| e.to_string())?;
-    let (w, h) = (200u32, 200u32);
-    let camera = FrameCamera::new(w, h, FrameTerms::pinhole(100.0)).map_err(|e| e.to_string())?;
     let mut views = Vec::new();
-    for (centre, turn) in cameras {
-        let rotation = UnitQuaternion::from_euler_angles(turn[0], turn[1], turn[2]);
-        let pose = Pose::from_centre(rotation, &Vector3::from(*centre));
+    for shot in shots {
+        let camera = shot.camera;
+        let (w, h) = camera.size();
+        let rotation = UnitQuaternion::from_euler_angles(shot.turn[0], shot.turn[1], shot.turn[2]);
+        let pose = Pose::from_centre(rotation, &Vector3::from(shot.centre));
         let mut rgb = Vec::with_capacity((w * h) as usize);
         for y in 0..h {
             for x in 0..w {
-                let ray = camera
-                    .back_project(&Vector2::new(f64::from(x), f64::from(y)))
-                    .map_err(|e| e.to_string())?;
+                let Ok(ray) = camera.back_project(&Vector2::new(f64::from(x), f64::from(y))) else {
+                    rgb.push([0.0, 0.0, 0.0]);
+                    continue;
+                };
                 let o = pose.camera_to_scene(&ray.origin);
                 let d = pose.rotation.inverse() * ray.direction.into_inner();
                 rgb.push(match truth.first_hit(&o, &d, f64::MIN_POSITIVE, f64::INFINITY) {
                     Some(hit) if hit.face < front_faces => [1.0, 0.0, 0.0],
-                    Some(_) => [0.0, 0.0, 1.0],
+                    Some(hit) => match paint {
+                        Paint::Plain => [0.0, 0.0, 1.0],
+                        Paint::Checker(side) => {
+                            let q = o + d * hit.t;
+                            let odd = ((q.x / side).floor() + (q.y / side).floor()).rem_euclid(2.0) == 1.0;
+                            if odd { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] }
+                        }
+                    },
                     None => [0.0, 1.0, 0.0],
                 });
             }
         }
-        views.push((camera, pose, ColourImage::whole(camera.into(), pose, w, h, rgb)));
+        let mut levels = vec![ColourImage::whole(camera, pose, w, h, rgb)];
+        for l in 1..shot.levels.max(1) {
+            let below = &levels[levels.len() - 1];
+            let (bw, bh) = (below.width as usize, below.height as usize);
+            let (nw, nh) = ((bw / 2).max(1), (bh / 2).max(1));
+            let mut next = Vec::with_capacity(nw * nh);
+            for y in 0..nh {
+                for x in 0..nw {
+                    let mut sum = [0f32; 3];
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let p = below.rgb[(2 * y + dy).min(bh - 1) * bw + (2 * x + dx).min(bw - 1)];
+                        for c in 0..3 {
+                            sum[c] += p[c] / 4.0;
+                        }
+                    }
+                    next.push(sum);
+                }
+            }
+            let at = camera.at_level(l, nw as u32, nh as u32).map_err(|e| e.to_string())?;
+            levels.push(ColourImage::whole(at, pose, nw as u32, nh as u32, next));
+        }
+        views.push(SceneView { pose, levels });
     }
     let positions = positions.iter().map(|p| Vector3::from(*p)).collect();
     Ok(Scene { positions, faces, hiding, resolution, views })
@@ -138,11 +210,22 @@ impl ColourSource for Scene {
     fn images(&self) -> usize {
         self.views.len()
     }
-    fn view(&self, i: usize) -> Result<(FrameCamera, Pose), String> {
-        self.views.get(i).map(|v| (v.0, v.1)).ok_or_else(|| format!("no image {i}"))
+    fn levels(&self, i: usize) -> std::ops::RangeInclusive<u32> {
+        0..=self.views.get(i).map_or(0, |v| v.levels.len().saturating_sub(1) as u32)
     }
-    fn photo(&self, i: usize, _seen: &WindowBounds) -> Result<Option<ColourImage>, String> {
-        Ok(self.views.get(i).map(|v| v.2.clone()))
+    fn view(&self, i: usize, level: u32) -> Result<(Camera, Pose), String> {
+        let v = self.views.get(i).ok_or_else(|| format!("no image {i}"))?;
+        let at = v.levels.get(level as usize).ok_or_else(|| format!("no level {level} of image {i}"))?;
+        Ok((at.camera, v.pose))
+    }
+    fn photos(&self, i: usize, seen: &[(u32, WindowBounds)]) -> Result<Option<Vec<ColourImage>>, String> {
+        let v = self.views.get(i).ok_or_else(|| format!("no image {i}"))?;
+        seen.iter()
+            .map(|(l, _)| {
+                v.levels.get(*l as usize).cloned().ok_or_else(|| format!("no level {l} of image {i}"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
     }
     fn cancelled(&self) -> bool {
         false
@@ -177,7 +260,44 @@ impl Scene {
 const CASES: &[&str] = &[
     "the known scene: a front square over a back square, the border fins, one camera",
     "the known scene from three cameras: turned, closer, and one that sees part of it",
+    "a fine checker on the back square through photo pyramids, with a fisheye that sees past 90°",
 ];
+
+/// A fisheye camera of 200 × 200 pixels, f = 60 px a radian (equidistant), whose valid region
+/// passes 90° from its axis (the image circle's edge at about 95°, the corners further).
+pub(crate) fn wide_fisheye() -> Result<Camera, String> {
+    FisheyeCamera::new(200, 200, FrameTerms::pinhole(60.0), 1.9)
+        .map(Camera::Fisheye)
+        .map_err(|e| e.to_string())
+}
+
+/// The shots of the third check case and of the level tests: a frame camera close to the
+/// checker and one twice as far, three levels each, and the fisheye turned 90° about y at the
+/// side of the scene, so the front square's near half lies past 90° from its axis.
+pub(crate) fn level_shots() -> Result<Vec<Shot>, String> {
+    let frame = plain_camera()?;
+    Ok(vec![
+        Shot { centre: [0.1, -0.1, -1.0], turn: [0.0; 3], camera: frame, levels: 4 },
+        Shot { centre: [-0.2, 0.1, -3.0], turn: [0.0; 3], camera: frame, levels: 4 },
+        Shot {
+            centre: [0.35, 0.05, -0.7],
+            turn: [0.0, std::f64::consts::FRAC_PI_2, 0.0],
+            camera: wide_fisheye()?,
+            levels: 2,
+        },
+    ])
+}
+
+/// The checker of the third case: squares of 0.03, finer than the back square's vertex spacing of
+/// 0.2.
+pub(crate) const CHECKER: f64 = 0.03;
+
+fn case_scene(case: usize) -> Result<Scene, String> {
+    match case {
+        2 => scene_of(&level_shots()?, Paint::Checker(CHECKER)),
+        _ => scene(&cameras(case)),
+    }
+}
 
 fn cameras(case: usize) -> Vec<([f64; 3], [f64; 3])> {
     match case {
@@ -241,7 +361,7 @@ impl KernelCheck for Check {
     /// not offer it either.
     fn run(&self, runner: &Runner, case: usize, pass_items: u64) -> Result<Run, GpuError> {
         let queries = parallaxcraft_visibility::gpu::CHECK.run(runner, case, pass_items)?;
-        let s = scene(&cameras(case)).map_err(GpuError::Kernel)?;
+        let s = case_scene(case).map_err(GpuError::Kernel)?;
         let cancel = AtomicBool::new(false);
         let rays = GpuRays::new(runner, s.hiding.index(), pass_items, &cancel)?;
         let fail = |e: ColourError<String>| match e {
@@ -402,7 +522,7 @@ impl Taps for GpuTaps<'_> {
 
     /// The tables of the cameras whose raster fits the device's texture side, on an index on the
     /// device; each built once, its rows in parallel, and uploaded.
-    fn tables(&self, cameras: &[FrameCamera]) -> Result<Vec<Option<usize>>, GpuError> {
+    fn tables(&self, cameras: &[Camera]) -> Result<Vec<Option<usize>>, GpuError> {
         let runner = self.rays.runner();
         let side = runner.limits().max_texture_dimension_2d;
         let mut out = Vec::with_capacity(cameras.len());

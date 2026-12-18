@@ -7,12 +7,13 @@
 //! inside [`CONFIRM_PIXELS`] of the pixel it projects to, and by the maps when at least
 //! [`CONFIRM_MAPS`] of them confirm it.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use nalgebra::Vector3;
-use parallaxcraft_artifact::depth::{DepthLevel, DepthMap, DepthView};
+use parallaxcraft_artifact::depth::{DepthLevel, DepthMap, DepthView, MapChunks};
 use parallaxcraft_store::ArtifactStore;
-use parallaxcraft_types::ContentHash;
+use parallaxcraft_types::{ContentHash, ImageId};
 use rayon::prelude::*;
 
 /// The window around the pixel a point projects to, in pixels of level 0.
@@ -84,39 +85,105 @@ fn window_range(level: &DepthLevel) -> (Vec<f32>, Vec<f32>) {
         .unzip()
 }
 
-/// For each point, the number of maps of `product` (a C5 product: its maps, level 0, in the
-/// frame of the points) that confirm it, counted up to [`CONFIRM_MAPS`] (a point stops being
-/// tested once it has that many). Map by map, each decoded, tested and dropped: a set of hundreds
-/// of 20 MP photos does not hold its pixels at once.
+/// Depth over a map's baseline below which the map counts as near (pxc-uw0i, the 6sm8 kit's
+/// value: z/B < 3 of 4+ maps gave the same sign on gopro-415). Where at least [`CONFIRM_MAPS`]
+/// near maps hold a point of the reference mesh, those maps fixed the mesh; elsewhere the mesh was
+/// made from far depths only.
+pub const NEAR_DEPTH_OVER_BASELINE: f64 = 4.0;
+
+/// One set of points that [`counts`] counts: the points, and the greatest depth over a map's
+/// baseline at which a map counts for them, exclusive (infinity: at any depth).
+pub type CountSet<'a> = (&'a [[f64; 3]], f64);
+
+/// For each set and point, the number of maps of `maps` (the maps of a C5 product, level 0, in
+/// the frame of the points) that confirm it within the set's depth over baseline, counted up to
+/// [`CONFIRM_MAPS`] (a point stops being tested once it has that many). Map by map, each
+/// decoded, tested for every set and dropped: a set of hundreds of 20 MP photos does not hold its
+/// pixels at once.
 pub fn counts(
     store: &dyn ArtifactStore,
     maps: &[ContentHash],
-    points: &[[f64; 3]],
-) -> Result<Vec<u32>, String> {
-    let found: Vec<AtomicU32> = points.iter().map(|_| AtomicU32::new(0)).collect();
-    let vectors: Vec<Vector3<f64>> = points.iter().map(|p| Vector3::from(*p)).collect();
-    maps.par_iter().try_for_each(|hash| -> Result<(), String> {
+    sets: &[CountSet],
+) -> Result<Vec<Vec<u32>>, String> {
+    let limited = sets.iter().any(|(_, r)| r.is_finite());
+    let baseline = if limited { baselines(store, maps)? } else { vec![f64::NAN; maps.len()] };
+    let found: Vec<Vec<AtomicU32>> =
+        sets.iter().map(|(p, _)| p.iter().map(|_| AtomicU32::new(0)).collect()).collect();
+    let vectors: Vec<Vec<Vector3<f64>>> =
+        sets.iter().map(|(p, _)| p.iter().map(|p| Vector3::from(*p)).collect()).collect();
+    maps.par_iter().zip(&baseline).try_for_each(|(hash, b)| -> Result<(), String> {
         let bytes = store.get(hash, &super::budget()).map_err(|e| e.to_string())?;
         let map = DepthMap::decode(hash, &bytes).map_err(|e| e.to_string())?;
         drop(bytes);
         let (view, level) = (&map.header.view, &map.levels[0]);
         let (lo, hi) = window_range(level);
-        vectors.par_iter().zip(&found).for_each(|(p, n)| {
-            if n.load(Ordering::Relaxed) >= CONFIRM_MAPS {
-                return;
-            }
-            let Some((x, y, z)) = pixel(view, level, p) else { return };
-            let i = y * level.width as usize + x;
-            if z * (1.0 + CONFIRM_REL) < f64::from(lo[i]) || z * (1.0 - CONFIRM_REL) > f64::from(hi[i]) {
-                return;
-            }
-            if holds(level, x, y, z) {
-                n.fetch_add(1, Ordering::Relaxed);
-            }
-        });
+        for ((points, found), (_, ratio)) in vectors.iter().zip(&found).zip(sets) {
+            let below = if ratio.is_finite() { ratio * b } else { f64::INFINITY };
+            count_map(view, level, (&lo, &hi), below, points, found);
+        }
         Ok(())
     })?;
-    Ok(found.into_iter().map(AtomicU32::into_inner).collect())
+    Ok(found.into_iter().map(|f| f.into_iter().map(AtomicU32::into_inner).collect()).collect())
+}
+
+/// Adds one to the count of each point of `points` that the map (`view`, `level`, its window
+/// range) holds at a depth below `below` (NaN: none), up to [`CONFIRM_MAPS`].
+fn count_map(
+    view: &DepthView,
+    level: &DepthLevel,
+    (lo, hi): (&[f32], &[f32]),
+    below: f64,
+    points: &[Vector3<f64>],
+    found: &[AtomicU32],
+) {
+    points.par_iter().zip(found).for_each(|(p, n)| {
+        if n.load(Ordering::Relaxed) >= CONFIRM_MAPS {
+            return;
+        }
+        let Some((x, y, z)) = pixel(view, level, p) else { return };
+        if z.partial_cmp(&below) != Some(std::cmp::Ordering::Less) {
+            return;
+        }
+        let i = y * level.width as usize + x;
+        if z * (1.0 + CONFIRM_REL) < f64::from(lo[i]) || z * (1.0 - CONFIRM_REL) > f64::from(hi[i]) {
+            return;
+        }
+        if holds(level, x, y, z) {
+            n.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+}
+
+/// The baseline B of each map: the median distance from its camera centre to the centres of its
+/// planned depth neighbours that have a map in `maps` (NaN with none), from the headers alone.
+fn baselines(store: &dyn ArtifactStore, maps: &[ContentHash]) -> Result<Vec<f64>, String> {
+    let heads: Vec<Placed> = maps
+        .par_iter()
+        .map(|name| {
+            let head = store.head(name, &super::budget()).map_err(|e| e.to_string())?;
+            let json =
+                store.chunk(name, &head, MapChunks::HEADER, &super::budget()).map_err(|e| e.to_string())?;
+            let h = MapChunks::header(&json).map_err(|e| format!("{name}: {e}"))?;
+            Ok((h.image.image, h.view.centre(), h.neighbours.iter().map(|n| n.image).collect()))
+        })
+        .collect::<Result<_, String>>()?;
+    Ok(baselines_of(&heads))
+}
+
+/// A map's image, its camera centre and its planned neighbours.
+type Placed = (ImageId, Vector3<f64>, Vec<ImageId>);
+
+/// [`baselines`] of the maps.
+fn baselines_of(maps: &[Placed]) -> Vec<f64> {
+    let centre: BTreeMap<ImageId, Vector3<f64>> = maps.iter().map(|(i, c, _)| (*i, *c)).collect();
+    maps.iter()
+        .map(|(_, c, neighbours)| {
+            let mut d: Vec<f64> =
+                neighbours.iter().filter_map(|n| centre.get(n)).map(|o| (o - c).norm()).collect();
+            d.sort_by(f64::total_cmp);
+            d.get(d.len() / 2).copied().unwrap_or(f64::NAN)
+        })
+        .collect()
 }
 
 /// The hashes of the maps of a C5 product.
@@ -170,6 +237,40 @@ mod tests {
         assert!(!supports(&v, &level, &p(10.0, 2.0, -100.0)), "behind the camera");
         level.valid[at(10, 2)] = false;
         assert!(!supports(&v, &level, &p(10.0, 2.0, 100.0)), "an invalid pixel holds no depth");
+    }
+
+    /// The near rule of the C8 split (pxc-uw0i): a map counts for a point only below its depth
+    /// limit, so a point that one near map and a far map hold has one near map, not the two that
+    /// make it near-fixed; the baseline is the median distance to the neighbours that have a map.
+    #[test]
+    fn near_maps_count_below_their_limit() {
+        let (w, h) = (20u32, 20u32);
+        let v = view(w, h);
+        let mut level = DepthLevel::empty(w, h);
+        level.valid.fill(true);
+        level.depth.fill(8.0);
+        let (lo, hi) = window_range(&level);
+        let points = [v.point(9.5, 9.5, 8.0)];
+        let count = |limits: &[f64]| {
+            let found = [AtomicU32::new(0)];
+            for below in limits {
+                count_map(&v, &level, (&lo, &hi), *below, &points, &found);
+            }
+            found[0].load(Ordering::Relaxed)
+        };
+        let (near, far) = (NEAR_DEPTH_OVER_BASELINE * 4.0, NEAR_DEPTH_OVER_BASELINE * 1.0);
+        assert_eq!(count(&[near, far]), 1, "a far map does not count");
+        assert_eq!(count(&[near, near]), CONFIRM_MAPS);
+        assert_eq!(count(&[f64::NAN, f64::INFINITY]), 1, "a map with no baseline never counts as near");
+        let at = |x: f64| Vector3::new(x, 0.0, 0.0);
+        let b = baselines_of(&[
+            (ImageId(0), at(0.0), vec![ImageId(1), ImageId(2), ImageId(9)]),
+            (ImageId(1), at(1.0), vec![ImageId(0)]),
+            (ImageId(2), at(10.0), vec![ImageId(0), ImageId(1)]),
+            (ImageId(3), at(5.0), vec![ImageId(9)]),
+        ]);
+        assert_eq!(&b[..3], &[10.0, 1.0, 10.0], "the median of those with a map (the upper of two)");
+        assert!(b[3].is_nan(), "no neighbour with a map");
     }
 
     /// The window's depth range is the quick reject of [`counts`] (pxc-ugkf): a depth that the

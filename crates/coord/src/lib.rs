@@ -78,6 +78,15 @@ const WAIT_WARN_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
 /// setting).
 pub const WAIT_SHOWN: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long ready work waits, with nothing of its job running and no reservation of another
+/// process to wait for, for memory that other programs (or this app's own process) use, before
+/// the job pauses with the shortfall (pxc-7x6w; plans/fv/jobs.md §4.7, §4.12: a ready task never
+/// waits for ever). Such memory may never come back: a gopro-415 C6 waited 2 h on an 8 GiB node
+/// for the coordinator's own memory, a phone-42 C6 56 h on a 48 GB Mac beside a browser. A paused
+/// job continues when a person asks, after closing programs or with a larger budget. A fixed
+/// Proposal value, not a setting.
+pub const MEMORY_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 /// The most ends that one pass of a run settles together (one record file of their ends).
 const MAX_END_BATCH: usize = 256;
 
@@ -87,6 +96,10 @@ const CONTROL_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// How often the observer sees a job whose records do not change (one long task).
 const OBSERVE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How often a run whose attempts commit tells the checkpoint what it measured, beside the stage
+/// ends, pauses and memory ends: what a run cut in a long stage loses at most.
+const CHECKPOINT_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// A coordinator failure: the project or a record. Nothing after it was confirmed.
 #[derive(Debug, thiserror::Error)]
@@ -300,6 +313,8 @@ pub struct Coordinator {
     notices: u64,
     /// [`WAIT_SHOWN`], shorter in tests.
     wait_shown_after: std::time::Duration,
+    /// [`MEMORY_WAIT_LIMIT`], shorter in tests.
+    memory_wait_limit: std::time::Duration,
     /// The measured time of a task on a variant, for the speed rule
     /// ([`JobState::cpu_instead`]); `None`: no CPU variant runs in place of a busy GPU (a
     /// deterministic job, D24, keeps its GPU profile).
@@ -324,6 +339,10 @@ pub struct Coordinator {
     checkpoint: Option<Checkpoint>,
     /// An attempt ended for memory since the last checkpoint.
     checkpoint_due: bool,
+    /// When the last checkpoint was told, and whether a committed attempt measured its use since
+    /// then: a stage of thousands of seconds tells it every [`CHECKPOINT_EVERY`] too.
+    checkpoint_at: std::time::Instant,
+    measured_since: bool,
     /// A plan with no write runs ([`Coordinator::plan_only`]): an export step opens no operation.
     planning_only: bool,
     /// The staging paths that the export steps of a plan with no write would have.
@@ -618,6 +637,7 @@ impl Coordinator {
             waiting: BTreeMap::new(),
             notices: 0,
             wait_shown_after: WAIT_SHOWN,
+            memory_wait_limit: MEMORY_WAIT_LIMIT,
             speed_rule: None,
             cpu_in_gpu_steps: true,
             started: std::sync::Mutex::default(),
@@ -626,6 +646,8 @@ impl Coordinator {
             declared: BTreeMap::new(),
             checkpoint: None,
             checkpoint_due: false,
+            checkpoint_at: std::time::Instant::now(),
+            measured_since: false,
             planning_only: false,
             dry_staging: BTreeMap::new(),
         };
@@ -1037,6 +1059,12 @@ impl Coordinator {
         self.wait_shown_after = after;
     }
 
+    /// Sets how long ready work waits for memory that other programs use before its job pauses
+    /// (tests; else [`MEMORY_WAIT_LIMIT`]).
+    pub fn set_memory_wait_limit(&mut self, limit: std::time::Duration) {
+        self.memory_wait_limit = limit;
+    }
+
     /// Sets the flag by which a front end pauses the job that [`Coordinator::run`] runs: when
     /// it is set, the run writes a user pause, lets the attempts in flight end, and returns.
     pub fn set_pause_request(&mut self, flag: Option<Arc<AtomicBool>>) {
@@ -1063,16 +1091,22 @@ impl Coordinator {
     }
 
     /// Tells the checkpoint what `job` measured, when a stage of it ended, it paused, or an
-    /// attempt ended for memory since `seen` (stages ended, paused) was taken.
+    /// attempt ended for memory since `seen` (stages ended, paused) was taken, and every
+    /// [`CHECKPOINT_EVERY`] while attempts commit: a run cut in a long stage (a time limit, a
+    /// kill) keeps the use of the attempts that committed (pxc-fftv: 15-minute slices of a C6
+    /// stage of hours kept only their memory ends).
     fn check_point(&mut self, job: JobId, seen: &mut Option<(usize, bool)>) {
         let Some(state) = self.jobs.get(&job) else { return };
         let now = (state.stages.iter().filter(|s| s.end.is_some()).count(), state.pause.is_some());
         let changed = seen.is_some_and(|s| s != now);
         *seen = Some(now);
-        if !(changed || self.checkpoint_due) {
+        let timed = self.measured_since && self.checkpoint_at.elapsed() >= CHECKPOINT_EVERY;
+        if !(changed || self.checkpoint_due || timed) {
             return;
         }
         self.checkpoint_due = false;
+        self.measured_since = false;
+        self.checkpoint_at = std::time::Instant::now();
         if let Some(keep) = self.checkpoint.as_mut() {
             keep(state, &self.timings.classes(job));
         }
@@ -1348,6 +1382,28 @@ impl Coordinator {
                 }
                 if self.written == written {
                     let (since, said) = waiting.get_or_insert((std::time::Instant::now(), None));
+                    // Memory that other programs use may never come back; reservations of other
+                    // processes of the workstation end with their tasks (pxc-7x6w).
+                    if since.elapsed() >= self.memory_wait_limit
+                        && executor.held_elsewhere().is_empty()
+                        && let Some(note) = executor.memory_note()
+                    {
+                        let detail = format!(
+                            "ready tasks waited {} min for memory with nothing of this job running: {note}; \
+                             the job is paused: close programs or give the tasks a larger memory budget, \
+                             then continue it",
+                            since.elapsed().as_secs() / 60
+                        );
+                        let pause = JobRecord::Pause {
+                            job,
+                            reason: PauseReason::ResourceShortfall,
+                            task: None,
+                            detail,
+                        };
+                        self.write(vec![pause])?;
+                        waiting = None;
+                        continue;
+                    }
                     if since.elapsed() >= WAIT_WARN && said.is_none_or(|t| t.elapsed() >= WAIT_WARN_AGAIN) {
                         *said = Some(std::time::Instant::now());
                         let mut held = executor.held_elsewhere();
@@ -1643,6 +1699,7 @@ impl Coordinator {
                     // A committed end with its use gives the speed of its class.
                     (AttemptEnd::Committed { .. }, Some(class)) => {
                         self.timings.used_by_class(job, class, items, &usage);
+                        self.measured_since = true;
                     }
                     // An end for memory gives only the memory its class needs: the floor of the
                     // reservations of the next runs (pxc-82zw).

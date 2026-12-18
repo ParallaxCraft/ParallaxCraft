@@ -107,6 +107,11 @@ pub struct Camera {
     /// when the image has the sensor's principal point.
     #[serde(default, skip_serializing_if = "is_zero_offset")]
     pub principal: [f64; 2],
+    /// The image's own focal length (C3 step setting `focal_length` = `photo`): pixels added to
+    /// the f of its sensor's calibration ([`Camera::terms`]). Zero, and absent, when the image
+    /// has the sensor's focal length.
+    #[serde(default, skip_serializing_if = "is_zero_focal")]
+    pub focal: f64,
     /// The feature set that the observations of its tie points name (the matches product's
     /// feature set of the image): a continued orientation keeps the camera only with the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,10 +122,26 @@ fn is_zero_offset(d: &[f64; 2]) -> bool {
     *d == [0.0, 0.0]
 }
 
+fn is_zero_focal(d: &f64) -> bool {
+    *d == 0.0
+}
+
 impl Camera {
-    /// The terms of this image: its sensor's calibration terms with its own principal point.
+    /// The terms of this image: its sensor's calibration terms with its own principal point and
+    /// focal length.
     pub fn terms(&self, sensor: &FrameTerms) -> FrameTerms {
-        FrameTerms { cx: sensor.cx + self.principal[0], cy: sensor.cy + self.principal[1], ..*sensor }
+        FrameTerms {
+            f: sensor.f + self.focal,
+            cx: sensor.cx + self.principal[0],
+            cy: sensor.cy + self.principal[1],
+            ..*sensor
+        }
+    }
+
+    /// Whether the image has calibration terms of its own (a principal point or a focal length
+    /// other than its sensor's).
+    pub fn has_own_terms(&self) -> bool {
+        self.principal != [0.0, 0.0] || self.focal != 0.0
     }
 }
 

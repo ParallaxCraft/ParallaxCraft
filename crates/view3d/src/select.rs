@@ -99,19 +99,66 @@ pub fn pick(
     best.map(|(_, _, position, key)| Hit { position, key })
 }
 
-/// The first point where `ray` meets a drawn face, after the section `cut` (a face the cut hides
-/// is passed through), in `f64`; none when it meets none. The surface of a measure or of a double
-/// click is this point, never a depth buffer.
-pub fn first_hit(composition: &Composition<'_>, ray: &Ray, cut: Option<&CutPlane>) -> Option<[f64; 3]> {
+/// The leaves of a surface's display tree that a pick needs and the view does not hold: by the
+/// header of the surface (`crate::lod::TiledSurface::want_for_pick`).
+pub type Needs = Vec<(String, Vec<u32>)>;
+
+/// The first point where `ray` meets a face of a shown product, after the section `cut` (a face
+/// the cut hides is passed through), in `f64`; none when it meets none. The surface of a measure or
+/// of a double click is this point, never a depth buffer. A surface drawn by levels of detail is
+/// met on its stored faces, never on the level drawn (app §6.6, picking): when the ray passes
+/// through stored tiles the layer does not hold before the nearest hit, the answer is the leaves
+/// to read first.
+pub fn first_hit(
+    composition: &Composition<'_>,
+    ray: &Ray,
+    cut: Option<&CutPlane>,
+) -> Result<Option<[f64; 3]>, Needs> {
+    let mut best: Option<f64> = None;
+    let mut unheld: Vec<(&str, Vec<(f64, u32)>)> = Vec::new();
+    for layer in &composition.drawn {
+        if let Some(t) = layer.tiles_ref().filter(|t| t.has_tree()) {
+            let (hit, missing) = t.stored_hit(ray, cut);
+            best = nearer(best, hit);
+            unheld.push((&layer.product().header, missing));
+            continue;
+        }
+        let faces = layer.geometry().iter().filter(|g| g.topology == Topology::Triangles);
+        best = nearer(best, faces.filter_map(|g| ray_faces(&g.vertices, ray, cut)).reduce(f64::min));
+    }
+    let needs: Needs = unheld
+        .into_iter()
+        .map(|(h, m)| {
+            (
+                h.to_owned(),
+                m.into_iter()
+                    .filter(|(t, _)| best.is_none_or(|b| *t < b))
+                    .map(|(_, n)| n)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .filter(|(_, m)| !m.is_empty())
+        .collect();
+    if needs.is_empty() { Ok(best.map(|t| ray.at(t))) } else { Err(needs) }
+}
+
+fn nearer(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The nearest `t` (> 0) where `ray` meets one of the triangles `vertices` (three a face) on the
+/// kept side of the section `cut`.
+pub(crate) fn ray_faces(vertices: &[Vertex], ray: &Ray, cut: Option<&CutPlane>) -> Option<f64> {
     let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     let cross = |a: [f64; 3], b: [f64; 3]| {
         [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
     };
     let mut best: Option<f64> = None;
-    let faces =
-        composition.drawn.iter().flat_map(|l| l.geometry()).filter(|g| g.topology == Topology::Triangles);
-    for face in faces.flat_map(|g| g.vertices.as_chunks::<3>().0) {
+    for face in vertices.as_chunks::<3>().0 {
         // Möller–Trumbore, both sides.
         let (a, b, c) = (face[0].position, face[1].position, face[2].position);
         let (e1, e2) = (sub(b, a), sub(c, a));
@@ -132,7 +179,7 @@ pub fn first_hit(composition: &Composition<'_>, ray: &Ray, cut: Option<&CutPlane
             best = Some(t);
         }
     }
-    best.map(|t| ray.at(t))
+    best
 }
 
 /// The keys of the items with a drawn vertex inside the screen rectangle between the corners `a`
@@ -366,9 +413,9 @@ mod tests {
             vec![Box::new(Fixed(shown, vec![Geometry::plain(Topology::Triangles, vertices), point]))];
         let comp = crate::layer::compose(&layers, |a, b| a == b);
         let ray = Ray { origin: [0.1, -10.0, 0.1], dir: [0.0, 1.0, 0.0] };
-        assert_eq!(first_hit(&comp, &ray, None), Some([0.1, -1.0, 0.1]));
+        assert_eq!(first_hit(&comp, &ray, None), Ok(Some([0.1, -1.0, 0.1])));
         let cut = CutPlane { point: [0.0, -0.5, 0.0], normal: [0.0, 1.0, 0.0] };
-        assert_eq!(first_hit(&comp, &ray, Some(&cut)), Some([0.1, 1.0, 0.1]));
+        assert_eq!(first_hit(&comp, &ray, Some(&cut)), Ok(Some([0.1, 1.0, 0.1])));
         let c = camera();
         let at_point = at(&c, [0.1, -1.0, 0.1]);
         assert!(pick(&comp, &c, VIEWPORT, at_point, 8.0, None).is_some_and(|h| h.key.is_some()));

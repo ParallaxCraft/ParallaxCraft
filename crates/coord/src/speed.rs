@@ -90,12 +90,21 @@ pub struct KindUse {
     /// peak working set).
     #[serde(default)]
     pub peak_memory_bytes: u64,
-    /// The largest memory of one attempt's own (its runner's peak less what the runner held when
-    /// the task started) over the memory it reserved, in thousandths (0: none reported): how far
-    /// the declaration of the class falls short of its use. The planner raises the reservations
-    /// of the class by it (pxc-76jb).
+    /// The largest memory of one committed attempt's own (its runner's peak less what the runner
+    /// held when the task started) over the memory it reserved, in thousandths (0: none
+    /// reported): how far the declaration of the class falls short of its use. The planner
+    /// raises the reservations of the class by it (pxc-76jb).
     #[serde(default)]
     pub own_per_reserved_milli: u64,
+    /// The attempts that ended for memory, and the largest own memory of one of them over its
+    /// reservation, in thousandths (pxc-82zw). Kept apart from the committed attempts: one task
+    /// whose size model missed says little of the others of its class (pxc-fftv), so the planner
+    /// raises the class by them only where they are a share of its attempts
+    /// (`SpeedHistory::memory_factor` of the engine).
+    #[serde(default)]
+    pub memory_ends: u64,
+    #[serde(default)]
+    pub ended_per_reserved_milli: u64,
     /// The largest memory reservation of its attempts (0: none known): the declaration that
     /// `cargo xtask memory-report` sets the peaks against.
     #[serde(default)]
@@ -109,11 +118,6 @@ pub struct KindUse {
 }
 
 impl KindUse {
-    /// The factor by which the class used more memory than it reserved (`None`: never more).
-    pub fn memory_factor(&self) -> Option<f64> {
-        (self.own_per_reserved_milli > 1000).then_some(self.own_per_reserved_milli as f64 / 1000.0)
-    }
-
     /// The device use of one item ([`DeviceTime`]); `None` when no attempt held the device.
     pub fn device_per_item(&self) -> Option<DeviceTime> {
         let items = self.items as f64;
@@ -138,28 +142,40 @@ impl KindUse {
             self.startup_ms = self.startup_ms.saturating_add(startup);
             self.startups += 1;
         }
-        self.add_memory(usage);
+        let milli = self.add_memory(usage);
+        self.own_per_reserved_milli = self.own_per_reserved_milli.max(milli);
     }
 
-    /// Adds the memory of one attempt alone: of an attempt that ended for memory, whose time
-    /// says nothing of the speed of its class, but whose use is the floor of its reservations.
-    pub fn add_memory(&mut self, usage: &Usage) {
+    /// Adds the memory of an attempt that ended for memory, whose time says nothing of the speed
+    /// of its class, but whose use is the floor of the reservations of its task.
+    pub fn add_memory_end(&mut self, usage: &Usage) {
+        let milli = self.add_memory(usage);
+        self.memory_ends += 1;
+        self.ended_per_reserved_milli = self.ended_per_reserved_milli.max(milli);
+    }
+
+    /// Adds the peak and reservation of one attempt; gives its own memory over its reservation
+    /// in thousandths (0: not reported).
+    fn add_memory(&mut self, usage: &Usage) -> u64 {
         self.peak_memory_bytes = self.peak_memory_bytes.max(usage.peak_memory_bytes.unwrap_or(0));
-        if let (Some(peak), Some(reserved)) = (usage.peak_memory_bytes, usage.reserved_memory_bytes)
-            && reserved > 0
-        {
-            let own = peak.saturating_sub(usage.base_memory_bytes.unwrap_or(0));
-            let milli = u64::try_from(u128::from(own) * 1000 / u128::from(reserved)).unwrap_or(u64::MAX);
-            self.own_per_reserved_milli = self.own_per_reserved_milli.max(milli);
-        }
         self.reserved_memory_bytes = self.reserved_memory_bytes.max(usage.reserved_memory_bytes.unwrap_or(0));
+        match (usage.peak_memory_bytes, usage.reserved_memory_bytes) {
+            (Some(peak), Some(reserved)) if reserved > 0 => {
+                let own = peak.saturating_sub(usage.base_memory_bytes.unwrap_or(0));
+                u64::try_from(u128::from(own) * 1000 / u128::from(reserved)).unwrap_or(u64::MAX)
+            }
+            _ => 0,
+        }
     }
 
-    /// Adds the memory of another record of the same class, not its time.
+    /// Adds the memory of another record of the same class, not its time: an earlier write of
+    /// the same run (whose counts this one holds), or memory ends alone.
     pub fn merge_memory(&mut self, other: &KindUse) {
         self.peak_memory_bytes = self.peak_memory_bytes.max(other.peak_memory_bytes);
         self.own_per_reserved_milli = self.own_per_reserved_milli.max(other.own_per_reserved_milli);
         self.reserved_memory_bytes = self.reserved_memory_bytes.max(other.reserved_memory_bytes);
+        self.memory_ends = self.memory_ends.max(other.memory_ends);
+        self.ended_per_reserved_milli = self.ended_per_reserved_milli.max(other.ended_per_reserved_milli);
     }
 
     /// Adds another record of the same class.
@@ -172,7 +188,9 @@ impl KindUse {
         self.device_ms = self.device_ms.saturating_add(other.device_ms);
         self.startup_ms = self.startup_ms.saturating_add(other.startup_ms);
         self.startups = self.startups.saturating_add(other.startups);
+        let ends = self.memory_ends.saturating_add(other.memory_ends);
         self.merge_memory(other);
+        self.memory_ends = ends;
     }
 }
 
@@ -384,7 +402,7 @@ impl Timings {
 
     /// Adds the memory of an attempt of task class `class` that ended for memory.
     pub(crate) fn memory_end_by_class(&mut self, job: JobId, class: String, usage: &Usage) {
-        self.kinds.entry(job).or_default().entry(class).or_default().add_memory(usage);
+        self.kinds.entry(job).or_default().entry(class).or_default().add_memory_end(usage);
     }
 
     /// The use of each task class of a job in this process.

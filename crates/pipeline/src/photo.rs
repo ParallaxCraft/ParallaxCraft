@@ -489,6 +489,75 @@ pub fn linear_colour_window(
     ))
 }
 
+/// The pixels of each window of [`linear_colour_windows`], or why the photo cannot give them.
+pub type LevelPixels = Result<Vec<Vec<[f32; 3]>>, String>;
+
+/// The pixels of each `(level, window)` of [`linear_colour_window`], the same values, from one
+/// decode of the photo part under all of them (M5-07: the vertices of a colour range take an
+/// image at the level that fits each, several levels of one photo). The part starts on a block
+/// of the coarsest level, so every level's blocks fall on whole blocks of it. A level whose side
+/// is shorter than a block is read on its own (a few pixels).
+pub fn linear_colour_windows(
+    env: &dyn TaskEnv,
+    photo: &Pinned<'_>,
+    limits: &DecodeLimits,
+    size: (u32, u32),
+    windows: &[(u32, Window)],
+) -> Result<LevelPixels, PhotoError> {
+    let short = |level: u32| level >= 32 || (size.0 >> level) == 0 || (size.1 >> level) == 0;
+    if windows.len() < 2 || windows.iter().any(|(l, _)| short(*l)) {
+        let mut out = Vec::with_capacity(windows.len());
+        for (level, window) in windows {
+            match linear_colour_window(env, photo, limits, size, *level, window)? {
+                Ok(rgb) => out.push(rgb),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        return Ok(Ok(out));
+    }
+    let top = windows.iter().map(|(l, _)| *l).max().unwrap_or(0);
+    let mut part = Part { x0: u32::MAX, y0: u32::MAX, x1: 0, y1: 0 };
+    for (l, w) in windows {
+        part.x0 = part.x0.min(w.x0 << l);
+        part.y0 = part.y0.min(w.y0 << l);
+        part.x1 = part.x1.max(w.x1 << l);
+        part.y1 = part.y1.max(w.y1 << l);
+    }
+    if part.x1 > size.0 || part.y1 > size.1 || part.x0 >= part.x1 || part.y0 >= part.y1 {
+        return Ok(Err(format!("the windows {windows:?} are not within {}", photo.name())));
+    }
+    part.x0 = (part.x0 >> top) << top;
+    part.y0 = (part.y0 >> top) << top;
+    let dir = tracing::info_span!("view.open").in_scope(|| open(env, photo))?;
+    let read = read_pinned(env, &dir, photo)?;
+    DECODES.fetch_add(1, Ordering::Relaxed);
+    let header = parallaxcraft_image::read_header(&read.bytes).map_err(PhotoError::Decode)?;
+    if (header.width, header.height) != size {
+        return Ok(Err(format!(
+            "{} is {} × {}, its camera {} × {}",
+            photo.name(),
+            header.width,
+            header.height,
+            size.0,
+            size.1
+        )));
+    }
+    let (image, _) = {
+        let _decode = tracing::info_span!("decode", bytes = read.bytes.len()).entered();
+        parallaxcraft_image::decode_part(&read.bytes, limits, part).map_err(PhotoError::Decode)?
+    };
+    drop(read);
+    let at: Vec<(u32, Window)> = windows
+        .iter()
+        .map(|(l, w)| {
+            let (dx, dy) = (part.x0 >> l, part.y0 >> l);
+            (*l, Window { x0: w.x0 - dx, y0: w.y0 - dy, x1: w.x1 - dx, y1: w.y1 - dy })
+        })
+        .collect();
+    let _make = tracing::info_span!("view.make", windows = at.len()).entered();
+    Ok(parallaxcraft_fusion::colour::linear_windows(&image, &at))
+}
+
 /// The pixels of `part` of a pinned photo of `size` (its camera's; else the error says so), decoded
 /// from the file up to the part's last row (`parallaxcraft_image::decode_part`) and never kept,
 /// as [`linear_colour_window`] reads its windows: a colour task of C10 samples a part of each

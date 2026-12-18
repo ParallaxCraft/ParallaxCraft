@@ -518,6 +518,8 @@ fn every_command_has_gui_cli_and_mcp_path() {
         "cloud.points",
         // The surface layer of a shown surface (C8, pxc-lhw) reads its pages.
         "surface.mesh",
+        // ... and its tiles by level of detail, once the engine has made its display tree (M5-08).
+        "surface.tiles",
         // The plan-view orthomosaic dialog and the Raster view (C10, pxc-7od).
         "orthomosaic.make",
         "orthomosaic.region",

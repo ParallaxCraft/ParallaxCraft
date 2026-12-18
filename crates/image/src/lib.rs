@@ -38,7 +38,7 @@ pub mod warp;
 pub use profile::{DecodeProfile, decode_profile};
 
 /// The version of this decoder, recorded with every stable decode error. It names the decoded
-/// result, not the build: craft-jpeg at bd920eca (pxc-8c2s) and at 157b024a, whose reduced
+/// result, not the build: craft-jpeg at bd920eca (pxc-8c2s), at 157b024a and at 6ed339bc (pxc-4udg), whose reduced
 /// decode runs in bands (pxc-aykl), give the same samples, damaged flags and errors as 9d804233,
 /// so the name and the pixel caches keyed by it stay.
 pub const DECODER_VERSION: &str = "parallaxcraft-image/1 craft-jpeg@9d804233";

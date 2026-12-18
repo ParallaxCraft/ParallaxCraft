@@ -244,6 +244,45 @@ pub fn linear_window(image: &DecodedImage, level: u32, window: &Window) -> Resul
     Ok(rgb)
 }
 
+/// The pixels of each `(level, window)` of [`linear_window`], the same values, with the photo
+/// summed once (M5-07: the vertices of a colour range read one photo at several levels): the
+/// finest level asked is made over the whole image, and each coarser one is its 2 × 2 means, as
+/// every level is. With a level whose side is shorter than a block, each window on its own.
+pub fn linear_windows(image: &DecodedImage, windows: &[(u32, Window)]) -> Result<Vec<Vec<[f32; 3]>>, String> {
+    let short = |l: u32| l >= 32 || (image.width >> l) == 0 || (image.height >> l) == 0;
+    let (Some(fine), Some(top)) = (windows.iter().map(|w| w.0).min(), windows.iter().map(|w| w.0).max())
+    else {
+        return Ok(Vec::new());
+    };
+    if windows.len() < 2 || short(top) {
+        return windows.iter().map(|(l, w)| linear_window(image, *l, w)).collect();
+    }
+    let (w, h) = level_size(image.width, image.height, fine);
+    let mut level = linear_window(image, fine, &Window::full(w, h))?;
+    let (mut cw, mut ch) = (w as usize, h as usize);
+    let mut out = vec![Vec::new(); windows.len()];
+    for l in fine..=top {
+        for (k, (wl, window)) in windows.iter().enumerate() {
+            if *wl != l {
+                continue;
+            }
+            if window.x1 as usize > cw
+                || window.y1 as usize > ch
+                || window.x0 >= window.x1
+                || window.y0 >= window.y1
+            {
+                return Err(format!("the window {window:?} is not within the level raster {cw} × {ch}"));
+            }
+            out[k] = cut(&level, cw, window);
+        }
+        if l < top {
+            level = halved((cw, ch), |x, y| level[y * cw + x]);
+            (cw, ch) = ((cw / 2).max(1), (ch / 2).max(1));
+        }
+    }
+    Ok(out)
+}
+
 /// The 8-bit samples of a photo under a window: the photo's samples, the linear value of each
 /// sample value, the photo's width and bands, the window's first photo pixel and its photo width.
 struct Photo8<'a> {
@@ -401,7 +440,8 @@ mod tests {
     /// A window of a level is the same values, bit for bit, as that part of the whole level
     /// (the colour of a fuse tile reads only its window), and the whole level is the 2 × 2 means
     /// level by level (pxc-xycw: made row by row), on odd sides, grey and RGB photos, at every
-    /// level up to a side shorter than a block.
+    /// level up to a side shorter than a block; the windows of several levels read at once
+    /// ([`linear_windows`], M5-07) are those values too.
     #[test]
     fn a_window_of_a_level_is_that_part_of_the_whole_level() -> Result<(), String> {
         for (bands, w, h) in [(3u8, 37u32, 22u32), (1, 19, 41)] {
@@ -431,6 +471,22 @@ mod tests {
                     let part = linear_window(&image, level, &win)?;
                     assert_eq!(bits(&part), bits(&cut(&whole, lw as usize, &win)), "{bands} {level} {win:?}");
                 }
+            }
+            // Several levels at once, from a finest level above 0, each window as on its own.
+            let asked: Vec<(u32, Window)> = (1..4u32)
+                .flat_map(|l| {
+                    let (lw, lh) = level_size(w, h, l);
+                    [
+                        (l, Window { x0: lw / 3, y0: 0, x1: lw, y1: lh }),
+                        (l, Window { x0: 0, y0: lh / 2, x1: 1, y1: lh }),
+                    ]
+                })
+                .rev()
+                .collect();
+            let together = linear_windows(&image, &asked)?;
+            for ((l, win), got) in asked.iter().zip(&together) {
+                let bits = |v: &[[f32; 3]]| v.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(got), bits(&linear_window(&image, *l, win)?), "{bands} {l} {win:?}");
             }
         }
         Ok(())

@@ -86,6 +86,7 @@ pub(super) fn floor_project() -> Floor {
             calibrations: vec![],
             observers: vec![],
             principal: vec![],
+            focal: vec![],
         };
         for (record, cam) in inventory.eligible().zip(&kit.cameras) {
             component.poses.push(kit.pose(cam, &q));

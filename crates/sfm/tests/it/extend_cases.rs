@@ -162,6 +162,7 @@ fn a_walk_whose_skip_two_pairs_failed_gets_three_view_tracks_within_a_pixel() {
         reference: Some(1),
         points: part_points,
         principal: vec![],
+        focal: vec![],
         start: None,
         not_oriented: vec![],
         growth: None,

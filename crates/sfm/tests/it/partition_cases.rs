@@ -251,7 +251,7 @@ fn continued_partition_keeps_its_base() {
     let base = vec![BasePublished {
         id: 0,
         reference: id(0, 0),
-        cameras: kept.iter().map(|&i| (i, scene.poses[i as usize - 1], [0.0, 0.0])).collect(),
+        cameras: kept.iter().map(|&i| (i, scene.poses[i as usize - 1], [0.0, 0.0], 0.0)).collect(),
         points: full
             .tracks
             .iter()
@@ -305,7 +305,7 @@ fn continued_partition_keeps_its_base() {
     let comps = poses(&cut);
     assert_eq!(comps.len(), 1, "{:?}", cut.not_oriented);
     assert_eq!(comps[0].len(), cols * rows, "{:?}", cut.not_oriented);
-    for (i, pose, _) in &base[0].cameras {
+    for (i, pose, ..) in &base[0].cameras {
         let now = comps[0].iter().find(|(k, _)| k == i).expect("a kept camera stays");
         assert_eq!(pose_bits(&now.1), pose_bits(pose), "kept camera {i} moved");
     }

@@ -332,8 +332,13 @@ impl Layer for PagedLayer {
     }
 }
 
-/// An empty layer of a product, to fill from its pages (a kind with no pages stays empty).
+/// An empty layer of a product, to fill from its pages (a kind with no pages stays empty); a
+/// surface draws by the levels of detail of its display tree ([`crate::lod`]), filled from the
+/// pages of its even sample until it has the tree.
 pub fn layer(p: &ProductRow) -> Box<dyn Layer> {
+    if matches!(p.kind.as_str(), SURFACE | DECIMATED_SURFACE) {
+        return Box::new(crate::lod::TiledSurface::new(shown(p)));
+    }
     let part =
         (p.kind == ORIENTATION).then(|| p.counts.get("components").filter(|n| **n > 1)).flatten().map(|n| {
             let component = shown_component(p).unwrap_or("?");
@@ -1026,6 +1031,8 @@ mod tests {
         };
         let l = read_layer(&small, Path::new("/p"), 3_000_001, &mut ask);
         assert_eq!(plain, 1);
-        assert!(l.is_some_and(|l| l.shows_less().is_none()));
+        // Whole, it says only that its levels of detail are not there yet (`crate::lod`).
+        let less = l.and_then(|l| l.shows_less()).unwrap_or_default();
+        assert!(!less.contains("sample") && less.contains("levels of detail"), "{less}");
     }
 }

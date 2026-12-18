@@ -325,6 +325,12 @@ pub static COMMANDS: &[CommandInfo] = &[
         edits: false,
     },
     CommandInfo {
+        id: "surface.tiles",
+        cli: &["surface", "tiles"],
+        summary: "Show the display tree of a surface for the 3D view's levels of detail, or the faces of one node",
+        edits: false,
+    },
+    CommandInfo {
         id: "orientation.points",
         cli: &["orientation", "points"],
         summary: "Show the cameras and a page of the tie points of one component of an orientation",
@@ -673,7 +679,8 @@ pub enum Command {
     /// The settings are those of the C3 step schema in canonical text: `terms` the calibration
     /// terms to adjust for every sensor (words joined by commas, `none` for none; absent: each
     /// sensor keeps its saved states), `auto_terms` (`on`, `off`), `min_track_length` (2 to
-    /// 1000), `principal_point` (`sensor`, `photo`), `start` (`new`; `continue`: orient the
+    /// 1000), `principal_point` (`sensor`, `photo`), `focal_length` (`sensor`, `photo`),
+    /// `focal_length_prior` (percent of the sensor's f), `start` (`new`; `continue`: orient the
     /// images that the current orientation has no pose for on it, the base), `base` (under
     /// `continue`: `keep` holds the base's cameras, calibrations and points, `adjust` adjusts
     /// every image from them), `partition` (`auto`, `on`, `off`), `submodel_size` (`auto` or a
@@ -689,6 +696,10 @@ pub enum Command {
         min_track_length: Option<u32>,
         #[serde(default)]
         principal_point: Option<String>,
+        #[serde(default)]
+        focal_length: Option<String>,
+        #[serde(default)]
+        focal_length_prior: Option<String>,
         #[serde(default)]
         start: Option<String>,
         #[serde(default)]
@@ -1340,6 +1351,18 @@ pub enum Query {
         limit: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spread: Option<CloudSpread>,
+    },
+    /// The display tree of a published surface (C8, or a decimated surface of C9) for the 3D
+    /// view's levels of detail (app §6.6; `parallaxcraft-meshproc`, `display`): with no `node`, its
+    /// nodes (box, children, error, counts), or `making` while the engine makes it the first time
+    /// (ask again); with `node`, the faces of that node, each with the positions and colours of its
+    /// vertices. A display level is never a product: counts, checks, exports and picks read the
+    /// stored surface (`surface.mesh`).
+    SurfaceTiles {
+        project: PathBuf,
+        surface: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<u32>,
     },
     /// The cameras and a page of the tie points of one component of a published orientation
     /// (C3), in the internal frame of that component. `component` is its local id; absent, the
@@ -2138,6 +2161,33 @@ pub struct SurfaceFace {
     pub colours: [Option<[u8; 3]>; 3],
 }
 
+/// The display tree of a surface (`surface.tiles`): node 0 is the root.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceTiles {
+    /// The engine is making the tree (the first view of this surface): no nodes yet.
+    pub making: bool,
+    /// The faces of the stored surface.
+    pub stored_faces: u64,
+    /// The version of the level rule the tree was made by.
+    pub rule: u32,
+    pub nodes: Vec<SurfaceTileNode>,
+}
+
+/// One node of a display tree: a tile of the surface at one level of detail.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SurfaceTileNode {
+    /// The box of its faces and of its descendants', in the internal frame of the component.
+    pub lo: [f64; 3],
+    pub hi: [f64; 3],
+    /// Its two children (finer tiles of its part), none for a leaf (the stored faces).
+    pub children: Option<[u32; 2]>,
+    /// The size of the detail it shows, in model units: 0 for a leaf, else at least its
+    /// children's.
+    pub error: f64,
+    pub faces: u64,
+    pub vertices: u64,
+}
+
 /// One oriented camera of a component (`orientation.points`), in the internal frame of the
 /// component.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2188,6 +2238,9 @@ pub struct QueryResult {
     /// A page of the faces of a surface (`surface.mesh`).
     #[serde(default)]
     pub faces: Vec<SurfaceFace>,
+    /// The display tree of a surface (`surface.tiles` with no node).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_tiles: Option<Box<SurfaceTiles>>,
     /// The component shown (`orientation.points`): its local id.
     #[serde(default)]
     pub component: Option<u32>,
@@ -2331,6 +2384,7 @@ impl QueryResult {
             points: Vec::new(),
             next: None,
             faces: Vec::new(),
+            surface_tiles: None,
             component: None,
             cameras: Vec::new(),
             tie_points: Vec::new(),

@@ -183,9 +183,10 @@ fn sample(i: u32) -> f32 {
 }
 
 // The grey value of a source pixel (grey.rs): Rec. 601 weights `fb`, `fc`, `fd` on the first
-// three bands, or the first band of a grey image; `p.a` is the band count.
+// three bands, or the first band of a grey image; `p.a` is the band count. `src_words` holds the
+// source rows from `p.m1` on (a row band: pxc-f6oz).
 fn grey_at(x: u32, y: u32) -> f32 {
-    let at = (y * p.w + x) * p.a;
+    let at = ((y - p.m1) * p.w + x) * p.a;
     if (p.a >= 3u) {
         let r = sample(at);
         let g = sample(at + 1u);
@@ -197,12 +198,13 @@ fn grey_at(x: u32, y: u32) -> f32 {
 
 // The grey image (`p.first` = 0, output w × h) or its 2 × 2 mean (`p.first` = 1, output
 // ⌊w/2⌋ × ⌊h/2⌋, the halve of sift.rs on the grey image, fused: the full-size grey image is never
-// stored). w, h: the source; ow, oh: the output; a: bands; b: 16 bit; fa: the sample scale;
-// fb, fc, fd: the luma weights.
+// stored). w, h: the source; ow: the output's width; a: bands; b: 16 bit; fa: the sample scale;
+// fb, fc, fd: the luma weights. One dispatch writes the output rows m2..oh from the source rows
+// m1.. in `src_words` (one row band of the source; the whole source is m1 = m2 = 0).
 @compute @workgroup_size(16, 16, 1)
 fn grey(@builtin(global_invocation_id) id: vec3<u32>) {
     let x = id.x;
-    let y = id.y;
+    let y = id.y + p.m2;
     if (x >= p.ow || y >= p.oh) {
         return;
     }

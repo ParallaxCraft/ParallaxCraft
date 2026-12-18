@@ -221,7 +221,7 @@ fn a_runner_over_its_reservation_ends_for_memory_then_the_job_pauses() {
         .iter()
         .filter(|(class, _)| class.starts_with("t.work|"))
         .flat_map(|(_, runs)| runs.as_array().unwrap())
-        .filter_map(|r| r["used"].get("own_per_reserved_milli")?.as_integer())
+        .filter_map(|r| r["used"].get("ended_per_reserved_milli")?.as_integer())
         .max();
     assert!(most.is_some_and(|m| m > 1000), "{speeds}");
 }

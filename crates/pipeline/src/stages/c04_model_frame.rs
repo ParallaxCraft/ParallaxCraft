@@ -161,16 +161,26 @@ pub struct OrientedComponent {
     /// Read by C5 and C10 ([`OrientedComponent::terms`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub principal: Vec<[f64; 2]>,
+    /// The focal-length offset of each pose's image from its sensor's f, in the order of
+    /// `poses` (C3 `focal_length` = `photo`); empty when every image has its sensor's. Read by
+    /// C5 and C10 ([`OrientedComponent::terms`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub focal: Vec<f64>,
 }
 
 impl OrientedComponent {
     /// The terms of the image of pose `k`: its sensor's calibration with its own principal
-    /// point.
+    /// point and focal length.
     pub fn terms(&self, k: usize, sensor: &FrameTerms) -> FrameTerms {
-        match self.principal.get(k) {
-            Some(d) => FrameTerms { cx: sensor.cx + d[0], cy: sensor.cy + d[1], ..*sensor },
-            None => *sensor,
+        let mut t = *sensor;
+        if let Some(d) = self.principal.get(k) {
+            t.cx += d[0];
+            t.cy += d[1];
         }
+        if let Some(d) = self.focal.get(k) {
+            t.f += d;
+        }
+        t
     }
 }
 
@@ -515,6 +525,11 @@ pub(crate) fn oriented_of(
             vec![]
         } else {
             c.cameras.iter().map(|k| k.principal).collect()
+        },
+        focal: if c.cameras.iter().all(|k| k.focal == 0.0) {
+            vec![]
+        } else {
+            c.cameras.iter().map(|k| k.focal).collect()
         },
     })
 }
@@ -1240,6 +1255,7 @@ pub fn put_component(
                 height: 1,
                 pose: *pose,
                 principal: component.principal.get(k).copied().unwrap_or_default(),
+                focal: component.focal.get(k).copied().unwrap_or_default(),
                 features: None,
             })
             .collect(),

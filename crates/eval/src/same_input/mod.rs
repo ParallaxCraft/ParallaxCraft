@@ -38,6 +38,8 @@
 //!
 //! Measured against, never fitted to (D39): the reference is a comparison, never ground truth.
 
+#[cfg(test)]
+mod checker_truth;
 mod confirm;
 pub mod decimation;
 pub mod measure;
@@ -354,6 +356,7 @@ fn component(
         calibrations: vec![],
         observers: vec![],
         principal: vec![],
+        focal: vec![],
     };
     // Camera id -> pose index.
     let mut pose_of_camera = BTreeMap::new();
@@ -1767,8 +1770,8 @@ fn cloud_ruler_values(
     if let Some(product) = maps {
         let far: Vec<usize> = (0..points.len()).filter(|i| nearest[*i].is_none()).collect();
         let at: Vec<[f64; 3]> = far.iter().map(|i| points[*i].point).collect();
-        let counts = confirm::counts(store, &confirm::map_hashes(store, product)?, &at)?;
-        for (i, n) in far.iter().zip(counts) {
+        let counts = confirm::counts(store, &confirm::map_hashes(store, product)?, &[(&at, f64::INFINITY)])?;
+        for (i, n) in far.iter().zip(counts.into_iter().flatten()) {
             if n >= confirm::CONFIRM_MAPS {
                 points[*i].tag |= TAG_CONFIRMED;
             }
@@ -1864,17 +1867,23 @@ fn resample(
 /// The level of the photo (its size halved that many times) whose size is the reference map's.
 fn reference_level(map: &DepthMap, reference: &craft_psx::depth::DepthMap) -> Result<u32, String> {
     let cam = &map.header.camera;
-    (0..=16)
-        .find(|t| {
-            parallaxcraft_artifact::depth::level_size(cam.width, cam.height, *t)
-                == (reference.width, reference.height)
-        })
-        .ok_or_else(|| {
-            format!(
-                "the reference map {}x{} is no level of the photo {}x{}",
-                reference.width, reference.height, cam.width, cam.height
-            )
-        })
+    level_of(cam.width, cam.height, reference.width, reference.height).ok_or_else(|| {
+        format!(
+            "the reference map {}x{} is no level of the photo {}x{}",
+            reference.width, reference.height, cam.width, cam.height
+        )
+    })
+}
+
+/// The level `t` of a `width x height` photo whose size is `(rw, rh)`: each side halved `t`
+/// times, rounded down (our levels) or up (the reference rounds up: the 1/8 level of a 4284 px
+/// side is 536 px, pxc-l0zq).
+fn level_of(width: u32, height: u32, rw: u32, rh: u32) -> Option<u32> {
+    let up = |n: u32, t: u32| n.div_ceil(1 << t).max(1);
+    (0..=16).find(|t| {
+        parallaxcraft_artifact::depth::level_size(width, height, *t) == (rw, rh)
+            || (up(width, *t), up(height, *t)) == (rw, rh)
+    })
 }
 
 /// The undistorted view of our map at level `total` of the photo (finer or coarser than the map's
@@ -2411,8 +2420,9 @@ fn c08_measure_mesh(
     put_spread(row, "accuracy_by_area", measure::spread(&accuracy_area, cell, 2.0));
     let (completeness_points, completeness_area) = by_area(&rpos, &rm.faces, &mine);
     put_spread(row, "completeness_by_area", measure::spread(&completeness_area, cell, 2.0));
-    // The far parts of each, by whether the depth maps hold surface there (pxc-t7lm).
-    c08_confirm(
+    // The far parts of each, by whether the depth maps hold surface there (pxc-t7lm), and where
+    // the reference's near maps fixed its mesh (pxc-uw0i).
+    let near = c08_confirm(
         h.engine().project().store(),
         cell,
         maps,
@@ -2422,8 +2432,17 @@ fn c08_measure_mesh(
             ("accuracy_by_area", &accuracy_points, &accuracy_area),
             ("completeness_by_area", &completeness_points, &completeness_area),
         ],
+        &completeness_points,
         row,
     )?;
+    if let Some(near) = near {
+        c08_near_split(
+            cell,
+            (&completeness_points, &near, &completeness_area),
+            (&accuracy_points, &accuracy_area),
+            row,
+        );
+    }
     // Where the surface goes: the voxel states, and the candidate patches before the threshold
     // and the topology check (every patch that passed the geometric rule).
     for (key, value) in p.content.usable.iter().filter(|(k, _)| k.starts_with("diag_voxels_")) {
@@ -2452,14 +2471,18 @@ type Measured4<'a> = (&'a str, &'a [[f64; 3]], &'a [Option<f64>]);
 /// the points measured and their distance to the other mesh. Far is beyond 2 cells (or no surface
 /// within the search). Per measure and input of `maps`, `<measure>_far_confirmed_<input>` and
 /// `<measure>_far_unconfirmed_<input>` are shares of all the points of the measure; the two add
-/// up to its far share, `<measure>_far`.
+/// up to its far share, `<measure>_far`. Returns which of `near` (the even points of the reference
+/// mesh) the near maps of input `reference` fixed: held by at least [`confirm::CONFIRM_MAPS`] of
+/// its maps at a depth below [`confirm::NEAR_DEPTH_OVER_BASELINE`] times the map's baseline (none
+/// without that input). The same pass over each input's maps counts both.
 fn c08_confirm(
     store: &dyn ArtifactStore,
     cell: f64,
     maps: &[(&str, ContentHash)],
     sets: [Measured4; 4],
+    near: &[[f64; 3]],
     row: &mut Row,
-) -> Result<(), String> {
+) -> Result<Option<Vec<bool>>, String> {
     let far = |d: &Option<f64>| !d.is_some_and(|d| d / cell <= 2.0);
     let mut points = Vec::new();
     let mut ends = Vec::new();
@@ -2471,18 +2494,79 @@ fn c08_confirm(
         row.ours
             .insert(format!("{key}_far"), d.iter().filter(|d| far(d)).count() as f64 / p.len().max(1) as f64);
     }
+    let mut fixed = None;
     for (input, product) in maps {
-        let counts = confirm::counts(store, &confirm::map_hashes(store, product)?, &points)?;
+        let reference = *input == "reference";
+        let mut count_sets = vec![(points.as_slice(), f64::INFINITY)];
+        if reference {
+            count_sets.push((near, confirm::NEAR_DEPTH_OVER_BASELINE));
+        }
+        let mut counts =
+            confirm::counts(store, &confirm::map_hashes(store, product)?, &count_sets)?.into_iter();
+        let far_counts = counts.next().unwrap_or_default();
+        if reference {
+            fixed = counts.next().map(|c| c.into_iter().map(|k| k >= confirm::CONFIRM_MAPS).collect());
+        }
         let mut start = 0;
         for ((key, p, _), end) in sets.iter().zip(&ends) {
             let n = p.len().max(1) as f64;
-            let confirmed = counts[start..*end].iter().filter(|k| **k >= confirm::CONFIRM_MAPS).count();
+            let confirmed = far_counts[start..*end].iter().filter(|k| **k >= confirm::CONFIRM_MAPS).count();
             row.ours.insert(format!("{key}_far_confirmed_{input}"), confirmed as f64 / n);
             row.ours.insert(format!("{key}_far_unconfirmed_{input}"), ((end - start) - confirmed) as f64 / n);
             start = *end;
         }
     }
-    Ok(())
+    Ok(fixed)
+}
+
+/// Reference cells within which a point of a surface lies in the near-fixed part: a near-fixed
+/// even point of the reference mesh that near (the 6sm8 kit's voxel of 16 cells; voxels of 48
+/// gave the same sign). The even points of the reference mesh lie about 12 cells apart on
+/// gopro-415.
+const NEAR_FIXED_REACH_CELLS: f64 = 16.0;
+
+/// The measures by area split by where the reference's near maps fixed its mesh (pxc-uw0i). On a
+/// set like gopro-415 the reference mesh at long range is the average of the reference's own far
+/// maps, so a surface from those maps agrees with it by construction: there the 2 cells are no
+/// fair bar. `reference`: the even points of the reference mesh, whether near maps fixed each
+/// ([`c08_confirm`]) and their distances to our surface; `ours`: the even points of our surface and
+/// their distances to the reference mesh. A point of ours takes its class by place, never by its
+/// own depth or distance: near-fixed when a near-fixed point of the reference lies within
+/// [`NEAR_FIXED_REACH_CELLS`]. Rows: `near_fixed_area_share` (of each surface: ours and the
+/// reference's), `accuracy_by_area_near_fixed_*` and `completeness_by_area_near_fixed_*`, and for
+/// the rest, where the reference mesh was made from its far maps,
+/// `accuracy_by_area_far_made_agreement_*` and `completeness_by_area_far_made_agreement_*`:
+/// agreement with those maps' mesh, not accuracy.
+///
+/// The near-fixed part is no truth either where few near maps fixed it (pxc-l0zq): there the
+/// reference mesh is close to the fusion of those few maps of the reference's, so C8 on its maps
+/// shares their errors. Against the board of `phone-42-checker` (`checker_truth.rs`), C8 on 2 of
+/// our maps lies within 2 cells of the board on 0.865 of its area, on the same 2 maps of the
+/// reference's 0.710; on all maps 0.888 / 0.868, while the reference mesh scores them 0.915 /
+/// 0.975. So the gopro-415 near-fixed gap at 2 near maps (ours 0.642 against 0.771, pxc-w6uk)
+/// is the ruler's, not a sign that our depths are worse there.
+fn c08_near_split(
+    cell: f64,
+    (rpoints, fixed, rdist): (&[[f64; 3]], &[bool], &[Option<f64>]),
+    (points, dist): (&[[f64; 3]], &[Option<f64>]),
+    row: &mut Row,
+) {
+    let reach = NEAR_FIXED_REACH_CELLS * cell;
+    let anchors =
+        measure::Points::new(rpoints.iter().zip(fixed).filter(|(_, f)| **f).map(|(p, _)| *p), reach);
+    let ours: Vec<bool> = points.par_iter().map(|p| anchors.nearest(*p, reach).is_some()).collect();
+    for (name, class, d, side) in
+        [("accuracy_by_area", &ours[..], dist, true), ("completeness_by_area", fixed, rdist, false)]
+    {
+        let share = class.iter().filter(|f| **f).count() as f64 / class.len().max(1) as f64;
+        let values = if side { &mut row.ours } else { &mut row.reference };
+        values.insert("near_fixed_area_share".into(), share);
+        let part = |want: bool| -> Vec<Option<f64>> {
+            class.iter().zip(d).filter(|(f, _)| **f == want).map(|(_, d)| *d).collect()
+        };
+        put_spread(row, &format!("{name}_near_fixed"), measure::spread(&part(true), cell, 2.0));
+        put_spread(row, &format!("{name}_far_made_agreement"), measure::spread(&part(false), cell, 2.0));
+    }
 }
 
 /// C8 alone on a project that a run with [`Options::through_c08`] kept: the rows of C8 on the
@@ -3088,6 +3172,17 @@ struct PixelCompare {
 mod tests {
     use super::*;
 
+    /// The reference rounds a level's size up where ours rounds down: the 1/8 level of the
+    /// checker's 5712 x 4284 photos is 714 x 536 there, 714 x 535 here (pxc-l0zq: the checker's
+    /// same-input project failed on it).
+    #[test]
+    fn reference_level_either_rounding() {
+        assert_eq!(level_of(5712, 4284, 2856, 2142), Some(1));
+        assert_eq!(level_of(5712, 4284, 714, 536), Some(3));
+        assert_eq!(level_of(5712, 4284, 714, 535), Some(3));
+        assert_eq!(level_of(5712, 4284, 714, 537), None);
+    }
+
     /// A far pixel is confirmed by a depth of the other side within 1 % inside 6 pixels, the
     /// window cut at the image border (pxc-p4ni): the split of the far share rests on it.
     #[test]
@@ -3100,6 +3195,33 @@ mod tests {
         assert!(!confirmed(&other, w, h, 3, 2, 100.0), "7 pixels away");
         assert!(!confirmed(&other, w, h, 19, 0, 100.0), "9 pixels away");
         assert!(confirmed(&other, w, h, 16, 4, 100.0), "the window is cut at the border");
+    }
+
+    /// The C8 split by the reference's near maps (pxc-uw0i): a point of our surface takes its class
+    /// by place, so a displaced point near a near-fixed reference point stays near-fixed and is
+    /// counted wrong there; a point near only far-made reference points is agreement, whatever its
+    /// distance.
+    #[test]
+    fn near_fixed_class_by_place() {
+        let cell = 0.5;
+        let at = |x: f64| [x * cell, 0.0, 0.0];
+        // The reference: fixed at 0 and 10 cells, far-made from 60 cells on.
+        let rpoints = [at(0.0), at(10.0), at(60.0), at(70.0)];
+        let fixed = [true, true, false, false];
+        let rdist = [Some(0.1), None, Some(0.2), Some(0.3)];
+        // Ours: 5 cells off the surface beside a fixed point (no reference surface within 2 cells),
+        // on it beside one, and beside a far-made point 40 cells from the nearest fixed one.
+        let points = [[5.0 * cell, 5.0 * cell, 0.0], at(12.0), at(50.0)];
+        let dist = [Some(5.0 * cell), Some(0.0), Some(0.0)];
+        let mut row = Row::default();
+        c08_near_split(cell, (&rpoints, &fixed, &rdist), (&points, &dist), &mut row);
+        let ours = |k: &str| row.ours.get(k).copied();
+        assert_eq!(ours("near_fixed_area_share"), Some(2.0 / 3.0), "the displaced point stays");
+        assert_eq!(ours("accuracy_by_area_near_fixed_within_2"), Some(0.5));
+        assert_eq!(ours("accuracy_by_area_far_made_agreement_within_2"), Some(1.0));
+        assert_eq!(row.reference.get("near_fixed_area_share").copied(), Some(0.5));
+        assert_eq!(ours("completeness_by_area_near_fixed_within_2"), Some(0.5));
+        assert_eq!(ours("completeness_by_area_far_made_agreement_within_2"), Some(1.0));
     }
 
     /// The by-area ruler (pxc-upea): a pixel on the axis stands for its footprint on a plane facing

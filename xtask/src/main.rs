@@ -115,9 +115,9 @@ enum Task {
     /// development scene through C6, reported, and the limits it proposes for the evaluation
     /// scene), `blendedmvs-eval` (the evaluation scene against them), `c4-frame` (the C4 gate's
     /// known-rotation case on its fixtures, each run through the model frame), `tier2r-orientation`,
-    /// `tier2r-depth`, `tier2r-cloud` (the orientation, depth and dense cloud rows of the tier 2R
-    /// table, three cold runs each), `tier2r-reference` (the reference values of every row from the
-    /// stored artifacts, to freeze in the table).
+    /// `tier2r-depth`, `tier2r-cloud`, `tier2r-surface` (the orientation, depth, dense cloud and
+    /// surface rows of the tier 2R table, three cold runs each), `tier2r-reference` (the reference
+    /// values of every row from the stored artifacts, to freeze in the table).
     Accuracy {
         /// The suite (see above); none: every fixture and case.
         suite: Option<String>,

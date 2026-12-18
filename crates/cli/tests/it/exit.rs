@@ -103,6 +103,30 @@ path = "exports3/{project}-{step}"
 params = { format = "glb", gltf_scale = 1.0 }
 "#;
 
+/// Runs phone-28 through the example file in `work` up to the step before `cut` (its id), with
+/// the GPU of `PXC_EXIT_GPU`; gives the project. Each step must end ok or partial.
+pub(super) fn phone28_through(work: &Path, cut: &str) -> PathBuf {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let fixture = Fixture::open(&manifest::load_named(&repo, PHONE28).unwrap(), &repo);
+    let photos = fixture.as_ref().unwrap().pipeline_input().photos;
+    let text = pipeline_file(&repo, &photos, "create", "exports1");
+    let at =
+        text.find(&format!("[[step]]\nid = \"{cut}\"")).expect("the example file has the step to cut at");
+    let (code, result, seconds) = run(work, "through", &text[..at]);
+    eprintln!("phone-28 through {cut}: {seconds:.0} s, {:?}", result.status);
+    assert_eq!(code, 0, "{result:#?}");
+    for s in &result.stages {
+        assert!(
+            matches!(s.outcome.as_str(), "ok" | "partial"),
+            "{} ended {}: {:?}",
+            s.step,
+            s.outcome,
+            s.reason
+        );
+    }
+    work.join("project.pxc")
+}
+
 /// Runs one pipeline file through the CLI program; gives its exit code, result, and seconds.
 fn run(work: &Path, name: &str, text: &str) -> (i32, CommandResult, f64) {
     let file = work.join(format!("{name}.toml"));

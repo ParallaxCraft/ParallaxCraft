@@ -55,7 +55,10 @@ pub(crate) fn rows(text: &str) -> Result<Vec<Row>, String> {
             row.attempts += number(used, "attempts");
             row.reserved = row.reserved.max(number(used, "reserved_memory_bytes"));
             row.peak = row.peak.max(number(used, "peak_memory_bytes"));
-            row.own_milli = row.own_milli.max(number(used, "own_per_reserved_milli"));
+            row.own_milli = row
+                .own_milli
+                .max(number(used, "own_per_reserved_milli"))
+                .max(number(used, "ended_per_reserved_milli"));
         }
         rows.push(row);
     }

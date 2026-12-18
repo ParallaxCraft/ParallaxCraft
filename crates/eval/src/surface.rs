@@ -56,7 +56,7 @@ pub struct Rules {
 }
 
 /// The triangle clipped at the box `[lo, hi]` (Sutherland and Hodgman), as a fan.
-fn clip(t: &[V; 3], lo: &V, hi: &V) -> Vec<[V; 3]> {
+pub(crate) fn clip(t: &[V; 3], lo: &V, hi: &V) -> Vec<[V; 3]> {
     let mut poly: Vec<V> = t.to_vec();
     for axis in 0..3 {
         for (bound, keep_below) in [(lo[axis], false), (hi[axis], true)] {

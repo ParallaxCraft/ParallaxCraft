@@ -1,4 +1,4 @@
-//! Decimation to a face budget in tiles, then one ordered pass: the C9 method `tiled`
+//! Decimation to a face budget in tiles: the C9 method `tiled`
 //! (plans/fv/dense.md §5.12, "Decimation to a face budget", "Parallel and ordered passes";
 //! plans/fv/jobs.md §4.4 row "Surface decimate").
 //!
@@ -27,23 +27,50 @@
 //!    the tiles at other places ([`crate::PASS_SPLITS`] in turn), so the rims of one pass are
 //!    inside the tiles of the next. The passes end near the count, when a pass removes little,
 //!    or after eight.
-//! 2. **The last pass** takes the permitted collapses of the whole surface, rims and interior, in
-//!    the fixed cost order of the ordered pass, until the total is at most the budget or an
-//!    ordered scan of all remaining candidates finds none. The quadrics go along from the tiles,
-//!    so the error is always measured against the source surface. It starts from the tiles'
-//!    surface, at most about `1 +` [`TILE_SLACK`] times the budget: its state, its queue and its
-//!    serial work are bounded by the budget, not by the source, and its collapses by the faces
-//!    that the decimation removes (a reserve of a tenth of the budget made a reduction of 13.1 M
-//!    faces to 10 M on `gopro-415` take a quarter of its collapses in this serial pass).
+//! 2. **Quota rounds** take the surface from there to the budget with no state of the whole
+//!    surface beyond its vertices and faces (plans/fv/dense.md §5.12 "Parallel and ordered
+//!    passes": the last pass works on bounded blocks; pxc-4owg). Each round cuts the current
+//!    surface again, with the next split of [`crate::PASS_SPLITS`], so the rims of one round are
+//!    inside the tiles of the next, and shares the faces still over the budget out to the tiles in
+//!    proportion to the globally cheapest edges each holds (the cost as the ordered pass places
+//!    the edge; the shares sum to the need). Each tile collapses in its own fixed cost order, the
+//!    ordered pass's, until it has removed its share, and never past the cost at which the counted
+//!    edges end: the round follows the cost order of the whole surface, tile by tile, and a tile
+//!    whose share its cheap edges cannot meet (they are refused: a small part, a close wall) does
+//!    not go on to dear ones while cheap ones are left elsewhere (without that limit, `gopro-415`
+//!    reduced to a tenth lost whole details: source points 22 mean edges from the result against
+//!    2.0). A round counts [`FIRST_REACH`] times the edges its need would take at one collapse
+//!    each, never fewer than the round before (refused cheap edges stay), and when the round
+//!    before fell short of half its need, as many times more as its need was of what it removed
+//!    (2 to [`SHORT_GROWTH`]). With no
+//!    more faces needed than tiles with a share, the round runs the tiles in turn.
+//!    When [`SEQUENTIAL_NEED`] faces or fewer are left over, or when a round that counted every
+//!    edge collapsed none, the next rounds run the tiles one after another in their fixed order,
+//!    on the surface the tiles before them left, each with its share and what the tiles before it
+//!    could not remove, so the round ends at the budget. A tile removes at most one face more than
+//!    its goal (a collapse removes two).
+//! 3. **"None left."** Only when the tiles of three rounds in a row, in turn and with every edge
+//!    counted, apply no collapse,
+//!    the ordered scans run on the whole current surface, with the quadrics carried from the
+//!    tiles: they make the collapses that no tile could (an edge on the rims of all three cuts),
+//!    or prove by a scan that applies none that no permitted collapse is left (plans/fv/dense.md
+//!    §5.12: then the step ends `budget_not_reached`). This is the only state of the whole
+//!    surface, and only on that path.
+//!
+//! The memory of the method is the vertices and faces of the source with their quadrics, about
+//! 80 bytes a face, and the tiles in flight: no longer the state, queue and index of a last pass
+//! over the budget's faces (about 500 bytes a face of the budget, pxc-f5tv).
 //!
 //! The result is the same for any number of threads: the tiles come from a total order of the
-//! faces, each is one ordered pass, and the last pass is one ordered pass.
+//! faces, each is one ordered pass, the shares come from a total order of the edges (the cost,
+//! then the vertex indices), the tiles in turn run in a fixed order, and the last pass is one
+//! ordered pass.
 
 use rayon::prelude::*;
 
-use crate::decimate::{DecimateError, Outcome, Report, State, finish, ordered_scans};
-use crate::detail::{GONE, Goal, PASS_SPLITS, Surface, TILE_FACES, margin, tile_pass};
-use crate::mesh::Mesh;
+use crate::decimate::{DecimateError, Decimated, Outcome, Report, State, finish, finish_mesh, ordered_scans};
+use crate::detail::{GONE, Goal, PASS_SPLITS, Surface, TILE_FACES, edge_cost, margin, quota_pass, tile_pass};
+use crate::mesh::{Mesh, Topology};
 use crate::volume::ConvexVolume;
 
 /// How many more faces than its part of the budget a tile keeps, as a share of the budget or of
@@ -71,6 +98,24 @@ const AIM: f64 = 0.85;
 /// The least yield a pass counts with (ours): a pass that removed little does not make the next
 /// one count many times the edges it needs.
 const MIN_YIELD: f64 = 0.2;
+/// A quota round runs its tiles in sequence when this many faces or fewer are over the budget
+/// (ours): a round of a cut and the costs of every edge for a handful of collapses costs more
+/// than the tiles in turn, which end at the need.
+const SEQUENTIAL_NEED: u64 = 64;
+/// A quota round counts at least this many times the cheapest edges that its need would take at
+/// one collapse each (ours): a collapse raises the costs of its neighbours, so a tile meets its
+/// share only with more edges under its limit than the collapses it makes (about 0.3 collapses
+/// per edge on `phone-28` and `gopro-415`, as in the tile passes). The shares still sum to the
+/// need.
+const FIRST_REACH: u64 = 4;
+/// The most times more edges a round counts after one that fell short (ours; see the module
+/// document, 2).
+const SHORT_GROWTH: u64 = 16;
+/// A quota round counts at least this many of the cheapest edges (ours): the cheapest edges of a
+/// surface are often refused (a small part, a close wall) and stay the cheapest, and a round
+/// costs a pass over the whole surface, so the last rounds, of a few faces each, would otherwise
+/// take several rounds to find edges that collapse.
+const MIN_COUNTED: u64 = 4096;
 /// The tile passes end when the faces over the tiles' count are at most this share of it (ours).
 const DONE_SHARE: f64 = 0.02;
 /// ... or when a pass removed less than this share of them (ours).
@@ -85,20 +130,6 @@ const FLOOR_SHARE: f64 = 0.5;
 /// (on `phone-28` at a hundredth: 0.34 mean source edges from the source to the result against
 /// 0.13).
 const RIM_TIMES: u64 = 4;
-
-/// The cost of a collapse of the edge `a`–`b` of the tiles' surface, placed as the ordered pass
-/// places it inside the surface (the hard constraints left out): what orders the shares.
-fn edge_cost(s: &Surface, a: u32, b: u32) -> f64 {
-    let q = s.quadric[a as usize].sum(&s.quadric[b as usize]);
-    match q.optimum() {
-        Some(p) => q.error(p),
-        None => {
-            let (pa, pb) = (s.pos[a as usize], s.pos[b as usize]);
-            let mid = [0, 1, 2].map(|k| (pa[k] + pb[k]) / 2.0);
-            q.error(pa).min(q.error(pb)).min(q.error(mid))
-        }
-    }
-}
 
 /// The cost at which the `collapses` cheapest edges of the tiles' surface end, each costed as
 /// the ordered pass would place it inside the surface (the hard constraints left out). An edge is
@@ -129,11 +160,22 @@ pub fn decimate_tiled(
     volume: Option<&ConvexVolume>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<Outcome, DecimateError> {
+    decimate_tiled_with(mesh.clone(), budget, volume, cancelled, TILE_FACES)
+}
+
+/// [`decimate_tiled`] of a surface it takes: the tiles' state is made of its layers, not of
+/// copies beside them.
+pub fn decimate_tiled_owned(
+    mesh: Mesh,
+    budget: u64,
+    volume: Option<&ConvexVolume>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Outcome, DecimateError> {
     decimate_tiled_with(mesh, budget, volume, cancelled, TILE_FACES)
 }
 
 pub(crate) fn decimate_tiled_with(
-    mesh: &Mesh,
+    mesh: Mesh,
     budget: u64,
     volume: Option<&ConvexVolume>,
     cancelled: &(dyn Fn() -> bool + Sync),
@@ -148,24 +190,26 @@ pub(crate) fn decimate_tiled_with(
     if source_faces <= budget {
         return Ok(Outcome::WithinBudget { faces: source_faces });
     }
-    let mut report = Report::start(mesh, budget, topology.parts);
+    let mut report = Report::start(&mesh, budget, topology.parts);
     let n = mesh.vertex_count();
     // The raw quadrics: a local sample size of 1 everywhere.
-    let mut s = tracing::info_span!("decimate.surface").in_scope(|| Surface::new(mesh, &vec![1.0; n]));
+    let mut s = tracing::info_span!("decimate.surface").in_scope(|| Surface::new_owned(mesh, &vec![1.0; n]));
     let keep = keep(budget, source_faces);
-    if keep < source_faces as f64 && mesh.face_count() > tile_faces {
-        let (lo, hi) = mesh
-            .positions
-            .par_iter()
-            .fold_with(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(lo, hi), p| {
-                ([0, 1, 2].map(|k| lo[k].min(p[k])), [0, 1, 2].map(|k| hi[k].max(p[k])))
-            })
-            .reduce(
-                || ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
-                |a, b| ([0, 1, 2].map(|k| a.0[k].min(b.0[k])), [0, 1, 2].map(|k| a.1[k].max(b.1[k]))),
-            );
-        let margin = margin(lo, hi);
-        let mut faces = source_faces;
+    let (lo, hi) = s
+        .pos
+        .par_iter()
+        .fold_with(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(lo, hi), p| {
+            ([0, 1, 2].map(|k| lo[k].min(p[k])), [0, 1, 2].map(|k| hi[k].max(p[k])))
+        })
+        .reduce(
+            || ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+            |a, b| ([0, 1, 2].map(|k| a.0[k].min(b.0[k])), [0, 1, 2].map(|k| a.1[k].max(b.1[k]))),
+        );
+    let margin = margin(lo, hi);
+    let mut faces = source_faces;
+    // The passes so far: the next takes the next split.
+    let mut passes = 0;
+    if keep < source_faces as f64 && s.faces.len() > tile_faces {
         let mut yield_ = FIRST_YIELD;
         for pass in 0..TILE_PASSES {
             let over = faces.saturating_sub(keep as u64);
@@ -182,6 +226,7 @@ pub(crate) fn decimate_tiled_with(
             let split = PASS_SPLITS[pass % PASS_SPLITS.len()];
             let done = tracing::info_span!("decimate.tiles", pass)
                 .in_scope(|| tile_pass(&mut s, split, tile_faces, margin, None, goal, volume, cancelled))?;
+            passes += 1;
             faces -= done.removed;
             report.collapses += done.collapses;
             if done.removed < (over as f64 * STALL_SHARE) as u64 {
@@ -190,7 +235,108 @@ pub(crate) fn decimate_tiled_with(
             yield_ = (done.removed as f64 / (2.0 * edges as f64)).clamp(MIN_YIELD, 1.0);
         }
     }
-    // The tiles' surface: its live faces with the part of each, and their vertices.
+    // The quota rounds to the budget (the module document, 2).
+    let mut sequential = false;
+    // The cheapest edges a round counts: never fewer than the round before (the refused cheap
+    // edges stay).
+    let mut counted = MIN_COUNTED;
+    let mut idle = 0;
+    while faces > budget && idle < PASS_SPLITS.len() {
+        let need = faces - budget;
+        sequential |= need <= SEQUENTIAL_NEED;
+        let split = PASS_SPLITS[passes % PASS_SPLITS.len()];
+        counted = counted.max(need.div_ceil(2).saturating_mul(FIRST_REACH));
+        let (done, unlimited) = tracing::info_span!("decimate.quota", pass = passes, sequential, counted)
+            .in_scope(|| {
+                quota_pass(&mut s, split, tile_faces, margin, need, counted, sequential, volume, cancelled)
+            })?;
+        passes += 1;
+        faces -= done.removed;
+        report.collapses += done.collapses;
+        if 2 * done.removed < need {
+            // The cheapest edges were refused: count more of them, as many times more as the need
+            // was of what the round removed (2 to 16).
+            counted = counted.saturating_mul((need / done.removed.max(1)).clamp(2, SHORT_GROWTH));
+        }
+        if done.removed > 0 {
+            idle = 0;
+        } else if unlimited {
+            // Every edge counted and none collapsed: the tiles in turn, with what each could not.
+            idle += usize::from(sequential);
+            sequential = true;
+        }
+    }
+    if faces <= budget {
+        let _finish = tracing::info_span!("decimate.finish").entered();
+        return Ok(Outcome::Decimated(Box::new(finish_surface(s, report, volume)?)));
+    }
+    // No tile of three cuts in a row could collapse anything: the ordered scans of the whole
+    // surface say whether a permitted collapse is left (the module document, 3).
+    last_pass(s, &topology, report, budget, volume, cancelled)
+}
+
+/// The decimated surface of the tiles' surface `s` at or below the budget: its live faces in the
+/// order of the source, their vertices in the order of the source, and the output checks of the
+/// ordered pass ([`crate::decimate::finish_mesh`]).
+fn finish_surface(
+    s: Surface,
+    report: Report,
+    volume: Option<&ConvexVolume>,
+) -> Result<Decimated, DecimateError> {
+    let n = s.pos.len();
+    let mut used = vec![false; n];
+    for t in s.faces.iter().filter(|t| **t != GONE) {
+        for v in t {
+            used[*v as usize] = true;
+        }
+    }
+    let mut place = vec![u32::MAX; n];
+    let mut next = 0u32;
+    for v in 0..n {
+        if used[v] {
+            place[v] = next;
+            next += 1;
+        }
+    }
+    drop(used);
+    let Surface { pos, ids, support, faces, merged, quadric, weight, fan } = s;
+    drop((quadric, weight, fan));
+    let keep = |v: &usize| place[*v] != u32::MAX;
+    let mesh = Mesh {
+        positions: (0..n).filter(keep).map(|v| pos[v]).collect(),
+        ids: (0..n).filter(keep).map(|v| ids[v]).collect(),
+        support: (0..n).filter(keep).map(|v| support[v]).collect(),
+        triangles: faces.iter().filter(|t| **t != GONE).map(|t| t.map(|v| place[v as usize])).collect(),
+    };
+    drop((pos, ids, support, faces));
+    let source_to_vertex = roots(merged).iter().map(|r| place[*r as usize]).collect();
+    finish_mesh(mesh, source_to_vertex, report, volume)
+}
+
+/// Each source vertex: the vertex it went into, through every collapse.
+fn roots(mut merged: Vec<u32>) -> Vec<u32> {
+    for v in 0..merged.len() {
+        let mut r = merged[v];
+        while merged[r as usize] != r {
+            r = merged[r as usize];
+        }
+        merged[v] = r;
+    }
+    merged
+}
+
+/// The ordered scans of the whole tiles' surface `s` to the budget, with the quadrics carried
+/// from the tiles: the proof that no permitted collapse is left, or the collapses that no tile
+/// could make.
+fn last_pass(
+    s: Surface,
+    topology: &Topology,
+    mut report: Report,
+    budget: u64,
+    volume: Option<&ConvexVolume>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<Outcome, DecimateError> {
+    let n = s.pos.len();
     let last_span = tracing::info_span!("decimate.last.state").entered();
     let mut used = vec![false; n];
     for t in s.faces.iter().filter(|t| **t != GONE) {
@@ -220,8 +366,7 @@ pub(crate) fn decimate_tiled_with(
     );
     let locked = order.iter().map(|v| s.fan[pick(v)]).collect();
     drop(order);
-    let merged = std::mem::take(&mut s.merged);
-    drop(s);
+    let merged = s.merged;
     let mut last = State::with(&reduced, (part, topology.parts), planes, locked, volume, true);
     drop(last_span);
     tracing::info_span!("decimate.last.scans")
@@ -233,14 +378,7 @@ pub(crate) fn decimate_tiled_with(
     let _finish = tracing::info_span!("decimate.finish").entered();
     let mut d = finish(last, report, volume)?;
     // Each source vertex: the vertex of the tiles' surface it went into, then the last pass's.
-    let mut root = merged;
-    for v in 0..n {
-        let mut r = root[v];
-        while root[r as usize] != r {
-            r = root[r as usize];
-        }
-        root[v] = r;
-    }
-    d.source_to_vertex = root.iter().map(|r| d.source_to_vertex[place[*r as usize] as usize]).collect();
+    d.source_to_vertex =
+        roots(merged).iter().map(|r| d.source_to_vertex[place[*r as usize] as usize]).collect();
     Ok(Outcome::Decimated(Box::new(d)))
 }

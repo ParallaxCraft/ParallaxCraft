@@ -3,23 +3,31 @@
 //! pyramid", DP-093).
 //!
 //! The input of a window of the raster is, per observed pixel, the colour of its selected image
-//! (the seam selection: the recorded source of [`Pixels`]) and the colour of its second valid
+//! (the seam selection: the recorded source of [`Pixels`]; with the default seams after the ramp
+//! near the edges of each image's data, [`ramp`]) and the colour of its second valid
 //! image ([`Second`]: the image across the nearest seam, crate document "Colour"), or none when
 //! the pixel has exactly one valid source. Per image `i`:
 //!
-//! - its validity weight `V_i` is 1 where it gave one of the two colours, its seam weight `T_i`
-//!   where it is the selected image of a pixel with a second source the fade (below) of the
-//!   share of the observed pixels under the kernel `[1 4 6 4 1]²` about the pixel that `V_i`
-//!   holds, 1 where the pixel has one source, and 1 less the selected image's weight where it is
-//!   the second source (`T_i ≤ V_i`, the seam weights of a pixel sum to 1): near the edge of the
-//!   selected image's validity (its frame edge) the pixel is the second source's at level 0;
-//! - its colour `C_i` where `V_i` is 1 (linear light), and its difference to the mosaic `D_i`:
-//!   `C_i` less the selected colour (none where it is the selected image);
+//! - its validity weight `V_i` is 1 where it gave one of the two colours, and past them where it
+//!   has a colour from a pair (below); its seam weight `T_i` where it is the selected image of a
+//!   pixel with a second source the fade (below) of the share of the observed pixels under the
+//!   kernel `[1 4 6 4 1]²` about the pixel where it is a source, times the share of the pixels
+//!   selected as it among those selected as it or as the second source under a binomial kernel
+//!   of radius 3 ([`SOFT`]: a seam between the two is soft over three pixels on each side at
+//!   level 0), 1 where the pixel has one source, and 1 less the selected image's weight where it
+//!   is the second source (`T_i ≤ V_i`, the seam weights of a pixel sum to 1): near the edge of
+//!   the selected image's validity (its frame edge) the pixel is the second source's at level 0;
+//! - its colour `C_i` where it is a source (linear light), with a colour weight `O_i` of 1 there;
+//!   past its validity, at an observed pixel with two sources where its pair with one of them has
+//!   an estimate ([`pairs`]: the gain of one photo over the other, low-passed over the pixels where
+//!   both are sources), the colour of that source at that gain, with a colour weight `O_i` of
+//!   [`PAST_COLOUR_WEIGHT`]; its difference to the mosaic `D_i`: its colour less the selected
+//!   colour (none where it is the selected image);
 //! - its masked Gaussian pyramid on the common lattice: sample `k` of level `l + 1` sits at sample
 //!   `2k` of level `l` (pixel `2^(l+1) k` of the raster), and a level is the binomial kernel
 //!   `[1 4 6 4 1] / 16` summed over the samples that exist (Burt and Adelson 1983, a = 0.375),
-//!   applied to `V_i · C_i`, `V_i · D_i`, `V_i` and `T_i`; the value of a level is a weighted
-//!   sum over the summed validity (normalised convolution);
+//!   applied to `O_i · C_i`, `O_i`, `V_i · D_i`, `V_i` and `T_i`; the value of a level is a
+//!   weighted sum over the summed validity, `O_i` for the colour (normalised convolution);
 //! - its band of level `l` is its value there less the expansion of its value of level `l + 1`
 //!   (the same kernel scaled by two, normalised by the expanded weights); the top level is its
 //!   value: of `C_i` up to the [`FINE_LEVELS`], of `D_i` above them, where each level also adds
@@ -35,7 +43,20 @@
 //! holds all of it, so at a seam along a frame edge the image valid on both sides takes the coarse
 //! bands and the seam is blended on the side where both are valid. The collapse adds the mixed
 //! band of each level to the expansion of the level above normalised by the observed pixels (the
-//! sum of the seam weights): the blended colour, clamped to 0 … 1 and stored as 8-bit sRGB.
+//! sum of the seam weights): the blended colour, clamped to 0 … 1 and stored as 8-bit sRGB. A
+//! blended colour with a channel below 0 takes each channel within the span of the pixel's two
+//! sources (its own colour and its second's): the bands of photos that differ much (dense specks of
+//! many photos with parallax, an edge two photos place apart), mixed with other weights on each
+//! level, are not a convex mix, and clamped per channel such a colour was a saturated or black
+//! dot (pxc-n7n8: with one gain per pair, [`pairs`], and [`PAST_COLOUR_WEIGHT`], on `gopro-415`'s
+//! replayed layers the pixels near seams far in colour from both their sources fell from 7196 to
+//! 1608 per million, and the seam excess from 0.811 to 0.786 grey levels, with the own colour at
+//! such pixels). The span, not the own colour: where two photos place an edge apart, the pixels of
+//! one photo's bright side within the other's dark side fall below 0 in a patch, and with the own
+//! colour each took the bright side among dark blended neighbours, a grey patch with a speckled
+//! rim (pxc-x2ph: the scale card of `gopro-415`; on its replayed card region the two-source pixels
+//! that stand out of their 3 × 3 neighbourhood by 40 levels fell from 34 to 18 per million, on a
+//! 14-megapixel region from 126 to 109, seam excess and colours far from both sources the same).
 //! Where an image's validity holds the kernel, its colour's bands are those of the mosaic and its
 //! difference's, and the two forms agree.
 //!
@@ -44,13 +65,35 @@
 //! frame edge, a junction: 85 % of `gopro-415`'s seam pixel pairs lack the image across as the
 //! second source on one side or both); on level 0 that step is the sharpest part of the seam,
 //! and the colour's band has none of it (pxc-9p2k: the seam excess of `gopro-415`'s replayed
-//! layers fell from 2.34 grey levels to 1.66). The colour form on the coarser levels would level
-//! the steps further, but there an image's colour is a mean over part of the kernel: photos that
+//! layers fell from 2.34 grey levels to 1.66). The colour form on the coarser levels levels the
+//! steps further, but there an image's colour is a mean over part of the kernel: photos that
 //! agree differ by the texture between the parts, and an image's colour spreads into the holes
-//! of its validity ([`FINE_LEVELS`]). The difference form spreads only differences, which are
-//! smooth where the photos differ by exposure (pxc-erho: a floor of four photos that agree, 6
-//! levels, colour error to the pattern 0.066 with the colour form on all levels, 0.0027 with
-//! the differences, 0.0025 with no blend). Photos that agree give the mosaic.
+//! of its validity; the colour form holds levels 0 and 1, where the colours past validity
+//! (below) fill those holes ([`FINE_LEVELS`]). The difference form spreads only differences
+//! (pxc-erho: a floor of four photos that agree, 6 levels, colour error to the pattern 0.066 with
+//! the colour form on all levels, 0.0027 with the differences, 0.0025 with no blend). Photos that
+//! agree give the mosaic.
+//!
+//! Past an image's validity its difference is not known, and taken as none an image whose
+//! validity ends at a seam carried the mosaic's step in its coarse bands (pxc-3a6d). So there, at a
+//! pixel with two sources, the image takes the colour of a source at its gain over that source,
+//! low-passed over the pixels where both are sources ([`pairs`]): a photo's exposure carries past
+//! its frame edge and its validity holds the kernels of the levels about the seam, so the seam is
+//! blended as where both photos are valid; photos that agree have a gain of 1 and give the mosaic,
+//! with no texture of their own past their validity. A pixel with one source gives no colour past
+//! validity (the image valid across keeps the pixel and takes the seam on its own side), and the
+//! share of level 0's seam weights counts only sources, so at a frame edge the pixel still goes to
+//! its second source at the finest level. On `gopro-415`'s replayed layers the seam excess fell from
+//! 1.57 grey levels to 0.81 (0.90 with an estimate only where the pair holds 1/64 of its footprint,
+//! 0.99 with that and the colours past validity counted in level 0's shares). In the colours of
+//! the fine levels the colours past validity weigh less than the image's own
+//! ([`PAST_COLOUR_WEIGHT`]): at a speck of a photo its band is its colour less a mean about it, and
+//! colours past its validity at the gain of a few pixels that differ in content made that mean far
+//! brighter or darker than the photo. On level 1 they also stand for the image where its validity
+//! has a hole, so its own colour does not spread there (pxc-3n52: with the soft seam at level 0,
+//! on the 14-megapixel region of `gopro-415`'s replayed layers the seam excess fell from 0.540 grey
+//! levels to 0.495, the reference run 0.289 at the same places; the seams of specks of one photo
+//! within another and of slivers, where no image covers both sides, keep most of the rest).
 //!
 //! A pixel with exactly one valid source then takes that image's colour, whatever the weights of
 //! the other images on coarser levels; pixel states, reasons and the recorded source do not
@@ -59,11 +102,13 @@
 //! # The window and the split
 //!
 //! Every value is a fixed function, in a fixed order of operations (the kernel's taps in order, the
-//! images in ascending id; the shares of level 0 are sums of whole numbers), of a fixed
-//! neighbourhood of the common lattice. A pixel's blended
+//! images in ascending id; the shares of level 0 and the sums of the pairs are of whole numbers), of
+//! a fixed neighbourhood of the common lattice. A pixel's blended
 //! colour reads the input less than [`reach`] pixels away, so a window that holds a rectangle
 //! and that many pixels around it (or the raster's border) gives that rectangle the colours of
-//! the whole raster blended at once, bit for bit: the result does not depend on the split.
+//! the whole raster blended at once, bit for bit: the result does not depend on the split. Only
+//! the pairs read the whole window; the pyramids work on the pixels within [`pyramid_reach`] of
+//! the rectangle (pxc-3a6d: over all of it they took 14 % more time).
 
 use std::collections::BTreeMap;
 
@@ -72,13 +117,38 @@ use rayon::prelude::*;
 use crate::grid::{NO_SOURCE, Pixels, Rect, State, linear_to_srgb, srgb_to_linear};
 use crate::pyramid::{Plane, expand_sum, reduce_sum_onto};
 
+mod pairs;
+mod ramp;
+
+use pairs::Pairs;
+pub use ramp::{RAMP, ramp, ramp_reach};
+
 /// The pixels around a rectangle whose input its blend with `levels` levels above level 0 reads:
-/// the band of level `l` reads less than `6 · 2^l` pixels about its sample, the collapse from
-/// level `l` less than `2^(l+1)` more, and the top level `L` its own `2^(L+1)` and the collapse
-/// `2^(L+1)`, so the reach is `4 · 2^L − 4`, and the seam weights of level 0 read two pixels
-/// more (the radius of the kernel of their shares).
+/// the pyramid's reach ([`pyramid_reach`]), for the colour of an image past its validity at a
+/// pixel read there the pixels about it that the estimate of the pair reads
+/// ([`pairs::fill_reach`]), and about those the pixels that their move by the ramp near the edges
+/// of the images' data reads ([`ramp_reach`]; [`ramp`] on the window before the blend).
 pub fn reach(levels: u32) -> u32 {
-    (4u32 << levels.min(24)) - 4 + EDGE as u32
+    pyramid_reach(levels) + pairs::fill_reach(levels) + ramp_reach()
+}
+
+/// The pixels around a rectangle whose image colours its pyramid of `levels` levels reads: the
+/// band of level `l` reads less than `6 · 2^l` pixels about its sample, the collapse from level
+/// `l` less than `2^(l+1)` more, and the top level `L` its own `2^(L+1)` and the collapse
+/// `2^(L+1)`, so `4 · 2^L − 4`, and the seam weights of level 0 read three pixels more (the
+/// radius of the larger of the kernels of their shares, [`SOFT`]). A pixel farther than this from
+/// every seam has only its selected image's weight on every level.
+pub fn pyramid_reach(levels: u32) -> u32 {
+    (4u32 << levels.min(24)) - 4 + EDGE.max(SOFT) as u32
+}
+
+/// The pixels of `window` within `r` pixels of `target` along each axis.
+fn about(window: &Rect, target: &Rect, r: u32) -> Rect {
+    let x0 = target.x0.saturating_sub(r).max(window.x0);
+    let y0 = target.y0.saturating_sub(r).max(window.y0);
+    let x1 = (target.x0 + target.w).saturating_add(r).min(window.x0 + window.w);
+    let y1 = (target.y0 + target.h).saturating_add(r).min(window.y0 + window.h);
+    Rect { x0, y0, w: x1 - x0, h: y1 - y0 }
 }
 
 /// The radius of the kernel of the selection's share at level 0 ([`selection_weights`]).
@@ -86,6 +156,18 @@ const EDGE: usize = 2;
 
 /// The kernel of the selection's share at level 0, per axis: the pyramid's binomial kernel.
 const EDGE_KERNEL: [f32; 2 * EDGE + 1] = [1.0, 4.0, 6.0, 4.0, 1.0];
+
+/// The radius of the kernel of the soft seam at level 0 ([`selection_weights`]): within it of a
+/// seam the selected image's seam weight falls with the share of the pixels selected as the
+/// second source. Ours, pxc-3n52: on the 14-megapixel region of `gopro-415`'s replayed layers
+/// (with the colour form on levels 0 and 1, [`FINE_LEVELS`], the colours past validity at 0.5)
+/// the seam excess was 0.508 grey levels with a hard seam at level 0, 0.494 with a radius of 2 and
+/// 0.490 with 3 (the reference run 0.289 at the same places), the colour of the ghosting test's
+/// minority object about it 0.0137 hard and 0.0131 with 3.
+const SOFT: usize = 3;
+
+/// The kernel of the soft seam at level 0, per axis: binomial, of radius [`SOFT`].
+const SOFT_KERNEL: [f32; 2 * SOFT + 1] = [1.0, 6.0, 15.0, 20.0, 15.0, 6.0, 1.0];
 
 /// The second valid source of each pixel of a rectangle, beside its [`Pixels`] (whose source is
 /// the selected image): the image id, [`NO_SOURCE`] where the pixel has one valid source (or is
@@ -150,11 +232,13 @@ fn grown_window(p: &Plane, n: (u32, u32)) -> (u32, u32, u32, u32) {
     (x0, y0, x1 - x0, y1 - y0)
 }
 
-/// One level of an image's pyramid: its weighted colour and its weighted difference to the
-/// mosaic (linear light; the colour only up to the level above the [`FINE_LEVELS`]), its validity
-/// weight and its seam weight, on one window.
+/// One level of an image's pyramid: its weighted colour with its colour weight and its weighted
+/// difference to the mosaic (linear light; the colour only up to the level above the
+/// [`FINE_LEVELS`]), its validity weight and its seam weight, on one window.
 struct ImageLevel {
-    colour: Option<[Plane; 3]>,
+    /// The weighted colour and its weight (1 where the image is a source, [`PAST_COLOUR_WEIGHT`]
+    /// past its validity).
+    colour: Option<([Plane; 3], Plane)>,
     diff: [Plane; 3],
     valid: Plane,
     seam: Plane,
@@ -166,15 +250,20 @@ impl ImageLevel {
     fn reduce(&self, n: (u32, u32), l: u32) -> ImageLevel {
         let (x0, y0, w, h) = grown_window(&self.valid, n);
         let r = |p: &Plane| reduce_sum_onto(p, x0, y0, w, h);
-        let colour = self.colour.as_ref().filter(|_| l <= FINE_LEVELS + 1).map(|c| c.each_ref().map(r));
+        let colour = self
+            .colour
+            .as_ref()
+            .filter(|_| l <= FINE_LEVELS + 1)
+            .map(|(c, own)| (c.each_ref().map(r), r(own)));
         ImageLevel { colour, diff: self.diff.each_ref().map(r), valid: r(&self.valid), seam: r(&self.seam) }
     }
 
-    /// The weighted colour on a fine level, else the weighted difference to the mosaic.
-    fn values(&self, fine: bool) -> &[Plane; 3] {
+    /// The weighted colour on a fine level, else the weighted difference to the mosaic, and the
+    /// weight they are summed with.
+    fn values(&self, fine: bool) -> (&[Plane; 3], &Plane) {
         match (&self.colour, fine) {
-            (Some(c), true) => c,
-            _ => &self.diff,
+            (Some((c, own)), true) => (c, own),
+            _ => (&self.diff, &self.valid),
         }
     }
 }
@@ -217,8 +306,11 @@ fn image_boxes(window: &Rect, px: &Pixels, second: &Second, selection: &[f32]) -
 
 /// The selected image's seam weight at level 0 of each pixel of the window (row order): where the
 /// pixel has a second source, the fade ([`fade`]) of the share of the observed pixels under the
-/// kernel [`EDGE_KERNEL`]² about it that the selected image's validity holds; 1 elsewhere. The
-/// rest of the pixel's seam weight is its second source's.
+/// kernel [`EDGE_KERNEL`]² about it where the selected image is a source (its colours past its
+/// validity do not count: [`pairs`]), times the share of the observed pixels selected as it among
+/// those selected as it or as the second source under the kernel [`SOFT_KERNEL`]² (the soft seam:
+/// within [`SOFT`] pixels of a seam between the two the pixel takes some of the second's finest
+/// band); 1 elsewhere. The rest of the pixel's seam weight is its second source's.
 fn selection_weights(window: &Rect, px: &Pixels, second: &Second) -> Vec<f32> {
     let (w, h) = (window.w as usize, window.h as usize);
     let observed = |p: usize| px.state[p] == State::Observed as u8;
@@ -246,27 +338,78 @@ fn selection_weights(window: &Rect, px: &Pixels, second: &Second) -> Vec<f32> {
                     }
                 }
             }
-            *o = fade(held / all);
+            let b = second.source[p];
+            let (mut sa, mut sb) = (0.0f32, 0.0f32);
+            for (j, ky) in SOFT_KERNEL.iter().enumerate() {
+                let Some(yy) = (y + j).checked_sub(SOFT).filter(|&v| v < h) else { continue };
+                for (i, kx) in SOFT_KERNEL.iter().enumerate() {
+                    let Some(xx) = (x + i).checked_sub(SOFT).filter(|&v| v < w) else { continue };
+                    let q = yy * w + xx;
+                    if !observed(q) {
+                        continue;
+                    }
+                    if px.source[q] == a {
+                        sa += ky * kx;
+                    } else if px.source[q] == b {
+                        sb += ky * kx;
+                    }
+                }
+            }
+            // `sa` holds the pixel itself, so the share is defined.
+            *o = fade(held / all) * (sa / (sa + sb));
         }
     });
     out
 }
 
-/// Level 0 of image `id` in the window over the box `[x0, y0, x1, y1)` of its valid pixels, with
-/// the selected images' seam weights `selection` ([`selection_weights`]).
+/// Level 0 of image `id` in the window, whose valid pixels lie in the box `[x0, y0, x1, y1)`,
+/// with the selected images' seam weights `selection` ([`selection_weights`]): where it is a
+/// source, its colour; past its validity, where the pairs give it one ([`pairs`]), that colour,
+/// with a validity weight of 1 and no seam weight.
 fn image_level(
     window: &Rect,
     px: &Pixels,
     second: &Second,
     selection: &[f32],
+    pairs: &Pairs,
     id: u32,
     [x0, y0, x1, y1]: [usize; 4],
 ) -> ImageLevel {
-    let w = window.w as usize;
+    let (w, h) = (window.w as usize, window.h as usize);
+    // Its colours past its validity: at the observed pixels with two sources, of which it is
+    // neither, within the reach of the estimates about its valid pixels.
+    let partners = pairs.partners(id);
+    let past: Vec<(u32, u32, [f32; 3])> = if partners.is_empty() {
+        Vec::new()
+    } else {
+        let r = pairs.reach();
+        let (fx0, fx1) = (x0.saturating_sub(r), (x1 + r).min(w));
+        let active = pairs.active(partners, window);
+        let active = &active;
+        (y0.saturating_sub(r)..(y1 + r).min(h))
+            .into_par_iter()
+            .flat_map_iter(|y| {
+                let mut row = pairs.row(window, y);
+                active.runs(window, y, fx0, fx1).into_iter().flat_map(|(a, b)| a..b).filter_map(move |x| {
+                    let p = y * w + x;
+                    let (s, t) = (px.source[p], second.source[p]);
+                    if px.state[p] != State::Observed as u8 || t == NO_SOURCE || s == id || t == id {
+                        return None;
+                    }
+                    let c = pairs.fill(partners, window, px, second, x, &mut row)?;
+                    Some((x as u32, y as u32, c.map(|v| v as f32)))
+                })
+            })
+            .collect()
+    };
+    let [x0, y0, x1, y1] = past.iter().fold([x0, y0, x1, y1], |b, &(x, y, _)| {
+        let (x, y) = (x as usize, y as usize);
+        [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)]
+    });
     let (pw, ph) = ((x1 - x0) as u32, (y1 - y0) as u32);
     let (gx, gy) = (window.x0 + x0 as u32, window.y0 + y0 as u32);
     let zero = || Plane::zeros(gx, gy, pw, ph);
-    let mut colour = [zero(), zero(), zero()];
+    let (mut colour, mut own) = ([zero(), zero(), zero()], zero()); // the colour and its weight
     let mut out = ImageLevel { colour: None, diff: [zero(), zero(), zero()], valid: zero(), seam: zero() };
     for r in 0..ph as usize {
         for c in 0..pw as usize {
@@ -291,9 +434,20 @@ fn image_level(
             }
             out.seam.v[q] = seam;
             out.valid.v[q] = 1.0;
+            own.v[q] = 1.0;
         }
     }
-    out.colour = Some(colour);
+    for &(x, y, c) in &past {
+        let (x, y) = (x as usize, y as usize);
+        let (p, q) = (y * w + x, (y - y0) * pw as usize + x - x0);
+        for k in 0..3 {
+            colour[k].v[q] = PAST_COLOUR_WEIGHT * c[k];
+            out.diff[k].v[q] = (f64::from(c[k]) - srgb_to_linear(px.rgb[3 * p + k])) as f32;
+        }
+        own.v[q] = PAST_COLOUR_WEIGHT;
+        out.valid.v[q] = 1.0;
+    }
+    out.colour = Some((colour, own));
     out
 }
 
@@ -306,14 +460,31 @@ fn image_level(
 /// the exposure step 3.76, 3.38 and 3.20 of 11.2).
 const FADE_LOW: f32 = 0.99;
 
+/// The weight of an image's colours past its validity in its colours of the fine levels, where
+/// its own colours weigh 1 (module document; ours, pxc-n7n8: on a region of `gopro-415`'s replayed
+/// layers, with one gain per pair and a colour below 0 left to the pixel's own, the colour form on
+/// level 0 only, the seam excess was 1.120 grey levels at 1, 1.077 at 0.3, 1.059 at 0.1 and 1.053
+/// at 0, and the colour of the minority object of the ghosting filter's test about it 0.0016,
+/// 0.0086, 0.0118 and 0.0139 of 0.015 allowed). With the colour form on levels 0 and 1
+/// ([`FINE_LEVELS`]) these colours also fill the holes of the image's validity on level 1, where
+/// its own colour would spread (pxc-3n52: on the 14-megapixel region of `gopro-415`'s replayed
+/// layers after the ramp, with the soft seam [`SOFT`], the seam excess was 0.484 grey levels at
+/// 0.4, 0.490 at 0.5 and 0.495 at 0.6, 0.540 with level 0 alone at 0.1 and no soft seam, the
+/// reference run 0.289 at the same places; the minority object's colour 0.0160, 0.0131 and 0.0104,
+/// 0.0118 before).
+const PAST_COLOUR_WEIGHT: f32 = 0.6;
+
 /// The levels from level 0 up to which each image's bands are of its own colours; above them they
 /// are of its difference to the mosaic, with the mosaic's bands added (module document). Ours,
 /// pxc-9p2k: on `gopro-415`'s replayed layers the seam excess was 2.34 grey levels with none (the
 /// difference form on every level), 1.66 with level 0, 0.82 with levels 0 to 2, 0.49 to level 4
 /// and 0.44 with all; but from level 1 up an image's own colour spreads into the holes of its
 /// validity, and the colour of an object that the ghosting filter cut from a photo came back
-/// about the object (the error there 0.032 to the pattern at level 1, 0.015 allowed).
-const FINE_LEVELS: u32 = 0;
+/// about the object (the error there 0.032 to the pattern at level 1, 0.015 allowed). The colours
+/// past validity at [`PAST_COLOUR_WEIGHT`] fill those holes where a pair gives them (pxc-3n52:
+/// level 1 at 0.6, error 0.0104; to level 2 at 1 the ghosting test's pole was at 0.0053 of 0.0050
+/// allowed, and the colour form on level 1 with the colours past validity at 0.1 0.0276).
+const FINE_LEVELS: u32 = 1;
 
 /// The least factor of the fade: an image's band stays defined wherever its seam weight is.
 const FADE_FLOOR: f32 = 1.0e-3;
@@ -337,12 +508,12 @@ fn add_image(levels: &[ImageLevel], mix: &mut [Mixed]) {
     for (l, lv) in levels.iter().enumerate() {
         let (x0, y0, w, h) = (lv.valid.x0, lv.valid.y0, lv.valid.w, lv.valid.h);
         let fine = l as u32 <= FINE_LEVELS;
-        let values = lv.values(fine);
-        // The expansion of the level above (its weighted values and its validity) onto this one.
+        let (values, weight) = lv.values(fine);
+        // The expansion of the level above (its weighted values and their weight) onto this one.
         let below = (l < top).then(|| {
-            let up = &levels[l + 1];
+            let (up, up_weight) = levels[l + 1].values(fine);
             let e = |p: &Plane| expand_sum(p, x0, y0, w, h);
-            (up.values(fine).each_ref().map(e), e(&up.valid))
+            (up.each_ref().map(e), e(up_weight))
         });
         let m = &mut mix[l];
         let (dx, dy, mw) = ((x0 - m.seam.x0) as usize, (y0 - m.seam.y0) as usize, m.seam.w as usize);
@@ -367,9 +538,10 @@ fn add_image(levels: &[ImageLevel], mix: &mut [Mixed]) {
                 // The share of the observed pixels under the kernel that the image's validity
                 // holds (its validity is within the observed pixels, by the same sums).
                 let t = t * fade((lv.valid.v[q] / seen[dx + c]).min(1.0));
-                // t > 0 implies a validity weight above zero (the seam weight is at most the
-                // validity, by the same sums), and so an expanded validity above zero.
-                let v = lv.valid.v[q];
+                // t > 0 implies a weight above zero (the seam weight is at most the colour weight,
+                // 1 where the image is a source, and so at most the validity, by the same sums),
+                // and so an expanded weight above zero.
+                let v = weight.v[q];
                 for k in 0..3 {
                     let g = values[k].v[q] / v;
                     let band = match &below {
@@ -398,6 +570,18 @@ pub fn blend(
     target: &Rect,
 ) -> Pixels {
     let mut out = px.crop(&Rect { x0: target.x0 - window.x0, y0: target.y0 - window.y0, ..*target });
+    let pairs = Pairs::new(window, px, second, levels);
+    // The pyramid reads the pixels within its reach of the target; the rest of the window holds
+    // the pixels the pairs' estimates there read.
+    let inner = about(window, target, pyramid_reach(levels));
+    let cropped = (inner != *window).then(|| {
+        let r = Rect { x0: inner.x0 - window.x0, y0: inner.y0 - window.y0, ..inner };
+        (px.crop(&r), second.crop(window.w, &r))
+    });
+    let (window, px, second) = match &cropped {
+        Some((p, s)) => (&inner, p, s),
+        None => (window, px, second),
+    };
     let selection = selection_weights(window, px, second);
     let boxes = image_boxes(window, px, second, &selection);
     if boxes.is_empty() {
@@ -445,7 +629,7 @@ pub fn blend(
     // The images in ascending id: each pixel's sums run in the same order in every window.
     for (id, bounds) in boxes {
         let mut pyramid = Vec::with_capacity(levels as usize + 1);
-        pyramid.push(image_level(window, px, second, &selection, id, bounds));
+        pyramid.push(image_level(window, px, second, &selection, &pairs, id, bounds));
         for l in 1..=levels {
             let next = pyramid[l as usize - 1].reduce(dims(size, l), l);
             pyramid.push(next);
@@ -511,8 +695,18 @@ pub fn blend(
             if second.source[wp] == NO_SOURCE || seam.v[wp] <= 0.0 {
                 continue; // one valid source: its own colour (already in `out`)
             }
+            let c: [f64; 3] = std::array::from_fn(|k| f64::from(colour[k].v[wp] / seam.v[wp]));
+            let c = if c.iter().any(|&v| v < 0.0) {
+                // Not a convex mix: each channel within the span of the pixel's two sources
+                // (module document).
+                let own = |k: usize| srgb_to_linear(out.rgb[3 * p + k]);
+                let sec = |k: usize| srgb_to_linear(second.rgb[3 * wp + k]);
+                std::array::from_fn(|k| c[k].clamp(own(k).min(sec(k)), own(k).max(sec(k))))
+            } else {
+                c
+            };
             for k in 0..3 {
-                out.rgb[3 * p + k] = linear_to_srgb(f64::from(colour[k].v[wp] / seam.v[wp]));
+                out.rgb[3 * p + k] = linear_to_srgb(c[k]);
             }
         }
     }
@@ -660,6 +854,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_seam_at_a_frame_edge_is_blended() {
+        // Image 1, at 0.6 of the exposure of the others, ends at x = 96 (its frame edge): on its
+        // side the image across (2) is the second source, on the other side image 3 is. Its
+        // colour past the edge is image 2's at their gain where both are sources, so its coarse
+        // bands carry no step there: the step between neighbours at the seam is a small part of
+        // the whole step.
+        let (w, h) = (192, 12);
+        let texture = |x: u32, y: u32| 0.2 + 0.15 * noise(x, y, 9);
+        let lin = |id: u32, x: u32, y: u32| texture(x, y) * if id == 1 { 0.6 } else { 1.0 };
+        let colour = |id, x, y| [linear_to_srgb(lin(id, x, y)); 3];
+        let (px, sec) = scene(
+            w,
+            h,
+            |x, _| Some(if x < 96 { 1 } else { 2 }),
+            |x, _| {
+                Some(if x < 90 {
+                    4
+                } else if x < 96 {
+                    2
+                } else {
+                    3
+                })
+            },
+            colour,
+        );
+        let out = blend(&whole(w, h), &px, &sec, (w, h), 4, &whole(w, h));
+        let at = |rgb: &[u8], x: u32, y: u32| f64::from(rgb[3 * (y * w + x) as usize]);
+        let side = |rgb: &[u8], xs: std::ops::Range<u32>| {
+            let n = (xs.len() * h as usize) as f64;
+            xs.flat_map(|x| (0..h).map(move |y| (x, y))).map(|(x, y)| at(rgb, x, y)).sum::<f64>() / n
+        };
+        let raw = side(&px.rgb, 96..100) - side(&px.rgb, 92..96);
+        let blended = side(&out.rgb, 96..100) - side(&out.rgb, 92..96);
+        // With no colour of image 1 past its edge the blended step was 9.19 of 29.8 (pxc-3a6d).
+        assert!(raw > 10.0, "raw step {raw}");
+        assert!(blended.abs() < 0.25 * raw, "blended step {blended} of raw {raw}");
+    }
+
+    #[test]
+    fn dense_specks_of_differing_photos_keep_their_colours() {
+        // Specks of three photos of differing exposure, where photo 2 sees a dark blue object in
+        // places that the others see as ground (parallax): the pair gains there are far from the
+        // exposures, and the bands of the photos mixed with different weights per level are not a
+        // convex mix. No blended pixel may take a colour of neither of its sources: no channel
+        // clipped at black, no chromaticity far from both (pxc-n7n8: on `gopro-415` such places
+        // took saturated purple, yellow and cyan dots).
+        let (w, h) = (96, 64);
+        let ground = |x: u32, y: u32| {
+            let t = 0.18 + 0.12 * noise(x, y, 21);
+            [t * 1.1, t, t * 0.8]
+        };
+        let object = |x: u32, y: u32| noise(x / 3, y / 3, 22) < 0.3;
+        let lin = |id: u32, x: u32, y: u32| -> [f64; 3] {
+            if id == 2 && object(x, y) {
+                return [0.01, 0.015, 0.09];
+            }
+            let e = [1.0, 1.7, 0.55][id as usize - 1];
+            ground(x, y).map(|v| v * e)
+        };
+        let colour = |id, x, y| lin(id, x, y).map(linear_to_srgb);
+        let pick = |x: u32, y: u32, k: u32| 1 + (noise(x / 2, y / 2, k) * 3.0) as u32 % 3;
+        let (px, sec) = scene(w, h, |x, y| Some(pick(x, y, 23)), |x, y| Some(pick(x, y, 24)), colour);
+        let out = blend(&whole(w, h), &px, &sec, (w, h), 4, &whole(w, h));
+        let chroma = |c: &[u8]| {
+            let s = c.iter().map(|&v| f64::from(v)).sum::<f64>() + 30.0;
+            [f64::from(c[0]) / s, f64::from(c[1]) / s, f64::from(c[2]) / s]
+        };
+        let off = |a: [f64; 3], b: [f64; 3]| (0..3).map(|k| (a[k] - b[k]).abs()).fold(0.0, f64::max);
+        let (mut clipped, mut far) = (0, 0);
+        for p in 0..(w * h) as usize {
+            let o = &out.rgb[3 * p..3 * p + 3];
+            let (s1, s2) = (&px.rgb[3 * p..3 * p + 3], &sec.rgb[3 * p..3 * p + 3]);
+            clipped += usize::from((0..3).any(|k| o[k] == 0 && s1[k] > 0 && s2[k] > 0));
+            far += usize::from(off(chroma(o), chroma(s1)).min(off(chroma(o), chroma(s2))) > 0.12);
+        }
+        // Before pxc-n7n8 221 pixels clipped and 224 far; after it 1 and 2, darker than the object.
+        assert!(
+            clipped + far <= 6,
+            "{clipped} pixels clipped at black, {far} far in colour from both sources"
+        );
     }
 
     /// A scene with regions, islands, two sources, one-source pixels and empty pixels.
