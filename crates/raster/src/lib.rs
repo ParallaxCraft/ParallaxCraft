@@ -138,19 +138,26 @@
 //! A pixel with no seam within the reach has no second source: its blend is its own colour.
 //!
 //! The rim rule ([`colour::rim_reach`]): a pit is a pixel with a top point and no valid sample
-//! (occlusion or no valid image). A selected pixel within [`RIM_RADIUS`] output pixels of a pit
-//! takes, of its candidates in score order before its selected one, the first that a pixel outside
-//! the rims within [`RIM_AROUND`] of it (a square) selected, that the ghosting filter did not
-//! reject, and whose footprint is in the valid region and unmasked: with no facing and no
+//! (occlusion or no valid image). The photos about a selected pixel within [`RIM_RADIUS`] output
+//! pixels of a pit are those that the pixels outside the rims within [`RIM_AROUND`] of it (a
+//! square) selected. It takes the one that most of those pixels selected (a tie to the lower image
+//! id), whatever its rank; when that one fails the tests below, the first of its candidates in
+//! score order, before its selected one, that is about it and passes them: the ghosting filter did
+//! not reject it and its footprint is in the valid region and unmasked, with no facing and no
 //! visibility test, all its sub-samples as seen. On rough ground the fine relief at a pit's rim
 //! hides the photo of the patch around from a pixel or two, and those pixels took the next photo
 //! as slivers on one side of the rim; the reference keeps its patch photo across the rim and the
 //! pit (on `gopro-415`, of the small filled pits of 1 to 10 pixels, it takes one photo over the pit
 //! and the 3 pixels about it at 71 %, we took one at 18 %; where its photo differs from ours at
 //! those rims, our visibility says that photo is occluded or faces away at 44 %, against 1 % far
-//! from holes; pxc-p4wm). The rule reads the selection of a halo of [`colour::rim_reach`] pixels
-//! about a task's tiles, selected as the tasks that hold them select, so it does not depend on the
-//! split; the lattice's labels and the targets of the second source are the selection before it.
+//! from holes; pxc-p4wm). Whatever its rank: at the rim pixels of a photo other than the main one
+//! of a small pit's ring, that photo ranked after theirs at 76 % (it faces away from the pit's wall
+//! or sees it at a worse score), and the rule that took only the candidates before the selected one
+//! left those pixels, a sliver that goes on past the rims (pxc-4d5j). The rule reads the selection
+//! of a halo of [`colour::rim_reach`] pixels about a task's tiles, selected as the tasks that hold
+//! them select, so it does not depend on the split; the lattice's labels and the targets of the
+//! second source are the selection before it, and a pixel the rule moved whose target is the photo
+//! it took has the photo it had as its target (a second source is never the selected one).
 //!
 //! A sample is valid when the camera sees the front of the top face; the footprint of the
 //! output pixel (its four corners and a k × k pattern of sub-samples, all on the plane of the
@@ -319,8 +326,9 @@ mod tests;
 /// score takes it too, at [`CONTENT_SHARP_WEIGHT`] (pxc-susb). 18: with the default seams the score
 /// takes each photo's measured plan error against the point where the rays of the photos of its
 /// ground meet ([`sharp`], pxc-1wfi). 19: the rims of a pit take the photo about them with no
-/// visibility test (the rim rule, pxc-p4wm).
-pub const KERNEL_VERSION: u32 = 19;
+/// visibility test (the rim rule, pxc-p4wm). 20: the photo that most pixels about the rim selected,
+/// whatever its rank, over rims of 5 pixels and a window of 8 (pxc-4d5j).
+pub const KERNEL_VERSION: u32 = 20;
 /// The height error of the surface that the source score weighs against the resolution of the
 /// photo, in output pixels (ours; measured on `phone-42-checker`: in pxc-dce2 at 4 or less the
 /// board's pieces no longer line up across seams, at 16 the globe's text smears again; in pxc-mzeu,
@@ -397,12 +405,13 @@ pub const PIXEL_SIZE_MIN_VALUES: usize = 256;
 /// The most sub-samples per side of the footprint of an output pixel (pre-filter; Proposal).
 pub const MAX_SUBSAMPLES: u32 = 4;
 /// The radius of the rims, output pixels: a pixel within it of a pit (a pixel with a top point
-/// that no photo sees) takes its best photo of those about it with no visibility test (crate
-/// document, "Colour", the rim rule; measured on `gopro-415`, pxc-p4wm).
-pub const RIM_RADIUS: f64 = 3.0;
+/// that no photo sees) takes the photo that most pixels about it selected, with no visibility test
+/// (crate document, "Colour", the rim rule; measured on `gopro-415`, pxc-p4wm, pxc-4d5j).
+pub const RIM_RADIUS: f64 = 5.0;
 /// How far about a rim pixel, output pixels (a square of side `2 a + 1`), the photos that it may
-/// take are selected by the pixels outside the rims (the rim rule; pxc-p4wm).
-pub const RIM_AROUND: u32 = 6;
+/// take are selected by the pixels outside the rims, and counted (the rim rule; pxc-p4wm,
+/// pxc-4d5j).
+pub const RIM_AROUND: u32 = 8;
 /// The widest gap that is filled, output pixels (Proposal of dense §5.14a: 64).
 pub const FILL_WIDTH_LIMIT: f64 = 64.0;
 /// The largest root-mean-square distance of the border points from the fitted plane, in output

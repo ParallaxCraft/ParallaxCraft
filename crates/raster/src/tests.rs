@@ -352,9 +352,12 @@ fn well(h: f64) -> Kit {
     kit
 }
 
-/// Guards the rim rule (crate document, "Colour"): about the pits under a roof that faces down,
-/// pixels take the photo of the pixels about them that the roof hides from them, and no pixel
-/// farther than the rims' radius from a pit takes a photo that gives it no valid sample.
+/// Guards the rim rule (crate document, "Colour"): about the pits of a well where the patches of
+/// the four photos meet, pixels take the photo of the pixels about them that the walls hide from
+/// them, and no pixel farther than the rims' radius from a pit takes a photo that gives it no valid
+/// sample; every rim pixel takes the photo that the most pixels outside the rims about it selected
+/// (pxc-4d5j: with only the candidates before its own, a third of them kept another); and no pixel
+/// that the rule moved has its new photo as its second source (the merge refuses it).
 fn rims_take_the_photo_about() {
     let kit = well(3.0);
     let r = run(&kit, 0.25);
@@ -369,6 +372,31 @@ fn rims_take_the_photo_about() {
     assert!(!pits.is_empty() && !hidden.is_empty(), "{} pits, {} hidden", pits.len(), hidden.len());
     for &i in &hidden {
         assert!(near(i), "a hidden photo at {:?}, off the rims", r.at(i));
+    }
+    let h = r.grid.height as i64;
+    let a = crate::RIM_AROUND as i64;
+    for i in (0..r.px.state.len()).filter(|&i| r.state(i).0 == State::Observed && near(i)) {
+        let (x, y) = (i as i64 % w, i as i64 / w);
+        let mut votes: std::collections::BTreeMap<u32, u32> = Default::default();
+        for yy in (y - a).max(0)..(y + a + 1).min(h) {
+            for xx in (x - a).max(0)..(x + a + 1).min(w) {
+                let q = (yy * w + xx) as usize;
+                if r.state(q).0 == State::Observed && !near(q) {
+                    *votes.entry(r.px.source[q]).or_default() += 1;
+                }
+            }
+        }
+        let most = votes.iter().max_by(|p, q| p.1.cmp(q.1).then(q.0.cmp(p.0))).map(|(c, _)| *c);
+        assert_eq!(Some(r.px.source[i]), most, "rim pixel at {:?}, votes {votes:?}", r.at(i));
+    }
+    let l = run_layers(&kit, &[1.0; 4], 0.25, u32::MAX, 2);
+    for i in 0..l.px.state.len() {
+        let (own, second) = (l.px.source[i], l.second.source[i]);
+        assert!(
+            second == NO_SOURCE || second != own,
+            "pixel at {:?}: second source {second} is its own",
+            r.at(i)
+        );
     }
 }
 

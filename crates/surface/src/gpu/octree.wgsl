@@ -250,7 +250,7 @@ struct VoteRules {
     fade0: f32,
     fade1: f32,
     inside_seen: f32,       // deeper inside votes, counted only where a map sees through (fold)
-    pad1: f32,
+    inside_backed: f32,     // or where the first bin holds at least this much (0: off)
 }
 
 @group(0) @binding(11) var<uniform> map: MapView;
@@ -403,7 +403,7 @@ fn vote(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // After every map's votes: the deeper inside votes of a cell into its first bin where a map sees
-// through it (vote.rs vote_keys).
+// through it or its first bin holds `inside_backed` (vote.rs vote_keys).
 @compute @workgroup_size(64)
 fn fold(@builtin(global_invocation_id) id: vec3<u32>) {
     let c = id.x;
@@ -411,7 +411,9 @@ fn fold(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let deep = tally[BINS * chunk.cells + c];
-    if (deep > 0.0 && ((in_band[c] >> 16u) & 255u) > 0u) {
+    let first = tally[BINS * c];
+    let backed = votes.inside_backed > 0.0 && first >= votes.inside_backed;
+    if (deep > 0.0 && (((in_band[c] >> 16u) & 255u) > 0u || backed)) {
         add(c, 0u, deep);
     }
 }

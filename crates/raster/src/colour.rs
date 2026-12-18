@@ -418,10 +418,12 @@ impl Strict {
 
 /// The rim rule over the selection of the rectangles `parts` and their `halo` (crate document,
 /// "Colour"): of each rectangle, the pixels whose choice it changes and the camera and samples
-/// each takes. A selected pixel within [`RIM_RADIUS`] of a pit takes the first of its candidates
-/// in score order, before its selected one, that a pixel outside the rims within [`RIM_AROUND`]
-/// of it selected, that the ghosting filter did not reject, and whose footprint is in the valid
-/// region and unmasked, with no facing and no visibility test (all its sub-samples, as seen).
+/// each takes. The photos about a selected pixel within [`RIM_RADIUS`] of a pit are those that the
+/// pixels outside the rims within [`RIM_AROUND`] of it selected; it takes the one that most of them
+/// selected (a tie to the lower image id), whatever its rank, else the first of its candidates in
+/// score order, before its selected one, that is about it: of those, the first that the ghosting
+/// filter did not reject and whose footprint is in the valid region and unmasked, with no facing
+/// and no visibility test (all its sub-samples, as seen).
 fn rims(
     scene: &Scene<'_>,
     grid: &Grid,
@@ -489,17 +491,35 @@ fn rim_part(
         }
         let (Some(top), Some(Ok(((selected, _), _)))) = (part.tops[p], &part.choices[p]) else { continue };
         let a = RIM_AROUND;
-        let mut around: Vec<usize> = Vec::new();
+        let mut votes: BTreeMap<usize, u32> = BTreeMap::new();
         for y in j.saturating_sub(a).max(y0)..(j + a + 1).min(y1) {
             for x in i.saturating_sub(a).max(x0)..(i + a + 1).min(x1) {
-                if let (false, Strict::Selected(c)) = (rim[at(x, y)], strict[at(x, y)])
-                    && !around.contains(&c)
-                {
-                    around.push(c);
+                if let (false, Strict::Selected(c)) = (rim[at(x, y)], strict[at(x, y)]) {
+                    *votes.entry(c).or_default() += 1;
                 }
             }
         }
-        if around.is_empty() {
+        // The photo that most pixels about it selected, whatever its rank (pxc-4d5j: at the rim
+        // pixels of another photo, the main photo of a pit's ring ranked after theirs at 76 %).
+        let Some(most) = votes
+            .iter()
+            .max_by(|x, y| x.1.cmp(y.1).then(scene.cameras[*y.0].image.cmp(&scene.cameras[*x.0].image)))
+            .map(|(c, _)| *c)
+        else {
+            continue;
+        };
+        if most == *selected {
+            continue;
+        }
+        let take = |c: usize| {
+            if rejected(scene, masks, c, (i, j)) {
+                return None;
+            }
+            let fp = footprint_in(scene, grid, c, &top, i, j).ok()?;
+            Some(if fp.k == 1 { vec![fp.centre] } else { fp.subs.iter().map(|s| s.1).collect() })
+        };
+        if let Some(samples) = take(most) {
+            out.push((p, (most, samples)));
             continue;
         }
         let mut ranked = part.ranked(scene, grid, p, &top);
@@ -507,11 +527,10 @@ fn rim_part(
             if c == *selected {
                 break;
             }
-            if !around.contains(&c) || rejected(scene, masks, c, (i, j)) {
+            if !votes.contains_key(&c) {
                 continue;
             }
-            if let Ok(fp) = footprint_in(scene, grid, c, &top, i, j) {
-                let samples = if fp.k == 1 { vec![fp.centre] } else { fp.subs.iter().map(|s| s.1).collect() };
+            if let Some(samples) = take(c) {
                 out.push((p, (c, samples)));
                 break;
             }
@@ -1259,7 +1278,7 @@ pub fn tiles_geometry_with(
         first.queries += extra;
     }
     // The targets read the selection before the rim rule, as the ring's lattice points hold it.
-    let targets = (sources == Sources::Two).then(|| {
+    let mut targets = (sources == Sources::Two).then(|| {
         let labels: BTreeMap<(u32, u32), u32> = ring
             .iter()
             .flat_map(|part| {
@@ -1269,8 +1288,15 @@ pub fn tiles_geometry_with(
         seams::targets(grid, rects, |r, p| parts[r].label(p), |x, y| labels.get(&(x, y)).copied())
     });
     drop(ring);
-    for (part, changed) in parts.iter_mut().zip(rims) {
+    for (r, (part, changed)) in parts.iter_mut().zip(rims).enumerate() {
         for (p, sampled) in changed {
+            // A pixel's target is never its own photo: for a pixel the rule moved, whose target is
+            // the photo the rule gave it, the photo it had (valid there: it was selected).
+            if let (Some(t), Some(Ok(((had, _), _)))) = (targets.as_mut(), &part.choices[p])
+                && t[r][p] == u32::try_from(sampled.0).ok()
+            {
+                t[r][p] = u32::try_from(*had).ok();
+            }
             part.choices[p] = Some(Ok((sampled, None)));
         }
     }

@@ -10,7 +10,7 @@
 //! 2. **Histograms** ([`vote`]). Every map votes in every leaf it sees: free space in front of
 //!    its surface, a signed distance in a band of `sigma` sample radii around it, and behind it
 //!    the inside bin for a few cells (`inside`), and deeper (`inside_seen`) in a cell that a map
-//!    sees through.
+//!    sees through or that nearer inside votes back (`inside_backed`).
 //! 3. **Solve** ([`solve`]). TGV-L1 by a preconditioned primal-dual iteration, coarse to fine:
 //!    the tree cut at every `level_step`-th level from `coarsest` to the deepest, each cut started
 //!    from the one before (the first from 0), `iterations` steps each. A coarse cell that is not
@@ -162,6 +162,11 @@ pub struct OctreeParams {
     /// than `inside`: contested space, where maps whose depths spread behind the surface carve it
     /// back. Elsewhere the deeper votes would only grow the inside into space no map voted on.
     pub inside_seen: f64,
+    /// The deeper inside votes count also in a cell whose first bin already holds at least this
+    /// much (inside votes of maps whose surface lies within `inside` edges in front of it): the
+    /// inside that near votes back, not space that only the far side of a surface reaches. 0: only
+    /// where a map sees through.
+    pub inside_backed: f64,
     /// How a map votes in a cell: 0, the pixel at most the cell's edge from the nearest-depth
     /// pyramid, the band in sample radii at level 0 and pixels above; 1, the reference rule
     /// ([`vote`]: a weight-averaged pyramid read bilinear with its pixel a quarter to a half of
@@ -321,6 +326,23 @@ impl Default for OctreeParams {
             // T-SURF-1 the same as without on every case. Capping the reach in bands instead (any
             // cap from 3 to 12 bands at inside 8) does not keep phone-28.
             inside_seen: 16.0,
+            // pxc-ybwq: the deeper votes in cells no map sees through, labelled by the reference mesh
+            // (inside its solid = right), at 2-5 levels above the finest and within 2 edges of it:
+            // where a nearer inside vote is in the first bin they are mostly right (phone-28 97 % of
+            // the area, gopro-415 87 %), elsewhere phone-28's are the wrong ones (space beyond the
+            // far side that no map sees). Any such vote (0.01) keeps 78 % of phone-28's right area
+            // and 14 % of its wrong, 90 % / 72 % on gopro-415; 2 keeps 62 % / 3 % and 83 % / 59 %.
+            // Measured (area / accuracy / completeness within 2 cells by area): gopro-415 our maps,
+            // whole C8 at 185c30da with the rule, trimming 0.1 replayed, 1121.8 / 0.5762 / 0.5204
+            // -> 1109.2 / 0.5829 / 0.5207 (2: 1113.2 / 0.5809 / 0.5205; 4: 1116.2 / 0.5792 / 0.5206;
+            // inside 8 everywhere 0.5846 / 0.5239); phone-28 C8 alone, the reference's maps 47.64 /
+            // 0.8942 / 0.7454 -> 47.66 / 0.8937 / 0.7455 (2: 0.8936 / 0.7454, 4: 0.8940 / 0.7454),
+            // our maps 50.34 / 0.7956 / 0.7024 -> 50.33 / 0.7958 / 0.7023 (4: 0.7951 / 0.7024).
+            // Checker (GPU) board area RMS 0.3697 -> 0.3693 mm; board truth, all 41 maps, ours
+            // within 2 cells 0.8897 / 0.9007 -> 0.8899 / 0.9006. T-SURF-1 passes every case; the
+            // box at offset 0 is a little rougher (RMS 0.27 / 0.29 / 0.27 -> 0.33 / 0.33 / 0.32
+            // cells; 4 keeps it at 0.27 / 0.31 / 0.27 but keeps less than half of gopro-415's gain).
+            inside_backed: 0.01,
             vote_radius: 1.1,
             vote_rule: 1,
             own_votes: true,
@@ -473,6 +495,7 @@ impl OctreeParams {
             self.front_until,
             self.inside,
             self.inside_seen,
+            self.inside_backed,
             f64::from(self.normalise),
             self.speck_volume,
             self.speck_reach,
@@ -524,6 +547,7 @@ impl OctreeParams {
                 "start_zero" => p.start_zero = v.parse().map_err(|e| bad(&e))?,
                 "inside" => p.inside = v.parse().map_err(|e| bad(&e))?,
                 "inside_seen" => p.inside_seen = v.parse().map_err(|e| bad(&e))?,
+                "inside_backed" => p.inside_backed = v.parse().map_err(|e| bad(&e))?,
                 "normalise" => p.normalise = v.parse().map_err(|e| bad(&e))?,
                 "trim_rings" => p.trim_rings = v.parse().map_err(|e| bad(&e))?,
                 "trim_open_border" => p.trim_open_border = v.parse().map_err(|e| bad(&e))?,
@@ -575,6 +599,9 @@ impl OctreeParams {
         // Absent: no deeper inside votes in contested cells.
         if self.inside_seen > self.inside {
             m.insert("octree.inside_seen".into(), num(self.inside_seen));
+            if self.inside_backed > 0.0 {
+                m.insert("octree.inside_backed".into(), num(self.inside_backed));
+            }
         }
         m.insert("octree.normalise".into(), num(f64::from(self.normalise)));
         m.insert("octree.trim_rings".into(), self.trim_rings.to_string());
