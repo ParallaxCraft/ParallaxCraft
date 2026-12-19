@@ -429,6 +429,7 @@ impl Job {
         w.f(&[p.vote_radius * prepared.lattice.cell / 2.0, prepared.lattice.cell, p.sigma, p.inside]);
         w.f(&[f64::from(p.front_weight), f64::from(p.behind_weight), p.front_until, f64::from(p.saturation)]);
         w.f(&[p.fade[0], p.fade[1], p.inside_seen, p.inside_backed]);
+        w.f(&[p.inside_many, 0.0, 0.0, 0.0]);
         let rules = runner.upload("surface.octree.vote.rules", &w.0, wgpu::BufferUsages::UNIFORM)?;
         let view = runner.buffer(
             "surface.octree.view",
