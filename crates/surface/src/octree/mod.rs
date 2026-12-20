@@ -33,6 +33,7 @@
 pub mod block;
 pub mod corner;
 pub mod mesh;
+pub mod precision;
 pub mod solve;
 pub mod specks;
 pub mod tree;
@@ -188,12 +189,17 @@ pub struct OctreeParams {
     /// The fade of a vote from a pixel larger than the cell: 0.71 pixel over the cell's
     /// circumradius from `fade[0]` (full) to `fade[1]` (none).
     pub fade: [f64; 2],
-    /// A map's vote in a cell's histogram counts × (F / p)^`distance_weight`, clamped to [1/8, 8],
-    /// with p its pixel at the cell (the distance over the focal length) and F the scene's median
-    /// footprint ([`OctreeParams::footprint`]): a nearer map measures the place more precisely. Its
-    /// deeper inside votes, which `inside_many` counts as maps, keep their weight. 0: every map
-    /// alike.
+    /// A map's vote in a cell's histogram counts × (F / (p · k))^`distance_weight`, clamped to
+    /// [1/8, 8], with p its pixel at the cell (the distance over the focal length), k its precision
+    /// factor (how many more of its pixels it errs than the median map, from the maps' agreement:
+    /// [`precision`], pxc-9nb9) and F the scene's median footprint ([`OctreeParams::footprint`]): a
+    /// map that measures the place more precisely counts more. Its deeper inside votes, which
+    /// `inside_many` counts as maps, keep their weight. 0: every map alike.
     pub distance_weight: f64,
+    /// The precision factor of [`OctreeParams::distance_weight`] follows each map's depth: its
+    /// slope over its pixel from the factors of its near and far halves ([`precision::factors`],
+    /// pxc-s94y); off: one factor a map.
+    pub precision_slope: bool,
     /// The largest count of a bin.
     pub saturation: f32,
     pub lambda_tv: f32,
@@ -385,9 +391,18 @@ impl Default for OctreeParams {
             // error may never get worse. pxc-vey8: the board's near maps are not more precise in mm
             // (their matching error in pixels is 2-5x the far maps'); with the weight clamped at 1
             // (far maps lowered only) the board holds (0.3695 at 1, 0.3690 at 2, phone-28 level) but
-            // gopro's gain goes (0.7862/0.8050 at 1): it needs the nearest maps raised. Next: a
-            // per-sample precision from C5 (pxc-9nb9).
-            distance_weight: 0.0,
+            // gopro's gain goes (0.7862/0.8050 at 1): it needs the nearest maps raised. pxc-9nb9:
+            // the pixel × each map's precision factor from the maps' agreement ([`precision`]):
+            // board 0.3657 at 1, 0.3638 at 1.5, 0.3629 at 2; phone-28 0.8375/0.8794 at 1,
+            // 0.8365/0.8784 at 2; T-SURF-1 box rms 0.271 -> 0.251 at 1, no case worse; gopro
+            // near-fixed 0.8103/0.8260 at 1 (0.7989/0.8171 at 2).
+            distance_weight: 1.0,
+            // pxc-s94y: the factor's slope over each map's depth, from its near and far halves (with
+            // each ray's cosine in the precision model): board 0.3657 -> 0.3641 (the cosines alone
+            // 0.3661); phone-28 0.8370/0.8794 -> 0.8365/0.8790; T-SURF-1 box rms 0.251 -> 0.253
+            // (the cosines; no slope there); gopro near-fixed 0.8103/0.8260 -> 0.8096/0.8266 (its
+            // maps' slopes are +0.41 on average, the checker's mostly -0.6 to -1).
+            precision_slope: true,
             saturation: 254.0,
             lambda_tv: 1.0,
             // phone-28 with the rest at inside 2: 0.05 gives 49.38 / 0.973, 0.03 50.27 / 0.967,
@@ -588,6 +603,7 @@ impl OctreeParams {
                 "vote_rule" => p.vote_rule = v.parse().map_err(|e| bad(&e))?,
                 "vote_radius" => p.vote_radius = v.parse().map_err(|e| bad(&e))?,
                 "distance_weight" => p.distance_weight = v.parse().map_err(|e| bad(&e))?,
+                "precision_slope" => p.precision_slope = v.parse().map_err(|e| bad(&e))?,
                 "own_votes" => p.own_votes = v.parse().map_err(|e| bad(&e))?,
                 "start_zero" => p.start_zero = v.parse().map_err(|e| bad(&e))?,
                 "inside" => p.inside = v.parse().map_err(|e| bad(&e))?,
@@ -655,6 +671,9 @@ impl OctreeParams {
         // Absent: every map's vote alike.
         if self.distance_weight > 0.0 {
             m.insert("octree.distance_weight".into(), num(self.distance_weight));
+            if self.precision_slope {
+                m.insert("octree.precision_slope".into(), "true".into());
+            }
         }
         m.insert("octree.normalise".into(), num(f64::from(self.normalise)));
         m.insert("octree.trim_rings".into(), self.trim_rings.to_string());

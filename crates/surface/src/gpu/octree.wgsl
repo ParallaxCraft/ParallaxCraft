@@ -231,10 +231,10 @@ struct MapView {
     fraction: vec4<f32>,    // f: its rest
     focal: vec4<f32>,       // fx, fy, skew, the geometric mean of fx and fy
     centre: vec4<f32>,      // cx, cy, width, height
-    levels: vec4<u32>,      // the top pyramid level, the tree's depth
+    levels: vec4<u32>,      // the top pyramid level, the tree's depth, the map's precision k and slope (f32 bits)
     // Per pyramid level: its corner in the layer, width, height (level 0: layer 0, else layer 1).
     level: array<vec4<u32>, 32>,
-    others: vec4<u32>,      // the other views of its physical image
+    others: vec4<u32>,      // the other views of its physical image; the pixels lo and hi of the precision (f32 bits)
     other: array<OtherView, 63>,
 }
 
@@ -278,6 +278,19 @@ fn count(c: u32, shift: u32) {
 fn add(c: u32, bin: u32, weight: f32) {
     let i = BINS * c + bin;
     tally[i] = min(tally[i] + weight, votes.saturation);
+}
+
+// The map's precision factor at a pixel of it (precision.rs Precision::at): k up to the pixel lo,
+// x (pixel / lo)^slope up to hi, held beyond.
+fn precision_at(pixel: f32) -> f32 {
+    let k = bitcast<f32>(map.levels.z);
+    let slope = bitcast<f32>(map.levels.w);
+    let lo = bitcast<f32>(map.others.y);
+    let hi = bitcast<f32>(map.others.z);
+    if (slope == 0.0 || !(lo > 0.0 && hi >= lo)) {
+        return k;
+    }
+    return k * pow(clamp(pixel, lo, hi) / lo, slope);
 }
 
 @compute @workgroup_size(64)
@@ -396,7 +409,8 @@ fn vote(@builtin(global_invocation_id) id: vec3<u32>) {
     weight *= fade;
     // The distance weight: a nearer map measures the place more precisely (vote.rs distance_factor).
     if (votes.distance_weight > 0.0 && votes.footprint > 0.0) {
-        weight *= clamp(pow(votes.footprint * map.focal.w / x.z, votes.distance_weight), 0.125, 8.0);
+        let pixel = x.z / map.focal.w;
+        weight *= clamp(pow(votes.footprint / (pixel * precision_at(pixel)), votes.distance_weight), 0.125, 8.0);
     }
     let pos = (clamp(t, -1.0, 1.0) + 1.0) / 2.0 * f32(BINS - 1u);
     let lo = min(u32(pos), BINS - 1u);

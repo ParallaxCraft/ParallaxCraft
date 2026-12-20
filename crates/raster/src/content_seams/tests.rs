@@ -304,7 +304,7 @@ fn content_seams_truth_case() {
                 second.rgb[3 * p..3 * p + 3].copy_from_slice(&s[b].rgb);
             }
         }
-        let blended = blend(&all, &px, &second, (grid.width, grid.height), crate::BLEND_LEVELS, &all);
+        let blended = blend(&all, &px, &second, (grid.width, grid.height), crate::BLEND_LEVELS, &all, false);
         let rows = |m: &Pixels| {
             let mut v = [[0.0f64; 3]; 3];
             for i in 0..n {

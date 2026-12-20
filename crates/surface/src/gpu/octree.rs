@@ -291,7 +291,8 @@ impl PackedMap {
         w.v4(&(centre - whole), 0.0);
         w.f(&[v.fx, v.fy, v.skew, (v.fx * v.fy).sqrt()]);
         w.f(&[v.cx, v.cy, f64::from(v.width), f64::from(v.height)]);
-        w.u(&[pyramid.levels.len() as u32 - 1, prepared.fine.depth, 0, 0]);
+        let pr = &map.precision;
+        w.u(&[pyramid.levels.len() as u32 - 1, prepared.fine.depth, pr.k.to_bits(), pr.slope.to_bits()]);
         w.u(&[0, 0, v.width, v.height]);
         for (l, (x, y)) in upper.iter().zip(&at) {
             w.u(&[*x, *y, l.width, l.height]);
@@ -304,7 +305,7 @@ impl PackedMap {
         if others.len() > MAX_OTHERS {
             return Err(GpuError::TooLarge(format!("{OCTREE_KERNEL_ID}: an image of too many views")));
         }
-        w.u(&[others.len() as u32, 0, 0, 0]);
+        w.u(&[others.len() as u32, pr.lo.to_bits(), pr.hi.to_bits(), 0]);
         for o in others {
             for r in 0..3 {
                 w.v4(&o.turn.row(r).transpose(), if r == 0 && o.before { 1.0 } else { 0.0 });

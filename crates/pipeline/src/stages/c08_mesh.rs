@@ -281,6 +281,9 @@ pub struct ItemReach {
     #[serde(with = "parallaxcraft_types::u64_text")]
     pub valid: u64,
     pub bins: Vec<[u32; 2]>,
+    /// The map's matching precision against the median map's, the factor on its pixel in the
+    /// distance weight, at that pixel ([`item_precision`]; 1 when the distance weight is off).
+    pub precision: octree::precision::Precision,
 }
 
 /// The views of a physical image that comes as virtual views (a fisheye or very wide photo): every
@@ -1099,7 +1102,13 @@ pub fn plan_surface(
                 let m = map_head(store, &map)?;
                 let view = m.header.view.at_level(0, m.grid.width, m.grid.height);
                 partitions.insert(part.bins);
-                reach.push(ItemReach { view, coverage: cov.0, valid: h.valid, bins: held });
+                reach.push(ItemReach {
+                    view,
+                    coverage: cov.0,
+                    valid: h.valid,
+                    bins: held,
+                    precision: Default::default(),
+                });
             }
             bounds.push((cov, h.view.pose.centre()));
             let view = u64::from(h.view.width) * u64::from(h.view.height);
@@ -1115,6 +1124,14 @@ pub fn plan_surface(
         empty += u64::from(used == 0);
         if used > 0 && several {
             image_views.push(ImageViews { image, views: planned });
+        }
+    }
+    // Method D with the distance weight: each map's precision from the maps' agreement.
+    let op = octree_params();
+    if octree && op.distance_weight > 0.0 {
+        let precision = item_precision(store, &items, &reach, largest, op.precision_slope)?;
+        for (r, p) in reach.iter_mut().zip(precision) {
+            r.precision = p;
         }
     }
     let Some(depth_params) = depth_params else {
@@ -1252,6 +1269,89 @@ pub fn plan_surface(
         status,
         limits,
     })))
+}
+
+/// The bytes that [`item_precision`] reads at once: the maps' depth and validity and their stored
+/// tiles, [`PRECISION_BYTES_PER_PIXEL`] a pixel; with the samples of every map
+/// ([`PRECISION_SAMPLE_BYTES`]) it stays within a task's memory ([`Resources::TASK_DEFAULT`]).
+const PRECISION_READ_BYTES: u64 = 192 << 20;
+const PRECISION_BYTES_PER_PIXEL: u64 = 9;
+/// The bytes of the samples of all maps ([`item_precision`]): about
+/// [`parallaxcraft_surface::octree::precision::SAMPLES`] a map, fewer where there are many maps.
+const PRECISION_SAMPLE_BYTES: usize = 192 << 20;
+
+/// Each item's matching precision against the median item's (`octree::precision`, pxc-9nb9), from
+/// the depth of level 0 of each map, read twice, as many at a time as [`PRECISION_READ_BYTES`] holds
+/// of the largest map (`largest` pixels; 1 to [`OCTREE_READS`]): first for its samples, then for the
+/// samples of every other item of another physical image whose covered box meets its own. Each pair
+/// is measured from both sides: a map read late has its own samples in its pairs too (read once, in
+/// order, the close-ups of `phone-42-checker` met two maps fewer and took others' errors). With
+/// `slope` each map's factor follows its depth (the pairs of its near and far halves too).
+fn item_precision(
+    store: &dyn ArtifactStore,
+    items: &[DepthItem],
+    reach: &[ItemReach],
+    largest: u64,
+    slope: bool,
+) -> Result<Vec<octree::precision::Precision>, TaskFailure> {
+    use parallaxcraft_surface::octree::precision;
+    let count =
+        (PRECISION_SAMPLE_BYTES / (precision::SAMPLE_BYTES * items.len().max(1))).min(precision::SAMPLES);
+    // Two maps whose valid samples lie in boxes apart see no surface together.
+    let meet = |a: usize, b: usize| {
+        let (p, q) = (&reach[a].coverage, &reach[b].coverage);
+        (0..3).all(|k| p[0][k] <= q[1][k] && q[0][k] <= p[1][k])
+    };
+    let reads = usize::try_from(PRECISION_READ_BYTES / (PRECISION_BYTES_PER_PIXEL * largest.max(1)))
+        .unwrap_or(OCTREE_READS)
+        .clamp(1, OCTREE_READS);
+    let read = |chunk: &[DepthItem]| -> Result<Vec<(DepthView, Vec<f32>)>, TaskFailure> {
+        chunk
+            .par_iter()
+            .map(|it| {
+                let m = map_head(store, &it.map)?;
+                let view = m.header.view.at_level(0, m.grid.width, m.grid.height);
+                let (region, tiles) = m.grid.covering([0, 0, m.grid.width, m.grid.height]);
+                let ids: Vec<u32> = tiles.iter().map(|k| MapChunks::tile_id(0, *k)).collect();
+                let chunks = store.chunks(&it.map, &m.head, &ids, &READ_BUDGET)?;
+                let chunks: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+                let level = MapChunks::region_depth(&m.header, 0, &m.index, region, &tiles, &chunks)
+                    .map_err(|e| wrong_input(format!("the map {}: {e}", it.map)))?;
+                Ok((view, level.depth))
+            })
+            .collect()
+    };
+    let mut samples: Vec<precision::Samples> = Vec::with_capacity(items.len());
+    for chunk in items.chunks(reads) {
+        let maps = read(chunk)?;
+        samples.extend(
+            maps.par_iter()
+                .map(|(view, depth)| precision::Samples::of(view, depth, count))
+                .collect::<Vec<_>>(),
+        );
+    }
+    let mut found = Vec::new();
+    for (c, chunk) in items.chunks(reads).enumerate() {
+        let maps = read(chunk)?;
+        let base = c * reads;
+        // Every other item against each map read, in order (the sums do not depend on threads).
+        let jobs: Vec<(usize, usize)> = (0..maps.len())
+            .flat_map(|k| {
+                (0..items.len())
+                    .filter(move |e| items[*e].image != items[base + k].image && meet(*e, base + k))
+                    .map(move |e| (k, e))
+            })
+            .collect();
+        found.extend(
+            jobs.par_iter()
+                .map(|&(k, e)| {
+                    let m = base + k;
+                    precision::pair(e, &samples[e], m, &samples[m], &maps[k].0, &maps[k].1, slope)
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    Ok(precision::factors(items.len(), &found, &samples))
 }
 
 fn load_plan(store: &dyn ArtifactStore, name: &ContentHash) -> Result<SurfacePlan, TaskFailure> {
@@ -1548,6 +1648,13 @@ const GPU_PLACES: u32 = 1;
 impl TaskKind for PlanTask {
     fn info(&self) -> KindInfo {
         kind_info("c08.plan")
+    }
+
+    /// Every slot: method D reads each map once for its precision ([`item_precision`]), with
+    /// nothing else of the stage running yet; its memory stays that of a task
+    /// ([`PRECISION_READ_BYTES`], [`PRECISION_SAMPLE_BYTES`]).
+    fn resources(&self, _items: &[String], _params: &BTreeMap<String, String>) -> Vec<Resources> {
+        vec![Resources::TASK_PARALLEL]
     }
 
     fn method(&self, settings: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -2023,8 +2130,9 @@ impl TaskKind for OctreeTask {
                 .collect::<Result<_, TaskFailure>>()?;
             images.extend(read);
         }
-        for (m, owner) in images.iter_mut().zip(item_owners(&plan)?) {
+        for ((m, owner), r) in images.iter_mut().zip(item_owners(&plan)?).zip(&plan.reach) {
             m.owner = owner;
+            m.precision = r.precision;
         }
         count_us(env, STAT_MAPS_US, start.elapsed());
         let header = CandidatesHeader {

@@ -478,7 +478,10 @@ fn read_window(
     let level = MapChunks::region_depth(h, 0, &m.index, region, &tiles, &chunks).map_err(bad)?;
     let layers = SampleMap::depth_radius(view, level.region, &level.depth, &level.valid, dp, window);
     let owner = owners.get(i as usize).cloned().flatten();
-    Ok(Some(DepthImage::of_layers(&view, layers).with_owner(owner)))
+    let mut d = DepthImage::of_layers(&view, layers).with_owner(owner);
+    // The map's precision factor in the distance weight, from the plan.
+    d.precision = plan.reach.get(i as usize).map_or_else(Default::default, |r| r.precision);
+    Ok(Some(d))
 }
 
 /// The maps of `items` over the windows that see box `b`, each as `made` makes it of the map, in

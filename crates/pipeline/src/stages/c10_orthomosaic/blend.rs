@@ -33,7 +33,7 @@ use super::{
     BLOCK_SIDE, Encoded, MEMORY_BASE, PARAM_MEMORY, RasterPlan, TILES_KIND, Tiles, declared_memory,
     encoded_tile, get_json, kind_info, parse_tile, plan_of, put_tiles, tile_name, wrong_input,
 };
-use crate::info::{CONTENT, SEAMS};
+use crate::info::{CONTENT, GHOSTING_FILTER, SEAMS};
 use crate::stage::PlannedTask;
 use crate::task::{KindInfo, TaskEnv, TaskFailure, TaskInput, TaskKind};
 
@@ -42,10 +42,10 @@ use crate::task::{KindInfo, TaskEnv, TaskFailure, TaskInput, TaskKind};
 /// of `f32` on levels 0 to 2, the colour's three and its weight only there, and five above: 21/16
 /// and 1/48 of the pixels), the mixed levels (seven planes, the mosaic's three among them, 4/3 of
 /// the pixels) and the collapse with its expansions (eight planes), the blended block, the colours
-/// of one image past its validity (20) and the pairs' smoothed cells (14: on `gopro-415`'s 255
-/// windows at most 27.7 bytes per pixel, median 3.6, and 3.1 more while they were summed, with
-/// seven sums per cell, pxc-3a6d; three since pxc-n7n8).
-const BLEND_PER_PIXEL: u64 = 16 + 16 + 48 + 38 + 43 + 8 + 20 + 14;
+/// of one image past its validity with their weights (24, pxc-mfly) and the pairs' smoothed cells
+/// (14: on `gopro-415`'s 255 windows at most 27.7 bytes per pixel, median 3.6, and 3.1 more while
+/// they were summed, with seven sums per cell, pxc-3a6d; three since pxc-n7n8).
+const BLEND_PER_PIXEL: u64 = 16 + 16 + 48 + 38 + 43 + 8 + 24 + 14;
 
 /// A tile of a block's window as read: its rectangle, its pixels and second sources; none for a
 /// tile with no colour task.
@@ -180,6 +180,7 @@ impl TaskKind for BlendTask {
         }
         let occupied = plan.occupied_tiles();
         let ramp_on = input.params.get(SEAMS).is_none_or(|v| v != CONTENT);
+        let cut = input.params.get(GHOSTING_FILTER).is_some_and(|v| v == "on");
         let (nx, _) = plan.grid.tiles(plan.tile_size);
         let mut blocks: BTreeMap<(u32, u32), Vec<(u32, u32)>> = BTreeMap::new();
         for &tile in &mine {
@@ -249,7 +250,7 @@ impl TaskKind for BlendTask {
                 ramp(&window, &mut px, &mut second);
                 specks(&window, &mut px, &mut second);
             }
-            let blended = blend(&window, &px, &second, size, BLEND_LEVELS, &target);
+            let blended = blend(&window, &px, &second, size, BLEND_LEVELS, &target, cut);
             drop((px, second));
             let encoded: Vec<Result<Encoded, TaskFailure>> = tiles
                 .par_iter()

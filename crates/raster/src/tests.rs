@@ -169,6 +169,7 @@ fn plan_view_orthomosaic_matches_known_pattern() {
         ("hole fill: an occlusion hole and a gap no image sees are filled", holes_unseen_filled),
         ("hole fill: a masked region and a hole beside it are not filled", holes_not_masks),
         ("blend: a known pattern keeps its place, states and sources", blend_keeps_the_pattern),
+        ("blend: a known pattern keeps its place at four levels", blend_keeps_the_pattern_at_four_levels),
         ("blend: an exposure step between photos is spread across the seam", blend_spreads_an_exposure_step),
         ("blend: tiles with a ring of the reach give the raster of one tile", blend_split),
         ("blend: the ramp moves a seam off the edge of an image's data", ramp_off_data_edges),
@@ -1001,7 +1002,7 @@ fn run_layers(kit: &Kit, gains: &[f64], pixel: f64, tile: u32, levels: u32) -> L
         }
     }
     let whole = rect(0, 0, grid.width, grid.height);
-    let blended = blend(&whole, &px, &second, (grid.width, grid.height), levels, &whole);
+    let blended = blend(&whole, &px, &second, (grid.width, grid.height), levels, &whole, false);
     Layers { grid, px, second, blended }
 }
 
@@ -1021,6 +1022,18 @@ fn blend_keeps_the_pattern() {
     assert_eq!(l.px, one.px, "the selected layer is the raster of one source");
     assert!(l.second.source.iter().any(|&s| s != crate::grid::NO_SOURCE), "no pixel has a second source");
     assert_eq!((&l.blended.state, &l.blended.source), (&l.px.state, &l.px.source));
+    let (flat, blended) = (pattern_error(&l.grid, &l.px), pattern_error(&l.grid, &l.blended));
+    assert!(blended <= flat + 0.005, "blended error {blended}, unblended {flat}");
+}
+
+/// Guards the colour form on the mixed levels above level 2 (blend.rs `MIXED_TOP`), which
+/// [`blend_keeps_the_pattern`] does not see: the same four photos at half the pixel, blended with
+/// four levels, so level 3 sits on the pattern where level 2 sits there; the blended colours are
+/// as near the pattern as the unblended ones (pxc-z1id: the colour form on all of level 3 gave
+/// 0.0131 against 0.0017 unblended).
+fn blend_keeps_the_pattern_at_four_levels() {
+    let kit = floor_scene(|_, _| false);
+    let l = run_layers(&kit, &[1.0; 4], 0.125, u32::MAX, 4);
     let (flat, blended) = (pattern_error(&l.grid, &l.px), pattern_error(&l.grid, &l.blended));
     assert!(blended <= flat + 0.005, "blended error {blended}, unblended {flat}");
 }
@@ -1092,6 +1105,7 @@ fn blend_split() {
                 (g.width, g.height),
                 levels,
                 &t,
+                false,
             );
             assert_eq!(px, one.blended.crop(&t), "tile {tx}, {ty}");
         }

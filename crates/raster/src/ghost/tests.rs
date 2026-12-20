@@ -131,7 +131,7 @@ impl World {
             assert!(g.sample(c, self.sizes[c], &self.photo(c).unwrap()));
         }
         let (px, second) = g.into_layers();
-        let blended = blend(&whole, &px, &second, (grid.width, grid.height), 3, &whole);
+        let blended = blend(&whole, &px, &second, (grid.width, grid.height), 3, &whole, masks.is_some());
         Run { grid, px, second, blended, judged, ghost }
     }
 }

@@ -587,7 +587,7 @@ fn turned_views(cam: &TestCamera, turns: &[UnitQuaternion<f64>]) -> Result<Vec<D
 /// The maps of case `case` of the octree row as method D reads them, and the header of its
 /// candidates.
 pub fn octree_input(case: usize) -> Result<(Vec<DepthImage>, CandidatesHeader), String> {
-    let (c, maps) = if case == VIEWS {
+    let (c, mut maps) = if case == VIEWS {
         // Every view holds the true depth of all its pixels, also where the other view owns them.
         let mut c = Case::new(0)?;
         c.scene = plane(4.0, 0.0, 3);
@@ -608,6 +608,17 @@ pub fn octree_input(case: usize) -> Result<(Vec<DepthImage>, CandidatesHeader), 
         let maps = case_maps(&c)?.iter().map(|m| DepthImage::of_samples(&m.sample_map(&c.depth))).collect();
         (c, maps)
     };
+    // Maps of other precisions (pxc-9nb9), some with a slope over the pixels around their middle
+    // (pxc-s94y), so the row checks the factor's path in the distance weight too.
+    for (k, m) in maps.iter_mut().enumerate() {
+        let mid = crate::octree::vote::median_pixel(std::slice::from_ref(m)) as f32;
+        m.precision = crate::octree::precision::Precision {
+            k: [1.0, 1.5, 0.75][k % 3],
+            slope: [0.0, 0.6, -0.8][k % 3],
+            lo: 0.9 * mid,
+            hi: 1.2 * mid,
+        };
+    }
     let header = CandidatesHeader {
         frame: ContentRef { payload: ContentHash::from_bytes([0; 32]), local: LocalId(0) },
         work_volume: c.scene.volume,

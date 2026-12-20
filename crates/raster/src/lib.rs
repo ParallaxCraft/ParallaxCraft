@@ -197,18 +197,20 @@
 //! colours, so photos that agree give that mosaic; the
 //! two finest levels take each image's own colours, so the mosaic's step across a seam where an
 //! image's validity ends does not come back in its sharpest bands, and at the finest level a seam
-//! is soft over seven pixels on each side. Past its validity, at a pixel
-//! with two sources, an image takes the colour of a source at its gain over that source, low-passed
-//! where both are sources, so a photo's exposure carries past its frame edge and the coarse bands
-//! blend the seam there too. Near the edge of an image's validity its weights fade and the second
-//! source takes the pixel at the finest level, so a seam along a frame edge is blended on the
-//! photo's side. A blended colour with a channel below 0 (photos that differ much, mixed with
-//! other weights per level, are not a convex mix) takes each channel within the span of the
-//! pixel's two sources. A pixel with one
-//! valid source keeps its colour; states and reasons do not change, and the recorded source is the
-//! selected image after the ramp and the specks. A blended pixel reads the input less than
-//! [`blend::reach`] pixels away on one lattice for the whole raster, so a window of tiles with
-//! that ring gives the bytes of the whole raster blended at once.
+//! is soft over seven pixels on each side; on the third level an image takes its own colours as far
+//! as they hold little of the kernel of the level above (its side of a seam where no image is valid
+//! across: the step goes to the coarser levels), and its difference where they hold most of it (a
+//! junction, where its mean would carry the texture between the parts). Past its validity, at a
+//! pixel with two sources, an image takes the colour of a source at its gain over that source,
+//! low-passed where both are sources, so a photo's exposure carries past its frame edge and the
+//! coarse bands blend the seam there too. Near the edge of an image's validity its weights fade and
+//! the second source takes the pixel at the finest level, so a seam along a frame edge is blended
+//! on the photo's side. A blended colour with a channel below 0 (photos that differ much, mixed
+//! with other weights per level, are not a convex mix) takes each channel within the span of the
+//! pixel's two sources. A pixel with one valid source keeps its colour; states and reasons do not
+//! change, and the recorded source is the selected image after the ramp and the specks. A blended
+//! pixel reads the input less than [`blend::reach`] pixels away on one lattice for the whole
+//! raster, so a window of tiles with that ring gives the bytes of the whole raster blended at once.
 //!
 //! # The ray tests on the device ([`gpu`])
 //!

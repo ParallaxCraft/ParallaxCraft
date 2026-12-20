@@ -261,7 +261,15 @@ fn run_d(
         voxels: None,
         pieces: None,
     };
-    let maps: Vec<_> = views.iter().map(|t| crate::octree::vote::DepthImage::of_samples(&t.map)).collect();
+    let mut maps: Vec<_> =
+        views.iter().map(|t| crate::octree::vote::DepthImage::of_samples(&t.map)).collect();
+    // Each map's precision factor, which the stage's plan gives with the distance weight on.
+    if op.distance_weight > 0.0 {
+        let precision = crate::octree::precision::map_precision(&maps, op.precision_slope);
+        for (m, p) in maps.iter_mut().zip(precision) {
+            m.precision = p;
+        }
+    }
     // The footprint of the distance weight, which the stage takes from its plan.
     let op = &OctreeParams { footprint: crate::octree::vote::median_pixel(&maps), ..*op };
     let (c, report) = fuse(&maps, header, op, &|| false).map_err(|e| e.to_string())?;

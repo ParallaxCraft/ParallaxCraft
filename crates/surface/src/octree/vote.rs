@@ -14,14 +14,15 @@
 //! sees through, whose first bin holds `inside_backed` of nearer inside votes, or where the deeper
 //! votes weigh `inside_many` together (the deeper votes held apart until every map voted).
 //! Weights: `front_weight` down to `front_until` bands behind the surface, `behind_weight` deeper,
-//! each × the map's distance weight in the histogram (its pixel at the cell against the scene's
-//! median footprint, `distance_weight`: a nearer map measures more precisely; not on the deeper
-//! inside votes, which count maps). Counts saturate. The maps vote in their
-//! stable order, so the sums do not depend on threads. Each cell also counts the maps that agree
-//! with it, whose surface lies within its reach (the band, or the cell's edge where that is more)
-//! of its centre along the ray, and the maps that see through it, whose surface lies further
-//! behind; a map whose pixel is too coarse to vote in the cell (faded out) counts too: the
-//! trimming keeps a vertex by them ([`OctreeParams::agrees`]). Two rules (`vote_rule`):
+//! each × the map's distance weight in the histogram (its pixel at the cell times its precision
+//! factor against the scene's median footprint, `distance_weight`: a nearer map measures more
+//! precisely, unless it errs more of its pixels; not on the deeper inside votes, which count maps).
+//! Counts saturate. The maps vote in their stable order, so the sums do not depend on threads.
+//! Each cell also counts the maps that agree with it, whose surface lies within its reach (the
+//! band, or the cell's edge where that is more) of its centre along the ray, and the maps that see
+//! through it, whose surface lies further behind; a map whose pixel is too coarse to vote in the
+//! cell (faded out) counts too: the trimming keeps a vertex by them ([`OctreeParams::agrees`]).
+//! Two rules (`vote_rule`):
 //!
 //! - **0**: the pyramid holds the nearest depth of the valid pixels below (a coarse cell is never
 //!   called empty in front of a near surface), read at the nearest pixel at the level whose pixel
@@ -63,6 +64,10 @@ pub struct DepthImage {
     pub radius: Vec<f32>,
     /// None: the one view of a photo.
     pub owner: Option<Owner>,
+    /// The map's matching precision against the median map's ([`super::precision`]): its pixel
+    /// counts this many times in the distance weight, at that pixel (1: the median map, and the
+    /// default).
+    pub precision: super::precision::Precision,
 }
 
 /// A map's place among the views of its physical image (see the module): the image's number and
@@ -154,7 +159,7 @@ impl DepthImage {
                 radius[at] = map.radius[i] as f32;
             }
         }
-        Self { view: map.view, depth, radius, owner: None }
+        Self { view: map.view, depth, radius, owner: None, precision: Default::default() }
     }
 
     /// The layers of the window `[x0, y0, width, height]` of this image, as a view of the
@@ -174,7 +179,13 @@ impl DepthImage {
                 .flat_map(|y| layer[y * full + x0 as usize..][..w as usize].iter().copied())
                 .collect()
         };
-        Self { view, depth: rows(&self.depth), radius: rows(&self.radius), owner: self.owner.clone() }
+        Self {
+            view,
+            depth: rows(&self.depth),
+            radius: rows(&self.radius),
+            owner: self.owner.clone(),
+            precision: self.precision,
+        }
     }
 
     /// The layers of a sample map over its window only, as a view of the window's size (its
@@ -199,7 +210,7 @@ impl DepthImage {
             cy: view.cy - f64::from(y0),
             ..*view
         };
-        Self { view, depth: layers.depth, radius: layers.radius, owner: None }
+        Self { view, depth: layers.depth, radius: layers.radius, owner: None, precision: Default::default() }
     }
 
     /// Whether the 3 × 3 block of pixel `i` lies on a plane: all nine have a depth and the
@@ -619,7 +630,7 @@ fn vote_reference(
     } else {
         params.behind_weight
     } * fade
-        * distance_factor(params, xc.z / focal);
+        * distance_factor(params, precise_pixel(map, xc.z / focal));
     add_vote(hist, t, weight, params.saturation);
     if t.abs() <= 1.0 {
         seen.band = seen.band.saturating_add(1);
@@ -645,6 +656,11 @@ pub fn median_pixel(maps: &[DepthImage]) -> f64 {
 
 /// The distance weight of a map's vote whose pixel at the cell is `pixel` (model units):
 /// (footprint / pixel)^`distance_weight`, clamped to [1/8, 8] ([`OctreeParams::distance_weight`]).
+/// A map's pixel at a cell times its precision factor there ([`DepthImage::precision`]).
+fn precise_pixel(map: &DepthImage, pixel: f64) -> f64 {
+    pixel * f64::from(map.precision.at(pixel as f32))
+}
+
 fn distance_factor(params: &OctreeParams, pixel: f64) -> f32 {
     if params.distance_weight <= 0.0 || params.footprint <= 0.0 || pixel <= 0.0 {
         return 1.0;
@@ -726,7 +742,7 @@ fn vote_one(
         return;
     }
     let fade = fade as f32;
-    let dw = distance_factor(params, f0);
+    let dw = distance_factor(params, precise_pixel(map, f0));
     let sat = params.saturation;
     if t > 1.0 {
         let last = &mut hist[BINS - 1];
@@ -1095,8 +1111,8 @@ mod tests {
         let steps = (1.0 / (4.0 * p.lattice.cell)).ceil() as u32;
         let keys: Vec<u64> =
             (0..steps).map(|i| key(level, [g0.x as u32, g0.y as u32, g0.z as u32 + i])).collect();
-        let zero = |params: &OctreeParams| -> Result<f64, String> {
-            let votes = vote_keys(&keys, p.fine.depth, &p.lattice, &images, &pyramids, params, &|| false)
+        let zero = |maps: &[DepthImage], params: &OctreeParams| -> Result<f64, String> {
+            let votes = vote_keys(&keys, p.fine.depth, &p.lattice, maps, &pyramids, params, &|| false)
                 .map_err(|_| "cancelled".to_string())?;
             let column: Vec<(f64, f64)> = keys
                 .iter()
@@ -1114,11 +1130,23 @@ mod tests {
                 .map(|w| w[0].0 + (w[1].0 - w[0].0) * w[0].1 / (w[0].1 - w[1].1))
                 .ok_or_else(|| format!("no zero level on the column {column:?}"))
         };
-        let alike = zero(&off)?;
-        let weighted = zero(&OctreeParams { distance_weight: 2.0, ..off })?;
+        let alike = zero(&images, &off)?;
+        let on = OctreeParams { distance_weight: 2.0, ..off };
+        let weighted = zero(&images, &on)?;
         assert!(
             alike > 4.15 && (weighted - 4.0).abs() < 0.7 * (alike - 4.0).abs(),
             "zero level {weighted} with the distance weight, {alike} with every map alike (plane at 4)"
+        );
+        // The near map's precision factor 4 / 2.5 (pxc-9nb9: it errs that many more of its pixels)
+        // makes its pixel count as the far maps' at the plane: the zero level goes most of the way
+        // back to where every map is alike (not all: the weight still follows each cell's depth along
+        // the column). Catches a factor that the vote leaves out.
+        let mut near = images.clone();
+        near.last_mut().ok_or("no near map")?.precision = crate::octree::precision::Precision::whole(1.6);
+        let even = zero(&near, &on)?;
+        assert!(
+            even - weighted > 0.4 * (alike - weighted),
+            "zero level {even} with the near map's factor, {alike} alike, {weighted} weighted"
         );
         Ok(())
     }

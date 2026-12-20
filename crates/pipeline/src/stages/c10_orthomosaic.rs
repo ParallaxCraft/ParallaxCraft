@@ -182,8 +182,8 @@ mod ghost;
 mod sharp;
 use crate::info::C10 as INFO;
 use crate::info::{
-    BLEND, BLEND_OFF, CONTENT, FILL, FRONT_FACING, LONG_SIDE, PROJECTION, REGION, SEAMS, TOP_SURFACE,
-    TOPMOST, VIEW, parse_region, parse_rotation,
+    BLEND, BLEND_OFF, CONTENT, FILL, FRONT_FACING, GHOSTING_FILTER, LONG_SIDE, PROJECTION, REGION, SEAMS,
+    TOP_SURFACE, TOPMOST, VIEW, parse_region, parse_rotation,
 };
 use crate::photo::PhotoError;
 use crate::stage::{
@@ -2348,11 +2348,15 @@ impl StagePackage for OrthomosaicPackage {
         let (tiles_from, blended) = match blend_off {
             true => ("merge", merges),
             false => {
-                // The seams moved by image content keep their own: no ramp in their blend.
-                let params = match seam {
+                // The seams moved by image content keep their own: no ramp in their blend. With the
+                // ghosting filter the colours past validity keep their weight (`blend`'s `cut`).
+                let mut params = match seam {
                     Some(_) => BTreeMap::from([(SEAMS.to_string(), CONTENT.to_string())]),
                     None => BTreeMap::new(),
                 };
+                if ghosting.is_some() {
+                    params.insert(GHOSTING_FILTER.to_string(), "on".to_string());
+                }
                 let (more, names) = blend::plan_tasks(&plan, output, &order, &params);
                 tasks.extend(more);
                 ("blend", names)
