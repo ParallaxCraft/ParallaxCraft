@@ -22,7 +22,8 @@ fn open() -> Runner {
 }
 
 /// `auto` opens a real GPU (never the software adapter beside it), with exactly the limits of
-/// the baseline profile; the same device by its id opens too.
+/// the baseline profile; the same device by its id opens too, and by its id with its backend
+/// pinned (a run's GPU slot, pxc-7xw2), with no fallback.
 #[test]
 #[ignore = "needs a real GPU: run through jobs.py --gpu"]
 fn auto_opens_a_real_gpu_with_the_baseline_limits() {
@@ -36,7 +37,9 @@ fn auto_opens_a_real_gpu_with_the_baseline_limits() {
     assert_eq!(Baseline::of(runner.limits()), BASELINE);
     drop(runner);
     let by_id = Runner::open(&GpuSetting::Device(info.id.clone())).map(|r| r.info().clone());
-    assert_eq!(by_id, Ok(info));
+    assert_eq!(by_id.as_ref(), Ok(&info));
+    let pinned = Runner::open(&GpuSetting::Device(info.pinned()));
+    assert!(matches!(&pinned, Ok(r) if *r.info() == info && r.fallback().is_none()), "{pinned:?}");
 }
 
 /// Out of memory is [`GpuError::OutOfMemory`], and the runner still works after it; a device

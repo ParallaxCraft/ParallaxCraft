@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use wgpu::{DeviceType, PowerPreference};
 
 use crate::baseline::{BASELINE, Baseline};
-use crate::setting::GpuSetting;
+use crate::setting::{GpuSetting, pinned_backend};
 
 /// The optional features a device is opened with where its adapter has both: timestamp
 /// queries, and timestamps written between the commands of an encoder (the runner stamps the
@@ -96,6 +96,12 @@ impl AdapterInfo {
         !self.is_software() && matches!(self.backend.as_str(), "vulkan" | "metal" | "dx12")
     }
 
+    /// The device name that opens this adapter alone: its id with its backend pinned
+    /// (`pci:0000:01:00.0@vulkan`, [`pinned_backend`]).
+    pub fn pinned(&self) -> String {
+        format!("{}@{}", self.id, self.backend)
+    }
+
     /// One line for a list: `NVIDIA GeForce RTX 4090 [pci:0000:01:00.0] (vulkan, discrete)`.
     pub fn line(&self) -> String {
         format!("{} [{}] ({}, {})", self.name, self.id, self.backend, self.kind)
@@ -157,14 +163,19 @@ pub fn choose(candidates: &[Candidate], setting: &GpuSetting) -> Choice {
                 reason: reason.to_string(),
                 devices: device_lines(&infos),
             };
-            let named: Vec<usize> = (0..real.len())
-                .filter(|&i| real[i].usable && (infos[i].id == *asked || infos[i].name == *asked))
-                .collect();
+            // A name, or a name with its backend pinned (`<id>@dx12`): only that backend's entry.
+            let (device, backend) = pinned_backend(asked);
+            let names = |a: &AdapterInfo| {
+                a.id == *asked
+                    || a.name == *asked
+                    || (backend == Some(a.backend.as_str()) && (a.id == device || a.name == device))
+            };
+            let named: Vec<usize> = (0..real.len()).filter(|&i| real[i].usable && names(&infos[i])).collect();
             let mut ids: Vec<&str> = named.iter().map(|&i| infos[i].id.as_str()).collect();
             ids.sort_unstable();
             ids.dedup();
             match ids.len() {
-                0 if infos.iter().any(|a| a.is_software() && (a.id == *asked || a.name == *asked)) => {
+                0 if infos.iter().any(|a| a.is_software() && names(a)) => {
                     refused("it is a software adapter, not a GPU")
                 }
                 0 => refused("no such device"),
@@ -243,6 +254,9 @@ pub struct Opened {
     pub limits: wgpu::Limits,
     /// How long listing the adapters and opening the device took.
     pub open_time: Duration,
+    /// The notice of a fallback: the chosen backend of the device could not be opened and this
+    /// one was ([`open_first`]); `None` when the chosen one opened.
+    pub fallback: Option<String>,
 }
 
 /// The adapters of this node, as `wgpu` adapters and as plain data.
@@ -274,10 +288,95 @@ pub fn open(setting: &GpuSetting) -> Result<Opened, DeviceError> {
             return Err(DeviceError::Refused { asked, reason, devices });
         }
     };
-    let (Some(adapter), Some(candidate)) = (adapters.get(index), candidates.get(index)) else {
-        return Err(DeviceError::NoUsableGpu { seen: Vec::new() });
+    let infos: Vec<AdapterInfo> = candidates.iter().map(AdapterInfo::of).collect();
+    let order = open_order(&candidates, setting, index);
+    let (mut opened, fallback) = open_first(&infos, &order, |i| match (adapters.get(i), infos.get(i)) {
+        (Some(adapter), Some(info)) => open_on(adapter, info.clone(), start),
+        _ => Err(DeviceError::NoUsableGpu { seen: Vec::new() }),
+    })?;
+    opened.fallback = fallback;
+    Ok(opened)
+}
+
+/// The adapters [`open`] tries for the choice `index`, in order: the chosen one, then one entry
+/// of each other compute backend of the same physical device, as the driver corrections choose
+/// it (pxc-7xw2: after a driver reset on Windows every Vulkan open of a GPU can fail, "Parent
+/// device is lost", while its DirectX 12 entry opens). Never another device, never a software
+/// adapter, never an entry the corrections refuse, and never another version of a backend that
+/// was tried (an older driver version of one GPU can end the process). A setting that pins a
+/// backend (`<device>@<backend>`) has only the chosen entry.
+pub fn open_order(candidates: &[Candidate], setting: &GpuSetting, index: usize) -> Vec<usize> {
+    let mut order = vec![index];
+    if matches!(setting, GpuSetting::Device(name) if pinned_backend(name).1.is_some()) {
+        return order;
+    }
+    let infos: Vec<AdapterInfo> = candidates.iter().map(AdapterInfo::of).collect();
+    let Some(first) = infos.get(index) else {
+        return order;
     };
-    open_on(adapter, AdapterInfo::of(candidate), start)
+    loop {
+        let others: Vec<Candidate> = candidates
+            .iter()
+            .zip(&infos)
+            .map(|(c, info)| {
+                let mut c = c.clone();
+                c.usable &= info.is_compute_gpu()
+                    && info.id == first.id
+                    && order.iter().all(|&o| infos[o].backend != info.backend);
+                c
+            })
+            .collect();
+        match craft_gpu_device::choose(&others, PowerPreference::HighPerformance) {
+            Some(next) if others.get(next).is_some_and(|c| c.usable) => order.push(next),
+            _ => return order,
+        }
+    }
+}
+
+/// Opens the first adapter of `order` ([`open_order`]) that `open_one` opens, with the notice
+/// of a fallback when it is not the first: the backends that failed and why, and the one that
+/// opened, which the run keeps (its GPU slots pin it, [`AdapterInfo::pinned`]). When none opens:
+/// the error of the one adapter, or the error of each backend.
+pub fn open_first<T>(
+    infos: &[AdapterInfo],
+    order: &[usize],
+    mut open_one: impl FnMut(usize) -> Result<T, DeviceError>,
+) -> Result<(T, Option<String>), DeviceError> {
+    let why = |e: &DeviceError| match e {
+        DeviceError::Open { error, .. } => error.clone(),
+        other => other.to_string(),
+    };
+    let backend = |i: usize| infos.get(i).map_or("?", |a| a.backend.as_str());
+    let mut failed: Vec<(usize, DeviceError)> = Vec::new();
+    for &i in order {
+        match open_one(i) {
+            Ok(opened) => {
+                let notice = (!failed.is_empty()).then(|| {
+                    let tried: Vec<String> =
+                        failed.iter().map(|(f, e)| format!("through {}: {}", backend(*f), why(e))).collect();
+                    format!(
+                        "the GPU {} could not be opened ({}); it is opened through {} for the rest of the run",
+                        infos.get(order[0]).map_or_else(String::new, AdapterInfo::line),
+                        tried.join("; "),
+                        backend(i),
+                    )
+                });
+                return Ok((opened, notice));
+            }
+            Err(e) => failed.push((i, e)),
+        }
+    }
+    if failed.len() == 1 {
+        return Err(failed.remove(0).1);
+    }
+    Err(DeviceError::Open {
+        device: order.first().and_then(|&i| infos.get(i)).map_or_else(String::new, AdapterInfo::line),
+        error: failed
+            .iter()
+            .map(|(f, e)| format!("through {}: {}", backend(*f), why(e)))
+            .collect::<Vec<_>>()
+            .join("; "),
+    })
 }
 
 /// Opens a device on `adapter` with the baseline limits.
@@ -301,7 +400,7 @@ pub fn open_on(adapter: &wgpu::Adapter, info: AdapterInfo, start: Instant) -> Re
         .map_err(|e| DeviceError::Open { device: info.line(), error: e.to_string() })?;
     let health = DeviceHealth::watch(&device);
     let limits = device.limits();
-    Ok(Opened { info, device, queue, health, limits, open_time: start.elapsed() })
+    Ok(Opened { info, device, queue, health, limits, open_time: start.elapsed(), fallback: None })
 }
 
 /// The adapters of this node as plain data (`doctor`); empty when the instance cannot be made.
@@ -366,7 +465,9 @@ pub fn memory_budget(info: &AdapterInfo, system: u64) -> u64 {
 /// dispatch on the noop device). Each case panics on a broken rule.
 #[cfg(any(test, feature = "noop"))]
 pub mod cases {
-    use super::{Candidate, Choice, DeviceType, GpuSetting, choose};
+    use super::{
+        AdapterInfo, Candidate, Choice, DeviceError, DeviceType, GpuSetting, choose, open_first, open_order,
+    };
     use wgpu::Backend as WgpuBackend;
 
     fn candidate(
@@ -502,5 +603,72 @@ pub mod cases {
             matches!(&shared, Choice::Refused { reason, .. } if reason.contains("integrated")),
             "{shared:?}"
         );
+    }
+
+    /// A backend of the chosen device that fails to open (pxc-7xw2: on the Windows station,
+    /// after a driver reset, every Vulkan open fails with "Parent device is lost" while DirectX
+    /// 12 works): the open goes on to the same GPU's other backend, never to another GPU or a
+    /// software adapter, and says so; the run's slot pins the backend that opened, and a pinned
+    /// setting chooses that backend alone and has no fallback. When every backend fails, the
+    /// error names each.
+    pub fn a_backend_that_fails_to_open_falls_back_to_the_other() {
+        let station = vec![
+            candidate("Microsoft Basic Render Driver", WgpuBackend::Dx12, DeviceType::Cpu, 0x1414, ""),
+            candidate(
+                "NVIDIA GeForce RTX 5070 Ti",
+                WgpuBackend::Vulkan,
+                DeviceType::DiscreteGpu,
+                0x10de,
+                "0000:01:00.0",
+            ),
+            candidate(
+                "NVIDIA GeForce RTX 5070 Ti",
+                WgpuBackend::Dx12,
+                DeviceType::DiscreteGpu,
+                0x10de,
+                "0000:01:00.0",
+            ),
+            candidate("NVIDIA GeForce RTX 5070 Ti", WgpuBackend::Gl, DeviceType::DiscreteGpu, 0x10de, ""),
+            candidate(
+                "NVIDIA GeForce RTX 4060",
+                WgpuBackend::Vulkan,
+                DeviceType::DiscreteGpu,
+                0x10de,
+                "0000:02:00.0",
+            ),
+        ];
+        let infos: Vec<AdapterInfo> = station.iter().map(AdapterInfo::of).collect();
+        // The station's case: the 5070 Ti through Vulkan is chosen, then its DirectX 12 entry.
+        assert_eq!(choose(&station, &GpuSetting::Auto), Choice::Device(1));
+        assert_eq!(open_order(&station, &GpuSetting::Auto, 1), vec![1, 2]);
+
+        let lost =
+            |i: usize| DeviceError::Open { device: infos[i].line(), error: "Parent device is lost".into() };
+        let only_dx12 = |i: usize| if infos[i].backend == "dx12" { Ok(i) } else { Err(lost(i)) };
+        let vulkan_first = [1, 2];
+        let fell_back = open_first(&infos, &vulkan_first, only_dx12);
+        assert!(
+            matches!(&fell_back, Ok((2, Some(notice))) if notice.contains("through vulkan: Parent device is lost")
+                && notice.contains("opened through dx12")),
+            "{fell_back:?}"
+        );
+        assert_eq!(open_first(&infos, &vulkan_first, Ok), Ok((1, None)));
+        let none = open_first(&infos, &vulkan_first, |i| Err::<usize, _>(lost(i)));
+        assert!(
+            matches!(&none, Err(DeviceError::Open { error, .. }) if error.contains("through vulkan") && error.contains("through dx12")),
+            "{none:?}"
+        );
+
+        // The slot's setting: that backend alone, no fallback; the device by id keeps it.
+        let pinned = GpuSetting::Device(infos[2].pinned());
+        assert_eq!(choose(&station, &pinned), Choice::Device(2));
+        assert_eq!(open_order(&station, &pinned, 2), vec![2]);
+        let vulkan = GpuSetting::Device("NVIDIA GeForce RTX 5070 Ti@vulkan".into());
+        assert_eq!(choose(&station, &vulkan), Choice::Device(1));
+        let by_id = GpuSetting::Device("pci:0000:01:00.0".into());
+        assert_eq!(choose(&station, &by_id), Choice::Device(1));
+        assert_eq!(open_order(&station, &by_id, 1), vec![1, 2]);
+        // A GPU with one compute backend has nothing to fall back to.
+        assert_eq!(open_order(&station, &GpuSetting::Device("pci:0000:02:00.0".into()), 4), vec![4]);
     }
 }

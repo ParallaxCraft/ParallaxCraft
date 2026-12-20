@@ -36,10 +36,12 @@ pub struct GpuSlotOffer {
 
 impl GpuSlotOffer {
     /// The slot of admission: the device line, the setting that opens it alone, its budget.
+    /// The setting pins the backend the probe opened, so the run's tasks keep it (after a
+    /// fallback too: pxc-7xw2).
     pub fn slot(&self) -> parallaxcraft_worker::GpuSlot {
         parallaxcraft_worker::GpuSlot {
             name: self.device.line(),
-            setting: self.device.id.clone(),
+            setting: self.device.pinned(),
             memory: self.memory,
         }
     }
@@ -152,14 +154,14 @@ pub fn probe(setting: &GpuSetting) -> GpuOffer {
     let rows = parallaxcraft_pipeline::stages::kernel_checks();
     let test = self_test(&rows, &runner);
     let kernels = test.available();
-    let mut notices: Vec<String> = test
-        .results
-        .iter()
-        .filter(|r| !r.passed())
-        .map(|r| {
-            format!("{} {} is off on this node, its self-test failed: {}", r.kernel, r.variant, r.line())
-        })
-        .collect();
+    // The chosen backend of the device did not open and another one did (pxc-7xw2).
+    let mut notices: Vec<String> = runner.fallback().map(str::to_string).into_iter().collect();
+    if let Some(fallback) = runner.fallback() {
+        tracing::warn!(setting = %setting, "{fallback}");
+    }
+    notices.extend(test.results.iter().filter(|r| !r.passed()).map(|r| {
+        format!("{} {} is off on this node, its self-test failed: {}", r.kernel, r.variant, r.line())
+    }));
     let info = runner.info().clone();
     // The probe after the self-test: the runner keeps its pipelines, as a task's runner does.
     // It holds the workstation's device like a task's device part, so it never takes memory from
@@ -242,26 +244,24 @@ pub struct Doctor {
 pub fn doctor(setting: &GpuSetting) -> Doctor {
     let devices = device::device_lines(&device::adapters());
     let (chosen, no_gpu, limits) = match device::chosen(setting) {
-        Ok((info, have)) => {
-            let need = BASELINE.entries();
-            let limits = need
-                .iter()
-                .zip(have.entries())
-                .map(|(b, a)| LimitLine {
-                    name: b.name,
-                    baseline: b.value,
-                    adapter: a.value,
-                    meets: if b.smaller_is_better { a.value <= b.value } else { a.value >= b.value },
-                })
-                .collect();
-            (Some(info), None, limits)
-        }
+        Ok((info, have)) => (Some(info), None, limit_lines(&have)),
         Err(e) => (None, Some(e.to_string()), Vec::new()),
     };
     let offer = if chosen.is_some() {
         probe(setting)
     } else {
         GpuOffer::none(setting, no_gpu.clone().unwrap_or_default())
+    };
+    // The device opened through another backend than the chosen one (pxc-7xw2): that one and
+    // its limits.
+    let (chosen, limits) = match (&offer.device, &chosen) {
+        (Some(opened), Some(info)) if opened != info => {
+            match device::chosen(&GpuSetting::Device(opened.pinned())) {
+                Ok((info, have)) => (Some(info), limit_lines(&have)),
+                Err(_) => (chosen, limits),
+            }
+        }
+        _ => (chosen, limits),
     };
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
     Doctor {
@@ -297,6 +297,21 @@ pub fn doctor(setting: &GpuSetting) -> Doctor {
         warm_start_ms: offer.self_test.as_ref().map_or(0.0, |t| ms(t.warm_start)),
         notices: offer.notices,
     }
+}
+
+/// The limits of an adapter against the baseline profile.
+fn limit_lines(have: &parallaxcraft_gpu::baseline::Baseline) -> Vec<LimitLine> {
+    BASELINE
+        .entries()
+        .iter()
+        .zip(have.entries())
+        .map(|(b, a)| LimitLine {
+            name: b.name,
+            baseline: b.value,
+            adapter: a.value,
+            meets: if b.smaller_is_better { a.value <= b.value } else { a.value >= b.value },
+        })
+        .collect()
 }
 
 /// The CPU slots of the tasks and where they come from, for a person.

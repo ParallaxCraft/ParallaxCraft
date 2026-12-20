@@ -22,8 +22,9 @@ pub enum GpuSetting {
     /// No GPU: every stage runs its CPU kernel, with the same task keys as a build without GPU
     /// kernels.
     Off,
-    /// One device, by its id or by a name that only one device has (`doctor` lists both). A
-    /// device that is not present is refused before the job starts, with the device list.
+    /// One device, by its id or by a name that only one device has (`doctor` lists both), with
+    /// `@<backend>` only through that backend ([`pinned_backend`]). A device that is not
+    /// present is refused before the job starts, with the device list.
     Device(String),
     /// Two or more devices, each named as [`GpuSetting::Device`] and each checked the same way;
     /// each is one GPU slot with its own GPU-memory budget and device lease. Never two names of
@@ -77,6 +78,22 @@ impl GpuSetting {
             1 => Ok(GpuSetting::Device(names.into_iter().next().unwrap_or_default())),
             _ => Ok(GpuSetting::Devices(names)),
         }
+    }
+}
+
+/// The compute backends a device name can pin with `<device>@<backend>`.
+pub const BACKENDS: [&str; 3] = ["vulkan", "dx12", "metal"];
+
+/// A device name as the device it names and the backend it pins: `pci:0000:01:00.0@dx12` is
+/// that device through DirectX 12 only. A run's GPU slot names its device so, with the backend
+/// the run opened it through, so its tasks keep that backend for the rest of the run (pxc-7xw2).
+/// A name with no known backend after its last `@` pins none.
+pub fn pinned_backend(name: &str) -> (&str, Option<&str>) {
+    match name.rsplit_once('@') {
+        Some((device, backend)) if !device.is_empty() && BACKENDS.contains(&backend) => {
+            (device, Some(backend))
+        }
+        _ => (name, None),
     }
 }
 

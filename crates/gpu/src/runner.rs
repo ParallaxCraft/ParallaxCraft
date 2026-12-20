@@ -307,6 +307,8 @@ pub struct Runner {
     health: DeviceHealth,
     limits: wgpu::Limits,
     open_time: Duration,
+    /// Why the device is open through another backend than the chosen one ([`Opened::fallback`]).
+    fallback: Option<String>,
     pipelines: Mutex<BTreeMap<String, wgpu::ComputePipeline>>,
     pool: Arc<Mutex<Pool>>,
     /// The GPU time of all pass loops of this runner, in nanoseconds ([`Runner::gpu_time`]).
@@ -329,7 +331,7 @@ impl Runner {
 
     /// The runner of an opened device.
     pub fn new(opened: Opened) -> Self {
-        let Opened { info, device, queue, health, limits, open_time } = opened;
+        let Opened { info, device, queue, health, limits, open_time, fallback } = opened;
         let stamps = device.features().contains(device::TIMESTAMPS).then(|| Stamps {
             set: device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("pass stamps"),
@@ -346,6 +348,7 @@ impl Runner {
             health,
             limits,
             open_time,
+            fallback,
             pipelines: Mutex::new(BTreeMap::new()),
             pool: Arc::new(Mutex::new(Pool {
                 free: Vec::new(),
@@ -371,6 +374,12 @@ impl Runner {
     /// The device.
     pub fn info(&self) -> &AdapterInfo {
         &self.info
+    }
+
+    /// The notice of a fallback to another backend of the device when it was opened
+    /// ([`device::open_first`]); `None` when the chosen backend opened.
+    pub fn fallback(&self) -> Option<&str> {
+        self.fallback.as_deref()
     }
 
     /// The limits of the created device (the baseline profile).

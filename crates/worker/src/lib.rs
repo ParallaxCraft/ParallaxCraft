@@ -339,6 +339,9 @@ fn warm_gpu(setting: &str) -> Result<(Arc<GpuRunner>, Option<Duration>), TaskFai
     let _open = tracing::info_span!("gpu.open").entered();
     let runner = Arc::new(GpuRunner::open(&parsed).map_err(|e| TaskFailure::DeviceLost(e.to_string()))?);
     let opened = opening.elapsed();
+    if let Some(fallback) = runner.fallback() {
+        tracing::warn!(setting, "{fallback}");
+    }
     *slot = Some((setting.to_string(), Arc::clone(&runner)));
     Ok((runner, Some(opened)))
 }

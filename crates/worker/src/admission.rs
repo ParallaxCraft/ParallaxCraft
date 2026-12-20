@@ -58,7 +58,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 pub struct GpuSlot {
     /// The device line, as the grants and the speed classes name it.
     pub name: String,
-    /// The `gpu` setting text that opens this one device (its id).
+    /// The `gpu` setting text that opens this one device: its id, with the backend the run
+    /// opened it through pinned (`<id>@<backend>`).
     pub setting: String,
     /// Its GPU-memory budget in bytes.
     pub memory: u64,
@@ -74,7 +75,7 @@ impl GpuSlot {
     /// ([`crate::device`]): one per physical device, so two runs that name it by id, by name or
     /// by `auto` hold one lease.
     pub fn lock_file(&self) -> String {
-        crate::device::lock_file_of(&self.setting)
+        crate::device::lock_file_of(parallaxcraft_gpu::setting::pinned_backend(&self.setting).0)
     }
 }
 
