@@ -744,9 +744,18 @@ fn octree_params_for(specks: bool) -> OctreeParams {
 }
 
 /// The values of method D of a plan: the plan's computation inputs hold the speck values only
-/// when the step joins specks ([`OctreeParams::canonical`]).
+/// when the step joins specks ([`OctreeParams::canonical`]); the distance weight measures each
+/// map's pixel against the plan's median footprint.
 fn plan_octree_params(plan: &SurfacePlan) -> OctreeParams {
-    octree_params_for(plan.params.contains_key("octree.speck_volume"))
+    let mut p = octree_params_for(plan.params.contains_key("octree.speck_volume"));
+    p.footprint = plan.footprint[1];
+    p
+}
+
+/// The values of method D ([`octree_params`]) with the plan's median footprint, which the distance
+/// weight measures each map's pixel against: the tasks of the blocks.
+fn octree_params_of(plan: &SurfacePlan) -> OctreeParams {
+    OctreeParams { footprint: plan.footprint[1], ..octree_params() }
 }
 
 /// The key of a plan's method in its computation inputs (only method D writes it).

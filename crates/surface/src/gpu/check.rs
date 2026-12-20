@@ -544,6 +544,16 @@ pub fn octree_params() -> OctreeParams {
     OctreeParams { coarsest: 2, ..OctreeParams::default() }
 }
 
+/// [`octree_params`] with the distance weight on (1), the footprint from the maps
+/// ([`crate::octree::vote::median_pixel`]), so the row checks its kernel path too.
+pub fn octree_params_of(maps: &[DepthImage]) -> OctreeParams {
+    OctreeParams {
+        distance_weight: 1.0,
+        footprint: crate::octree::vote::median_pixel(maps),
+        ..octree_params()
+    }
+}
+
 /// The cases of the octree row: [`CASES`], and a photo seen through virtual views.
 const OCTREE_CASES: &[&str] = &[
     CASES[0],
@@ -656,7 +666,7 @@ impl KernelCheck for OctreeCheck {
         let (maps, header) = octree_input(case).map_err(kernel_error)?;
         let never = || false;
         let mut prepared =
-            Prepared::new(&maps, header.clone(), &octree_params(), &never).map_err(kernel_error)?;
+            Prepared::new(&maps, header.clone(), &octree_params_of(&maps), &never).map_err(kernel_error)?;
         if prepared.cuts.len() < 2 {
             return Err(kernel_error("a case with one solve level"));
         }
@@ -677,7 +687,7 @@ impl KernelCheck for OctreeCheck {
         let (leaves, voted) = (cpu.u.len() as f64, cpu.voted.abs_diff(gpu.voted) as f64);
         let cell = prepared.lattice.cell;
         let (gpu, _) = prepared.surface(&gpu, &never).map_err(kernel_error)?;
-        let again = Prepared::new(&maps, header, &octree_params(), &never).map_err(kernel_error)?;
+        let again = Prepared::new(&maps, header, &octree_params_of(&maps), &never).map_err(kernel_error)?;
         let (cpu, _) = again.surface(&cpu, &never).map_err(kernel_error)?;
         // Opposed observations (the last case) give a field but no surface.
         if cpu.identities.is_empty() && case != OPPOSED {

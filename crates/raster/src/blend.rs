@@ -11,13 +11,16 @@
 //!
 //! - its validity weight `V_i` is 1 where it gave one of the two colours, and past them where it
 //!   has a colour from a pair (below); its seam weight `T_i` where it is the selected image of a
-//!   pixel with a second source the fade (below) of the share of the observed pixels under the
-//!   kernel `[1 4 6 4 1]²` about the pixel where it is a source, times the share of the pixels
-//!   selected as it among those selected as it or as the second source under a binomial kernel
-//!   of radius 7 ([`SOFT`]: a seam between the two is soft over seven pixels on each side at
-//!   level 0), 1 where the pixel has one source, and 1 less the selected image's weight where it
-//!   is the second source (`T_i ≤ V_i`, the seam weights of a pixel sum to 1): near the edge of
-//!   the selected image's validity (its frame edge) the pixel is the second source's at level 0;
+//!   pixel with a second source a ramp ([`HELD_LOW`]) of the share of the observed pixels under a
+//!   binomial kernel of radius 7 ([`SOFT`]) about the pixel where it is a source (where the pixels
+//!   selected as other images mostly hold it as their second source, [`ACROSS_LOW`], 1 less the
+//!   excess of the second source's share over it), times the share of the pixels selected as it
+//!   among those selected as it or as the second source under the same kernel (a seam between the
+//!   two is soft over seven pixels on each side at level 0), 1 where the pixel has one source, and
+//!   1 less the selected image's weight where it is the second source (`T_i ≤ V_i`, the seam
+//!   weights of a pixel sum to 1): near the edge of the selected image's sources (its frame edge,
+//!   a junction, a pixel of a third image) the pixel is the second source's at level 0, and its own
+//!   image takes the finest band back over a few pixels;
 //! - its colour `C_i` where it is a source (linear light), with a colour weight `O_i` of 1 there;
 //!   past its validity, at an observed pixel with two sources where its pair with one of them has
 //!   an estimate ([`pairs`]: the gain of one photo over the other, low-passed over the pixels where
@@ -141,10 +144,10 @@ pub fn reach(levels: u32) -> u32 {
 /// band of level `l` reads less than `6 · 2^l` pixels about its sample, the collapse from level
 /// `l` less than `2^(l+1)` more, and the top level `L` its own `2^(L+1)` and the collapse
 /// `2^(L+1)`, so `4 · 2^L − 4`, and the seam weights of level 0 read seven pixels more (the
-/// radius of the larger of the kernels of their shares, [`SOFT`]). A pixel farther than this from
-/// every seam has only its selected image's weight on every level.
+/// radius of the kernel of their shares, [`SOFT`]). A pixel farther than this from every seam has
+/// only its selected image's weight on every level.
 pub fn pyramid_reach(levels: u32) -> u32 {
-    (4u32 << levels.min(24)) - 4 + EDGE.max(SOFT) as u32
+    (4u32 << levels.min(24)) - 4 + SOFT as u32
 }
 
 /// The pixels of `window` within `r` pixels of `target` along each axis.
@@ -156,15 +159,10 @@ fn about(window: &Rect, target: &Rect, r: u32) -> Rect {
     Rect { x0, y0, w: x1 - x0, h: y1 - y0 }
 }
 
-/// The radius of the kernel of the selection's share at level 0 ([`selection_weights`]).
-const EDGE: usize = 2;
-
-/// The kernel of the selection's share at level 0, per axis: the pyramid's binomial kernel.
-const EDGE_KERNEL: [f32; 2 * EDGE + 1] = [1.0, 4.0, 6.0, 4.0, 1.0];
-
 /// The radius of the kernel of the soft seam at level 0 ([`selection_weights`]): within it of a
 /// seam the selected image's seam weight falls with the share of the pixels selected as the
-/// second source. Ours, pxc-3n52: on the 14-megapixel region of `gopro-415`'s replayed layers
+/// second source, and within it of the edge of the selected image's sources with their share
+/// ([`HELD_LOW`]). Ours, pxc-3n52: on the 14-megapixel region of `gopro-415`'s replayed layers
 /// (with the colour form on levels 0 and 1, [`FINE_LEVELS`], the colours past validity at 0.5)
 /// the seam excess was 0.508 grey levels with a hard seam at level 0, 0.494 with a radius of 2 and
 /// 0.490 with 3 (the reference run 0.289 at the same places), the colour of the ghosting test's
@@ -334,12 +332,14 @@ fn image_boxes(window: &Rect, px: &Pixels, second: &Second, selection: &[f32]) -
 }
 
 /// The selected image's seam weight at level 0 of each pixel of the window (row order): where the
-/// pixel has a second source, the fade ([`fade`]) of the share of the observed pixels under the
-/// kernel [`EDGE_KERNEL`]² about it where the selected image is a source (its colours past its
-/// validity do not count: [`pairs`]), times the share of the observed pixels selected as it among
-/// those selected as it or as the second source under the kernel [`SOFT_KERNEL`]² (the soft seam:
-/// within [`SOFT`] pixels of a seam between the two the pixel takes some of the second's finest
-/// band); 1 elsewhere. The rest of the pixel's seam weight is its second source's.
+/// pixel has a second source, the ramp ([`held`]) of the share of the observed pixels under the
+/// kernel [`SOFT_KERNEL`]² about it where the selected image is a source (its colours past its
+/// validity do not count: [`pairs`]; where the pixels selected as other images mostly hold it as
+/// their second source, [`ACROSS_LOW`], 1 less the excess of the second source's share where it is
+/// a source over that share), times the share of the observed pixels selected as it among
+/// those selected as it or as the second source under the same kernel (the soft seam: within
+/// [`SOFT`] pixels of a seam between the two the pixel takes some of the second's finest band); 1
+/// elsewhere. The rest of the pixel's seam weight is its second source's.
 fn selection_weights(window: &Rect, px: &Pixels, second: &Second) -> Vec<f32> {
     let (w, h) = (window.w as usize, window.h as usize);
     let observed = |p: usize| px.state[p] == State::Observed as u8;
@@ -366,50 +366,48 @@ fn selection_weights(window: &Rect, px: &Pixels, second: &Second) -> Vec<f32> {
                 continue;
             }
             let a = px.source[p];
-            // Sums of whole numbers below 2^24: exact in any order.
-            let (mut held, mut all) = (0.0f32, 0.0f32);
-            for (j, ky) in EDGE_KERNEL.iter().enumerate() {
-                let Some(yy) = (y + j).checked_sub(EDGE).filter(|&v| v < h) else { continue };
-                for (i, kx) in EDGE_KERNEL.iter().enumerate() {
-                    let Some(xx) = (x + i).checked_sub(EDGE).filter(|&v| v < w) else { continue };
-                    let q = yy * w + xx;
-                    if !observed(q) {
-                        continue;
-                    }
-                    all += ky * kx;
-                    if px.source[q] == a || second.source[q] == a {
-                        held += ky * kx;
-                    }
-                }
-            }
-            // The square selected as `a` alone (each of its rows one run): a share of 1.
+            // The square selected as `a` alone (each of its rows one run): shares of 1.
             let (x0, x1) = (x.saturating_sub(SOFT), (x + SOFT).min(w - 1));
             let alone =
                 rows.clone().zip(&runs).all(|(r, end)| selected(r * w + x0) == a && end[x0] as usize >= x1);
             if alone {
-                *o = fade(held / all);
+                *o = held(1.0);
                 continue;
             }
             let b = second.source[p];
-            // Sums of whole numbers below 2^32 ([`SOFT_KERNEL`]): exact in any order.
-            let (mut sa, mut sb) = (0u32, 0u32);
+            // Sums of whole numbers below 2^32 ([`SOFT_KERNEL`]): exact in any order. `all`: the
+            // observed pixels; `kept` and `kept_b`: those where `a`, `b` is a source; `sa`, `sb`:
+            // those selected as `a`, as `b` and not `a`.
+            let (mut sa, mut sb, mut kept, mut kept_b, mut all) = (0u32, 0u32, 0u32, 0u32, 0u32);
             for (j, ky) in SOFT_KERNEL.iter().enumerate() {
                 let Some(yy) = (y + j).checked_sub(SOFT).filter(|&v| v < h) else { continue };
                 for (i, kx) in SOFT_KERNEL.iter().enumerate() {
                     let Some(xx) = (x + i).checked_sub(SOFT).filter(|&v| v < w) else { continue };
                     let q = yy * w + xx;
-                    if !observed(q) {
-                        continue;
-                    }
-                    if px.source[q] == a {
-                        sa += ky * kx;
-                    } else if px.source[q] == b {
-                        sb += ky * kx;
-                    }
+                    let k = ky * kx * u32::from(observed(q));
+                    let (s, t) = (px.source[q], second.source[q]);
+                    let (sel_a, sel_b) = (u32::from(s == a), u32::from(s == b));
+                    all += k;
+                    sa += k * sel_a;
+                    sb += k * sel_b * (1 - sel_a);
+                    kept += k * (sel_a | u32::from(t == a));
+                    kept_b += k * (sel_b | u32::from(t == b));
                 }
             }
-            // `sa` holds the pixel itself, so the share is defined.
-            *o = fade(held / all) * (f64::from(sa) / f64::from(sa + sb)) as f32;
+            // `sa`, `kept` and `all` hold the pixel itself, so the shares are defined.
+            let share = (f64::from(kept) / f64::from(all)) as f32;
+            // Where the pixels selected as other images (`all - sa`) mostly hold `a` as their second
+            // source (`kept - sa`: a seam held from the far side), `a` gives its finest band to `b`
+            // only as far as `b`'s sources hold more of the kernel.
+            let (others, held_across) = (all - sa, kept - sa);
+            let across = if others == 0 { 1.0 } else { (f64::from(held_across) / f64::from(others)) as f32 };
+            let share = if across >= ACROSS_LOW {
+                let share_b = (f64::from(kept_b) / f64::from(all)) as f32;
+                1.0 - (share_b - share).max(0.0)
+            } else {
+                share
+            };
+            *o = held(share) * (f64::from(sa) / f64::from(sa + sb)) as f32;
         }
     });
     out
@@ -541,6 +539,61 @@ const FINE_LEVELS: u32 = 1;
 
 /// The least factor of the fade: an image's band stays defined wherever its seam weight is.
 const FADE_FLOOR: f32 = 1.0e-3;
+
+/// The share of the observed pixels under the soft seam's kernel ([`SOFT_KERNEL`]²) about a pixel
+/// where its selected image is a source, at and below which that image's seam weight at level 0 is
+/// faded to [`FADE_FLOOR`], rising linearly to its full weight at a share of 1 ([`held`]): within
+/// about three pixels of the edge of the image's sources (its frame edge, a junction, a pixel of a
+/// third image) the pixel is its second source's at level 0, and over the next two pixels the image
+/// takes its finest band back. Ours, pxc-m3us: the fade was of the share under the kernel
+/// `[1 4 6 4 1]²` from 0.99, all or nothing within two pixels; one pixel of another image there
+/// gave the finest band to the second source, which at a seam where only one side holds the image
+/// across (x|o) is a third photo on the other side, with a step at the seam. On `gopro-415`'s two
+/// regions of kit-0d16 replayed (main's moves and blend, the judge's seam pairs at our seams, net
+/// of their controls) all seams were 0.0763 and 0.0799, the x|o seams 0.1649 and 0.1099 and the
+/// blend's part there (the output's step less each photo's own) +0.065/+0.047 and +0.057/+0.060;
+/// with this ramp from 0.75, 0.85, 0.90, 0.95 and 0.99 all seams 0.0775, 0.0733, 0.0718, 0.0697 and
+/// 0.0720 on the first region and 0.0795, 0.0775, 0.0761, 0.0738 and 0.0753 on the second (0.93 and
+/// 0.97 within 0.001 of 0.95), every class better from 0.85 to 0.97, the x|o part back at
+/// +0.068/+0.059 from 0.99 on the first region; at 0.95 x|o 0.1467 and 0.0971, the blend's part
+/// there +0.052/+0.044 and +0.053/+0.044, the gradient 2 to 8 pixels from the seams within 0.3 % of
+/// before. The edge kernel from 0.75 or 0.5 kept the image's band nearer its edge and stepped more
+/// (0.0896 and 0.0962 on the first region); fading the second source's part by its own share too
+/// helped x|o and lost x|x (0.0737 at 0.90).
+const HELD_LOW: f32 = 0.95;
+
+/// The factor of the selected image's seam weight at level 0 where its sources hold `share` of the
+/// observed pixels under the soft seam's kernel: [`FADE_FLOOR`] up to [`HELD_LOW`], rising linearly
+/// to 1 at a share of 1.
+fn held(share: f32) -> f32 {
+    let ramp = ((share - HELD_LOW) / (1.0 - HELD_LOW)).clamp(0.0, 1.0);
+    FADE_FLOOR + (1.0 - FADE_FLOOR) * ramp
+}
+
+/// The share of the observed pixels under the soft seam's kernel selected as another image than a
+/// pixel's selected image that hold the selected image as their second source, at and above which
+/// the selected image's share for [`held`] is taken against its second source's: 1 less the excess
+/// of the second source's share (where it is a source) over its own, so it gives its finest band
+/// to the second source only as far as the second source's sources hold more of the kernel. At a
+/// seam held from one side (x|o: only the side across holds the photo across as its second source)
+/// the far side's photo is the one valid across the seam, and its own second source is a third
+/// photo that a few pixels of yet other photos fade no less. Ours, pxc-mik1: on `gopro-415`'s two
+/// regions of kit-0d16 replayed (as at [`HELD_LOW`]), the mean |step| across the seam pixel of the
+/// x|o crossings was 3.19 and 2.86 grey levels against the far side's photo's own 2.14 and 1.88,
+/// all of it at level 0, where that photo held 0.47 of the seam weight at its first pixel: its
+/// ramp faded it in 66 % of the crossings, for a third photo whose sources held the kernel less
+/// than its own in 90 %. With this rule the step fell to 2.79 and 2.54; all seams 0.0683 and
+/// 0.0727 (from 0.0697 and 0.0738), x|o 0.1306 and 0.0861 (from 0.1467 and 0.0971), x|x 0.0187
+/// and 0.0350 (0.0178, 0.0334), o|o 0.0910 and 0.1272 (0.0896, 0.1244); the blend's part at x|o
+/// +0.033/+0.020 and +0.038/+0.033 (from +0.052/+0.044 and +0.053/+0.044). From 0.5, 0.65, 0.75,
+/// 0.8 and 0.9 all seams 0.0703, 0.0685, 0.0687, 0.0690 and 0.0696 on the first region, 0.0714,
+/// 0.0728, 0.0727, 0.0732 and 0.0731 on the second; the seam pixel's step rises with the bound
+/// (2.61, 2.74, 2.85, 2.91 and 3.07 on the first region). Taken against the second source
+/// everywhere (no bound) the seam pixel stepped 2.54 on the first region, but o|o seams, where
+/// neither side holds the other's photo, stepped 0.1577 (0.0896) and all seams 0.0833: there the
+/// selected image's level-0 band at the end of its sources is a mean over part of the kernel, and
+/// the second source takes it.
+const ACROSS_LOW: f32 = 0.7;
 
 /// The factor of an image's seam weight at a sample where its validity holds `share` of the
 /// observed pixels under the kernel: [`FADE_FLOOR`] up to [`FADE_LOW`], rising linearly to 1 at a
@@ -947,6 +1000,42 @@ mod tests {
         // With no colour of image 1 past its edge the blended step was 9.19 of 29.8 (pxc-3a6d).
         assert!(raw > 10.0, "raw step {raw}");
         assert!(blended.abs() < 0.25 * raw, "blended step {blended} of raw {raw}");
+    }
+
+    #[test]
+    fn a_third_photo_takes_no_finest_band_at_a_seam_held_from_one_side() {
+        // Image 1 meets image 2 at x = 32; image 1's side holds image 2 as the second source on its
+        // last two columns (image 4 before them), image 2's side holds image 3, which no pixel of
+        // image 1 holds (a seam held from one side, x|o). Image 2's sources lack a few columns of
+        // the soft seam's kernel at the seam and image 3's lack more: image 2 keeps the finest band,
+        // and image 3's texture (stripes of every other row) does not show on image 2's side
+        // (pxc-mik1: it stepped 67 grey levels at the seam pixel).
+        let (w, h) = (64, 16);
+        let lin = |id: u32, _x: u32, y: u32| if id == 3 { [0.15, 0.45][(y % 2) as usize] } else { 0.3 };
+        let colour = |id, x, y| [linear_to_srgb(lin(id, x, y)); 3];
+        let (px, sec) = scene(
+            w,
+            h,
+            |x, _| Some(if x < 32 { 1 } else { 2 }),
+            |x, _| {
+                Some(if x < 30 {
+                    4
+                } else if x < 32 {
+                    2
+                } else {
+                    3
+                })
+            },
+            colour,
+        );
+        let out = blend(&whole(w, h), &px, &sec, (w, h), 3, &whole(w, h));
+        let at = |x: u32, y: u32| i32::from(out.rgb[3 * (y * w + x) as usize]);
+        for x in 28..40 {
+            for y in 0..h - 1 {
+                let step = (at(x, y + 1) - at(x, y)).abs();
+                assert!(step <= 2, "({x}, {y}): image 3's stripes step {step}");
+            }
+        }
     }
 
     #[test]

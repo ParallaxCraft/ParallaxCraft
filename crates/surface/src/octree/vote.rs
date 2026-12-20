@@ -13,7 +13,10 @@
 //! and 1.5 bands, or not at all (`inside` 0), and down to `inside_seen` edges in a cell that a map
 //! sees through, whose first bin holds `inside_backed` of nearer inside votes, or where the deeper
 //! votes weigh `inside_many` together (the deeper votes held apart until every map voted).
-//! Weights: `front_weight` down to `front_until` bands behind the surface, `behind_weight` deeper. Counts saturate. The maps vote in their
+//! Weights: `front_weight` down to `front_until` bands behind the surface, `behind_weight` deeper,
+//! each × the map's distance weight in the histogram (its pixel at the cell against the scene's
+//! median footprint, `distance_weight`: a nearer map measures more precisely; not on the deeper
+//! inside votes, which count maps). Counts saturate. The maps vote in their
 //! stable order, so the sums do not depend on threads. Each cell also counts the maps that agree
 //! with it, whose surface lies within its reach (the band, or the cell's edge where that is more)
 //! of its centre along the ray, and the maps that see through it, whose surface lies further
@@ -615,11 +618,38 @@ fn vote_reference(
         params.front_weight * (1u32 << level.min(2)) as f32
     } else {
         params.behind_weight
-    } * fade;
+    } * fade
+        * distance_factor(params, xc.z / focal);
     add_vote(hist, t, weight, params.saturation);
     if t.abs() <= 1.0 {
         seen.band = seen.band.saturating_add(1);
     }
+}
+
+/// The median over `maps` of each map's median pixel (its median depth over its focal length):
+/// a footprint for [`OctreeParams::footprint`] where no plan gives one (tests and trials).
+pub fn median_pixel(maps: &[DepthImage]) -> f64 {
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(0.0)
+    };
+    median(
+        maps.iter()
+            .map(|m| {
+                let depth = median(m.depth.iter().filter(|d| **d > 0.0).map(|d| f64::from(*d)).collect());
+                depth / (m.view.fx * m.view.fy).sqrt()
+            })
+            .collect(),
+    )
+}
+
+/// The distance weight of a map's vote whose pixel at the cell is `pixel` (model units):
+/// (footprint / pixel)^`distance_weight`, clamped to [1/8, 8] ([`OctreeParams::distance_weight`]).
+fn distance_factor(params: &OctreeParams, pixel: f64) -> f32 {
+    if params.distance_weight <= 0.0 || params.footprint <= 0.0 || pixel <= 0.0 {
+        return 1.0;
+    }
+    (params.footprint / pixel).powf(params.distance_weight).clamp(0.125, 8.0) as f32
 }
 
 /// Where a cell lies for a map's inside vote, at `t` bands of `band` in front of the map's surface:
@@ -696,10 +726,11 @@ fn vote_one(
         return;
     }
     let fade = fade as f32;
+    let dw = distance_factor(params, f0);
     let sat = params.saturation;
     if t > 1.0 {
         let last = &mut hist[BINS - 1];
-        *last = (*last + params.front_weight * fade).min(sat);
+        *last = (*last + params.front_weight * fade * dw).min(sat);
         return;
     }
     // Behind the band: inside, down to `inside` cell edges and 1.5 bands (none when 0).
@@ -711,7 +742,8 @@ fn vote_one(
         }
         Behind::Out => return,
     }
-    let weight = if t >= -params.front_until { params.front_weight } else { params.behind_weight } * fade;
+    let weight =
+        if t >= -params.front_until { params.front_weight } else { params.behind_weight } * fade * dw;
     let in_band = t >= -1.0;
     add_vote(hist, t, weight, sat);
     if in_band {
@@ -1015,6 +1047,79 @@ mod tests {
             }
         }
         assert!(more > 0, "no cell took the deeper inside votes of many maps");
+        Ok(())
+    }
+
+    /// The distance weight (pxc-vnaz): three cameras at z = 0 measure a plane at z = 4 0.3 too deep
+    /// (within their band), one at z = 2.5 measures it right. With every map alike the far maps pull
+    /// the zero level toward their depth; with the weight on, the near map's finer pixels hold it at
+    /// the plane. The zero level is read on a column of cells of 4 finest edges (where the far maps'
+    /// pixels vote) through the plane's centre, from the weighted mean of each cell's bins. Catches
+    /// a weight that does not follow the pixel.
+    #[test]
+    fn nearer_maps_outweigh_far_maps_with_the_distance_weight() -> Result<(), String> {
+        use parallaxcraft_mvs::testkit::TestCamera;
+
+        use crate::tests::truth_map;
+
+        let mut scene = plane(4.0, 0.0, 3);
+        scene.volume = VolumeBox::axis_aligned([-0.5, -0.5, 3.5], [0.5, 0.5, 4.5]);
+        let dp = DepthParams::default();
+        let mut images: Vec<DepthImage> =
+            maps(&scene, &dp)?.iter().map(|t| DepthImage::of_samples(&t.map)).collect();
+        for m in &mut images {
+            m.depth.iter_mut().filter(|d| **d > 0.0).for_each(|d| *d += 0.3);
+        }
+        {
+            let c = Vector3::new(0.0, 0.0, 2.5);
+            let cam = TestCamera::look_at(c, c + Vector3::z(), Vector3::new(0.0, -1.0, 0.0), 40.0, 48, 36);
+            images.push(DepthImage::of_samples(&truth_map(&scene, &cam, &dp)?.map));
+        }
+        let off = OctreeParams { distance_weight: 0.0, footprint: 0.06, ..OctreeParams::default() };
+        let header = CandidatesHeader {
+            frame: frame(),
+            work_volume: scene.volume,
+            resolution: 0.05,
+            kernel: "test".into(),
+            params: BTreeMap::new(),
+            rejected: 0,
+            voxels: None,
+            pieces: None,
+        };
+        let p = Prepared::new(&images, header, &off, &|| false).map_err(|e| e.to_string())?;
+        let pyramids: Vec<Pyramid> = images.iter().map(|m| Pyramid::new(m, true)).collect();
+        let centres = centres();
+        // A column of cells of 4 finest edges through the plane's centre, from z = 3.6 to 4.6.
+        let level = p.fine.depth - 2;
+        let g0 = p.lattice.to_lattice(&Vector3::new(0.0, 0.0, 3.6)) / 4.0;
+        let steps = (1.0 / (4.0 * p.lattice.cell)).ceil() as u32;
+        let keys: Vec<u64> =
+            (0..steps).map(|i| key(level, [g0.x as u32, g0.y as u32, g0.z as u32 + i])).collect();
+        let zero = |params: &OctreeParams| -> Result<f64, String> {
+            let votes = vote_keys(&keys, p.fine.depth, &p.lattice, &images, &pyramids, params, &|| false)
+                .map_err(|_| "cancelled".to_string())?;
+            let column: Vec<(f64, f64)> = keys
+                .iter()
+                .zip(&votes.hist)
+                .filter_map(|(k, h)| {
+                    let g = corner(*k, p.fine.depth).map(|c| f64::from(c) + 2.0);
+                    let total: f32 = h.iter().sum();
+                    let mean = h.iter().zip(&centres).map(|(c, t)| c * t).sum::<f32>() / total;
+                    (total > 0.0).then(|| (p.lattice.to_internal(&Vector3::from(g)).z, f64::from(mean)))
+                })
+                .collect();
+            column
+                .windows(2)
+                .find(|w| w[0].1 > 0.0 && w[1].1 <= 0.0)
+                .map(|w| w[0].0 + (w[1].0 - w[0].0) * w[0].1 / (w[0].1 - w[1].1))
+                .ok_or_else(|| format!("no zero level on the column {column:?}"))
+        };
+        let alike = zero(&off)?;
+        let weighted = zero(&OctreeParams { distance_weight: 2.0, ..off })?;
+        assert!(
+            alike > 4.15 && (weighted - 4.0).abs() < 0.7 * (alike - 4.0).abs(),
+            "zero level {weighted} with the distance weight, {alike} with every map alike (plane at 4)"
+        );
         Ok(())
     }
 }

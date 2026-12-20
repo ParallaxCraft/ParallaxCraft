@@ -252,9 +252,9 @@ struct VoteRules {
     inside_seen: f32,       // deeper inside votes, counted only where a map sees through (fold)
     inside_backed: f32,     // or where the first bin holds at least this much (0: off)
     inside_many: f32,       // or where they weigh at least this much together (0: off)
+    distance_weight: f32,   // a vote x (footprint / pixel)^this, clamped to [1/8, 8] (0: off)
+    footprint: f32,         // the scene's median footprint, model units (0: off)
     pad0: f32,
-    pad1: f32,
-    pad2: f32,
 }
 
 @group(0) @binding(11) var<uniform> map: MapView;
@@ -394,6 +394,10 @@ fn vote(@builtin(global_invocation_id) id: vec3<u32>) {
         weight = votes.front_weight * f32(1u << min(level, 2u));
     }
     weight *= fade;
+    // The distance weight: a nearer map measures the place more precisely (vote.rs distance_factor).
+    if (votes.distance_weight > 0.0 && votes.footprint > 0.0) {
+        weight *= clamp(pow(votes.footprint * map.focal.w / x.z, votes.distance_weight), 0.125, 8.0);
+    }
     let pos = (clamp(t, -1.0, 1.0) + 1.0) / 2.0 * f32(BINS - 1u);
     let lo = min(u32(pos), BINS - 1u);
     let part = pos - f32(lo);

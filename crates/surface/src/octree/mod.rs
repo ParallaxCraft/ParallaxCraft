@@ -188,6 +188,12 @@ pub struct OctreeParams {
     /// The fade of a vote from a pixel larger than the cell: 0.71 pixel over the cell's
     /// circumradius from `fade[0]` (full) to `fade[1]` (none).
     pub fade: [f64; 2],
+    /// A map's vote in a cell's histogram counts × (F / p)^`distance_weight`, clamped to [1/8, 8],
+    /// with p its pixel at the cell (the distance over the focal length) and F the scene's median
+    /// footprint ([`OctreeParams::footprint`]): a nearer map measures the place more precisely. Its
+    /// deeper inside votes, which `inside_many` counts as maps, keep their weight. 0: every map
+    /// alike.
+    pub distance_weight: f64,
     /// The largest count of a bin.
     pub saturation: f32,
     pub lambda_tv: f32,
@@ -239,6 +245,9 @@ pub struct OctreeParams {
     /// The most leaves (about 200 bytes each while solving): none by default, the task's memory
     /// declaration is what the runner admits; a smaller limit in tests.
     pub max_cells: u64,
+    /// The scene's median footprint (model units) that [`OctreeParams::distance_weight`] measures a
+    /// map's pixel against: the plan's (a value of the input, not a setting); 0: no distance weight.
+    pub footprint: f64,
 }
 
 impl Default for OctreeParams {
@@ -369,6 +378,16 @@ impl Default for OctreeParams {
             own_votes: true,
             start_zero: true,
             fade: [1.3, 1.7],
+            // pxc-vnaz: off. Measured (near-fixed acc/comp within 2 by area; checker board area RMS):
+            // gopro-415 0.7857/0.8051 at 0, 0.8143/0.8313 at 1 (pixel form; sample radius 0.8103/
+            // 0.8268); phone-28 level (0.8372/0.8798 at 0, 0.8373/0.8803 at 1); but phone-42-checker
+            // board 0.3699 mm at 0, 0.3724 at 0.5, 0.3737 at 0.75, 0.3748 at 1, and the C8 checker
+            // error may never get worse. pxc-vey8: the board's near maps are not more precise in mm
+            // (their matching error in pixels is 2-5x the far maps'); with the weight clamped at 1
+            // (far maps lowered only) the board holds (0.3695 at 1, 0.3690 at 2, phone-28 level) but
+            // gopro's gain goes (0.7862/0.8050 at 1): it needs the nearest maps raised. Next: a
+            // per-sample precision from C5 (pxc-9nb9).
+            distance_weight: 0.0,
             saturation: 254.0,
             lambda_tv: 1.0,
             // phone-28 with the rest at inside 2: 0.05 gives 49.38 / 0.973, 0.03 50.27 / 0.967,
@@ -470,6 +489,7 @@ impl Default for OctreeParams {
             speck_slack: 0.25,
             speck_sides: 2,
             max_cells: u64::MAX,
+            footprint: 0.0,
         }
     }
 }
@@ -518,6 +538,8 @@ impl OctreeParams {
             self.inside_seen,
             self.inside_backed,
             self.inside_many,
+            self.distance_weight,
+            self.footprint,
             f64::from(self.normalise),
             self.speck_volume,
             self.speck_reach,
@@ -565,6 +587,7 @@ impl OctreeParams {
                 "depth_quantile" => p.depth_quantile = v.parse().map_err(|e| bad(&e))?,
                 "vote_rule" => p.vote_rule = v.parse().map_err(|e| bad(&e))?,
                 "vote_radius" => p.vote_radius = v.parse().map_err(|e| bad(&e))?,
+                "distance_weight" => p.distance_weight = v.parse().map_err(|e| bad(&e))?,
                 "own_votes" => p.own_votes = v.parse().map_err(|e| bad(&e))?,
                 "start_zero" => p.start_zero = v.parse().map_err(|e| bad(&e))?,
                 "inside" => p.inside = v.parse().map_err(|e| bad(&e))?,
@@ -628,6 +651,10 @@ impl OctreeParams {
             if self.inside_many > 0.0 {
                 m.insert("octree.inside_many".into(), num(self.inside_many));
             }
+        }
+        // Absent: every map's vote alike.
+        if self.distance_weight > 0.0 {
+            m.insert("octree.distance_weight".into(), num(self.distance_weight));
         }
         m.insert("octree.normalise".into(), num(f64::from(self.normalise)));
         m.insert("octree.trim_rings".into(), self.trim_rings.to_string());

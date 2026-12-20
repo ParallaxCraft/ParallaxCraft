@@ -273,9 +273,9 @@ mod tests {
     #[test]
     fn the_octree_kernel_dispatches_on_the_noop_device() -> Result<(), String> {
         let runner = parallaxcraft_gpu::runner::noop().ok_or("wgpu's noop device opens")?;
-        let params = super::check::octree_params();
         for (case, chunk) in [(0, 64), (0, 1 << 20), (4, 1 << 20)] {
             let (maps, header) = super::check::octree_input(case)?;
+            let params = super::check::octree_params_of(&maps);
             let prepared =
                 crate::octree::Prepared::new(&maps, header, &params, &|| false).map_err(|e| e.to_string())?;
             let job = super::octree::Job::new(&prepared, chunk).map_err(|e| e.to_string())?;

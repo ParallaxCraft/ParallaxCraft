@@ -880,7 +880,9 @@ pub fn depth_check(run: &RunOutput, truth: &BoardTruth) -> Measured {
             let rot_t = view.pose.rotation.inverse();
             let centre = view.centre();
             let (mut quad_n, mut valid_n, mut map_err, mut map_signed) = (0u64, 0u64, Vec::new(), Vec::new());
-            let mut map_normal = Vec::new();
+            let (mut map_normal, mut map_pixel, mut map_incidence) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut map_px, mut map_angle) = (Vec::new(), Vec::new());
+            let focal = (view.fx * view.fy).sqrt();
             for y in y0..=y1 {
                 for x in x0..=x1 {
                     let (xf, yf) = (f64::from(x), f64::from(y));
@@ -906,6 +908,10 @@ pub fn depth_check(run: &RunOutput, truth: &BoardTruth) -> Measured {
                     let deg = (rot_t * nm).dot(&n).abs().min(1.0).acos().to_degrees();
                     map_normal.push(deg);
                     normal_deg.push(deg);
+                    // The map's pixel on the board (mm) and its ray's angle to the board normal, against
+                    // its error: whether a nearer or a less grazing map measures the board better.
+                    map_pixel.push(z_true / focal * u);
+                    map_incidence.push((n.dot(&dir).abs() / dir.norm()).min(1.0).acos().to_degrees());
                     let (got, want) = (centre + dir * z, centre + dir * z_true);
                     let shifts: Vec<f64> = neighbours
                         .iter()
@@ -916,7 +922,17 @@ pub fn depth_check(run: &RunOutput, truth: &BoardTruth) -> Measured {
                         })
                         .collect();
                     if !shifts.is_empty() {
-                        err_px.push(quantile(&sorted(shifts), 0.5));
+                        let px = quantile(&sorted(shifts), 0.5);
+                        err_px.push(px);
+                        map_px.push(px);
+                    }
+                    // The triangulation angle at the board point to the map's neighbours (median).
+                    let angles: Vec<f64> = neighbours
+                        .iter()
+                        .map(|nv| (centre - want).angle(&(nv.centre() - want)).to_degrees())
+                        .collect();
+                    if !angles.is_empty() {
+                        map_angle.push(quantile(&sorted(angles), 0.5));
                     }
                 }
             }
@@ -934,6 +950,16 @@ pub fn depth_check(run: &RunOutput, truth: &BoardTruth) -> Measured {
                 // average away between maps.
                 v.insert(format!("map.{label}.bias_mm"), quantile(&sorted(map_signed), 0.5));
                 v.insert(format!("map.{label}.normal_deg_p50"), quantile(&sorted(map_normal), 0.5));
+                v.insert(format!("map.{label}.pixel_mm_p50"), quantile(&sorted(map_pixel), 0.5));
+                v.insert(format!("map.{label}.incidence_deg_p50"), quantile(&sorted(map_incidence), 0.5));
+                if !map_px.is_empty() {
+                    let px = sorted(map_px);
+                    v.insert(format!("map.{label}.error_px_p50"), quantile(&px, 0.5));
+                    v.insert(format!("map.{label}.error_px_p90"), quantile(&px, 0.9));
+                }
+                if !map_angle.is_empty() {
+                    v.insert(format!("map.{label}.angle_deg_p50"), quantile(&sorted(map_angle), 0.5));
+                }
             }
         }
         let (err_mm, signed_mm, err_px) = (sorted(err_mm), sorted(signed_mm), sorted(err_px));

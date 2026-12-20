@@ -262,6 +262,8 @@ fn run_d(
         pieces: None,
     };
     let maps: Vec<_> = views.iter().map(|t| crate::octree::vote::DepthImage::of_samples(&t.map)).collect();
+    // The footprint of the distance weight, which the stage takes from its plan.
+    let op = &OctreeParams { footprint: crate::octree::vote::median_pixel(&maps), ..*op };
     let (c, report) = fuse(&maps, header, op, &|| false).map_err(|e| e.to_string())?;
     let lattice = Lattice::new(case.scene.volume, case.voxel, (1 << 19) - 1).map_err(|e| e.to_string())?;
     let meshes = details

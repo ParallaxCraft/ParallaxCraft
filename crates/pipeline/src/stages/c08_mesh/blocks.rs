@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     PARAM_GPU_MEMORY, PARAM_MEMORY, STAT_GPU_SOLVE_US, STAT_GPU_VOTES_US, STAT_MAPS_US, STAT_OCTREE_US,
     SurfacePlan, candidate_values, count_us, item_owners, kind_info, load_plan, map_head, octree_params,
-    plan_is_octree, put, with_ring, wrong_input,
+    octree_params_of, plan_is_octree, put, with_ring, wrong_input,
 };
 use crate::stage::{PlannedTask, StageError, StageInputs};
 use crate::task::{KindInfo, TaskEnv, TaskFailure, TaskInput, TaskKind};
@@ -564,7 +564,7 @@ impl TaskKind for CubesTask {
 
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
         let plan = checked_plan(env, input)?;
-        let op = octree_params();
+        let op = octree_params_of(&plan);
         let node = node_param(&input.params, "node")?;
         let frame = CubeFrame::new(&plan.volume, &op, node).map_err(TaskFailure::from)?;
         let items = items_param(&input.params)?;
@@ -668,7 +668,7 @@ impl TaskKind for SolveTask {
 
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
         let plan = checked_plan(env, input)?;
-        let op = octree_params();
+        let op = octree_params_of(&plan);
         let node = node_param(&input.params, "node")?;
         let depth = node_param(&input.params, "depth")? as u32;
         if depth == 0 || depth > frame_depth(&op) {
@@ -803,7 +803,7 @@ impl TaskKind for MeshTask {
 
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
         let plan = checked_plan(env, input)?;
-        let op = octree_params();
+        let op = octree_params_of(&plan);
         let node = node_param(&input.params, "node")?;
         let depth = node_param(&input.params, "depth")? as u32;
         let own = block::node_box(node, depth);
@@ -886,7 +886,7 @@ impl TaskKind for DualTask {
 
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
         let plan = checked_plan(env, input)?;
-        let op = octree_params();
+        let op = octree_params_of(&plan);
         let depth = node_param(&input.params, "depth")? as u32;
         // The parts side by side (all are held for the join), in their order.
         let read: Vec<_> =
