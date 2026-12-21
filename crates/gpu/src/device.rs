@@ -259,11 +259,154 @@ pub struct Opened {
     pub fallback: Option<String>,
 }
 
-/// The adapters of this node, as `wgpu` adapters and as plain data.
+/// The adapters of this node, as `wgpu` adapters and as plain data. A backend whose device
+/// failed to open earlier in this process is not enumerated again: its entries are the ones
+/// listed when it failed ([`Quarantine`]).
 pub fn list() -> Result<(Vec<wgpu::Adapter>, Vec<Candidate>), DeviceError> {
     let instance = craft_gpu_device::native_instance()
         .map_err(|e| DeviceError::Open { device: "the GPU instance".into(), error: e.to_string() })?;
-    Ok(craft_gpu_device::list(&instance, None))
+    let backends = quarantine().enumerated(wgpu::Backends::all());
+    let fresh = pollster::block_on(instance.enumerate_adapters(backends))
+        .into_iter()
+        .map(|a| {
+            let c = Candidate::of(&a, None);
+            (a, c)
+        })
+        .collect();
+    Ok(quarantine().listing(fresh))
+}
+
+/// The backends whose device failed to open in this process, and the adapters they listed then
+/// (pxc-9bxl). After a driver reset on Windows, NVIDIA's Vulkan driver fails every device open
+/// with "Parent device is lost"; after the fallback to DirectX 12 the process ended inside that
+/// Vulkan driver (`nvoglv64.dll`, 0xc0000005), where no Rust error handling runs. The likeliest
+/// call into it: doctor's second look at the adapter list, which enumerated Vulkan again (the
+/// release before the fallback never called the driver after the failed open, and ended
+/// cleanly). So once a backend fails to open a device, this
+/// process never calls its driver again: listings do not enumerate it, an open on it is refused
+/// with the first error, and its adapters are kept rather than dropped.
+///
+/// The whole backend, not only the device that failed: the driver of a backend is one library
+/// for all its GPUs, and its state after the failure is unknown. Any open failure counts, not
+/// only a lost device: the adapter met the baseline before the open, so the driver itself failed
+/// (wgpu gives the reason only as text). The process cannot recover a backend in place; a new
+/// process lists it again.
+#[derive(Debug)]
+pub struct Quarantine<A> {
+    /// Each failed backend and the first error of its open.
+    failed: Vec<(wgpu::Backend, String)>,
+    /// The adapters the failed backends listed when they failed, in their listed order.
+    kept: Vec<(A, Candidate)>,
+}
+
+impl<A> Quarantine<A> {
+    /// No backend failed.
+    pub const fn new() -> Self {
+        Self { failed: Vec::new(), kept: Vec::new() }
+    }
+
+    /// The backends of `all` that a listing enumerates: all but the failed ones.
+    pub fn enumerated(&self, all: wgpu::Backends) -> wgpu::Backends {
+        self.failed.iter().fold(all, |b, (f, _)| b.difference(wgpu::Backends::from(*f)))
+    }
+
+    /// Why an open through `backend` is refused without calling its driver; `None` when it has
+    /// not failed.
+    pub fn refused(&self, backend: wgpu::Backend) -> Option<&str> {
+        self.failed.iter().find(|(f, _)| *f == backend).map(|(_, why)| why.as_str())
+    }
+
+    /// Records that `backend` failed to open a device, with `why`, and keeps the entries of
+    /// that backend from `listed` (the listing the open was chosen from) for the rest of the
+    /// process. A backend already failed keeps its first error and entries.
+    pub fn fail(
+        &mut self,
+        backend: wgpu::Backend,
+        why: String,
+        listed: impl IntoIterator<Item = (A, Candidate)>,
+    ) {
+        if self.refused(backend).is_some() {
+            return;
+        }
+        self.failed.push((backend, why));
+        self.kept.extend(listed.into_iter().filter(|(_, c)| c.backend == backend));
+    }
+
+    /// A listing from the entries `fresh` just enumerated and the kept entries of the failed
+    /// backends, in wgpu's order of backends (Vulkan, Metal, DirectX 12, OpenGL), each backend's
+    /// entries in their listed order: the same list, and so the same choice, as before the
+    /// failure. A fresh entry of a failed backend (it failed while the listing ran) gives way to
+    /// the kept ones.
+    pub fn listing(&self, fresh: Vec<(A, Candidate)>) -> (Vec<A>, Vec<Candidate>)
+    where
+        A: Clone,
+    {
+        let rank = |b: wgpu::Backend| match b {
+            wgpu::Backend::Vulkan => 0,
+            wgpu::Backend::Metal => 1,
+            wgpu::Backend::Dx12 => 2,
+            wgpu::Backend::Gl => 3,
+            _ => 4,
+        };
+        let mut all: Vec<(A, Candidate)> =
+            fresh.into_iter().filter(|(_, c)| self.refused(c.backend).is_none()).collect();
+        all.extend(self.kept.iter().cloned());
+        all.sort_by_key(|(_, c)| rank(c.backend));
+        all.into_iter().unzip()
+    }
+
+    /// Opens entry `index` of the listing (`adapters`, `candidates`) with `open`, unless its
+    /// backend has failed: then the open is refused with the first error, and `open` (the call
+    /// into the driver) is not made. When `open` fails, the backend is recorded as failed with
+    /// the listing's entries of it. A device below the baseline is not a driver failure.
+    pub fn guarded<T>(
+        lock: &std::sync::Mutex<Self>,
+        adapters: &[A],
+        candidates: &[Candidate],
+        index: usize,
+        open: impl FnOnce(&A, &Candidate) -> Result<T, DeviceError>,
+    ) -> Result<T, DeviceError>
+    where
+        A: Clone,
+    {
+        let held = || lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (Some(adapter), Some(candidate)) = (adapters.get(index), candidates.get(index)) else {
+            return Err(DeviceError::NoUsableGpu { seen: Vec::new() });
+        };
+        let device = AdapterInfo::of(candidate).line();
+        if let Some(why) = held().refused(candidate.backend) {
+            return Err(DeviceError::Open {
+                device,
+                error: format!(
+                    "{why} (an earlier open in this process; its driver is not called again until a new process)"
+                ),
+            });
+        }
+        // The lock is not held while the driver opens the device, which can take seconds.
+        let opened = open(adapter, candidate);
+        if let Err(DeviceError::Open { error, .. }) = &opened {
+            held().fail(
+                candidate.backend,
+                error.clone(),
+                adapters.iter().cloned().zip(candidates.iter().cloned()),
+            );
+        }
+        opened
+    }
+}
+
+impl<A> Default for Quarantine<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// This process's [`Quarantine`]. A static is never dropped, so the kept adapters of a failed
+/// backend live until the process ends: on purpose, no call into that driver to release them.
+static QUARANTINE: std::sync::Mutex<Quarantine<wgpu::Adapter>> = std::sync::Mutex::new(Quarantine::new());
+
+fn quarantine() -> std::sync::MutexGuard<'static, Quarantine<wgpu::Adapter>> {
+    QUARANTINE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Opens the device that `setting` names on this node.
@@ -290,9 +433,12 @@ pub fn open(setting: &GpuSetting) -> Result<Opened, DeviceError> {
     };
     let infos: Vec<AdapterInfo> = candidates.iter().map(AdapterInfo::of).collect();
     let order = open_order(&candidates, setting, index);
-    let (mut opened, fallback) = open_first(&infos, &order, |i| match (adapters.get(i), infos.get(i)) {
-        (Some(adapter), Some(info)) => open_on(adapter, info.clone(), start),
-        _ => Err(DeviceError::NoUsableGpu { seen: Vec::new() }),
+    // A backend that fails is not called again in this process (pxc-9bxl): the next entry of
+    // the order opens with nothing of it used again.
+    let (mut opened, fallback) = open_first(&infos, &order, |i| {
+        Quarantine::guarded(&QUARANTINE, &adapters, &candidates, i, |adapter, candidate| {
+            open_on(adapter, AdapterInfo::of(candidate), start)
+        })
     })?;
     opened.fallback = fallback;
     Ok(opened)
@@ -466,7 +612,8 @@ pub fn memory_budget(info: &AdapterInfo, system: u64) -> u64 {
 #[cfg(any(test, feature = "noop"))]
 pub mod cases {
     use super::{
-        AdapterInfo, Candidate, Choice, DeviceError, DeviceType, GpuSetting, choose, open_first, open_order,
+        AdapterInfo, Candidate, Choice, DeviceError, DeviceType, GpuSetting, Quarantine, choose, open_first,
+        open_order,
     };
     use wgpu::Backend as WgpuBackend;
 
@@ -605,14 +752,10 @@ pub mod cases {
         );
     }
 
-    /// A backend of the chosen device that fails to open (pxc-7xw2: on the Windows station,
-    /// after a driver reset, every Vulkan open fails with "Parent device is lost" while DirectX
-    /// 12 works): the open goes on to the same GPU's other backend, never to another GPU or a
-    /// software adapter, and says so; the run's slot pins the backend that opened, and a pinned
-    /// setting chooses that backend alone and has no fallback. When every backend fails, the
-    /// error names each.
-    pub fn a_backend_that_fails_to_open_falls_back_to_the_other() {
-        let station = vec![
+    /// The Windows station of pxc-7xw2: WARP, the 5070 Ti through Vulkan, DirectX 12 and OpenGL,
+    /// and a second GPU with Vulkan only.
+    fn station() -> Vec<Candidate> {
+        vec![
             candidate("Microsoft Basic Render Driver", WgpuBackend::Dx12, DeviceType::Cpu, 0x1414, ""),
             candidate(
                 "NVIDIA GeForce RTX 5070 Ti",
@@ -636,7 +779,17 @@ pub mod cases {
                 0x10de,
                 "0000:02:00.0",
             ),
-        ];
+        ]
+    }
+
+    /// A backend of the chosen device that fails to open (pxc-7xw2: on the Windows station,
+    /// after a driver reset, every Vulkan open fails with "Parent device is lost" while DirectX
+    /// 12 works): the open goes on to the same GPU's other backend, never to another GPU or a
+    /// software adapter, and says so; the run's slot pins the backend that opened, and a pinned
+    /// setting chooses that backend alone and has no fallback. When every backend fails, the
+    /// error names each.
+    pub fn a_backend_that_fails_to_open_falls_back_to_the_other() {
+        let station = station();
         let infos: Vec<AdapterInfo> = station.iter().map(AdapterInfo::of).collect();
         // The station's case: the 5070 Ti through Vulkan is chosen, then its DirectX 12 entry.
         assert_eq!(choose(&station, &GpuSetting::Auto), Choice::Device(1));
@@ -670,5 +823,81 @@ pub mod cases {
         assert_eq!(open_order(&station, &by_id, 1), vec![1, 2]);
         // A GPU with one compute backend has nothing to fall back to.
         assert_eq!(open_order(&station, &GpuSetting::Device("pci:0000:02:00.0".into()), 4), vec![4]);
+    }
+
+    /// A backend that failed to open a device is not called again in this process (pxc-9bxl:
+    /// on the Windows station, after the Vulkan open failed and DirectX 12 opened, doctor listed
+    /// the adapters again and the process ended inside the Vulkan driver). After the failure a
+    /// listing does not enumerate that backend and still gives the same entries (its kept
+    /// ones), so the choice is the same; opening again refuses that backend without calling its
+    /// driver and opens the other. A device below the baseline is no driver failure.
+    pub fn a_backend_that_failed_is_not_called_again() {
+        use std::cell::RefCell;
+        use std::sync::Mutex;
+        // The adapters are the entries' places in the station's own list.
+        let station = station();
+        let enumerate = |q: &Mutex<Quarantine<usize>>| {
+            let backends = q.lock().map_or(wgpu::Backends::empty(), |q| q.enumerated(wgpu::Backends::all()));
+            let fresh: Vec<(usize, Candidate)> = station
+                .iter()
+                .cloned()
+                .enumerate()
+                .filter(|(_, c)| backends.contains(wgpu::Backends::from(c.backend)))
+                .collect();
+            (backends, q.lock().map(|q| q.listing(fresh)).unwrap_or_default())
+        };
+        let quarantine = Mutex::new(Quarantine::new());
+        let calls = RefCell::new(Vec::new());
+        let driver = |adapter: &usize, c: &Candidate| {
+            calls.borrow_mut().push(*adapter);
+            if c.backend == WgpuBackend::Vulkan {
+                Err(DeviceError::Open { device: c.name.clone(), error: "Parent device is lost".into() })
+            } else {
+                Ok(*adapter)
+            }
+        };
+        let open = |q: &Mutex<Quarantine<usize>>| {
+            let (_, (adapters, candidates)) = enumerate(q);
+            let infos: Vec<AdapterInfo> = candidates.iter().map(AdapterInfo::of).collect();
+            let Choice::Device(index) = choose(&candidates, &GpuSetting::Auto) else {
+                return (candidates, Err(DeviceError::Off));
+            };
+            let order = open_order(&candidates, &GpuSetting::Auto, index);
+            let opened =
+                open_first(&infos, &order, |i| Quarantine::guarded(q, &adapters, &candidates, i, driver));
+            (candidates, opened)
+        };
+
+        let (before, first) = open(&quarantine);
+        // The 5070 Ti through Vulkan (place 1) failed, through DirectX 12 (place 2) it opened.
+        assert!(
+            matches!(&first, Ok((2, Some(notice))) if notice.contains("through vulkan: Parent device is lost")),
+            "{first:?}"
+        );
+        assert_eq!(*calls.borrow(), vec![1, 2]);
+        let (backends, _) = enumerate(&quarantine);
+        assert!(!backends.contains(wgpu::Backends::VULKAN), "{backends:?}");
+        assert!(backends.contains(wgpu::Backends::DX12 | wgpu::Backends::GL), "{backends:?}");
+
+        // Doctor's second look and a second open: the same list, Vulkan refused unopened.
+        let (after, second) = open(&quarantine);
+        assert_eq!(after, before);
+        assert!(
+            matches!(&second, Ok((2, Some(notice))) if notice.contains("Parent device is lost (an earlier open in this process")),
+            "{second:?}"
+        );
+        assert_eq!(*calls.borrow(), vec![1, 2, 2], "the Vulkan driver was called again");
+        // The other GPU's Vulkan entry is refused too: one driver for all GPUs of the backend.
+        let (adapters, candidates) = enumerate(&quarantine).1;
+        let other = candidates.iter().position(|c| c.name.contains("4060")).unwrap_or(usize::MAX);
+        assert!(Quarantine::guarded(&quarantine, &adapters, &candidates, other, driver).is_err());
+        assert_eq!(calls.borrow().len(), 3);
+
+        let below = Mutex::new(Quarantine::new());
+        let short = |_: &usize, c: &Candidate| {
+            Err::<usize, _>(DeviceError::BelowBaseline { device: c.name.clone(), shortfalls: Vec::new() })
+        };
+        assert!(Quarantine::guarded(&below, &adapters, &candidates, 0, short).is_err());
+        assert!(below.lock().is_ok_and(|q| q.enumerated(wgpu::Backends::all()) == wgpu::Backends::all()));
     }
 }

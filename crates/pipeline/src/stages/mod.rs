@@ -215,13 +215,15 @@ mod gpu_kernels_match_cpu_reference {
 
     /// The device cases: a named device that is not present is refused with the device list, a
     /// software adapter is not a GPU, `auto` takes a discrete GPU first, a list chooses each of
-    /// its devices or is refused, a backend that fails to open falls back to the same GPU's other.
+    /// its devices or is refused, a backend that fails to open falls back to the same GPU's other
+    /// and is not called again in the process.
     #[test]
     fn device_choice() {
         parallaxcraft_gpu::device::cases::a_named_device_is_found_or_refused_with_the_list();
         parallaxcraft_gpu::device::cases::auto_takes_a_real_gpu_discrete_first();
         parallaxcraft_gpu::device::cases::a_device_list_chooses_each_or_is_refused();
         parallaxcraft_gpu::device::cases::a_backend_that_fails_to_open_falls_back_to_the_other();
+        parallaxcraft_gpu::device::cases::a_backend_that_failed_is_not_called_again();
     }
 
     /// Every depth kernel dispatches on the noop device in each concurrency mode: one runner with
