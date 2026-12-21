@@ -334,10 +334,20 @@ fn warm_gpu(setting: &str) -> Result<(Arc<GpuRunner>, Option<Duration>), TaskFai
     parallaxcraft_pipeline::stages::forget_kept();
     let parsed: GpuSetting = setting
         .parse()
-        .map_err(|e: parallaxcraft_gpu::setting::BadSetting| TaskFailure::DeviceLost(e.to_string()))?;
+        .map_err(|e: parallaxcraft_gpu::setting::BadSetting| TaskFailure::DeviceUnavailable(e.to_string()))?;
     let opening = Instant::now();
     let _open = tracing::info_span!("gpu.open").entered();
-    let runner = Arc::new(GpuRunner::open(&parsed).map_err(|e| TaskFailure::DeviceLost(e.to_string()))?);
+    // The run's check found the device when the run started: a runner that cannot open it now
+    // is in a state of its own (pxc-i42u: on Windows a DirectX 12 listing leaves out a GPU whose
+    // test device its driver refuses in this process). The worker retires the runner on this end
+    // ([`retires_runner`]): the next attempt opens the device in a new process.
+    let runner = Arc::new(GpuRunner::open(&parsed).map_err(|e| {
+        TaskFailure::DeviceUnavailable(format!(
+            "{e} (in runner process {}; the run found the device when it started, a new runner process opens it \
+             again)",
+            std::process::id()
+        ))
+    })?);
     let opened = opening.elapsed();
     if let Some(fallback) = runner.fallback() {
         tracing::warn!(setting, "{fallback}");
@@ -714,6 +724,7 @@ fn run_task_with(
                 TaskFailure::Unrepresentable(_) => "unrepresentable",
                 TaskFailure::Cancelled => "cancelled",
                 TaskFailure::DeviceLost(_) => "device_lost",
+                TaskFailure::DeviceUnavailable(_) => "device_unavailable",
             };
             match e {
                 TaskFailure::Error { code, detail } => failure(class, &code, detail),
@@ -748,7 +759,10 @@ pub fn attempt_end(outcome: Outcome) -> AttemptEnd {
         Outcome::Failure { class, code, detail } => match class.as_str() {
             "resource" => AttemptEnd::Resource { class: ResourceClass::TaskSized, detail, used: None },
             // The same variant again, on a device opened anew (plans/fv/jobs.md §4.3).
-            "device_lost" => AttemptEnd::Resource { class: ResourceClass::NodeSide, detail, used: None },
+            // The runner could not open the device: the same, in a new runner process.
+            "device_lost" | "device_unavailable" => {
+                AttemptEnd::Resource { class: ResourceClass::NodeSide, detail, used: None }
+            }
             "source_changed" => {
                 AttemptEnd::Blocked { reason: BlockReason::SourceChanged, detail, damaged: None }
             }
@@ -2040,6 +2054,14 @@ impl Worker {
                     runners[index].busy = busy;
                     continue;
                 }
+                if retires_runner(&finished.end) {
+                    eprintln!(
+                        "worker: runner {} lost its GPU or could not open it: it is retired, the next GPU attempt \
+                         opens the device in a new runner",
+                        runners[index].child.id()
+                    );
+                    runners[index].input = None;
+                }
             }
             if let Mode::Threads { cancels, tasks } = &self.mode {
                 if let Ok(mut c) = cancels.lock() {
@@ -2064,6 +2086,16 @@ impl Worker {
             return Waited::Finished(finished);
         }
     }
+}
+
+/// Whether a runner whose attempt ended with `end` is retired (pxc-i42u): a node-side end from
+/// a runner (its device was lost, or it could not open it) leaves the process in a state of its
+/// own: the driver can refuse a new device there while the old one lives on in it (a DirectX 12
+/// device is one per adapter and process), and a backend that failed is not called again in it
+/// ([`parallaxcraft_gpu::device::Quarantine`]). Kept warm, it would fail each GPU attempt it
+/// gets; a new runner opens the device anew (plans/fv/jobs.md §4.3).
+fn retires_runner(end: &AttemptEnd) -> bool {
+    matches!(end, AttemptEnd::Resource { class: ResourceClass::NodeSide, .. })
 }
 
 /// A runner process before its handshake.

@@ -263,9 +263,14 @@ pub struct Opened {
 /// failed to open earlier in this process is not enumerated again: its entries are the ones
 /// listed when it failed ([`Quarantine`]).
 pub fn list() -> Result<(Vec<wgpu::Adapter>, Vec<Candidate>), DeviceError> {
+    list_of(wgpu::Backends::all())
+}
+
+/// [`list`] through `backends` only: the drivers of the others are not asked for their adapters.
+fn list_of(backends: wgpu::Backends) -> Result<(Vec<wgpu::Adapter>, Vec<Candidate>), DeviceError> {
     let instance = craft_gpu_device::native_instance()
         .map_err(|e| DeviceError::Open { device: "the GPU instance".into(), error: e.to_string() })?;
-    let backends = quarantine().enumerated(wgpu::Backends::all());
+    let backends = quarantine().enumerated(backends);
     let fresh = pollster::block_on(instance.enumerate_adapters(backends))
         .into_iter()
         .map(|a| {
@@ -415,7 +420,10 @@ pub fn open(setting: &GpuSetting) -> Result<Opened, DeviceError> {
     if !setting.allows_gpu() {
         return Err(DeviceError::Off);
     }
-    let (adapters, candidates) = list()?;
+    // A setting that pins a backend lists that backend alone (pxc-i42u): every runner process of
+    // a run opens its slot's device so, and never asks another driver (on the Windows station the
+    // Vulkan driver of the GPU fails while DirectX 12 works).
+    let (adapters, candidates) = list_of(listed_backends(setting))?;
     let index = match choose(&candidates, setting) {
         Choice::Device(index) => index,
         Choice::Devices(_) => {
@@ -442,6 +450,21 @@ pub fn open(setting: &GpuSetting) -> Result<Opened, DeviceError> {
     })?;
     opened.fallback = fallback;
     Ok(opened)
+}
+
+/// The backends [`open`] lists for `setting`: the one a device name pins (`<device>@dx12`), else
+/// all of them.
+pub fn listed_backends(setting: &GpuSetting) -> wgpu::Backends {
+    let pinned = match setting {
+        GpuSetting::Device(name) => pinned_backend(name).1,
+        _ => None,
+    };
+    match pinned {
+        Some("vulkan") => wgpu::Backends::VULKAN,
+        Some("dx12") => wgpu::Backends::DX12,
+        Some("metal") => wgpu::Backends::METAL,
+        _ => wgpu::Backends::all(),
+    }
 }
 
 /// The adapters [`open`] tries for the choice `index`, in order: the chosen one, then one entry
@@ -612,8 +635,8 @@ pub fn memory_budget(info: &AdapterInfo, system: u64) -> u64 {
 #[cfg(any(test, feature = "noop"))]
 pub mod cases {
     use super::{
-        AdapterInfo, Candidate, Choice, DeviceError, DeviceType, GpuSetting, Quarantine, choose, open_first,
-        open_order,
+        AdapterInfo, Candidate, Choice, DeviceError, DeviceType, GpuSetting, Quarantine, choose,
+        listed_backends, open_first, open_order,
     };
     use wgpu::Backend as WgpuBackend;
 
@@ -816,9 +839,20 @@ pub mod cases {
         let pinned = GpuSetting::Device(infos[2].pinned());
         assert_eq!(choose(&station, &pinned), Choice::Device(2));
         assert_eq!(open_order(&station, &pinned, 2), vec![2]);
+        // Its open lists that backend alone (pxc-i42u: a runner never asks the other driver) and
+        // chooses the same entry there.
+        assert_eq!(listed_backends(&pinned), wgpu::Backends::DX12);
+        let dx12: Vec<Candidate> =
+            station.iter().filter(|c| c.backend == WgpuBackend::Dx12).cloned().collect();
+        assert!(
+            matches!(choose(&dx12, &pinned), Choice::Device(i) if AdapterInfo::of(&dx12[i]) == infos[2]),
+            "{:?}",
+            choose(&dx12, &pinned)
+        );
         let vulkan = GpuSetting::Device("NVIDIA GeForce RTX 5070 Ti@vulkan".into());
         assert_eq!(choose(&station, &vulkan), Choice::Device(1));
         let by_id = GpuSetting::Device("pci:0000:01:00.0".into());
+        assert_eq!(listed_backends(&by_id), wgpu::Backends::all());
         assert_eq!(choose(&station, &by_id), Choice::Device(1));
         assert_eq!(open_order(&station, &by_id, 1), vec![1, 2]);
         // A GPU with one compute backend has nothing to fall back to.

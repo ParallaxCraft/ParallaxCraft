@@ -282,3 +282,82 @@ fn a_runner_that_keeps_memory_does_not_run_the_next_attempt() {
         assert!(peaks.iter().any(|&p| p >= keep) && peaks.iter().any(|&p| p < keep), "{peaks:?}");
     }
 }
+
+/// A runner that cannot open the run's GPU is retired (pxc-i42u: on the Windows station one
+/// runner's DirectX 12 listing lost the GPU that the run had opened, and that runner, kept warm,
+/// failed every GPU attempt it got for the rest of the run): each GPU attempt after such an end
+/// runs in a new runner process, its end says the GPU could not be opened (not that it was lost),
+/// and the task commits on the CPU when every try fails. The run's GPU slot names a device no
+/// runner can open; nothing opens a device.
+#[test]
+fn a_runner_that_cannot_open_the_gpu_is_retired() {
+    use parallaxcraft_engine::gpu::{GpuOffer, GpuSlotOffer};
+    use parallaxcraft_gpu::budget::{Budget, Source};
+    use parallaxcraft_gpu::device::AdapterInfo;
+    use parallaxcraft_jobs::{AttemptEnd, CPU_PROFILE, JobStatus, ResourceClass};
+    use parallaxcraft_types::Resources;
+    let tmp = tempfile::tempdir().unwrap();
+    let execution = Execution::Processes {
+        command: RunnerCommand {
+            program: env!("CARGO_BIN_EXE_parallaxcraft-cli").into(),
+            args: vec!["runner".into()],
+        },
+        slots: 1,
+        gpu: Some(GpuSetting::Auto),
+        runners: RunnerPool::default(),
+    };
+    let mut h = parallaxcraft_engine::harness::StageHarness::with_execution(tmp.path(), execution).unwrap();
+    h.engine_mut().set_scratch(None);
+    h.set_admission(Admission {
+        budget: Resources::cpu(1, 1 << 30, 1 << 30),
+        record: Some(tmp.path().join("data/workstation/reservations.toml")),
+        gpus: Vec::new(),
+    });
+    let device = AdapterInfo {
+        id: "pci:ffff:ff:1f.7".into(),
+        name: "Absent GPU".into(),
+        backend: "dx12".into(),
+        kind: "discrete".into(),
+        vendor: 0x10de,
+        device: 0x2c05,
+        driver: String::new(),
+    };
+    let budget = Budget { bytes: 1 << 30, source: Source::Setting, probed: None };
+    h.engine_mut().set_gpu_offer(Some(GpuOffer {
+        setting: GpuSetting::Auto,
+        device: Some(device.clone()),
+        memory: budget.bytes,
+        slots: vec![GpuSlotOffer { device, memory: budget.bytes, budget }],
+        budget: Some(budget),
+        kernels: [format!("{}/gpu", parallaxcraft_gpu::reduce::KERNEL_ID)].into(),
+        self_test: None,
+        notices: Vec::new(),
+    }));
+    let job = h.start_with_params("t.gpu", &[], None, &[("w", "64"), ("h", "48")]).unwrap();
+    let state = h.finish(job).unwrap();
+    assert_eq!(state.status(), JobStatus::Ok, "{:?}", state.pause);
+    let task = state.tasks.values().next().unwrap();
+    let commit = task.commit.as_ref().unwrap();
+    assert_eq!(task.spec.profile_of(commit.variant), CPU_PROFILE);
+    // The runner process of each GPU attempt, from its end.
+    let pids: Vec<&str> = state
+        .attempts
+        .values()
+        .filter(|a| task.spec.profile_of(a.variant) != CPU_PROFILE)
+        .map(|a| match &a.end {
+            Some(AttemptEnd::Resource { class: ResourceClass::NodeSide, detail, .. })
+                if detail.starts_with("the GPU could not be opened") =>
+            {
+                let (_, rest) = detail.split_once("in runner process ").unwrap_or_default();
+                rest.split(';').next().unwrap_or_default()
+            }
+            other => panic!("not a failed open: {other:?}"),
+        })
+        .collect();
+    let mut distinct = pids.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert!(pids.len() >= 2 && distinct.len() == pids.len(), "one runner process for each try: {pids:?}");
+    let ran_on = h.engine().report(job).stages.first().and_then(|s| s.ran_on.clone()).unwrap_or_default();
+    assert!(ran_on.starts_with("cpu: the GPU could not be opened"), "{ran_on}");
+}

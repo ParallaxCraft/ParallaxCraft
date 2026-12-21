@@ -147,6 +147,8 @@ pub struct Engine {
     resolved: Option<Resolved>,
     /// Tests only: the `gpu` setting of tasks in threads ([`Engine::set_gpu_in_threads`]).
     threads_gpu: Option<GpuSetting>,
+    /// Tests only: the GPU offer of its runs instead of this node's ([`Engine::set_gpu_offer`]).
+    given_offer: Option<Arc<gpu::GpuOffer>>,
     /// Where its worker reads the machine's memory now (tests: a given machine).
     machine: parallaxcraft_worker::MachineWatch,
     /// The scratch cache of its worker (decoded photos, views, the surface index); `None`: none.
@@ -249,6 +251,7 @@ impl Engine {
             gpu_offer: None,
             resolved: None,
             threads_gpu: None,
+            given_offer: None,
             machine: parallaxcraft_worker::MachineWatch::default(),
             scratch,
             store_budget: None,
@@ -313,6 +316,12 @@ impl Engine {
     /// tasks in threads never do, so no test of the gate opens a device.
     pub fn set_gpu_in_threads(&mut self, setting: Option<GpuSetting>) {
         self.threads_gpu = setting;
+    }
+
+    /// Tests only: a run whose setting allows a GPU plans with `offer` instead of probing this
+    /// node's GPU (a GPU slot whose device the runners cannot open, with no device opened here).
+    pub fn set_gpu_offer(&mut self, offer: Option<gpu::GpuOffer>) {
+        self.given_offer = offer.map(Arc::new);
     }
 
     /// The time of the last job that this engine ran, as its meter estimated it at the first look
@@ -858,7 +867,8 @@ impl Engine {
             missing.push(e.to_string());
             setting = GpuSetting::Off;
         }
-        let offer = (setting.allows_gpu() && gpu::job_has_gpu_kernels(state)).then(|| gpu::offer(&setting));
+        let offer = (setting.allows_gpu() && gpu::job_has_gpu_kernels(state))
+            .then(|| self.given_offer.clone().unwrap_or_else(|| gpu::offer(&setting)));
         let gpu_memory =
             offer.as_ref().and_then(|o| o.device.as_ref().map(|d| (o.memory, d.kind == "integrated")));
         let gpu_slots: Vec<parallaxcraft_worker::GpuSlot> =
@@ -1104,6 +1114,7 @@ impl Engine {
         twin.admission = self.admission.clone();
         twin.rights = self.rights.clone();
         twin.threads_gpu = self.threads_gpu.clone();
+        twin.given_offer = self.given_offer.clone();
         twin.machine = self.machine.clone();
         twin.scratch = self.scratch.clone();
         twin.store_budget = self.store_budget;

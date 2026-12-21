@@ -331,6 +331,7 @@ pub fn slots_source() -> String {
 /// their tasks count, since a task of another kind (C5's plan) is CPU work by design, not a
 /// fallback.
 pub fn ran_on(job: &JobState, tasks: &[&TaskState], gpu_kinds: &[&str]) -> Option<String> {
+    use parallaxcraft_pipeline::task::DEVICE_UNAVAILABLE;
     let on_gpu = |t: &TaskState, v: u32| t.spec.profile_of(v) != CPU_PROFILE;
     let counted = |t: &TaskState| gpu_kinds.is_empty() || gpu_kinds.contains(&t.spec.kind.as_str());
     let committed: Vec<(&TaskState, u32)> = tasks
@@ -386,6 +387,12 @@ pub fn ran_on(job: &JobState, tasks: &[&TaskState], gpu_kinds: &[&str]) -> Optio
                     match &a.end {
                         Some(AttemptEnd::Resource { class: ResourceClass::TaskSized, detail, .. }) => {
                             end("the GPU ran out of memory or the work passed its limits", detail);
+                        }
+                        // A runner that could not open the run's GPU is no lost device (pxc-i42u).
+                        Some(AttemptEnd::Resource { class: ResourceClass::NodeSide, detail, .. })
+                            if detail.contains(DEVICE_UNAVAILABLE) =>
+                        {
+                            end(DEVICE_UNAVAILABLE, detail);
                         }
                         Some(AttemptEnd::Resource { class: ResourceClass::NodeSide, detail, .. }) => {
                             end("the GPU device was lost", detail);

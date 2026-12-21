@@ -116,7 +116,14 @@ pub enum TaskFailure {
     /// same variant again on a new device (plans/fv/jobs.md §4.3).
     #[error("the GPU device was lost: {0}")]
     DeviceLost(String),
+    /// The runner could not open the run's GPU, which the run's check found when it started
+    /// (pxc-i42u): a node-side end like [`TaskFailure::DeviceLost`], told apart in the report.
+    #[error("{DEVICE_UNAVAILABLE}: {0}")]
+    DeviceUnavailable(String),
 }
+
+/// How the detail of [`TaskFailure::DeviceUnavailable`] starts.
+pub const DEVICE_UNAVAILABLE: &str = "the GPU could not be opened";
 
 impl From<parallaxcraft_gpu::GpuError> for TaskFailure {
     /// Out of memory and work past the device limits move the task to its next variant; a lost
