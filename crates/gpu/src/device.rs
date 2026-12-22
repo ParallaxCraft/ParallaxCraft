@@ -267,19 +267,51 @@ pub fn list() -> Result<(Vec<wgpu::Adapter>, Vec<Candidate>), DeviceError> {
 }
 
 /// [`list`] through `backends` only: the drivers of the others are not asked for their adapters.
+/// DirectX 12 is enumerated before the others, once per process ([`enumeration_passes`],
+/// [`DX12_LISTED`]).
 fn list_of(backends: wgpu::Backends) -> Result<(Vec<wgpu::Adapter>, Vec<Candidate>), DeviceError> {
     let instance = craft_gpu_device::native_instance()
         .map_err(|e| DeviceError::Open { device: "the GPU instance".into(), error: e.to_string() })?;
-    let backends = quarantine().enumerated(backends);
-    let fresh = pollster::block_on(instance.enumerate_adapters(backends))
-        .into_iter()
-        .map(|a| {
-            let c = Candidate::of(&a, None);
-            (a, c)
-        })
-        .collect();
+    let enumerate = |pass: wgpu::Backends| -> Vec<(wgpu::Adapter, Candidate)> {
+        pollster::block_on(instance.enumerate_adapters(pass))
+            .into_iter()
+            .map(|a| {
+                let c = Candidate::of(&a, None);
+                (a, c)
+            })
+            .collect()
+    };
+    let mut fresh = Vec::new();
+    for pass in enumeration_passes(quarantine().enumerated(backends)) {
+        if pass == wgpu::Backends::DX12 {
+            fresh.extend(DX12_LISTED.get_or_init(|| enumerate(pass)).iter().cloned());
+        } else {
+            fresh.extend(enumerate(pass));
+        }
+    }
     Ok(quarantine().listing(fresh))
 }
+
+/// The calls a listing of `backends` makes into the drivers, in order: DirectX 12 first, then
+/// the others (pxc-krvt). wgpu lists a DirectX 12 adapter only after a test device on it opens;
+/// on the Windows station, with NVIDIA's Vulkan driver in its lost state, that test fails once
+/// Vulkan has listed its adapters in the process (**inferred**: a listing of both had no DirectX
+/// 12 entry for the GPU, a DirectX 12 listing alone had it), and the fallback of [`open_order`]
+/// had nothing to open. The listing's order, and so the choice, stays wgpu's
+/// ([`Quarantine::listing`]).
+pub fn enumeration_passes(backends: wgpu::Backends) -> Vec<wgpu::Backends> {
+    [backends & wgpu::Backends::DX12, backends.difference(wgpu::Backends::DX12)]
+        .into_iter()
+        .filter(|pass| !pass.is_empty())
+        .collect()
+}
+
+/// This process's DirectX 12 adapters, listed by its first listing that asks for them and kept
+/// for the rest of the process. Each holds the device of wgpu's listing test, which its open
+/// uses, so a later listing or open does not need a new device after Vulkan has been called
+/// (see [`enumeration_passes`]). A process lists the adapters it starts with: a device lost on
+/// one fails its open ([`Quarantine`]), and a new process lists again (pxc-i42u).
+static DX12_LISTED: std::sync::OnceLock<Vec<(wgpu::Adapter, Candidate)>> = std::sync::OnceLock::new();
 
 /// The backends whose device failed to open in this process, and the adapters they listed then
 /// (pxc-9bxl). After a driver reset on Windows, NVIDIA's Vulkan driver fails every device open
@@ -636,7 +668,7 @@ pub fn memory_budget(info: &AdapterInfo, system: u64) -> u64 {
 pub mod cases {
     use super::{
         AdapterInfo, Candidate, Choice, DeviceError, DeviceType, GpuSetting, Quarantine, choose,
-        listed_backends, open_first, open_order,
+        enumeration_passes, listed_backends, open_first, open_order,
     };
     use wgpu::Backend as WgpuBackend;
 
@@ -842,6 +874,12 @@ pub mod cases {
         // Its open lists that backend alone (pxc-i42u: a runner never asks the other driver) and
         // chooses the same entry there.
         assert_eq!(listed_backends(&pinned), wgpu::Backends::DX12);
+        // A listing of every backend asks DirectX 12 before Vulkan (pxc-krvt: after the Vulkan
+        // listing the GPU's DirectX 12 entry was missing).
+        let passes = enumeration_passes(wgpu::Backends::all());
+        assert_eq!(passes.first(), Some(&wgpu::Backends::DX12), "{passes:?}");
+        assert_eq!(passes.iter().fold(wgpu::Backends::empty(), |a, &p| a | p), wgpu::Backends::all());
+        assert_eq!(enumeration_passes(wgpu::Backends::VULKAN), vec![wgpu::Backends::VULKAN]);
         let dx12: Vec<Candidate> =
             station.iter().filter(|c| c.backend == WgpuBackend::Dx12).cloned().collect();
         assert!(
