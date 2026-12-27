@@ -179,7 +179,10 @@ fn colmap(name: &str, bytes: &[u8], put: &mut impl FnMut(&str, f64)) -> Result<(
     let numbers = |l: &str, from: usize| -> Result<Vec<f64>, String> {
         l.split_whitespace()
             .skip(from)
-            .map(|w| w.parse::<f64>().map_err(|_| format!("{w:?} is not a number")))
+            .map(|w| {
+                let v = w.parse::<f64>().map_err(|_| format!("{w:?} is not a number"))?;
+                if v.is_finite() { Ok(v) } else { Err(format!("{w:?} is not finite")) }
+            })
             .collect()
     };
     match name {
@@ -222,7 +225,6 @@ fn colmap(name: &str, bytes: &[u8], put: &mut impl FnMut(&str, f64)) -> Result<(
                 if v.len() < 7 || (v.len() - 7) % 2 != 0 {
                     return Err("a point line is not X Y Z R G B ERROR and pairs".into());
                 }
-                finite3([v[0], v[1], v[2]])?;
                 put("colmap.points", 1.0);
                 put("colmap.track_entries", ((v.len() - 7) / 2) as f64);
             }
@@ -252,4 +254,35 @@ fn world_file(bytes: &[u8], put: &mut impl FnMut(&str, f64)) -> Result<(), Strin
     }
     put("world.files", 1.0);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Counts, colmap};
+
+    #[test]
+    fn colmap_rejects_non_finite_numbers() {
+        for (name, row) in [
+            ("cameras.txt", "1 PINHOLE 640 480 NaN 500 320 240"),
+            ("images.txt", "1 NaN 0 0 0 0 0 0 1 a.jpg\n\n"),
+            ("images.txt", "1 1 0 0 0 -inf 0 0 1 a.jpg\n\n"),
+            ("images.txt", "1 1 0 0 0 0 0 0 1 a.jpg\n320 inf -1"),
+            ("points3D.txt", "1 NaN 2 3 10 20 30 0.1 1 0 2 0"),
+            ("points3D.txt", "1 1 2 3 10 20 30 1e999 1 0 2 0"),
+        ] {
+            assert!(colmap(name, row.as_bytes(), &mut |_, _| {}).is_err(), "{name} accepted {row:?}");
+        }
+    }
+
+    #[test]
+    fn colmap_counts_only_observations_linked_to_a_point() {
+        let mut counts = Counts::new();
+        let rows = b"1 1 0 0 0 -2.5 0 0 1 a.jpg\n320 240 -1 10 20 7\n";
+        let result = colmap("images.txt", rows, &mut |key, n| {
+            counts.insert(key.to_owned(), n);
+        });
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(counts["colmap.images"], 1.0);
+        assert_eq!(counts["colmap.observations"], 1.0);
+    }
 }
