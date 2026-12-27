@@ -95,6 +95,8 @@
 //!   (and is `unrepresentable` if only the encoder finds it), never written as `.gltf`. The keys
 //!   of these settings appear in the side files only when a setting is not its default, so the
 //!   bytes of a default export do not change.
+//! - glTF material: one for every primitive, `metallicFactor` 0 and the other defaults. A primitive
+//!   without one is a metal (glTF 2.0 §3.9.6), which a viewer may show far too dark.
 //! - Every image, the smaller copy included, is encoded in bounded memory from blocks of rows
 //!   (formats §7.2 "Staged export"): PNG and TIFF into parts that an assembly frames
 //!   ([`stream`]), a JPEG into its spilled symbols that an assembly codes with the image's
@@ -163,7 +165,7 @@ impl ExportTransform {
 
 /// The version of the format profile of this crate: the bytes of every writer follow from the
 /// request and this number. It is an input of the cache key of the encoding tasks.
-pub const PROFILE_VERSION: u32 = 1;
+pub const PROFILE_VERSION: u32 = 2;
 
 /// Value of a no-data pixel in a mask file.
 pub const MASK_NO_DATA: u8 = 0;
