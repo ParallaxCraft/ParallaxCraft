@@ -120,6 +120,7 @@ use crate::task::{
 };
 mod runs;
 
+use crate::text::decode_text;
 use crate::workflow::{
     DEFAULT_PAIR_BUDGET, DEFAULT_PAIR_NEIGHBOURS, DEFAULT_PAIR_RESCUE, DEFAULT_TIE_POINT_LIMIT,
     DETECTION_SIZE, FEATURE_LIMIT, FEATURE_LIMIT_PER_MPX, GUIDED_MATCHING, LOCAL_CONTRAST, MASK_KEYPOINTS,
@@ -193,11 +194,12 @@ fn pairs_of_file(path: &Path, inventory: &Inventory) -> Result<Vec<[ImageId; 2]>
     use std::io::Read;
     let bad = |m: String| StageError::Invalid(format!("{PAIRS_FILE} {}: {m}", path.display()));
     let file = std::fs::File::open(path).map_err(|e| bad(e.to_string()))?;
-    let mut text = String::new();
-    file.take(MAX_PAIRS_FILE_BYTES + 1).read_to_string(&mut text).map_err(|e| bad(e.to_string()))?;
-    if text.len() as u64 > MAX_PAIRS_FILE_BYTES {
+    let mut bytes = Vec::new();
+    file.take(MAX_PAIRS_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| bad(e.to_string()))?;
+    if bytes.len() as u64 > MAX_PAIRS_FILE_BYTES {
         return Err(bad(format!("more than {MAX_PAIRS_FILE_BYTES} bytes")));
     }
+    let text = decode_text(&bytes).map_err(|e| bad(e.to_string()))?;
     parse_pairs(&text, |label| inventory.images.iter().find(|i| i.label == label).map(|i| i.id)).map_err(bad)
 }
 

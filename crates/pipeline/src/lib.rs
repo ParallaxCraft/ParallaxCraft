@@ -10,6 +10,7 @@
 //! `parallaxcraft-pipeline`; plans/plan.md §4.3).
 //!
 //! - [`info`]: the static description of the 13 MVP stages (step kind, reads, output).
+//! - [`text`]: the text of a file that the user gives, in the encodings that programs save.
 //! - [`workflow`]: the typed workflow model (D21), its strict TOML front end and its one
 //!   validation.
 //! - With the feature `adapters` (the execution adapters, with layer 2 dependencies):
@@ -37,6 +38,7 @@
 //! and never writes outside the store.
 
 pub mod info;
+pub mod text;
 pub mod workflow;
 
 #[cfg(feature = "adapters")]

@@ -147,6 +147,28 @@ fn the_cli_carries_the_view_state_from_call_to_call() {
     assert_eq!(hidden["state"]["products"], json!([]));
 }
 
+/// A result that Windows PowerShell 5.1 saved is a state file as it is: `>` writes UTF-16 and
+/// `Out-File -Encoding utf8` UTF-8, each with a byte order mark.
+#[test]
+fn a_state_file_saved_by_windows_powershell_is_read() {
+    let (tmp, project, _, surface) = view_project();
+    let p = project_arg(&project);
+    let (code, shown) = cli(&["view", "show", p, &surface]);
+    assert_eq!(code, 0, "{shown:#}");
+    let text = shown.to_string();
+    let utf16 = text.encode_utf16().flat_map(u16::to_le_bytes);
+    let saved: [(&str, Vec<u8>); 2] = [
+        ("redirected.json", [0xFF, 0xFE].into_iter().chain(utf16).collect()),
+        ("utf8.json", [b"\xEF\xBB\xBF", text.as_bytes()].concat()),
+    ];
+    for (name, bytes) in saved {
+        let file = tmp.path().join(name);
+        std::fs::write(&file, bytes).unwrap();
+        let (code, read) = cli(&["view", "state", p, "--state", file.to_str().unwrap()]);
+        assert_eq!((code, &read["state"]), (0, &shown["state"]), "{name}: {read:#}");
+    }
+}
+
 /// An MCP session keeps its own view of the project: it shows the surface and the tie points of
 /// the orientation (both in the frame of component 0, so drawn together), frames them, and
 /// renders a PNG that something is drawn on; a later call without a state finds the view as it
