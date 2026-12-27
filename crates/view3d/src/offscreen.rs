@@ -281,7 +281,8 @@ mod tests {
     }
 
     /// A section cut facing the view hides the points between the eye and its plane and keeps
-    /// those behind it; the box and handles (small geometry) are never cut.
+    /// those behind it; the box and handles (small geometry) are never cut. The same on the GPU and
+    /// on a software adapter.
     #[test]
     fn a_section_cut_hides_the_points_in_front_of_its_plane() {
         let (front, back) = ([250, 40, 40, 255], [40, 250, 40, 255]);
@@ -297,15 +298,17 @@ mod tests {
         let composition = Composition { drawn: vec![&cloud as &dyn Layer], held_back: Vec::new() };
         let camera =
             ViewCamera { eye: [0.0, 0.0, 10.0], target: [0.0, 0.0, 2.5], up: [0.0, 1.0, 0.0], fov_deg: 90.0 };
-        let draw = |cut| {
-            render(&composition, &camera, (cut, SurfaceDisplay::Plain), 128, 128, false)
-                .unwrap_or_else(|e| panic!("{e}"))
-        };
-        let whole = draw(None);
-        assert!(count(&whole, front) > 300 && count(&whole, back) > 300);
-        let cut = draw(CutPlane::facing(&camera));
-        assert_eq!(count(&cut, front), 0, "the points in front of the plane are hidden");
-        assert!(count(&cut, back) > 300, "those behind it are kept");
+        for software in [false, true] {
+            let draw = |cut| {
+                render(&composition, &camera, (cut, SurfaceDisplay::Plain), 128, 128, software)
+                    .unwrap_or_else(|e| panic!("{e}"))
+            };
+            let whole = draw(None);
+            assert!(count(&whole, front) > 300 && count(&whole, back) > 300);
+            let cut = draw(CutPlane::facing(&camera));
+            assert_eq!(count(&cut, front), 0, "the points in front of the plane are hidden: {}", cut.adapter);
+            assert!(count(&cut, back) > 300, "those behind it are kept");
+        }
     }
 
     /// The inside view: from a camera inside a closed box of faces, every pixel shows an inner
@@ -344,7 +347,8 @@ mod tests {
     /// The display modes of a surface (app subplan §6.6): plain draws each face in its vertex
     /// colour; shaded lights it from the camera with its vertex normals, so the part that faces
     /// the eye is brighter than the slope and none is brighter than its colour; wire darkens the
-    /// edges of the faces in front, and a dense surface hidden behind them changes no pixel.
+    /// edges of the faces in front, and a dense surface hidden behind them changes no pixel. The same
+    /// on the GPU and on a software adapter.
     #[test]
     fn a_surface_draws_plain_shaded_and_wire() {
         let colour = [200, 160, 120, 255];
@@ -374,10 +378,6 @@ mod tests {
         let back = Cloud(shown("g"), vec![Geometry::plain(Topology::Triangles, grid).with_normals()]);
         let camera =
             ViewCamera { eye: [0.0, 0.0, 10.0], target: [0.0; 3], up: [0.0, 1.0, 0.0], fov_deg: 90.0 };
-        let draw = |layers: Vec<&dyn Layer>, mode| {
-            let composition = Composition { drawn: layers, held_back: Vec::new() };
-            render(&composition, &camera, (None, mode), 128, 128, false).unwrap_or_else(|e| panic!("{e}"))
-        };
         let px = |image: &Image, col: usize, row: usize| {
             let at = (row * 128 + col) * 4;
             [image.rgba[at], image.rgba[at + 1], image.rgba[at + 2], image.rgba[at + 3]]
@@ -389,20 +389,34 @@ mod tests {
                 .map(|(c, r)| px(image, c, r))
                 .collect()
         };
-        let plain = draw(vec![&front, &back], SurfaceDisplay::Plain);
-        assert!(inside(&plain).iter().all(|p| *p == colour), "plain: the vertex colour, unlit");
-        let shaded = draw(vec![&front, &back], SurfaceDisplay::Shaded);
-        let (flat, slope) = (px(&shaded, 43, 64), px(&shaded, 80, 64));
-        assert!(flat[0] > slope[0] + 20, "the part toward the eye is brighter: {flat:?} {slope:?}");
-        assert!(
-            inside(&shaded).iter().all(|p| (0..3).all(|i| p[i] <= colour[i])),
-            "never brighter than its colour"
-        );
-        let alone = draw(vec![&front], SurfaceDisplay::Wire);
-        let over = draw(vec![&front, &back], SurfaceDisplay::Wire);
-        let dark = inside(&alone).iter().filter(|p| p[0] < 100).count();
-        assert!(dark > 20, "the edges of the roof are drawn: {dark} dark pixels");
-        assert!(inside(&alone).iter().filter(|p| **p == colour).count() > 600, "the faces keep their colour");
-        assert_eq!(inside(&alone), inside(&over), "no hidden edge shows through");
+        for software in [false, true] {
+            let draw = |layers: Vec<&dyn Layer>, mode| {
+                let composition = Composition { drawn: layers, held_back: Vec::new() };
+                render(&composition, &camera, (None, mode), 128, 128, software)
+                    .unwrap_or_else(|e| panic!("{e}"))
+            };
+            let plain = draw(vec![&front, &back], SurfaceDisplay::Plain);
+            assert!(inside(&plain).iter().all(|p| *p == colour), "plain: the vertex colour, unlit");
+            let shaded = draw(vec![&front, &back], SurfaceDisplay::Shaded);
+            let (flat, slope) = (px(&shaded, 43, 64), px(&shaded, 80, 64));
+            assert!(
+                flat[0] > slope[0] + 20,
+                "the part toward the eye is brighter: {flat:?} {slope:?}, {}",
+                shaded.adapter
+            );
+            assert!(
+                inside(&shaded).iter().all(|p| (0..3).all(|i| p[i] <= colour[i])),
+                "never brighter than its colour"
+            );
+            let alone = draw(vec![&front], SurfaceDisplay::Wire);
+            let over = draw(vec![&front, &back], SurfaceDisplay::Wire);
+            let dark = inside(&alone).iter().filter(|p| p[0] < 100).count();
+            assert!(dark > 20, "the edges of the roof are drawn: {dark} dark pixels");
+            assert!(
+                inside(&alone).iter().filter(|p| **p == colour).count() > 600,
+                "the faces keep their colour"
+            );
+            assert_eq!(inside(&alone), inside(&over), "no hidden edge shows through");
+        }
     }
 }
