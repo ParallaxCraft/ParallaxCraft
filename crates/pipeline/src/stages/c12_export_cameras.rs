@@ -103,8 +103,8 @@ use crate::task::{KindInfo, TaskEnv, TaskFailure, TaskInput, TaskKind};
 /// The version of the kinds of this stage: the method and checks of `parallaxcraft-formats`
 /// (`camera`, with its format profile) and of this adapter (4: the outputs of the undistorted
 /// mode declare the artifacts they name, pxc-tqf8; 5: the tie points have their photo colours,
-/// pxc-o83tz).
-pub const KERNEL_VERSION: u32 = 5;
+/// pxc-o83tz; 6: its plan refuses names that differ only in case).
+pub const KERNEL_VERSION: u32 = 6;
 
 /// The largest photo that the hash check reads.
 const MAX_PHOTO_BYTES: u64 = 1 << 31;

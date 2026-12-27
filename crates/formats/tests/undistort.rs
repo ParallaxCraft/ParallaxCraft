@@ -7,7 +7,6 @@
 use nalgebra::{Matrix3, Quaternion, Rotation3, UnitQuaternion, Vector2, Vector3};
 use parallaxcraft_camera::pinhole::Pixels;
 use parallaxcraft_camera::{Camera, CameraModel as _, PinholeView, PrincipalPoint};
-use parallaxcraft_formats::ExportTransform;
 use parallaxcraft_formats::camera::{
     ColmapEncoding, ExportPoint, Observation, SensorCalibration, read_colmap,
 };
@@ -16,6 +15,7 @@ use parallaxcraft_formats::undistort::{
     self as und, Assignment, Coverage, ImageFileFormat, PhysicalImage, UndistortedExport, ViewSettings,
     ViewsMode,
 };
+use parallaxcraft_formats::{ExportError, ExportTransform};
 use parallaxcraft_types::sensor::{CameraModelKind, FrameTerms};
 use parallaxcraft_types::{ContentHash, FrameStatus, ImageId, LocalId, Pose, SensorId};
 
@@ -397,4 +397,26 @@ fn fisheye_views_cover_the_photo_and_removed_observations_are_counted() {
     let k = 3;
     let c = coverage(&cropped, k, None);
     assert!(c.uncovered > 0, "one cropped view of a wide fisheye leaves pixels out: {c:?}");
+}
+
+/// Two names that differ only in the case of their letters are one file on Windows and on most
+/// Macs, so the plan refuses them on every system: the mask of the photo `wall` and the image of
+/// the photo `wall.MASK`.
+#[test]
+fn names_that_differ_only_in_case_are_refused() {
+    let mut e = scene(ViewsMode::Cover).export;
+    e.images.truncate(2);
+    let photos = [(ImageId(11), "wall"), (ImageId(12), "wall.MASK")];
+    for (image, stem) in e.images.iter_mut().zip(und::stems(&photos)) {
+        let view = &mut image.views[0];
+        (view.name, view.mask) = und::view_names(&stem, &view.face, view.tile, true, ImageFileFormat::Png);
+    }
+    assert_eq!(
+        (e.images[0].views[0].mask.as_str(), e.images[1].views[0].name.as_str()),
+        ("wall.mask.png", "wall.MASK.png")
+    );
+    let Err(ExportError::Refused(reason)) = und::file_names(&e) else {
+        panic!("one file would replace the other")
+    };
+    assert!(reason.contains("wall.mask.png") && reason.contains("wall.MASK.png"), "{reason}");
 }
