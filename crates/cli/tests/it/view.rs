@@ -100,7 +100,8 @@ fn distance(camera: &serde_json::Value) -> f64 {
 /// A CLI call takes the view state of the last call's result and gives the new one: a surface
 /// shown by the start of its header is framed (the target at the centre of its 4 × 4 grid) and
 /// holds its 32 faces, an orbit keeps the target and the distance, a hide empties the view, and a
-/// product that is not in the project is refused with the state unchanged.
+/// product that is not in the project is refused with the state unchanged. The vectors of the camera
+/// and of the section cut may start with a negative number.
 #[test]
 fn the_cli_carries_the_view_state_from_call_to_call() {
     let (tmp, project, _, surface) = view_project();
@@ -145,6 +146,18 @@ fn the_cli_carries_the_view_state_from_call_to_call() {
     let (code, hidden) = cli(&["view", "hide", p, &surface, "--state", s2.to_str().unwrap()]);
     assert_eq!(code, 0, "{hidden:#}");
     assert_eq!(hidden["state"]["products"], json!([]));
+
+    let (code, set) =
+        cli(&["view", "camera", p, "--eye", "-3,2,1", "--target", "-1,0,0", "--up", "-0.5,0,1"]);
+    assert_eq!(code, 0, "{set:#}");
+    let camera = &set["state"]["camera"];
+    assert_eq!(
+        (&camera["eye"], &camera["target"], &camera["up"]),
+        (&json!([-3.0, 2.0, 1.0]), &json!([-1.0, 0.0, 0.0]), &json!([-0.5, 0.0, 1.0]))
+    );
+    let (code, cut) = cli(&["view", "cut", p, "--point", "-2,0,0", "--normal", "-1,0,0"]);
+    assert_eq!(code, 0, "{cut:#}");
+    assert_eq!(cut["state"]["cut"], json!({"point": [-2.0, 0.0, 0.0], "normal": [-1.0, 0.0, 0.0]}));
 }
 
 /// An MCP session keeps its own view of the project: it shows the surface and the tie points of
