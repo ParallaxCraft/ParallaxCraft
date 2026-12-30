@@ -16,12 +16,20 @@
 //! whatever the truth: its near-fixed rows on gopro-415 at 2 near maps (ours 0.642, its maps
 //! 0.771) are no evidence that our depths are worse there.
 //!
+//! The same surfaces under the tie-point ruler of `measure c8` ([`super::tie_ruler`], pxc-ivmi):
+//! 80 sharp ties on the board. The board's own plane has 0.713 of them within 2 cells, so the ties'
+//! errors set the ceiling, and a difference between two surfaces shows at about half its size. On
+//! 2 and 4 maps, ours less the reference's maps is +0.078 ± 0.053 by the ties and +0.147 by the
+//! board; on all maps the ties do not tell the two apart (-0.050 ± 0.069; the board +0.021, the
+//! reference mesh -0.061).
+//!
 //! Env: `PXC_PSX_FILES` (the reference .files folder), `PXC_KEPT_CHECKER` (the kept same-input
 //! folder, with `kept.json` and `project/`), `PXC_CHECKER_OUT` (the JSON written),
 //! `PXC_CHECKER_PAIRS` (default 8), `PXC_CHECKER_QUADS` (default 4), `PXC_CHECKER_ALL` (`on` or
-//! `off`, default `on`), `PXC_CHECKER_GPU` (`auto` or `off`, default `off`). C8 runs with vertex
-//! colours off (the geometry alone; a colour task hung once, pxc-ko6e). About 20 minutes on 16
-//! cores, 9 GB.
+//! `off`, default `on`), `PXC_CHECKER_KEPT` (the JSON of an earlier run on the same project: its
+//! surfaces are judged again, no depth errors and no C8), `PXC_CHECKER_GPU` (`auto` or `off`,
+//! default `off`). C8 runs with vertex colours off (the geometry alone; a colour task hung once,
+//! pxc-ko6e). About 20 minutes on 16 cores, 9 GB.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -31,17 +39,18 @@ use std::time::Instant;
 use nalgebra::Vector3;
 use parallaxcraft_artifact::depth::{DepthLevel, DepthMap, DepthView};
 use parallaxcraft_engine::harness::StageHarness;
-use parallaxcraft_pipeline::stages::c01_ingest::{Inventory, read_inventory};
-use parallaxcraft_pipeline::stages::c04_model_frame::OrientedComponent;
+use parallaxcraft_pipeline::stages::c01_ingest::read_inventory;
 use parallaxcraft_pipeline::stages::c05_depth::read_product;
 use parallaxcraft_pipeline::stages::c08_mesh::read_surface;
 use parallaxcraft_project::{OpenMode, Project};
 use parallaxcraft_store::ArtifactStore;
 use parallaxcraft_types::ContentHash;
+use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use super::measure::Mesh;
-use super::{Report, budget, component, err, load, published};
+use super::tie_ruler::{self, Tie};
+use super::{Report, Row, budget, err, load, published};
 use crate::board::{self, BoardFit, BoardTruth, COLS, ROWS, SQUARE_MM};
 
 fn env(k: &str) -> Result<String, String> {
@@ -52,29 +61,27 @@ fn env_or(k: &str, d: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| d.to_string())
 }
 
-/// The board of the reference's cameras (`c`): [`board::run_board`] on the component itself
-/// (its orientation snapshot has no review, so the product reader refuses it).
+/// The board of the reference's cameras: [`board::run_board`] on the cameras themselves (their
+/// orientation snapshot has no review, so the product reader refuses it). `ids`: the image of each
+/// photo by its name, for the cameras of the result; the board itself needs none.
 fn board_of(
-    c: &OrientedComponent,
-    inventory: &Inventory,
-    sizes: &BTreeMap<u64, (u32, u32)>,
+    r: &super::Reference,
+    ids: &BTreeMap<String, u64>,
     truth: &BoardTruth,
 ) -> Result<board::RunBoard, String> {
     let mut cameras = BTreeMap::new();
     let mut corners_of = Vec::new();
     for (stem, corners) in truth.corners.found() {
-        let Some(rec) = inventory
-            .images
-            .iter()
-            .find(|i| Path::new(&i.source.path).file_stem().and_then(|s| s.to_str()) == Some(stem))
-        else {
+        let Some(c) = r.chunk.cameras.iter().find(|c| c.enabled && c.label == stem) else { continue };
+        let Some(pose) = c.transform.as_ref().map(super::pose_of) else { continue };
+        let Some(sensor) = r.chunk.sensor(c.sensor_id) else { continue };
+        let Some(terms) = sensor.calibration.as_ref().map(|k| super::frame_terms(k).to_array()) else {
             continue;
         };
-        let Some(k) = c.images.iter().position(|i| *i == rec.id) else { continue };
-        let Some(cal) = c.calibrations.iter().find(|s| s.sensor == rec.sensor) else { continue };
-        let Some(&(width, height)) = sizes.get(&rec.id.0) else { continue };
-        let cam = board::Cam { pose: c.poses[k], terms: cal.terms.to_array(), width, height };
-        cameras.insert(rec.id.0, (stem.to_string(), cam));
+        let cam = board::Cam { pose, terms, width: sensor.width, height: sensor.height };
+        if let Some(id) = ids.get(stem) {
+            cameras.insert(*id, (stem.to_string(), cam));
+        }
         corners_of.push((stem, cam, corners));
     }
     if corners_of.len() < 2 {
@@ -336,11 +343,31 @@ impl Surf {
 /// A surface on the board: against the truth plane, the reference mesh and other surfaces
 /// (`others`, by name), each as the area share within 0.5, 1 and 2 cells; completeness of the
 /// board plane within 1 and 2 cells.
-fn surface_values(s: &Surf, fit: &BoardFit, cell: f64, rmesh: &Surf, others: &[(&str, &Surf)]) -> Value {
+fn surface_values(
+    s: &Surf,
+    fit: &BoardFit,
+    cell: f64,
+    rmesh: &Surf,
+    ties: &[Tie],
+    others: &[(&str, &Surf)],
+) -> Value {
     let mut v = serde_json::Map::new();
     for (k, x) in board::area_values(&s.positions, &s.faces, fit) {
         v.insert(k, json!(x));
     }
+    // The tie-point ruler of `measure c8` on the board alone, to be ranked beside the truth; and per
+    // tie its distance in cells to this surface, to the reference mesh and to the board's plane.
+    let mut row = Row::default();
+    let judged = tie_ruler::judge(ties, &s.mesh, &rmesh.mesh, cell);
+    let cells = |f: Option<super::measure::Fit>| f.map(|f| f.distance.abs() / cell);
+    let per_tie: Vec<[Option<f64>; 3]> = judged
+        .iter()
+        .map(|j| [cells(j.ours), cells(j.reference), Some(fit.plane.height(&j.x).abs() / cell)])
+        .collect();
+    v.insert("tie_cells".into(), json!(per_tie));
+    tie_ruler::put("ties", &judged, cell, &mut row);
+    v.extend(row.ours.into_iter().map(|(k, x)| (k, json!(x))));
+    v.extend(row.reference.into_iter().map(|(k, x)| (format!("refmesh_{k}"), json!(x))));
     let samples = board_samples(&s.positions, &s.faces, fit, 1.0);
     let total: f64 = samples.iter().map(|s| s.1).sum();
     let share = |f: &dyn Fn(&Vector3<f64>) -> Option<f64>, k: f64| -> f64 {
@@ -365,6 +392,47 @@ fn surface_values(s: &Surf, fit: &BoardFit, cell: f64, rmesh: &Surf, others: &[(
     v.insert("board_sample_area_mm2".into(), json!(total));
     v.insert("faces".into(), json!(s.faces.len()));
     Value::Object(v)
+}
+
+/// Ties farther than this from the board's plane, in cells, are of things before or behind it.
+const TIE_SLAB_CELLS: f64 = 16.0;
+
+/// The surfaces of an earlier run (its JSON) on the board, judged again, and the ties' own
+/// distances to the board's plane.
+fn kept_surfaces(
+    earlier: &Value,
+    project: &Path,
+    r: &super::Reference,
+    fit: &BoardFit,
+    ties: &[Tie],
+) -> Result<Value, String> {
+    let cell = r.cell;
+    let p = Project::open(project, OpenMode::ReadOnly, "eval").map_err(err)?;
+    let store = p.store();
+    let rpos: Vec<[f64; 3]> = r.model.mesh.positions.iter().map(|x| x.map(f64::from)).collect();
+    let rmesh = Surf::new(rpos, r.model.mesh.faces.clone(), cell);
+    let sets = earlier["sets"].as_array().ok_or("no sets in PXC_CHECKER_KEPT")?;
+    let rows: Vec<Value> = sets
+        .par_iter()
+        .map(|set| {
+            let side = |k: &str| -> Result<Value, String> {
+                let hash = set[k].as_str().ok_or_else(|| format!("no {k}"))?;
+                let s = read_surface(store, &ContentHash::from_str(hash).map_err(err)?).map_err(err)?;
+                let s = Surf::new(s.surface.positions.clone(), s.surface.faces.clone(), cell);
+                Ok(surface_values(&s, fit, cell, &rmesh, ties, &[]))
+            };
+            Ok(json!({
+                "set": set["set"], "maps": set["maps"],
+                "ours": side("ours_surface")?, "theirs": side("theirs_surface")?,
+            }))
+        })
+        .collect::<Result<_, String>>()?;
+    let u = fit.unit_mm;
+    let heights: Vec<f64> = ties.iter().map(|t| fit.plane.height(&t.x) * u).collect();
+    Ok(json!({
+        "cell": cell, "cell_mm": cell * u, "sets": rows, "ties_to_board": summary(&heights, cell * u),
+        "refmesh": surface_values(&rmesh, fit, cell, &rmesh, ties, &[]),
+    }))
 }
 
 /// A C8 run of one input: its product, seconds and the valid samples of its depth product.
@@ -395,38 +463,40 @@ pub fn checker_truth() -> Result<Value, String> {
     let cell = r.cell;
     let slots = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
 
-    // Phase 1: the orientation snapshot again (deterministic: the same hash as the setup's).
-    let (inventory, comp) = {
+    // Phase 1: the images of the photos (none needed to judge the surfaces of an earlier run).
+    let earlier: Option<Value> = std::env::var("PXC_CHECKER_KEPT")
+        .ok()
+        .map(|p| serde_json::from_slice(&std::fs::read(p).map_err(err)?).map_err(err))
+        .transpose()?;
+    let ids: BTreeMap<String, u64> = if earlier.is_some() {
+        BTreeMap::new()
+    } else {
         let mut h = StageHarness::open(&work, slots).map_err(err)?;
         h.engine_mut().set_gpu_in_threads(Some(gpu.clone()));
         let list = published(&h.run("c01", &[]).map_err(err)?, "c01")?;
         let inventory = read_inventory(h.engine().project().store(), &list).map_err(err)?;
-        let (c, _) = component(&r, &inventory)?;
-        (inventory, c)
+        let stem = |p: &str| Path::new(p).file_stem().and_then(|s| s.to_str()).map(str::to_string);
+        inventory.images.iter().filter_map(|i| Some((stem(&i.source.path)?, i.id.0))).collect()
     };
 
     // Phase 2: the board, and the depth errors of both inputs against it.
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let manifest = crate::manifest::load_named(&repo, board::CHECKER).map_err(err)?;
     let truth = BoardTruth::read(&repo.join(&manifest.root))?;
-    let sizes: BTreeMap<u64, (u32, u32)> = {
-        let p = Project::open(&project, OpenMode::ReadOnly, "eval").map_err(err)?;
-        let store = p.store();
-        let po = read_product(store, &ours).map_err(err)?;
-        let mut out = BTreeMap::new();
-        for (image, h) in &po.maps {
-            let m = DepthMap::decode(h, &store.get(h, &budget()).map_err(err)?).map_err(err)?;
-            out.insert(image.0, (m.header.camera.width, m.header.camera.height));
-        }
-        out
-    };
-    let b = board_of(&comp, &inventory, &sizes, &truth)?;
+    let b = board_of(&r, &ids, &truth)?;
     let u = b.fit.unit_mm;
     let cell_mm = cell * u;
     eprintln!(
         "checker truth: board {} photos, unit {u:.4} mm, cell {cell:.6} = {cell_mm:.3} mm",
         b.cameras.len()
     );
+    let ties: Vec<Tie> = tie_ruler::ties(&r.chunk, &r.ties)
+        .into_iter()
+        .filter(|t| b.fit.on_board(&t.x) && b.fit.plane.height(&t.x).abs() <= TIE_SLAB_CELLS * cell)
+        .collect();
+    if let Some(earlier) = earlier {
+        return kept_surfaces(&earlier, &project, &r, &b.fit, &ties);
+    }
     let neighbours: BTreeMap<u64, Vec<u64>>;
     let depth = {
         let p = Project::open(&project, OpenMode::ReadOnly, "eval").map_err(err)?;
@@ -526,7 +596,7 @@ pub fn checker_truth() -> Result<Value, String> {
     let rpos: Vec<[f64; 3]> = r.model.mesh.positions.iter().map(|x| x.map(f64::from)).collect();
     let rmesh = Surf::new(rpos, r.model.mesh.faces.clone(), cell);
     let none: [(&str, &Surf); 0] = [];
-    let refmesh_values = surface_values(&rmesh, &b.fit, cell, &rmesh, &none);
+    let refmesh_values = surface_values(&rmesh, &b.fit, cell, &rmesh, &ties, &none);
     eprintln!("checker truth: reference mesh {}", serde_json::to_string(&refmesh_values).unwrap_or_default());
     let mut rows = Vec::new();
     for (name, n, [o, t]) in &made {
@@ -535,8 +605,8 @@ pub fn checker_truth() -> Result<Value, String> {
             Ok(Surf::new(sp.surface.positions.clone(), sp.surface.faces.clone(), cell))
         };
         let (so, st) = (read(&o.0)?, read(&t.0)?);
-        let vo = surface_values(&so, &b.fit, cell, &rmesh, &[("other", &st)]);
-        let vt = surface_values(&st, &b.fit, cell, &rmesh, &[("other", &so)]);
+        let vo = surface_values(&so, &b.fit, cell, &rmesh, &ties, &[("other", &st)]);
+        let vt = surface_values(&st, &b.fit, cell, &rmesh, &ties, &[("other", &so)]);
         eprintln!(
             "checker truth: {name} ({n} maps) ours acc_truth_2 {} acc_refmesh_2 {} acc_other_2 {} rms {} | theirs acc_truth_2 {} acc_refmesh_2 {} acc_other_2 {} rms {}",
             vo["acc_truth_2"],

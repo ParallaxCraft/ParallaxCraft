@@ -16,8 +16,9 @@ pub const KERNEL: &str = "mvs.cpu_sweep/1";
 /// the same method, so the maps of both carry this id. Version 2: the level schedule, cost and
 /// checks of pxc-07qz; 3: the images at the map size (pxc-zzy4); 4: at twice the map size below
 /// the photo's size, an 8 × 8 window of image pixels (pxc-lpem); 5: the search reaches past the
-/// work volume to the proposal interval and the maps store the depths inside it (pxc-sxa3).
-pub const PROPAGATION_KERNEL: &str = "mvs.propagation/5";
+/// work volume to the proposal interval and the maps store the depths inside it (pxc-sxa3); 6: a
+/// pass evaluates the inliers of the pixel's plane beside its own neighbours (pxc-vdui).
+pub const PROPAGATION_KERNEL: &str = "mvs.propagation/6";
 
 /// The values of the propagation method (dense §5.10 row "Depth and normal per pixel"; M4-03):
 /// the crate document of [`crate::propagate`] gives the method and their reasons.

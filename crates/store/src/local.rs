@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cap_std::fs::{Dir, File, OpenOptions};
 use craft_atomic_publish::{PublishError, publish_no_replace, sync, sync_dir};
 use parallaxcraft_artifact::container::{
-    Container, HEADER_LEN, Head, REFERENCES_CHUNK, ReadBudget, ReadError, ReferenceKind, decode_references,
+    ChunkEntry, Container, HEADER_LEN, Head, REFERENCES_CHUNK, ReadBudget, ReadError, ReferenceKind,
+    decode_references,
 };
 use parallaxcraft_artifact::pack::{self, PackEntry};
 use parallaxcraft_artifact::{Integrity, NameRule, PlainHasher, check_whole, plain_hash};
@@ -37,6 +38,13 @@ const READ_PART: usize = 16 << 20;
 /// A put of a container of at least this many bytes checks its chunks while its temporary file is
 /// written, on a thread of its own; a smaller one checks before it writes.
 const OVERLAPPED_PUT: usize = 1 << 20;
+
+/// The most bytes one read of chunks near each other takes ([`read_runs`]).
+const READ_RUN: u64 = 4 << 20;
+
+/// The most bytes between two chunks that one read passes over: less time on any disk than an
+/// access of its own.
+const READ_GAP: u64 = 64 << 10;
 
 /// A store in a local folder. Every access goes through the handle of the opened root.
 #[derive(Debug)]
@@ -941,8 +949,32 @@ impl LocalFolder {
     }
 }
 
-/// Reads the chunks `ids` of the container `name` at `place`, whose checked head is `head`: each
-/// read into its own buffer and checked (a chunk that follows the one before needs no seek).
+/// The runs of `entries` (by position) that one read takes each: chunks asked one after the other
+/// whose bytes lie one after the other in the file, at most [`READ_GAP`] apart, up to `most` bytes
+/// a run (a longer chunk is a run of its own).
+fn read_runs(entries: &[ChunkEntry], most: u64) -> Vec<std::ops::Range<usize>> {
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    let (mut start, mut end) = (0, 0);
+    for (k, e) in entries.iter().enumerate() {
+        let last = e.offset.saturating_add(e.stored_len);
+        match runs.last_mut() {
+            Some(run) if e.offset >= end && e.offset - end <= READ_GAP && last - start <= most => {
+                run.end = k + 1;
+            }
+            _ => {
+                start = e.offset;
+                runs.push(k..k + 1);
+            }
+        }
+        end = last;
+    }
+    runs
+}
+
+/// Reads the chunks `ids` of the container `name` at `place`, whose checked head is `head`, each
+/// checked. Chunks near each other in the file come with one read ([`read_runs`]): the tiles of a
+/// depth map's window are hundreds of chunks of ~14 KB side by side, and one read each costs a
+/// disk access each once the system has dropped the file from its cache (pxc-wzx3).
 fn read_chunks(
     name: &ContentHash,
     head: &Head,
@@ -955,23 +987,41 @@ fn read_chunks(
         .map(|id| head.entry_within(*id, budget).copied().map_err(|e| integrity_error(name, e)))
         .collect::<Result<_, _>>()?;
     let (file, base) = (&mut place.file, place.base);
-    let mut out = Vec::with_capacity(entries.len());
-    let mut at = None;
-    for (id, e) in ids.iter().zip(&entries) {
-        // Read into spare capacity: no zero fill of what the read overwrites.
-        let mut stored = Vec::with_capacity(usize::try_from(e.stored_len).unwrap_or(0));
-        io_counts::timed(Op::Read, || -> io::Result<()> {
-            if at != Some(e.offset) {
-                file.seek(SeekFrom::Start(base + e.offset))?;
-            }
-            Read::by_ref(file).take(e.stored_len).read_to_end(&mut stored).map(|_| ())
-        })
-        .map_err(StoreError::storage("read a chunk"))?;
-        if stored.len() as u64 != e.stored_len {
-            return Err(StoreError::Damaged { name: *name, detail: "a chunk is cut short".into() });
+    let cut_short = |e: io::Error| match e.kind() {
+        io::ErrorKind::UnexpectedEof => {
+            StoreError::Damaged { name: *name, detail: "a chunk is cut short".into() }
         }
-        at = Some(e.offset + e.stored_len);
-        out.push(head.take_chunk(*id, stored).map_err(|err| integrity_error(name, err))?);
+        _ => StoreError::storage("read a chunk")(e),
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    let mut buffer = Vec::new();
+    for run in read_runs(&entries, READ_RUN.min(budget.bytes)) {
+        let (ids, entries) = (&ids[run.clone()], &entries[run]);
+        let ([first, ..], [.., last]) = (entries, entries) else { continue };
+        if let [id] = ids {
+            // The chunk's own buffer goes on to the caller.
+            let stored =
+                io_counts::timed(Op::Read, || read_range(file, base + first.offset, first.stored_len))
+                    .map_err(cut_short)?;
+            out.push(head.take_chunk(*id, stored).map_err(|err| integrity_error(name, err))?);
+            continue;
+        }
+        let len = usize::try_from(last.offset + last.stored_len - first.offset).unwrap_or(usize::MAX);
+        if buffer.len() < len {
+            buffer.resize(len, 0);
+        }
+        let bytes = &mut buffer[..len];
+        io_counts::timed(Op::Read, || {
+            file.seek(SeekFrom::Start(base + first.offset))?;
+            file.read_exact(bytes)
+        })
+        .map_err(cut_short)?;
+        for (id, e) in ids.iter().zip(entries) {
+            // Within the run's bytes: a run's length is at most READ_RUN.
+            let at = (e.offset - first.offset) as usize;
+            let stored = &bytes[at..at + e.stored_len as usize];
+            out.push(head.check_chunk(*id, stored).map_err(|err| integrity_error(name, err))?.into_owned());
+        }
     }
     Ok(out)
 }
@@ -1345,5 +1395,34 @@ impl ArtifactStore for LocalFolder {
         }
         out.sort();
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tiles side by side in the file come with one read, not one read each (pxc-wzx3: C8 at
+    /// 20 MB/s from the disk); a wide gap, a step back and a full run each start a new one.
+    #[test]
+    fn near_chunks_come_with_one_read() {
+        let entry = |(offset, stored_len): (u64, u64)| ChunkEntry {
+            id: 1,
+            codec: parallaxcraft_artifact::container::Codec::None,
+            element_count: 1,
+            offset,
+            stored_len,
+            unpacked_len: stored_len,
+            hash: plain_hash(b""),
+        };
+        let runs = |chunks: &[(u64, u64)], most| {
+            read_runs(&chunks.iter().copied().map(entry).collect::<Vec<_>>(), most)
+        };
+        let tiles: Vec<(u64, u64)> = (0..100).map(|k| (1000 + k * 14_000, 14_000)).collect();
+        assert_eq!(runs(&tiles, READ_RUN), vec![0..100; 1]);
+        assert_eq!(runs(&tiles, 700_000), [0..50, 50..100]);
+        assert_eq!(runs(&[(0, 10), (10 + READ_GAP, 10), (21 + 2 * READ_GAP, 10)], READ_RUN), [0..2, 2..3]);
+        assert_eq!(runs(&[(100, 10), (50, 10), (60, 10)], READ_RUN), [0..1, 1..3]);
+        assert_eq!(runs(&[(0, 2 * READ_RUN), (2 * READ_RUN, 10)], READ_RUN), [0..1, 1..2]);
     }
 }

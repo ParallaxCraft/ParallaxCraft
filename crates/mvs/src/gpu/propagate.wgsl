@@ -488,6 +488,11 @@ fn evaluated(k: u32, all: bool) -> u32 {
     return bits;
 }
 
+// Pass k's neighbours at a pixel whose plane has the inliers `kept` (propagate::Work::subset).
+fn subset_of(k: u32, all: bool, kept: u32) -> u32 {
+    return evaluated(k, all) | kept;
+}
+
 struct Pixel {
     i: u32,
     x: u32,
@@ -802,7 +807,7 @@ fn refine(@builtin(global_invocation_id) gid: vec3<u32>) {
         store(i, none_hyp());
         return;
     }
-    let subset = evaluated(pc.k, false);
+    let subset = subset_of(pc.k, false, cur.inliers);
     let step = pc.k * 4u;
     var best = none_hyp();
     if (cur.z > 0.0) {
@@ -901,9 +906,10 @@ fn propagate(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!px.ok) {
         return;
     }
-    let subset = evaluated(pc.k, false);
     let o = offered(x, y, g);
     var which = o.which;
+    let subset = offered_subset(x, y, g, best, o);
+    best = again(&px, &pt, best, subset);
     for (var k = 0u; k < o.count; k = k + 1u) {
         let m = which[k];
         let q = at(x, y, POSITIONS[m].x, POSITIONS[m].y, g);
@@ -917,6 +923,26 @@ fn propagate(@builtin(global_invocation_id) gid: vec3<u32>) {
 struct Offered {
     count: u32,
     which: array<u32, 8>,
+}
+
+// The current plane scored again under `subset` (propagate::Work::again).
+fn again(px: ptr<function, Pixel>, pt: ptr<function, Patch>, cur: Hyp, subset: u32) -> Hyp {
+    if (!(cur.z > 0.0)) {
+        return cur;
+    }
+    let e = eval(px, pt, cur.z, cur.n, subset);
+    return Hyp(cur.z, cur.n, bitcast<f32>(e.x), e.y, bitcast<f32>(e.z));
+}
+
+// The neighbours a propagation step evaluates: those of the pass with the inliers of the pixel's
+// plane and of the cheapest offered one.
+fn offered_subset(x: u32, y: u32, g: u32, cur: Hyp, o: Offered) -> u32 {
+    var subset = subset_of(pc.k, false, cur.inliers);
+    if (o.count > 0u) {
+        let m = o.which[0];
+        subset = subset | at(x, y, POSITIONS[m].x, POSITIONS[m].y, g).h.inliers;
+    }
+    return subset;
 }
 
 fn offered(x: u32, y: u32, g: u32) -> Offered {
@@ -966,7 +992,8 @@ fn propagate_joint(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let o = offered(x, y, g);
-    store(i, joint_step(&px, &pt, x, y, g, evaluated(pc.k, false), o, load(i)));
+    let cur = load(i);
+    store(i, joint_step(&px, &pt, x, y, g, offered_subset(x, y, g, cur, o), o, cur));
 }
 
 fn joint_step(
@@ -1024,6 +1051,7 @@ fn joint_step(
         }
     }
     if (!any) {
+        best = again(px, pt, best, subset);
         for (var c = 0u; c < n_ok; c = c + 1u) {
             let e = scored(px, zs[c], ns[c], rows[c]);
             let cost = bitcast<f32>(e.x);
@@ -1074,7 +1102,7 @@ fn fill(@builtin(global_invocation_id) gid: vec3<u32>) {
         store(i, none_hyp());
         return;
     }
-    let subset = evaluated(pc.k, false);
+    let subset = subset_of(pc.k, false, cur.inliers);
     let ray = pt.centre;
     var best = none_hyp();
     if (cur.z > 0.0) {
@@ -1123,7 +1151,7 @@ fn final_refine(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!(cur.z > 0.0)) {
         return;
     }
-    let subset = evaluated(pc.k, pc.all != 0u);
+    let subset = subset_of(pc.k, pc.all != 0u, cur.inliers);
     let e = eval(&px, &pt, cur.z, cur.n, subset);
     var best = Hyp(cur.z, cur.n, bitcast<f32>(e.x), e.y, bitcast<f32>(e.z));
     if (pt.sigma >= p.map2.y * p.map2.w) {

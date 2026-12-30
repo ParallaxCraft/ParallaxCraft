@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use nalgebra::Vector3;
+use nalgebra::{Matrix3, Vector3};
 
 type V = Vector3<f64>;
 
@@ -111,6 +111,54 @@ impl Mesh {
         });
         (best <= reach).then_some((best, face))
     }
+
+    /// The plane of the surface near `p`, by area: fitted to the surface within `radius` of the
+    /// surface point nearest `p`, faces cut to pieces of at most `step`. None when no surface lies
+    /// within `reach`, or when less than half a disc of `radius` does (an edge, a speck: no plane).
+    pub fn fit(&self, p: [f64; 3], reach: f64, radius: f64, step: f64) -> Option<Fit> {
+        let (_, face) = self.nearest_face(p, reach)?;
+        let p = V::from(p);
+        let corners = |i: u32| self.faces[i as usize].map(|k| self.positions[k as usize]);
+        let foot = crate::surface::closest(&corners(face), &p);
+        // A face is in every bucket it touches: each counts once.
+        let mut near = Vec::new();
+        self.grid.near(&foot, radius, |i| near.push(i));
+        near.sort_unstable();
+        near.dedup();
+        let (mut area, mut first, mut second) = (0.0, V::zeros(), Matrix3::zeros());
+        let mut pieces: Vec<[V; 3]> = near.into_iter().map(|i| corners(i).map(|c| c - foot)).collect();
+        while let Some([a, b, c]) = pieces.pop() {
+            let centre = (a + b + c) / 3.0;
+            let size = (a - centre).norm().max((b - centre).norm()).max((c - centre).norm());
+            if centre.norm() > radius + size {
+                continue;
+            }
+            if (b - a).norm().max((c - b).norm()).max((a - c).norm()) > step {
+                let (ab, bc, ca) = ((a + b) / 2.0, (b + c) / 2.0, (c + a) / 2.0);
+                pieces.extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]);
+            } else if centre.norm() <= radius {
+                let w = 0.5 * (b - a).cross(&(c - a)).norm();
+                area += w;
+                first += centre * w;
+                second += centre * centre.transpose() * w;
+            }
+        }
+        if area < 0.5 * std::f64::consts::PI * radius * radius {
+            return None;
+        }
+        let mean = first / area;
+        let eigen = (second / area - mean * mean.transpose()).symmetric_eigen();
+        let normal: V = eigen.eigenvectors.column(eigen.eigenvalues.imin()).into();
+        Some(Fit { distance: (p - foot - mean).dot(&normal), normal })
+    }
+}
+
+/// The plane of a surface near a point ([`Mesh::fit`]): the point's signed distance to it along
+/// its unit normal, whose sign is free.
+#[derive(Debug, Clone, Copy)]
+pub struct Fit {
+    pub distance: f64,
+    pub normal: V,
 }
 
 /// The depth of a mesh's nearest surface at each pixel centre of a `width × height` raster, row by

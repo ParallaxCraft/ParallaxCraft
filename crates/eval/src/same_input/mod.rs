@@ -45,6 +45,7 @@ pub mod decimation;
 pub mod measure;
 pub mod mixes;
 mod orient;
+mod tie_ruler;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -343,6 +344,25 @@ pub(crate) fn pose_of(t: &[f64; 16]) -> Pose {
     Pose::from_centre(rotation, &Vector3::new(t[3], t[7], t[11]))
 }
 
+/// The frame-camera terms of a reference calibration.
+fn frame_terms(c: &craft_psx::Calibration) -> FrameTerms {
+    let t = |n: &str| c.term(n);
+    FrameTerms {
+        f: t("f"),
+        cx: t("cx"),
+        cy: t("cy"),
+        k1: t("k1"),
+        k2: t("k2"),
+        k3: t("k3"),
+        k4: t("k4"),
+        p1: t("p1"),
+        p2: t("p2"),
+        b1: t("b1"),
+        b2: t("b2"),
+        ..FrameTerms::default()
+    }
+}
+
 /// The C3 snapshot: the aligned cameras of the inventory, matched by label.
 fn component(
     r: &Reference,
@@ -375,25 +395,10 @@ fn component(
             .and_then(|s| s.calibration.as_ref())
             .ok_or_else(|| format!("no calibration for camera {}", cam.label))?;
         if !c.calibrations.iter().any(|s: &SensorCalibration| s.sensor == record.sensor) {
-            let t = |n: &str| cal.term(n);
-            let terms = FrameTerms {
-                f: t("f"),
-                cx: t("cx"),
-                cy: t("cy"),
-                k1: t("k1"),
-                k2: t("k2"),
-                k3: t("k3"),
-                k4: t("k4"),
-                p1: t("p1"),
-                p2: t("p2"),
-                b1: t("b1"),
-                b2: t("b2"),
-                ..FrameTerms::default()
-            };
             c.calibrations.push(SensorCalibration {
                 sensor: record.sensor,
                 model: Default::default(),
-                terms,
+                terms: frame_terms(cal),
             });
         }
         pose_of_camera.insert(cam.id, c.poses.len() as u32);
@@ -2324,7 +2329,8 @@ fn c08_measure(
     maps: &[(&str, ContentHash)],
     row: &mut Row,
 ) -> Result<(), String> {
-    c08_measure_mesh(h, &r.model.mesh, r.cell, theirs, surface, secs, maps, row)?;
+    let ties = tie_ruler::ties(&r.chunk, &r.ties);
+    c08_measure_mesh(h, &r.model.mesh, r.cell, theirs, &ties, surface, secs, maps, row)?;
     c08_cloud_fit(h, r, theirs, surface, row)
 }
 
@@ -2371,13 +2377,15 @@ fn c08_cloud_fit(
 
 /// The C8 measures against the reference mesh `rm` (`theirs`: its index), in its `cell`. `maps`:
 /// the C5 products (named `reference` and `ours`) whose depth maps confirm or not the far parts
-/// of either mesh ([`c08_confirm`]).
+/// of either mesh ([`c08_confirm`]). `ties`: the reference's tie points, a ruler that neither mesh
+/// made ([`tie_ruler`]; rows `ties_*`, and `ties_near_fixed_*` near the near-fixed part).
 #[allow(clippy::too_many_arguments)]
 fn c08_measure_mesh(
     h: &StageHarness,
     rm: &craft_psx::model::Mesh,
     cell: f64,
     theirs: &measure::Mesh,
+    ties: &[tie_ruler::Tie],
     surface: ContentHash,
     secs: f64,
     maps: &[(&str, ContentHash)],
@@ -2435,7 +2443,14 @@ fn c08_measure_mesh(
         &completeness_points,
         row,
     )?;
+    let judged = tie_ruler::judge(ties, &mine, theirs, cell);
+    tie_ruler::put("ties", &judged, cell, row);
     if let Some(near) = near {
+        let reach = NEAR_FIXED_REACH_CELLS * cell;
+        let anchors = near_anchors(&completeness_points, &near, reach);
+        let part: Vec<tie_ruler::Judged> =
+            judged.iter().filter(|j| anchors.nearest(j.x.into(), reach).is_some()).copied().collect();
+        tie_ruler::put("ties_near_fixed", &part, cell, row);
         c08_near_split(
             cell,
             (&completeness_points, &near, &completeness_area),
@@ -2525,6 +2540,11 @@ fn c08_confirm(
 /// gopro-415.
 const NEAR_FIXED_REACH_CELLS: f64 = 16.0;
 
+/// The near-fixed even points of the reference mesh, for queries within `reach`.
+fn near_anchors(points: &[[f64; 3]], fixed: &[bool], reach: f64) -> measure::Points {
+    measure::Points::new(points.iter().zip(fixed).filter(|(_, f)| **f).map(|(p, _)| *p), reach)
+}
+
 /// The measures by area split by where the reference's near maps fixed its mesh (pxc-uw0i). On a
 /// set like gopro-415 the reference mesh at long range is the average of the reference's own far
 /// maps, so a surface from those maps agrees with it by construction: there the 2 cells are no
@@ -2544,7 +2564,11 @@ const NEAR_FIXED_REACH_CELLS: f64 = 16.0;
 /// our maps lies within 2 cells of the board on 0.865 of its area, on the same 2 maps of the
 /// reference's 0.710; on all maps 0.888 / 0.868, while the reference mesh scores them 0.915 /
 /// 0.975. So the gopro-415 near-fixed gap at 2 near maps (ours 0.642 against 0.771, pxc-w6uk)
-/// is the ruler's, not a sign that our depths are worse there.
+/// is the ruler's, not a sign that our depths are worse there. The reference's tie points, which
+/// neither surface made, say the same of the whole near-fixed part of gopro-415 (pxc-4qct): within
+/// 2 cells of them lie the reference mesh 0.675, ours 0.666 and our C8 on the reference's maps
+/// 0.642, while agreement with the reference mesh gives the last two 0.814 and 0.881. Judge a
+/// change here by the `ties_near_fixed_*` rows ([`tie_ruler`]) beside these.
 fn c08_near_split(
     cell: f64,
     (rpoints, fixed, rdist): (&[[f64; 3]], &[bool], &[Option<f64>]),
@@ -2552,8 +2576,7 @@ fn c08_near_split(
     row: &mut Row,
 ) {
     let reach = NEAR_FIXED_REACH_CELLS * cell;
-    let anchors =
-        measure::Points::new(rpoints.iter().zip(fixed).filter(|(_, f)| **f).map(|(p, _)| *p), reach);
+    let anchors = near_anchors(rpoints, fixed, reach);
     let ours: Vec<bool> = points.par_iter().map(|p| anchors.nearest(*p, reach).is_some()).collect();
     for (name, class, d, side) in
         [("accuracy_by_area", &ours[..], dist, true), ("completeness_by_area", fixed, rdist, false)]
@@ -2594,6 +2617,9 @@ pub fn c08_replay(
     report.snapshots.insert("depth".into(), depth.to_string());
     let rpos: Vec<[f64; 3]> = model.mesh.positions.iter().map(|p| p.map(f64::from)).collect();
     let rmesh = measure::Mesh::new(&rpos, &model.mesh.faces, 4.0 * cell);
+    let ties = craft_psx::tie::read(&dir, &frame, &l)
+        .map_err(err)?
+        .map_or_else(Vec::new, |t| tie_ruler::ties(&chunk, &t));
     for threshold in thresholds {
         let mut row = Row {
             stage: format!("c08 threshold {threshold}"),
@@ -2608,6 +2634,7 @@ pub fn c08_replay(
                 &model.mesh,
                 cell,
                 &rmesh,
+                &ties,
                 made,
                 secs,
                 &[("reference", depth)],

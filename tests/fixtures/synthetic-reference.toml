@@ -81,10 +81,14 @@ min_views = 2
 #   (the filter removes no connected thin part, DP-022).
 #   First run (2026-12-12, main 2ba88ae9, GPU): `wall_south` passes (correct 51.8 % with the
 #   default filter, 52.4 % with it off). `wall_east` fails both: 1.2 % against 1.7 % (89 % of its
-#   pixels without a depth, the valid ones 4 % off). Each of its faces is seen within 60 degrees of
-#   its normal by at most three cameras, and box 2 hides one or two of them, so most of its
-#   pixels have no second view; the filter then takes a quarter of its few correct samples
-#   (islands of up to 6). Left failing: pxc-vdui finds out why.
+#   pixels without a depth, the valid ones 4 % off).
+#   Since pxc-vdui (2026-12-30: a pass also evaluates the inliers of a pixel's plane) `wall_south`
+#   has 68.7 % (69.2 % off; 51.7 % before). `wall_east` still fails: 1.1 % (1.8 % off). By the
+#   truth cameras 22 % of its 21,455 pixels are seen by two cameras within 75 degrees of the
+#   face's normal, half of those on its 0.08 m rim; 68 % have their best second view at 75 to 80
+#   degrees, where the face is a strip of about 5 samples. The cost at the true plane is good on
+#   75 to 93 % of the pixels per view, but the filter keeps a pixel only when a second map holds
+#   the surface, and those strips do not. The bar is unchanged; what it should ask is pxc-p5qw.
 [depth]
 level = 1
 jump = 0.05

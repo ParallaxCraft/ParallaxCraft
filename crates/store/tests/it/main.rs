@@ -269,6 +269,50 @@ fn ranged_reads_check_what_they_read() {
     assert!(matches!(s.head(&name, &ReadBudget::unlimited()), Err(StoreError::Damaged { .. })));
 }
 
+/// Chunks that come with one read (side by side, or with a short piece between them) are each the
+/// chunk asked for, coded ones too, in any order of the ids and beside chunks far apart; damage in
+/// one of them is found, damage in the piece passed over is not theirs (pxc-wzx3).
+#[test]
+fn chunks_read_together_are_each_the_chunk_asked() {
+    let (tmp, s) = store();
+    let scope = TempScope::new("node-1", "attempt-1").unwrap();
+    // A kind whose chunks are coded where that makes them shorter: chunk 7 here.
+    let mut w = ContainerWriter::new("c06.clean", 1).unwrap();
+    // Chunk 5 is longer than a read passes over.
+    let of = |id: u32| match id {
+        5 => {
+            let noise = std::iter::successors(Some(1u32), |v| {
+                Some(v.wrapping_mul(1_664_525).wrapping_add(1_013_904_223))
+            });
+            noise.take(100 << 10).map(|v| (v >> 24) as u8).collect()
+        }
+        7 => (0..4000u32).flat_map(|v| (v / 7).to_le_bytes()).collect(),
+        id => (0..1000 + 13 * id).map(|k| (k * id % 251) as u8).collect::<Vec<u8>>(),
+    };
+    for id in 1..=9 {
+        if id == 7 {
+            w.records(id, 4000, of(id), 4, 1).unwrap();
+        } else {
+            w.chunk(id, 1, of(id)).unwrap();
+        }
+    }
+    let (name, bytes) = w.finish().unwrap();
+    s.put(&scope, &bytes, NameRule::Container).unwrap();
+    let budget = ReadBudget::unlimited();
+    let head = s.head(&name, &budget).unwrap();
+    assert!(head.entry(7).unwrap().stored_len < 16_000, "chunk 7 is coded");
+    assert!(head.entry(5).unwrap().stored_len > 64 << 10, "chunk 5 is a wide gap");
+    for ids in [&[1, 2, 3, 4, 5, 6, 7, 8, 9][..], &[1, 3, 4, 6, 7, 9], &[4, 6], &[9, 2, 3, 1], &[2, 2]] {
+        let read = s.chunks(&name, &head, ids, &budget).unwrap();
+        assert_eq!(read, ids.iter().map(|id| of(*id)).collect::<Vec<_>>(), "{ids:?}");
+    }
+    let mut damaged = bytes;
+    damaged[usize::try_from(head.entry(2).unwrap().offset).unwrap()] ^= 1;
+    std::fs::write(path_of(&tmp, &name), &damaged).unwrap();
+    assert_eq!(s.chunks(&name, &head, &[1, 3], &budget).unwrap(), [of(1), of(3)]);
+    assert!(matches!(s.chunks(&name, &head, &[1, 2, 3], &budget), Err(StoreError::Damaged { .. })));
+}
+
 #[test]
 fn source_reads_are_bounded_and_confined() {
     let tmp = tempfile::tempdir().unwrap();

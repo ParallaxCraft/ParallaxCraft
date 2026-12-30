@@ -19,7 +19,10 @@
 //!    step (pixels of its own grid colour included), so the result does not depend on the
 //!    order, the threads, or the device. Pass k evaluates the neighbours at list positions 0,
 //!    1, 2 and 3 + (k mod 4) + 4i ([`crate::cost::evaluated`]; the list is ordered by shared tie
-//!    points, most first), and the current plane is scored again under that set in (a).
+//!    points, most first) and, beside them, the inliers of the pixel's current plane; the
+//!    propagation adds those of the cheapest plane it offers. So a surface that one late
+//!    neighbour alone sees too is scored with that neighbour in every pass. The current plane is
+//!    scored again under that set in (a).
 //!    - **Refinement**, eight hypotheses about the current plane (z, n): a random plane; a
 //!      random depth with a turned normal; z with the turned normal; z with the normal of the
 //!      plane through this pixel's point and the points of the pixels right and below (left and
@@ -572,6 +575,14 @@ struct Pixel {
 }
 
 impl Work<'_> {
+    /// The neighbours pass `k` evaluates at a pixel whose plane has the inliers `kept`: those of
+    /// the pass and these. A surface that only one neighbour sees too then keeps that neighbour
+    /// in every pass; without it, the plane would be scored again by neighbours that do not see
+    /// it, and lost, in three passes of four (pxc-vdui).
+    fn subset(&self, k: u32, all: bool, kept: u16) -> u16 {
+        evaluated(k, self.planned, all) | kept
+    }
+
     fn width(&self) -> u32 {
         self.level.map.width
     }
@@ -727,7 +738,7 @@ impl Work<'_> {
         let i = self.local(x, y);
         let cur = state[i];
         let Some(p) = self.pixel(x, y) else { return NONE };
-        let subset = evaluated(k, self.planned, false);
+        let subset = self.subset(k, false, cur.inliers);
         let step = k * 4 + PART_REFINE;
         let mut best = NONE;
         if cur.has() {
@@ -783,12 +794,17 @@ impl Work<'_> {
         best
     }
 
+    /// The current plane scored again under `subset`, to be compared with planes scored under it.
+    fn again(&self, p: &Pixel, cur: Hyp, subset: u16) -> Hyp {
+        if cur.has() { self.eval(p, cur.z, &cur.n, subset).hyp(cur.z, cur.n) } else { cur }
+    }
+
     /// Part (b) of pass `k`: the propagation at pixel `(x, y)` of grid `g`.
     fn propagate(&self, state: &[Hyp], x: u32, y: u32, g: u32, k: u32) -> Hyp {
         let i = self.local(x, y);
         let mut best = state[i];
         let Some(p) = self.pixel(x, y) else { return best };
-        let subset = evaluated(k, self.planned, false);
+        let mut subset = self.subset(k, false, best.inliers);
         let mut offered: [(f64, u8); POSITIONS.len()] = [(f64::INFINITY, 0); POSITIONS.len()];
         let mut count = 0;
         for (m, (dx, dy)) in POSITIONS.iter().enumerate() {
@@ -801,9 +817,17 @@ impl Work<'_> {
         }
         let offered = &mut offered[..count];
         offered.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        // The planes are compared on one set: also the inliers of the cheapest offered plane.
+        if let Some((_, m)) = offered.first()
+            && let Some((_, _, q)) =
+                self.at(state, x, y, POSITIONS[*m as usize].0, POSITIONS[*m as usize].1, g)
+        {
+            subset |= q.inliers;
+        }
         if self.prop.joint_views {
             return self.propagate_joint(state, &p, offered, best, g, k, subset);
         }
+        best = self.again(&p, best, subset);
         for (_, m) in offered.iter().take(OFFERED) {
             let (dx, dy) = POSITIONS[*m as usize];
             let Some((qx, qy, q)) = self.at(state, x, y, dx, dy, g) else { continue };
@@ -844,6 +868,7 @@ impl Work<'_> {
             }
         }
         let Some(w) = joint_weights(&rows[..n], subset, k) else {
+            best = self.again(p, best, subset);
             for (row, (z, nrm)) in rows[..n].iter().zip(&planes) {
                 let s = self.scored(p, *z, nrm, row);
                 if s.cost < best.cost {
@@ -891,7 +916,7 @@ impl Work<'_> {
         let i = self.local(x, y);
         let cur = state[i];
         let Some(p) = self.pixel(x, y) else { return NONE };
-        let subset = evaluated(k, self.planned, false);
+        let subset = self.subset(k, false, cur.inliers);
         let ray = p.patch.centre;
         let mut best = NONE;
         if cur.has() {
@@ -930,7 +955,7 @@ impl Work<'_> {
         if !cur.has() {
             return cur;
         }
-        let subset = evaluated(k, self.planned, all);
+        let subset = self.subset(k, all, cur.inliers);
         let mut best = self.eval(&p, cur.z, &cur.n, subset).hyp(cur.z, cur.n);
         if p.patch.sigma < self.prop.flat * self.ref_scale {
             return best;
@@ -1533,6 +1558,40 @@ mod tests {
         tilted_plane(&cpu)
     }
 
+    /// A surface that one neighbour alone sees too, the last of the planned list, gets its depth
+    /// where the other neighbours see something else (pxc-vdui: evaluated in one pass of four, the
+    /// true plane lost to false matches in the others).
+    fn one_late_neighbour(pass: PassA) -> Result<(), String> {
+        let scene = plane_scene(7, 1.0, 10.0, 0.4, (64, 48), 64.0);
+        let mut other = plane_scene(7, 1.0, 10.0, 0.4, (64, 48), 64.0);
+        other.quads[0].seed = 12;
+        let level = image_level(params(DepthSize::Full).size.level());
+        let elsewhere: Vec<GreyView> =
+            (0..7).map(|i| other.grey(i, level)).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+        let last_alone = |plan: &DepthPlan,
+                          vp: &ViewPlan,
+                          reference: &GreyView,
+                          neighbours: &[Option<&GreyView>],
+                          p: &DepthParams| {
+            let mut alone: Vec<Option<&GreyView>> =
+                vp.neighbours.iter().map(|n| elsewhere.get(index_of(n))).collect();
+            assert!(alone.len() > 4, "a neighbour past the three of every pass");
+            if let (Some(to), Some(from)) = (alone.last_mut(), neighbours.last()) {
+                *to = *from;
+            }
+            pass(plan, vp, reference, &alone, p)
+        };
+        let (_, [share, med, p90, _]) = run(&scene, &params(DepthSize::Full), 3, &last_alone)?;
+        eprintln!("one late neighbour: share {share:.3} median {med:.4} p90 {p90:.4}");
+        assert!(share > 0.5 && med < 0.01 && p90 < 0.03, "share {share} median {med} p90 {p90}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_surface_one_late_neighbour_sees_keeps_its_depth() -> Result<(), String> {
+        one_late_neighbour(&cpu)
+    }
+
     /// The tall narrow scene of the bands test: an oblique plane with a nearer quad in front of
     /// part of it (a depth edge on rows and columns), seen by two cameras side by side, with levels
     /// down to 12 pixels (two levels).
@@ -1768,6 +1827,7 @@ mod tests {
             .map_err(|e| e.to_string())
         };
         tilted_plane(&gpu)?;
+        one_late_neighbour(&gpu)?;
         inside(&gpu)
     }
 

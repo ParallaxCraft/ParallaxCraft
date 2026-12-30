@@ -25,10 +25,11 @@
 //!   ours, measured against the reference's mesh and cloud. C6: points, points per valid sample,
 //!   correct points (two or more views, within 2.5 cells of the mesh) and the mesh they cover,
 //!   median and 90 % distance. C8: faces, parts, the largest part's share, area, accuracy and
-//!   completeness. `c8` also runs C8 on a kept C1 to C5 project of `phone-42-checker` through
-//!   the CLI, judged by its board ([`parallaxcraft_eval::board::surface_check`]: the board's
-//!   area share, flatness). The phone-28 part needs the reference project (`--psx`). `c6
-//!   --photos` (and `c8 --photos`, instead of its phone-28 and checker parts) runs the stage on
+//!   completeness, and both surfaces against the reference's triangulated tie points (`ties_*`,
+//!   paired with a 95 % interval: a ruler neither surface made, pxc-ivmi). `c8` also runs C8 on a
+//!   kept C1 to C5 project of `phone-42-checker` through the CLI, judged by its board
+//!   ([`parallaxcraft_eval::board::surface_check`]: the board's area share, flatness). The phone-28
+//!   part needs the reference project (`--psx`). `c6 --photos` (and `c8 --photos`, instead of its phone-28 and checker parts) runs the stage on
 //!   another set with its reference project, as `gopro-415`, in a kept same-input project of
 //!   that set: `--part setup` makes only that project (resumable), `--part run` (GPU) runs the
 //!   stage and keeps what each input made (`project/measure-runs/`), and `--part judge` (CPU)
@@ -1100,6 +1101,7 @@ fn headline(stage: &str, key: &str) -> bool {
             "accuracy_by_area_",
             "completeness_cells_",
             "completeness_by_area_",
+            "ties_",
         ]
     } else {
         return true;
