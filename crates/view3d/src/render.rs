@@ -56,6 +56,12 @@ pub const CHUNK_BYTES: u64 = 64 << 20;
 /// 2 wire).
 const UNIFORM_BYTES: u64 = 112;
 
+/// The uniform buffer holds two blocks this far apart (the largest offset alignment a device may
+/// ask for): the product layers' at 0, then the small geometry's, never cut and plain. One bind
+/// group with a dynamic offset serves both: the software adapter of Windows 10 reads the bind
+/// group made last, whichever is set, so with a group for each the cut and the mode are lost.
+const UNIFORM_STRIDE: u64 = 256;
+
 const SHADER: &str = r"
 struct Camera { view_proj: mat4x4<f32>, cut_point: vec4<f32>, cut_normal: vec4<f32>, light: vec4<f32> };
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -442,9 +448,6 @@ pub struct Renderer {
     triangles: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     bind: wgpu::BindGroup,
-    /// The uniform of the small geometry: the same camera, no cut.
-    small_uniform: wgpu::Buffer,
-    small_bind: wgpu::BindGroup,
     /// The buffer of the small geometry and its points, lines and triangles: the byte offset
     /// of each part and its vertex count.
     small: Option<(wgpu::Buffer, [(u64, u32); 3])>,
@@ -469,15 +472,13 @@ impl Renderer {
             label: Some("view3d"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
-        let new_uniform = || {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("view3d camera"),
-                size: UNIFORM_BYTES,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let (uniform, small_uniform) = (new_uniform(), new_uniform());
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("view3d camera"),
+            size: UNIFORM_STRIDE + UNIFORM_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let block = wgpu::BufferSize::new(UNIFORM_BYTES);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("view3d camera"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -485,20 +486,24 @@ impl Renderer {
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+                    has_dynamic_offset: true,
+                    min_binding_size: block,
                 },
                 count: None,
             }],
         });
-        let bind_of = |buffer: &wgpu::Buffer| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("view3d camera"),
-                layout: &layout,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }],
-            })
-        };
-        let (bind, small_bind) = (bind_of(&uniform), bind_of(&small_uniform));
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("view3d camera"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform,
+                    offset: 0,
+                    size: block,
+                }),
+            }],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("view3d"),
             bind_group_layouts: &[Some(&layout)],
@@ -554,8 +559,6 @@ impl Renderer {
             triangles: pipeline(wgpu::PrimitiveTopology::TriangleList),
             uniform,
             bind,
-            small_uniform,
-            small_bind,
             small: None,
             small_key: None,
             layers: Vec::new(),
@@ -596,7 +599,11 @@ impl Renderer {
             &uniform_bytes(&view_proj, list.anchor, list.cut.as_ref(), light),
         );
         let plain = light_of(camera, SurfaceDisplay::Plain);
-        queue.write_buffer(&self.small_uniform, 0, &uniform_bytes(&view_proj, list.anchor, None, plain));
+        queue.write_buffer(
+            &self.uniform,
+            UNIFORM_STRIDE,
+            &uniform_bytes(&view_proj, list.anchor, None, plain),
+        );
         if self.small_key != Some(list.small.key) {
             self.small_key = Some(list.small.key);
             self.small = upload_small(device, queue, &list.small);
@@ -641,7 +648,7 @@ impl Renderer {
             (Topology::Points, &self.points),
         ] {
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &self.bind, &[]);
+            pass.set_bind_group(0, &self.bind, &[0]);
             for layer in &self.layers {
                 if topology == Topology::Points && fraction < 1.0 {
                     for batch in layer.batches.iter().filter(|b| b.topology == topology) {
@@ -661,7 +668,7 @@ impl Renderer {
                 }
             }
             if let Some((buffer, parts)) = &self.small {
-                pass.set_bind_group(0, &self.small_bind, &[]);
+                pass.set_bind_group(0, &self.bind, &[UNIFORM_STRIDE as u32]);
                 let i = match topology {
                     Topology::Points => 0,
                     Topology::Lines => 1,
