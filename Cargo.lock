@@ -5273,6 +5273,7 @@ dependencies = [
  "parallaxcraft-view3d",
  "serde",
  "serde_json",
+ "tempfile",
  "wgpu",
 ]
 

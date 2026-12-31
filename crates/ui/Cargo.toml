@@ -41,3 +41,4 @@ wgpu.workspace = true
 
 [dev-dependencies]
 craft-ui = { workspace = true, features = ["testing"] }
+tempfile.workspace = true

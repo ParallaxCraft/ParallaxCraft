@@ -167,6 +167,7 @@ fn processes(system: &mut System, pids: &[u32], seen: &mut Seen, seconds: f64) -
 #[derive(Default)]
 struct IoWait {
     /// The iowait and total ticks when last read.
+    #[cfg(target_os = "linux")]
     last: Option<(u64, u64)>,
 }
 

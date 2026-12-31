@@ -2189,10 +2189,10 @@ fn a_pipeline_file_saved_by_windows_powershell_opens() {
     let example = std::path::Path::new("../../examples/stub-run.toml");
     let text = std::fs::read_to_string(example).unwrap();
     let utf16 = text.encode_utf16().flat_map(u16::to_le_bytes);
-    let file = std::env::temp_dir().join(format!("pxc-powershell-{}.toml", std::process::id()));
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("p.toml");
     std::fs::write(&file, [0xFF, 0xFE].into_iter().chain(utf16).collect::<Vec<u8>>()).unwrap();
     let opened = PipelineDialog::open(&file);
-    std::fs::remove_file(&file).unwrap();
     assert_eq!((opened.invalid, opened.steps), (None, PipelineDialog::open(example).steps));
 }
 

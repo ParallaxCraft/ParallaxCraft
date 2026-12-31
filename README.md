@@ -96,10 +96,10 @@ On Linux the desktop program needs the development files of xkbcommon, Wayland a
 
 ## How this repository is updated
 
-This repository is updated one way from the development tree, once a day: each update is one
-commit that lists what changed since the one before. Versions (`vX.Y.Z`) are tagged when the tests
-pass on Linux, Windows and macOS. Issues are welcome; pull requests are applied in the development
-tree and come back in a later update: see [CONTRIBUTING.md](CONTRIBUTING.md).
+The work happens in a separate development tree and arrives here once a day, as one commit that
+lists what changed since the one before. Versions (`vX.Y.Z`) are tagged when the tests pass on
+Linux, Windows and macOS. Issues and pull requests are welcome; a pull request we take is merged
+here: see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
 
