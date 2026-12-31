@@ -563,7 +563,7 @@ impl<'a> SurfaceWriter<'a> {
             views.push(json!({"buffer": node.buffer, "byteOffset": layout.indices, "byteLength": 12 * faces, "target": 34963}));
             accessors.push(json!({"bufferView": views.len() - 1, "componentType": 5125, "count": faces * 3, "type": "SCALAR"}));
             meshes.push(
-                json!({"primitives": [{"attributes": attributes, "indices": accessors.len() - 1, "mode": 4}]}),
+                json!({"primitives": [{"attributes": attributes, "indices": accessors.len() - 1, "material": 0, "mode": 4}]}),
             );
             node_json.push(if node.precision {
                 json!({"mesh": i, "name": node.name, "translation": node.translation})
@@ -601,6 +601,9 @@ impl<'a> SurfaceWriter<'a> {
             "scenes": [{"nodes": (0..node_json.len()).collect::<Vec<_>>()}],
             "nodes": node_json,
             "meshes": meshes,
+            // A primitive without a material is a metal in glTF (metallicFactor 1), which shows
+            // reflections in place of its colours.
+            "materials": [{"pbrMetallicRoughness": {"metallicFactor": 0}}],
             "accessors": accessors,
             "bufferViews": views,
             "buffers": buffers,

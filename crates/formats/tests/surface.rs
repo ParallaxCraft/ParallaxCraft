@@ -236,6 +236,20 @@ fn gltf_is_not_mirrored_has_linear_colours_and_local_positions_with_the_origin_i
     assert!(close(out.normals[0], [0.0, 1.0, 0.0], 1e-6));
 }
 
+/// glTF 2.0 makes a primitive without a material a metal (`metallicFactor` 1), and a viewer then
+/// shows reflections in place of the vertex colours.
+#[test]
+fn no_gltf_primitive_is_a_metal() {
+    let (_, files) = stage(&mesh(), SurfaceFormat::Gltf);
+    let doc: Value = serde_json::from_slice(file(&files, "mesh.gltf")).unwrap();
+    for mesh in doc["meshes"].as_array().unwrap() {
+        for primitive in mesh["primitives"].as_array().unwrap() {
+            let material = primitive["material"].as_u64().expect("a material") as usize;
+            assert_eq!(doc["materials"][material]["pbrMetallicRoughness"]["metallicFactor"], 0);
+        }
+    }
+}
+
 /// A surface made without vertex colours: each format opens in its reader with the positions
 /// and faces and no colour, and the files and the side file say there are none.
 #[test]
