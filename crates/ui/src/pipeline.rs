@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use egui::Ui;
 use parallaxcraft_client::WorkflowSource;
+use parallaxcraft_pipeline::text::decode_text;
 use parallaxcraft_pipeline::workflow::{StepSwitch, parse_json, parse_toml, set_switches, step_switches};
 
 use crate::dialog::{Preflight, show_preflight};
@@ -43,7 +44,9 @@ impl PipelineDialog {
     pub fn open(file: &Path) -> Self {
         let path = std::path::absolute(file).unwrap_or_else(|_| file.to_path_buf());
         let json = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()));
+        let text = std::fs::read(&path)
+            .and_then(|bytes| decode_text(&bytes))
+            .map_err(|e| format!("{}: {e}", path.display()));
         let steps = match &text {
             Ok(t) => step_switches(t, json).unwrap_or_default(),
             Err(_) => Vec::new(),

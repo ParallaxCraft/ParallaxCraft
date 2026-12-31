@@ -2181,6 +2181,21 @@ fn use_changed_and_a_switched_pipeline_send_their_commands() {
     assert!(matches!(sent.last(), Some(Request::Command(c)) if switched(c)), "{sent:?}");
 }
 
+/// "Run pipeline file" opens a file that `>` of Windows PowerShell 5.1 wrote (UTF-16 with a byte
+/// order mark) as it opens the plain one.
+#[test]
+fn a_pipeline_file_saved_by_windows_powershell_opens() {
+    use crate::pipeline::PipelineDialog;
+    let example = std::path::Path::new("../../examples/stub-run.toml");
+    let text = std::fs::read_to_string(example).unwrap();
+    let utf16 = text.encode_utf16().flat_map(u16::to_le_bytes);
+    let file = std::env::temp_dir().join(format!("pxc-powershell-{}.toml", std::process::id()));
+    std::fs::write(&file, [0xFF, 0xFE].into_iter().chain(utf16).collect::<Vec<u8>>()).unwrap();
+    let opened = PipelineDialog::open(&file);
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!((opened.invalid, opened.steps), (None, PipelineDialog::open(example).steps));
+}
+
 /// The surface display modes (app subplan §6.6): the View menu's modes are refused with no
 /// surface shown; with one shown, each choice changes the view state only, and no command goes to
 /// the engine (a view action makes no revision and does not enter undo).

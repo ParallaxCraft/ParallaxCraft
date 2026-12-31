@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 use parallaxcraft_client::{EngineClient, JobControl};
 use parallaxcraft_commands::{Command, CommandResult, Query, QueryResult, Status, WorkflowSource};
+use parallaxcraft_pipeline::text::decode_text;
 use parallaxcraft_pipeline::workflow::{
     MAX_WORKFLOW_BYTES, ProjectMode, SetupStep, Workflow, parse_json, parse_toml,
 };
@@ -469,14 +470,14 @@ fn is_json(path: &Path) -> bool {
 /// The text of a pipeline file, at most [`MAX_WORKFLOW_BYTES`].
 fn read_text(path: &Path) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     file.take(MAX_WORKFLOW_BYTES as u64 + 1)
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    if text.len() > MAX_WORKFLOW_BYTES {
+    if bytes.len() > MAX_WORKFLOW_BYTES {
         return Err(format!("{} is longer than {MAX_WORKFLOW_BYTES} bytes", path.display()));
     }
-    Ok(text)
+    decode_text(&bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
 /// The workflow of a source, read strictly and validated (a pipeline file is TOML unless its

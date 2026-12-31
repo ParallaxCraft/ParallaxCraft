@@ -625,7 +625,7 @@ fn a_pair_list_matches_only_its_pairs() {
         label("a.jpg"),
         label("c.jpg")
     );
-    fs::write(&pairs_file, text).unwrap();
+    fs::write(&pairs_file, &text).unwrap();
     let path = pairs_file.to_string_lossy().into_owned();
     let listed = [("pair_selection", "list"), ("pairs_file", path.as_str())];
 
@@ -635,8 +635,14 @@ fn a_pair_list_matches_only_its_pairs() {
     let m = read_matches(h.engine().project().store(), &p1).unwrap();
     assert_eq!(m.pairs.mode, parallaxcraft_artifact::matches::PairMode::List);
     assert_eq!(m.pairs.pairs.len(), 1);
-    // The same list: nothing runs again.
+    // The same list: nothing runs again, also when Windows PowerShell 5.1 saved it (UTF-16 or
+    // UTF-8, each with a byte order mark).
     assert_eq!(run(&mut h, list, &listed), (vec![], p1));
+    let utf16 = [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    for saved in [utf16, [b"\xEF\xBB\xBF", text.as_bytes()].concat()] {
+        fs::write(&pairs_file, saved).unwrap();
+        assert_eq!(run(&mut h, list, &listed), (vec![], p1));
+    }
     // All pairs: a new pair list, and only the two pairs the list left out are matched.
     let (again, p_all) = run(&mut h, list, &[("pair_selection", "all")]);
     assert_eq!(again, names(&inv, &[], &[("a.jpg", "b.jpg"), ("b.jpg", "c.jpg")], &all));

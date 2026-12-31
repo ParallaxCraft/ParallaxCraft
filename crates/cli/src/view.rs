@@ -13,6 +13,7 @@ use parallaxcraft_commands::moves::AxisView;
 use parallaxcraft_commands::view::{
     PointColour, SurfaceDisplay, ViewCamera, ViewCommand, ViewResult, ViewState,
 };
+use parallaxcraft_pipeline::text::decode_text;
 use parallaxcraft_view3d::scene::{self, Scene};
 
 /// The view to start from: a view state, or the result of an earlier call, in a JSON file.
@@ -188,7 +189,9 @@ fn axis(text: &str) -> Result<AxisView, String> {
 
 /// The view state of a `--state` file: a view state, or a result with one.
 fn read_state(path: &Path) -> Result<ViewState, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let text = std::fs::read(path)
+        .and_then(|bytes| decode_text(&bytes))
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let value: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{} is not JSON: {e}", path.display()))?;
     let value = match value.get("state") {

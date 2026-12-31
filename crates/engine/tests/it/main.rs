@@ -648,6 +648,28 @@ fn product_is_shown_only_after_checked_commit() {
     assert_eq!(kinds, ["image_list"]);
 }
 
+/// A pipeline file that Windows PowerShell 5.1 saved reads as the plain one, in both forms: `>`
+/// writes UTF-16 and `Out-File -Encoding utf8` UTF-8, each with a byte order mark.
+#[test]
+fn a_pipeline_file_saved_by_windows_powershell_is_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let toml = "version = 1\n[project]\npath = \"p.pxc\"\nmode = \"create\"\n\
+                [[step]]\nid = \"ingest\"\nkind = \"ingest\"\n";
+    let json = serde_json::to_string(&toml::from_str::<toml::Value>(toml).unwrap()).unwrap();
+    for (name, text) in [("p.toml", toml), ("p.json", json.as_str())] {
+        let path = tmp.path().join(name);
+        let read = |bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            parallaxcraft_engine::rights::read_workflow(&WorkflowSource::File { path: path.clone() })
+        };
+        let plain = read(text.as_bytes());
+        assert!(plain.is_ok(), "{name}: {plain:?}");
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(read(&[b"\xFF\xFE", &utf16[..]].concat()), plain, "{name}");
+        assert_eq!(read(&[b"\xEF\xBB\xBF", text.as_bytes()].concat()), plain, "{name}");
+    }
+}
+
 #[test]
 fn refused_workflow_file_makes_no_edit() {
     let tmp = tempfile::tempdir().unwrap();
