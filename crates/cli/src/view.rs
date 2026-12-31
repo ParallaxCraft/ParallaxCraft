@@ -47,11 +47,11 @@ pub enum ViewCli {
     /// Set the camera: the eye, the target and the up direction as `x,y,z`.
     Camera {
         project: PathBuf,
-        #[arg(long, value_parser = vector)]
+        #[arg(long, value_parser = vector, allow_hyphen_values = true)]
         eye: [f64; 3],
-        #[arg(long, value_parser = vector)]
+        #[arg(long, value_parser = vector, allow_hyphen_values = true)]
         target: [f64; 3],
-        #[arg(long, value_parser = vector, default_value = "0,0,1")]
+        #[arg(long, value_parser = vector, allow_hyphen_values = true, default_value = "0,0,1")]
         up: [f64; 3],
         /// The vertical field of view in degrees.
         #[arg(long, default_value_t = 50.0)]
@@ -115,9 +115,9 @@ pub enum ViewCli {
     /// `--off` removes it.
     Cut {
         project: PathBuf,
-        #[arg(long, value_parser = vector, allow_negative_numbers = true)]
+        #[arg(long, value_parser = vector, allow_hyphen_values = true)]
         point: Option<[f64; 3]>,
-        #[arg(long, value_parser = vector, allow_negative_numbers = true)]
+        #[arg(long, value_parser = vector, allow_hyphen_values = true)]
         normal: Option<[f64; 3]>,
         #[arg(long, conflicts_with_all = ["point", "normal"])]
         off: bool,
