@@ -105,15 +105,15 @@ use std::time::{Duration, Instant};
 
 use nalgebra::Vector3;
 use parallaxcraft_artifact::NameRule;
-use parallaxcraft_artifact::container::{ContainerWriter, Head, ReferenceKind};
+use parallaxcraft_artifact::container::{ContainerWriter, Head, REFERENCES_CHUNK, ReferenceKind};
 use parallaxcraft_artifact::depth::{
     DepthHeader, DepthLevel, DepthMap, DepthView, FootprintBin, MapChunks, PhysicalCamera, PhysicalImage,
     TileGrid, TileSummary, VolumeBox,
 };
 use parallaxcraft_artifact::product::{ItemTally, Limit, ProductContent, RoleHash};
 use parallaxcraft_artifact::surface::{
-    Candidates, CandidatesHeader, ColourInfo, ColoursHeader, SurfaceHeader, SurfaceMesh, VertexColours,
-    VoxelCounts, VoxelTile,
+    self, Candidates, CandidatesHeader, ColourInfo, ColoursHeader, SurfaceError as SurfaceArtifactError,
+    SurfaceHeader, SurfaceMesh, VertexColours, VoxelCounts, VoxelTile,
 };
 use parallaxcraft_fusion::FusionError;
 use parallaxcraft_fusion::colour::{ColourImage, Window, WindowBounds};
@@ -125,7 +125,7 @@ use parallaxcraft_fusion::volume::{
 use parallaxcraft_image::DecodeLimits;
 use parallaxcraft_mvs::DepthParams;
 use parallaxcraft_mvs::filter::{SampleMap, footprint_summary};
-use parallaxcraft_store::{ArtifactStore, READ_BUDGET, TempScope};
+use parallaxcraft_store::{ArtifactStore, ContainerRead, READ_BUDGET, StoreError, TempScope};
 use parallaxcraft_surface::EXTRACT_KERNEL;
 use parallaxcraft_surface::extract::{Field, extract};
 use parallaxcraft_surface::gpu::octree as gpu_octree;
@@ -140,11 +140,11 @@ use parallaxcraft_texture::colour::{
     COLOUR_KERNEL, Chain, ColourError, ColourParams, ColourSource, NEUTRAL, RangeVertices, Rays, finish,
     observe, to_srgb,
 };
-use parallaxcraft_texture::gpu::GpuTaps;
 use parallaxcraft_texture::index::HidingIndex;
 use parallaxcraft_types::{
     CONFIDENCE_THRESHOLD_KEY, ConfidenceThreshold, ContentHash, ContentRef, Pose, Resources, SolutionStatus,
 };
+use parallaxcraft_visibility::SurfaceIndex;
 use parallaxcraft_visibility::gpu::{GpuRays, PASS_QUERIES};
 use rayon::prelude::*;
 use serde::de::DeserializeOwned;
@@ -157,6 +157,7 @@ mod pieces;
 
 use super::c05_depth::{DepthProduct, ItemEntry, ItemOutcome, read_product};
 use super::stub::{StubKind, StubStage};
+use crate::held_rays::{HeldRays, HeldTaps};
 use crate::info::C08 as INFO;
 use crate::photo::{self, PhotoError};
 use crate::stage::{
@@ -1639,7 +1640,7 @@ const C8_ON_GPU: bool = false;
 /// as a GPU task the extraction ran with 8 tasks in flight instead of one per core (pxc-03gw).
 const SUPPORT_ON_GPU: bool = false;
 
-/// The GPU places of an integrate or extract task: one of the 8 of a GPU, so 8 are in flight.
+/// The GPU places of an integrate, extract or colour task: one of the 8 of a GPU, so 8 are in flight.
 /// A block task holds the device about a seventh of its time (its maps are read, packed and
 /// staged before, its tiles encoded and stored after), so with four in flight the stage was
 /// bound by the CPU work of the four and not by the device (pxc-03gw).
@@ -2035,8 +2036,7 @@ impl TaskKind for SelectTask {
         count_us(env, STAT_SELECT_US, start.elapsed());
         drop(c);
         mesh.needs = vec![*candidates];
-        let (_, bytes) = mesh.into_encoded().map_err(|e| wrong_input(e.to_string()))?;
-        put(env, &bytes)
+        put_surface(env, mesh)
     }
 }
 
@@ -2183,8 +2183,73 @@ pub(crate) fn read_surface_mesh(
     store: &dyn ArtifactStore,
     name: &ContentHash,
 ) -> Result<SurfaceMesh, TaskFailure> {
-    let bytes = store.get(name, &READ_BUDGET)?;
-    SurfaceMesh::decode(name, &bytes).map_err(|e| wrong_input(e.to_string()))
+    let mut read = store.open_container(name, &READ_BUDGET)?;
+    let head = read.head().clone();
+    SurfaceMesh::read(&head, |id| read.chunk(id, &READ_BUDGET).map_err(SurfaceRead::Store)).map_err(|e| {
+        match e {
+            SurfaceRead::Store(e) => e.into(),
+            SurfaceRead::Surface(e) => wrong_input(e.to_string()),
+        }
+    })
+}
+
+/// Why a stored surface could not be read: its store, or what it holds.
+enum SurfaceRead {
+    Store(StoreError),
+    Surface(SurfaceArtifactError),
+}
+
+impl From<SurfaceArtifactError> for SurfaceRead {
+    fn from(e: SurfaceArtifactError) -> Self {
+        Self::Surface(e)
+    }
+}
+
+/// A stored surface of which a task takes the layers it needs, one at a time (pxc-29kb: the
+/// colour tasks of a large surface held every layer beside its stored bytes).
+struct Layers<'a> {
+    header: SurfaceHeader,
+    read: Box<dyn ContainerRead + 'a>,
+}
+
+impl<'a> Layers<'a> {
+    fn open(store: &'a dyn ArtifactStore, name: &ContentHash) -> Result<Self, TaskFailure> {
+        let mut read = store.open_container(name, &READ_BUDGET)?;
+        let bad = |e: String| wrong_input(format!("the surface {name}: {e}"));
+        surface::SURFACE_SCHEMA.check_head(read.head()).map_err(|e| bad(e.to_string()))?;
+        let header = surface::header_of(&read.chunk(surface::HEADER_CHUNK, &READ_BUDGET)?)
+            .map_err(|e| bad(e.to_string()))?;
+        let count = |id| read.head().entry(id).map(|e| e.element_count);
+        if count(surface::POSITIONS_CHUNK) != Some(header.vertices)
+            || count(surface::FACES_CHUNK) != Some(header.faces)
+        {
+            return Err(bad("the header counts do not match the layers".into()));
+        }
+        Ok(Self { header, read })
+    }
+
+    fn positions(&mut self) -> Result<Vec<[f64; 3]>, TaskFailure> {
+        Ok(surface::positions_of(&self.read.chunk(surface::POSITIONS_CHUNK, &READ_BUDGET)?))
+    }
+
+    /// The faces, each of vertices that the surface has.
+    fn faces(&mut self) -> Result<Vec<[u32; 3]>, TaskFailure> {
+        let faces = surface::faces_of(&self.read.chunk(surface::FACES_CHUNK, &READ_BUDGET)?);
+        if faces.par_iter().any(|f| f.iter().any(|v| u64::from(*v) >= self.header.vertices)) {
+            return Err(wrong_input("a face of the surface has an index out of range"));
+        }
+        Ok(faces)
+    }
+}
+
+/// Stores a surface a layer at a time, each let go as it is stored ([`SurfaceMesh::into_chunks`]).
+fn put_surface(env: &dyn TaskEnv, mesh: SurfaceMesh) -> Result<ContentHash, TaskFailure> {
+    let (outline, chunks) = mesh.into_chunks().map_err(|e| wrong_input(e.to_string()))?;
+    let mut out = env.store().create_container(env.scope(), outline)?;
+    for chunk in chunks {
+        out.chunk(chunk)?;
+    }
+    Ok(out.finish()?.name)
 }
 
 /// The header of a stored surface (a bounded read).
@@ -2369,6 +2434,11 @@ impl TaskKind for ColourTask {
         Some(parallaxcraft_texture::gpu::KERNEL_ID)
     }
 
+    /// It holds the device for its batches of ray tests only, about a third of its time.
+    fn gpu_places(&self) -> u32 {
+        GPU_PLACES
+    }
+
     /// Its memory on the GPU variant: the CPU variant's with the device's
     /// ([`COLOUR_DEVICE_MEMORY`]), which the plan leaves room for on a node with a GPU.
     fn gpu_host_memory(&self, _items: &[String], params: &BTreeMap<String, String>) -> Option<u64> {
@@ -2380,38 +2450,41 @@ impl TaskKind for ColourTask {
             return Err(wrong_input("two inputs: the surface geometry and the colour cameras"));
         };
         let _colour = tracing::info_span!("colour", gpu = input.on_gpu()).entered();
-        let mesh = read_surface_mesh(env.store(), geometry)?;
+        let mut mesh = Layers::open(env.store(), geometry)?;
         let cameras = read_cameras(env.store(), cameras, &mesh.header.frame)?;
         let (first, count) = (range_param(&input.params, "first")?, range_param(&input.params, "count")?);
-        let n = mesh.positions.len() as u64;
-        if first.checked_add(count).is_none_or(|end| end > n) {
+        if first.checked_add(count).is_none_or(|end| end > mesh.header.vertices) {
             return Err(wrong_input("the vertex range is outside the surface"));
         }
         let params = ColourParams::default();
-        let border = params.border_cells * mesh.header.resolution;
+        let res = mesh.header.resolution;
+        // The index takes the surface over: it holds the only copy (pxc-vy2k).
+        let positions = mesh.positions()?.into_iter().map(Vector3::from).collect();
+        let faces = mesh.faces()?;
+        drop(mesh);
         let hiding =
-            HidingIndex::new_with(&mesh.positions, &mesh.faces, border, |p, t| photo::index_tree(env, p, t))
+            HidingIndex::of(positions, faces, params.border_cells * res, |p, t| photo::index_tree(env, p, t))
                 .map_err(|e| wrong_input(format!("the surface cannot be indexed: {e}")))?;
         let range = first as usize..(first + count) as usize;
-        let vertices = RangeVertices::new(&mesh.positions, &mesh.faces, range.clone());
-        let res = mesh.header.resolution;
-        drop(mesh);
+        let (positions, faces) = hiding.surface();
+        let vertices = RangeVertices::new(positions, faces, range.clone());
         let source = Photos::new(env, input, &cameras);
         // The GPU variant: the index of this task on the device (once per task; the scratch
         // cache keeps its tree), the ray tests there, the close ones and the rest on the CPU.
         // The colours, and so the bytes of the range, are those of the CPU variant; the share of
         // the queries that the CPU decided goes to the task's statistics (the run report). The
-        // lease of the device is taken after the surface and the index are read, kept through
-        // the pass (its ray tests come between the photo reads of each image) and dropped
-        // before the encode and the put (plans/speed.md §S3 "Who holds the GPU when").
-        let runner = if input.on_gpu() { Some(env.gpu()?) } else { None };
+        // device is held for each batch of ray tests only ([`HeldTaps`]): the photo reads and the
+        // sums between them, most of the pass, run beside the other GPU tasks' device work
+        // (plans/speed.md §S3 "Who holds the GPU when"; pxc-b8p8).
+        let runner = if input.on_gpu() { Some(env.gpu_runner()?) } else { None };
         let device = match &runner {
             Some(r) => Some(GpuRays::new(r, hiding.index(), PASS_QUERIES, env.cancel())?),
             None => None,
         };
         // The texel rays of the images of a shared camera are made and decided on the device
         // (parallaxcraft_texture::taps; pxc-q4vb), with the same colours.
-        let taps = device.as_ref().map(|d| GpuTaps::new(d, hiding.first_fin()));
+        let held = device.as_ref().map(|d| HeldRays::new(d, env));
+        let taps = held.as_ref().map(|h| HeldTaps::new(h, hiding.first_fin()));
         let rays = taps.as_ref().map_or(Rays::Cpu, |t| Rays::Taps(t));
         // At most the photos its memory holds at once, also on the GPU variant (whose pool is the
         // kernel's CPU slots): the colours are summed in image order, so they are the same.
@@ -2429,11 +2502,19 @@ impl TaskKind for ColourTask {
             Ok(s) => s,
             Err(ColourError::Source(e)) => return Err(e),
             Err(ColourError::Cancelled) => return Err(TaskFailure::Cancelled),
-            Err(ColourError::Gpu(e)) => return Err(e.into()),
+            Err(ColourError::Gpu(e)) => {
+                return Err(held.as_ref().and_then(HeldRays::failure).unwrap_or_else(|| e.into()));
+            }
         };
-        // Every query of a CPU attempt is decided on the CPU; of a GPU attempt, the close ones.
-        let cpu_decided = device.as_ref().map_or(seen.ray_queries, |d| d.counts().close);
+        // Every query of a CPU attempt is decided on the CPU; of a GPU attempt, the close ones and
+        // those of the batches that the device was held for.
+        let (cpu_batches, cpu_queries) = held.as_ref().map_or((0, 0), HeldRays::on_cpu);
+        let cpu_decided = device.as_ref().map_or(seen.ray_queries, |d| d.counts().close + cpu_queries);
+        if cpu_batches > 0 {
+            env.count(STAT_DEVICE_HELD_BATCHES, cpu_batches);
+        }
         drop(taps);
+        drop(held);
         drop(device);
         drop(runner);
         let colours = VertexColours {
@@ -2480,9 +2561,10 @@ impl TaskKind for FinishTask {
         let [geometry, cameras, ranges @ ..] = input.inputs.as_slice() else {
             return Err(wrong_input("the inputs: the geometry, the colour cameras, then every vertex range"));
         };
-        let mut mesh = read_surface_mesh(env.store(), geometry)?;
+        let mut mesh = Layers::open(env.store(), geometry)?;
         let cameras = read_cameras(env.store(), cameras, &mesh.header.frame)?;
-        let mut stored: Vec<Option<[u8; 3]>> = Vec::with_capacity(mesh.positions.len());
+        let vertices = usize::try_from(mesh.header.vertices).unwrap_or(usize::MAX);
+        let mut stored: Vec<Option<[u8; 3]>> = Vec::with_capacity(vertices);
         let mut undecodable = 0u64;
         for r in ranges {
             let bytes = env.store().get(r, &READ_BUDGET)?;
@@ -2493,29 +2575,41 @@ impl TaskKind for FinishTask {
             undecodable = undecodable.max(c.header.undecodable);
             stored.extend(c.colours.iter().zip(&c.observed).map(|(c, o)| o.then_some(*c)));
         }
-        if stored.len() != mesh.positions.len() {
+        if stored.len() != vertices {
             return Err(wrong_input("the colour ranges do not cover the surface"));
         }
-        let done = finish(&mesh.positions, &mesh.faces, &stored);
-        // The encode holds the surface's coded chunks: let go first of what only the colours
-        // needed (pxc-hxps).
+        let done = finish(&mesh.positions()?, &mesh.faces()?, &stored);
+        // The write holds a stored chunk of the surface at a time: let go first of what only the
+        // colours needed (pxc-hxps).
         drop(stored);
         let observed = done.observed.iter().filter(|o| **o).count() as u64;
-        mesh.header.colour = Some(ColourInfo {
+        let Layers { mut header, mut read } = mesh;
+        header.colour = Some(ColourInfo {
             space: "sRGB (IEC 61966-2-1), 8 bit; averaged in linear light".into(),
             kernel: COLOUR_KERNEL.into(),
             neutral: NEUTRAL,
             observed,
-            not_observed: mesh.positions.len() as u64 - observed,
+            not_observed: header.vertices - observed,
             not_observed_area: done.not_observed_area,
             images: cameras.cameras.len() as u64,
             undecodable: cameras.undecodable.len() as u64 + undecodable,
         });
-        mesh.colours = Some(done.colours);
-        mesh.observed = Some(done.observed);
-        env.count(STAT_WORK_FACES, mesh.faces.len() as u64);
-        let (_, bytes) = mesh.into_encoded().map_err(|e| wrong_input(e.to_string()))?;
-        put(env, &bytes)
+        env.count(STAT_WORK_FACES, header.faces);
+        // The geometry has the same bytes with the colours: its chunks go over as they are stored,
+        // never decoded beside each other (pxc-29kb).
+        let bad = |e: SurfaceArtifactError| wrong_input(e.to_string());
+        let references = read.chunk(REFERENCES_CHUNK, &READ_BUDGET)?;
+        let needs = surface::needs_of(read.head(), &references).map_err(bad)?;
+        let outline = surface::outline(&needs, true).map_err(bad)?;
+        let mut out = env.store().create_container(env.scope(), outline)?;
+        out.chunk(surface::header_chunk(&header).map_err(bad)?)?;
+        for id in surface::GEOMETRY_CHUNKS {
+            env.check_cancel()?;
+            out.stored(read.stored(id, &READ_BUDGET)?)?;
+        }
+        out.chunk(surface::colours_chunk(&done.colours))?;
+        out.chunk(surface::observed_chunk(&done.observed))?;
+        Ok(out.finish()?.name)
     }
 }
 
@@ -2690,15 +2784,15 @@ const SELECT_MEMORY_PER_BYTE: u64 = 5;
 fn select_memory(bytes: u64) -> u64 {
     SELECT_MEMORY_BASE + SELECT_MEMORY_PER_BYTE * bytes
 }
-/// The finish: a base and per two unpacked bytes of the surface, which it holds with the encoded
-/// container at its peak (pxc-hxps, gopro-415 on its one thread in a fresh runner: 0.35 GiB of
-/// surface peaked 1.57 GiB in the encode, declared 1.64; 1.74 with the colours' copies of the
-/// positions held through the encode, against 1.29 declared on a peak read before it). pxc-pi5n:
-/// 0.93 (from 1.52, the same surface) once the encode let go of each layer as it was coded, the
-/// colours used the positions in place and only the unobserved vertices kept their neighbours
-/// (with every vertex unobserved, the lists are let go before the encode, under 2 a byte).
+/// The finish: a base and per two unpacked bytes of the surface, of which it holds the positions
+/// and the faces while it makes the colours (0.35 GiB of surface on gopro-415, in a fresh runner:
+/// 1.57 GiB at first, pxc-hxps; 0.93 once the encode let go of each layer as it was coded,
+/// pxc-pi5n; 0.47 once a layer was read, coded and written at a time and the others copied as they
+/// are stored, pxc-29kb, against 0.59 declared). The colours' neighbour lists take at most 8 bytes
+/// a face and 8 a vertex, whichever vertices no image saw: by the sizes of its arrays, the finish
+/// holds 1.3 a byte of surface with the longest lists.
 const FINISH_MEMORY_BASE: u64 = 64 << 20;
-const FINISH_MEMORY_PER_TWO_BYTES: u64 = 7;
+const FINISH_MEMORY_PER_TWO_BYTES: u64 = 3;
 /// The bytes C8 publishes per valid depth sample with method D in one task, and in blocks (their
 /// cubes, fields and parts too); pxc-jltt, at or above the measured: phone-28 23.6 and 49.7, the
 /// checker board 17.4.
@@ -2717,7 +2811,7 @@ pub(crate) fn colour_tasks(
     node: &Resources,
 ) -> Result<Vec<PlannedTask>, StageError> {
     let read = get_json::<ColourCameras>(store, &cameras, CAMERAS_KIND)?;
-    let model = ColourMemory::new(&read, unpacked(store, &geometry)?, node);
+    let model = ColourMemory::new(&read, surface, node);
     // On a node with a GPU the colour task's GPU variant reserves the device's memory too.
     let device = if node.gpu_memory == 0 { 0 } else { COLOUR_DEVICE_MEMORY };
     let budget = blocks::Budget::of(node).memory.saturating_sub(device);
@@ -2768,43 +2862,47 @@ pub(crate) fn colour_tasks(
         after_items: vec![],
         params: [(
             PARAM_MEMORY.to_string(),
-            (FINISH_MEMORY_BASE + FINISH_MEMORY_PER_TWO_BYTES * model.bytes / 2).to_string(),
+            (FINISH_MEMORY_BASE + FINISH_MEMORY_PER_TWO_BYTES * unpacked(store, &geometry)? / 2).to_string(),
         )]
         .into(),
     });
     Ok(tasks)
 }
 
-// The memory of a colour task (bytes): a base; the surface (per unpacked byte), held as its
-// index through the pass and more while the index is made (the surface read whole beside it);
-// the range's vertices in their spatial order (vertex, position, normal, first face: 56 bytes,
-// pxc-b02m) with their sums; and per photo at once its decoded pixels (per photo pixel, with the
-// file) while it is reduced, its linear colour at the colour level with the cache's copy (per
-// pixel of the level), and the vertices of the range it sees with their samples, those of the
-// images done ahead of the sums too (`parallaxcraft_texture::colour::observe`). pxc-hxps,
-// gopro-415 on the CPU in a fresh runner: the surface of 12.7 M faces, 0.35 GiB unpacked, held
-// 1.43 GiB with the range's 6.4 M vertices and 2.27 while its index was made (the model before
-// declared 10.31, holding 5.6 GiB for the surface with its whole-surface normals and rings). The
-// pass peaked 5.16, 5.88 and 6.59 GiB on 10, 13 and 16 threads (6.79 once on 16): 0.24 GiB a
-// photo thread on 2.76 fixed, where 1.5 were held when it began. The rest grows with the range,
-// as pxc-crrd's 184 bytes a range vertex did (the sums, and the samples of the images done ahead
-// of them): 280 bytes a range vertex with a photo's 0.28 GiB declare 5.36, 6.19 and 7.02 GiB, at
-// 0.94-0.97 of those peaks; with 96 bytes the 10 threads' plan was declared 5.10, under its peak.
+// The memory of a colour task (bytes): a base; the index of the surface and its fins, held through
+// the pass, and what its build holds beside it (`SurfaceIndex::memory`); the range's vertices in
+// their spatial order (vertex, position, normal, spacing, first face: 64 bytes) with their sums
+// (32); and per photo at once its decoded pixels (per photo pixel, with the file) while it is
+// reduced, its linear colour at the levels its vertices take (per pixel of those levels), and the
+// vertices of the range it sees with their samples, those of the images done ahead of the sums
+// too (`parallaxcraft_texture::colour::observe`): these grow with the range and with the photos.
+// pxc-29kb, gopro-415's surface of 6.2 M vertices and 12.4 M faces on the CPU, in fresh runners
+// with a runner's allocator settings, GiB at the peak and declared:
+//   6 M vertices, 8 photos at once, the whole task: 5.16, 5.60;
+//   the first 11 minutes of tasks: 6 M and 16 photos 8.41, 9.64; 6 M and 4: 3.23, 3.58;
+//   the first 4: 6 M and 2: 2.13, 2.58; 2 M and 8: 3.17, 4.17; 1 M and 2: 1.38, 1.79;
+//   while the index is made: 0.71, 0.85.
+// The rule before (280 bytes a range vertex and 4 for each photo at once, fitted by pxc-hxps on 10
+// to 16 photos before a photo gave more than one level) declared 5.20 and 7.80 for the first two,
+// and more than these for few photos, which are all that a small node holds.
 const COLOUR_MEMORY_BASE: u64 = 256 << 20;
-const COLOUR_HELD_PER_TWO_BYTES: u64 = 3;
-const COLOUR_MADE_PER_BYTE: u64 = 6;
-const COLOUR_BYTES_PER_RANGE_VERTEX: u64 = 280;
+const COLOUR_BYTES_PER_RANGE_VERTEX: u64 = 96;
 const COLOUR_BYTES_PER_PHOTO_PIXEL: u64 = 4;
 const COLOUR_BYTES_PER_LEVEL_PIXEL: u64 = 24;
-const COLOUR_PHOTO_BYTES_PER_RANGE_VERTEX: u64 = 4;
+const COLOUR_PHOTO_BYTES_PER_RANGE_VERTEX: u64 = 36;
 /// The colour task's GPU variant beyond its model, in a fresh device runner: the device, the
 /// surface's index uploaded and the rays' staging (pxc-hxps, gopro-415's 6.4 M vertices on 16
 /// threads: 7.55 GiB against 6.59 on the CPU).
 const COLOUR_DEVICE_MEMORY: u64 = 1 << 30;
+/// The statistic of the ray batches of the colour tasks answered on the CPU because another task
+/// held the device longer than a batch waits for it ([`HeldRays`]).
+const STAT_DEVICE_HELD_BATCHES: &str = "colour.batches_on_cpu";
 
-/// The memory of colour tasks of a surface of `bytes` unpacked with these cameras ([`Self::of`]).
+/// The memory of colour tasks of a surface with these cameras ([`Self::of`]).
 struct ColourMemory {
-    bytes: u64,
+    /// The index of the surface and its fins, and what its build holds beside it.
+    index: u64,
+    build: u64,
     /// The largest photo's memory while it is sampled, and the ray tables of the cameras the
     /// images share (pxc-he26, [`ray_tables_memory`]).
     photo: u64,
@@ -2816,7 +2914,10 @@ struct ColourMemory {
 }
 
 impl ColourMemory {
-    fn new(cameras: &ColourCameras, bytes: u64, node: &Resources) -> Self {
+    fn new(cameras: &ColourCameras, surface: &SurfaceHeader, node: &Resources) -> Self {
+        // Two fins with two corners of their own at each open edge.
+        let fins = 2 * surface.topology.boundary_edges;
+        let (index, build) = SurfaceIndex::memory(surface.vertices + fins, surface.faces + fins);
         // The photo, and its levels from the finest that the pass may read: each vertex takes one
         // of them, so the windows of an image hold at most the pixels of all its level rasters.
         let photo = cameras
@@ -2835,19 +2936,16 @@ impl ColourMemory {
             .max()
             .unwrap_or(0);
         let threads = u64::from(COLOUR_THREADS.min(node.cpu.max(1))).min(cameras.cameras.len() as u64).max(1);
-        Self { bytes, photo, tables: ray_tables_memory(cameras), threads }
+        Self { index, build, photo, tables: ray_tables_memory(cameras), threads }
     }
 
     /// A task of `range` vertices with `photos` photos at once: the larger of the surface while
     /// its index is made and of the pass.
     fn of(&self, range: u64, photos: u64) -> u64 {
-        let made = COLOUR_MEMORY_BASE + COLOUR_MADE_PER_BYTE * self.bytes;
-        let pass = COLOUR_MEMORY_BASE
-            + COLOUR_HELD_PER_TWO_BYTES * self.bytes / 2
-            + COLOUR_BYTES_PER_RANGE_VERTEX * range
+        let pass = COLOUR_BYTES_PER_RANGE_VERTEX * range
             + self.tables
             + photos * (self.photo + COLOUR_PHOTO_BYTES_PER_RANGE_VERTEX * range);
-        made.max(pass)
+        COLOUR_MEMORY_BASE + self.index + self.build.max(pass)
     }
 
     /// A task of `range` vertices in `budget`: its memory, and the photos it may hold at once

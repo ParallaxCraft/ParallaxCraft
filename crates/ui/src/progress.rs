@@ -150,6 +150,7 @@ mod tests {
             reason: None,
             tasks,
             committed,
+            hits: 0,
             skipped: 0,
             with_failed_attempts: 0,
             reused: None,

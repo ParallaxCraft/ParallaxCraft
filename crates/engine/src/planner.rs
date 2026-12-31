@@ -543,10 +543,12 @@ impl StagePlanner<'_> {
             None => (info.variants, Vec::new()),
         };
         // The speed rule's first estimate, where the task has a GPU and a CPU variant.
-        let cpu_per_gpu_milli = match t.kind.cpu_per_gpu() {
+        let cpu_per_gpu_milli = match t.kind.cpu_per_gpu(&t.items, &t.params) {
             Some(r) if !profiles.is_empty() && r.is_finite() && r > 0.0 => (r * 1000.0).round() as u32,
             _ => 0,
         };
+        let work = |on_gpu| t.kind.work(&t.items, &t.params, on_gpu).unwrap_or(0);
+        let (cpu_work, gpu_work) = (work(false), work(true));
         // The measured working set of the task's size, on every variant (none below it).
         if let Some(memory) = t.kind.memory(&t.items, &t.params) {
             memory_floor(&mut resources, variants, memory);
@@ -589,6 +591,8 @@ impl StagePlanner<'_> {
             reads_sources,
             splits,
             cpu_per_gpu_milli,
+            cpu_work,
+            gpu_work,
         })
     }
 }

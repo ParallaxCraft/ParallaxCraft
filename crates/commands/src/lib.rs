@@ -325,6 +325,12 @@ pub static COMMANDS: &[CommandInfo] = &[
         edits: false,
     },
     CommandInfo {
+        id: "cloud.levels",
+        cli: &["cloud", "levels"],
+        summary: "Show the octree of a dense cloud for the 3D view's levels of detail, or the points of one node",
+        edits: false,
+    },
+    CommandInfo {
         id: "surface.mesh",
         cli: &["surface", "mesh"],
         summary: "Show a page of the faces of a surface with their vertex positions and colours",
@@ -1324,6 +1330,18 @@ pub enum Query {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spread: Option<CloudSpread>,
     },
+    /// The octree of a published dense cloud for the 3D view's levels of detail (app §6.6;
+    /// `parallaxcraft-pointcloud`, `levels`): with no `node`, its nodes (box, children, error,
+    /// count); with `node`, the points of that node, each a point of the cloud. A point's key here
+    /// is `point:` and the hash of its stored bytes, the same in every node that holds it. A level
+    /// is for display: counts, thresholds and exports read the stored cloud (`cloud.points`). A
+    /// cloud made without an octree is refused.
+    CloudLevels {
+        project: PathBuf,
+        cloud: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<u32>,
+    },
     /// A page of the images of the current image inventory of the block, in the order `sort`
     /// (by id unless asked). `from` is the index of the first image in that order (the `next`
     /// of the page before); `limit` is 1 to 10,000.
@@ -1988,6 +2006,10 @@ pub struct StageReport {
     pub reason: Option<String>,
     pub tasks: u64,
     pub committed: u64,
+    /// Of the committed tasks, those whose result came from the cache (the same key in an
+    /// earlier job): they did not run. A changed input runs again only what depends on it.
+    #[serde(default)]
+    pub hits: u64,
     pub skipped: u64,
     /// Logical tasks with failed attempts, counted apart.
     pub with_failed_attempts: u64,
@@ -2163,7 +2185,8 @@ pub struct SupportCounts {
 /// One point of a page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CloudPoint {
-    /// The place in the cloud, `block:index`.
+    /// The place in the cloud, `block:index`; for a point of a node of the octree
+    /// (`cloud.levels`), `point:` and the 16 hexadecimal digits of the hash of its stored bytes.
     pub key: String,
     /// The position in the internal frame of the component.
     pub position: [f64; 3],
@@ -2182,6 +2205,34 @@ pub struct SurfaceFace {
     /// The sRGB colour of each vertex, or none: not observed (no valid colour sample) or an
     /// uncoloured surface. A viewer shows such a vertex as unobserved, never as a measured colour.
     pub colours: [Option<[u8; 3]>; 3],
+}
+
+/// The count of a dense cloud's product row that gives the nodes of its octree (`cloud.levels`);
+/// absent for a cloud made without one.
+pub const LEVEL_NODES: &str = "level_nodes";
+
+/// The octree of a dense cloud (`cloud.levels`): node 0 is the root.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CloudLevels {
+    /// The points of the stored cloud.
+    pub stored_points: u64,
+    pub nodes: Vec<CloudLevelNode>,
+}
+
+/// One node of the octree of a dense cloud: a leaf holds every point of its cube, another node an
+/// even sample of the points in it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CloudLevelNode {
+    /// The cube, in the internal frame of the component.
+    pub lo: [f64; 3],
+    pub hi: [f64; 3],
+    /// Its children (each a later node), none for a leaf.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<u32>,
+    /// The size of the detail it leaves out, in model units: the cell of its sample grid; 0 for a
+    /// leaf.
+    pub error: f64,
+    pub points: u64,
 }
 
 /// The display tree of a surface (`surface.tiles`): node 0 is the root.
@@ -2264,6 +2315,9 @@ pub struct QueryResult {
     /// The display tree of a surface (`surface.tiles` with no node).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_tiles: Option<Box<SurfaceTiles>>,
+    /// The octree of a dense cloud (`cloud.levels` with no node).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_levels: Option<Box<CloudLevels>>,
     /// The component shown (`orientation.points`): its local id.
     #[serde(default)]
     pub component: Option<u32>,
@@ -2408,6 +2462,7 @@ impl QueryResult {
             next: None,
             faces: Vec::new(),
             surface_tiles: None,
+            cloud_levels: None,
             component: None,
             cameras: Vec::new(),
             tie_points: Vec::new(),

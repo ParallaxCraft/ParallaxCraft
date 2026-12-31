@@ -7,9 +7,8 @@
 //! `R_b ≈ r_ab R_a` (rotations scene to camera, plans/plan.md §3.8). The averaging gives one
 //! rotation `R_i` per node, per connected component of the edges, its root held.
 //!
-//! **Edges** ([`pair_rotations`]): the verified pairs, each with the hypothesis that the
-//! triangles of the view graph vote for (wrong poses of single pairs and the twins of ambiguous
-//! planar pairs are left out there).
+//! **Edges** ([`crate::evidence`]): the verified pairs, each with the rotation that its own
+//! points admit and the triangles of the view graph vote for.
 //!
 //! **Method** (Chatterjee and Govindu 2013, on our own linear solver):
 //! 1. A start from a maximum spanning tree of the edge weights (Kruskal, ties by the node ids),
@@ -34,9 +33,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use nalgebra::{UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
-
-use crate::input::PairIn;
-use crate::model::Ctx;
 
 /// The stated values of the averaging.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -108,101 +104,6 @@ impl Averaged {
         }
         out
     }
-}
-
-/// The relative rotations that the verified pairs among `images` give (plans/fv/sparse.md §5.5,
-/// "The global engine is the M1-18 trial"): pairs whose images both have a usable sensor; a
-/// pure-rotation pair gives its rotation (it gives no direction). Provisional links
-/// ([`crate::SfmInput::links`]) are never read: a link gives nothing to the geometry that checks
-/// it. Weight: the square root of the inliers.
-///
-/// **The triangle vote.** The match stage verifies each pair alone: a general pair at a wide
-/// angle can carry a wrong pose, and an ambiguous planar pair carries twin hypotheses (the
-/// M1-18 trial found up to 40 % of the general pairs of an object scene off by 50° to 115°).
-/// Each triangle of the view graph votes: every choice of one hypothesis on each of its three
-/// edges whose rotations close (`r_xzᵀ r_yz r_xy` within the outlier angle) gives one vote to
-/// each of the three. An edge in a triangle gives the hypothesis with the most votes when it has
-/// at least one and no other hypothesis has as many, else nothing; an edge in no triangle gives
-/// its hypothesis when it has one rotation, and nothing when it has twins (so an ambiguous pair
-/// gives a rotation only where the view graph decides it). The triplet rule of Manam and Govindu
-/// 2024 on our own view graph; the robust averaging removes what is left.
-pub fn pair_rotations(
-    ctx: &Ctx<'_>,
-    images: &BTreeSet<u32>,
-    params: &RotationParams,
-) -> Vec<RelativeRotation> {
-    let limit = params.outlier_deg.to_radians();
-    // The candidates of each edge (x < y, R_y = r R_x): one per distinct rotation, and the inliers.
-    let mut candidates: BTreeMap<(u32, u32), Candidates> = BTreeMap::new();
-    for p in ctx.input.pairs.iter().filter(|p| usable_pair(ctx, images, p)) {
-        let mut rotations: Vec<UnitQuaternion<f64>> = Vec::new();
-        for h in &p.hypotheses {
-            let r = if p.a < p.b { h.rotation } else { h.rotation.inverse() };
-            if r.coords.iter().all(|v| v.is_finite()) && rotations.iter().all(|x| x.angle_to(&r) > limit) {
-                rotations.push(r);
-            }
-        }
-        if !rotations.is_empty() {
-            candidates.entry((p.a.min(p.b), p.a.max(p.b))).or_insert((rotations, p.inliers));
-        }
-    }
-    let mut adjacency: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-    for &(x, y) in candidates.keys() {
-        adjacency.entry(x).or_default().insert(y);
-        adjacency.entry(y).or_default().insert(x);
-    }
-    let mut votes: BTreeMap<(u32, u32), Vec<u32>> =
-        candidates.iter().map(|(k, (r, _))| (*k, vec![0; r.len()])).collect();
-    let mut triangles: BTreeMap<(u32, u32), u32> = candidates.keys().map(|k| (*k, 0)).collect();
-    for (&(x, y), (rxy, _)) in &candidates {
-        let (Some(nx), Some(ny)) = (adjacency.get(&x), adjacency.get(&y)) else { continue };
-        for &z in nx.intersection(ny).filter(|&&z| z > y) {
-            let (ryz, rxz) = (&candidates[&(y, z)].0, &candidates[&(x, z)].0);
-            for e in [(x, y), (y, z), (x, z)] {
-                *triangles.entry(e).or_default() += 1;
-            }
-            for (i, a) in rxy.iter().enumerate() {
-                for (j, b) in ryz.iter().enumerate() {
-                    for (k, c) in rxz.iter().enumerate() {
-                        if (c.inverse() * b * a).angle() <= limit {
-                            for (e, h) in [((x, y), i), ((y, z), j), ((x, z), k)] {
-                                if let Some(v) = votes.get_mut(&e) {
-                                    v[h] += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    candidates
-        .into_iter()
-        .filter_map(|((a, b), (rotations, inliers))| {
-            let v = votes.get(&(a, b))?;
-            let pick = if triangles.get(&(a, b)).copied().unwrap_or(0) == 0 {
-                (rotations.len() == 1).then_some(0)?
-            } else {
-                let best = v.iter().copied().max()?;
-                if best == 0 || v.iter().filter(|&&n| n == best).count() != 1 {
-                    return None;
-                }
-                v.iter().position(|&n| n == best)?
-            };
-            Some(RelativeRotation { a, b, r: rotations[pick], weight: f64::from(inliers.max(1)).sqrt() })
-        })
-        .collect()
-}
-
-/// The distinct rotations of an edge's hypotheses, and its inliers.
-type Candidates = (Vec<UnitQuaternion<f64>>, u32);
-
-fn usable_pair(ctx: &Ctx<'_>, images: &BTreeSet<u32>, p: &PairIn) -> bool {
-    p.a != p.b
-        && images.contains(&p.a)
-        && images.contains(&p.b)
-        && ctx.usable_sensor(p.a).is_some()
-        && ctx.usable_sensor(p.b).is_some()
 }
 
 /// The angle of the residual rotation of an edge under the rotations `ra`, `rb` of its nodes.

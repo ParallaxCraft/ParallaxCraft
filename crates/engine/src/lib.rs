@@ -2198,6 +2198,9 @@ pub fn report_of(state: &JobState) -> CommandResult {
             reason,
             tasks: tasks.len() as u64,
             committed: tasks.iter().filter(|t| t.commit.is_some()).count() as u64,
+            // A cache hit commits without an attempt.
+            hits: tasks.iter().filter(|t| t.commit.as_ref().is_some_and(|c| c.attempt.is_none())).count()
+                as u64,
             skipped: tasks.iter().filter(|t| t.skip.is_some()).count() as u64,
             with_failed_attempts: failed as u64,
             reused: s.reuse.as_ref().map(|r| format!("{}/{}", r.job, r.stage)),

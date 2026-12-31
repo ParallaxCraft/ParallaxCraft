@@ -120,7 +120,8 @@ References are sorted by (kind, name) and unique.
 
 A container may carry small artifacts whole, each under its own name (plans/fv/platform.md §3.4
 "Pack files"; `parallaxcraft_artifact::pack`): the batch tasks of C2 publish their item outputs in
-their item manifest (pxc-q6v8), one publication for the batch. Each item is one chunk of codec 0
+their item manifest (pxc-q6v8), and the read tasks of C1 their thumbnails (pxc-nqob), one
+publication for the batch. Each item is one chunk of codec 0
 holding its bytes verbatim, at an id from `0x4000_0001` up; the index is chunk `0x4000_0000`, codec
 0, of 72-byte entries in ascending name order:
 

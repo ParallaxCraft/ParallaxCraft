@@ -123,10 +123,10 @@
 //!
 //! # The walk
 //!
-//! The tree is split at the median down to leaves of [`crate::LEAF_FACES`] faces, so a node of `m`
-//! faces has children of `⌊m/2⌋` and `⌈m/2⌉` faces: the depth is `⌈log₂⌈n/4⌉⌉`, at most 30 for any
-//! face count a `u32` names. On the device an inner node holds a *group*: the CPU tree's nodes two
-//! levels under it (one level where a child is a leaf), two to [`GROUP`] boxes side by side. The
+//! The tree is split by the surface area heuristic down to full leaves of [`crate::LEAF_FACES`]
+//! faces, and no split leaves a side more faces than the levels under it can hold: the depth is at
+//! most 30 for any face count a `u32` names. On the device an inner node holds a *group*: the CPU
+//! tree's nodes two levels under it (one level where a child is a leaf), two to [`GROUP`] boxes side by side. The
 //! walk's stack holds the nodes the ray meets; it pops one and tests the boxes of its group, or the
 //! faces of a leaf (pxc-hsq2: on gopro-415's C9 colour task a texel ray tested 137 boxes of the
 //! binary tree, a round of the loop each, met 73 of them and 5.6 leaves, and tested 15.9 faces; a
@@ -135,8 +135,7 @@
 //! it, and the test of a box is monotone in it, so a node the walk meets has every ancestor met:
 //! the groups meet the same leaves as the binary tree, in the same order. The depth in groups is at
 //! most 15, and a depth-first walk that pushes at most four nodes a round holds at most 1 + 3·15 =
-//! 46 entries. A stack of [`STACK`] = 48 never overflows; a tree that would (one read from a
-//! damaged cache) makes the query close. A node is walked when the ray meets its box grown by `δ =
+//! 46 entries. A stack of [`STACK`] = 48 never overflows; a tree that would makes the query close. A node is walked when the ray meets its box grown by `δ =
 //! 2u(|o| + t_max|d| + radius) + ETA` over `[0, t_max]`: more than the distance between the rounded
 //! and the exact ray and the rounding of the box tests, so every leaf the CPU walks is walked. An
 //! axis whose direction is below `2⁻⁴⁰|d|` bounds the walk by its slab alone. The host keeps every
@@ -157,7 +156,7 @@
 //! first hit; the list of a front-hits query. A decided query (occluded, or close for good) walks no further part, and
 //! the last part writes the answer. Each of these states is the same whatever the order in which
 //! its faces come, and a part's root box lies inside the boxes of its ancestors (the CPU build
-//! pads each box by a share of its own size, the device rounds outward), so a walk in parts meets
+//! pads each box by a share of its own size and rounds outward), so a walk in parts meets
 //! the same leaves and gives the same answers as one walk of the whole tree; the cut is
 //! scheduling only. A surface of any size runs on the device as long as its parts fit its memory.
 //!
@@ -192,7 +191,7 @@ use std::ops::{Add, Div, Mul, Neg, Sub};
 use nalgebra::{Matrix3, Vector3};
 use parallaxcraft_gpu::GpuError;
 
-use crate::{Hit, Seen, SurfaceIndex};
+use crate::{Hit, Seen, SurfaceIndex, up};
 
 /// The kernel id.
 pub const KERNEL_ID: &str = "visibility.rays";
@@ -562,54 +561,22 @@ struct Corners {
 }
 
 impl Corners {
-    fn number(
-        &mut self,
-        v: u32,
-        corners: &mut Vec<[u32; 4]>,
-        index: &SurfaceIndex,
-        centre: &Vector3<f64>,
-    ) -> u32 {
+    fn number(&mut self, v: u32, corners: &mut Vec<[u32; 4]>, index: &SurfaceIndex) -> u32 {
         let i = v as usize;
         if self.part[i] != self.current {
             self.part[i] = self.current;
             self.number[i] = corners.len() as u32;
-            let p = index.vertices[i] - centre;
+            let p = index.vertices[i] - index.centre;
             corners.push([(p.x as f32).to_bits(), (p.y as f32).to_bits(), (p.z as f32).to_bits(), v]);
         }
         self.number[i]
     }
 }
 
-/// A node's box relative to `centre`, rounded outward.
-fn device_box(n: &crate::Node, centre: &Vector3<f64>) -> ([f32; 3], [f32; 3]) {
-    ([0, 1, 2].map(|k| down(n.min[k] - centre[k])), [0, 1, 2].map(|k| up(n.max[k] - centre[k])))
-}
-
-/// The words of a node with its box relative to `centre` and the words `a` and `b`.
-fn node_words(n: &crate::Node, centre: &Vector3<f64>, a: u32, b: u32) -> [u32; 8] {
-    let (lo, hi) = device_box(n, centre);
-    [
-        lo[0].to_bits(),
-        lo[1].to_bits(),
-        lo[2].to_bits(),
-        a,
-        hi[0].to_bits(),
-        hi[1].to_bits(),
-        hi[2].to_bits(),
-        b,
-    ]
-}
-
-/// The `f32` at or below `x`.
-fn down(x: f64) -> f32 {
-    let f = x as f32;
-    if f64::from(f) > x { f.next_down() } else { f }
-}
-
-/// The `f32` at or above `x`.
-fn up(x: f64) -> f32 {
-    let f = x as f32;
-    if f64::from(f) < x { f.next_up() } else { f }
+/// The words of a node with its box and the words `a` and `b`.
+fn node_words(n: &crate::Node, a: u32, b: u32) -> [u32; 8] {
+    let (lo, hi) = (n.min.map(f32::to_bits), n.max.map(f32::to_bits));
+    [lo[0], lo[1], lo[2], a, hi[0], hi[1], hi[2], b]
 }
 
 impl Layout {
@@ -626,15 +593,8 @@ impl Layout {
         let Some(root) = index.nodes.first() else {
             return Ok(Self { centre: Vector3::zeros(), radius: 0.0, abs_scale: 0.0, parts: Vec::new() });
         };
-        let centre = Vector3::from_fn(|k, _| 0.5 * (root.min[k] + root.max[k]));
-        let (mut radius, mut abs_scale) = (0f32, 0f64);
-        for n in &index.nodes {
-            let (lo, hi) = device_box(n, &centre);
-            for k in 0..3 {
-                radius = radius.max(-lo[k]).max(hi[k]);
-                abs_scale = abs_scale.max(n.min[k].abs()).max(n.max[k].abs());
-            }
-        }
+        // The box of the root holds those of all nodes.
+        let radius = (0..3).fold(0f32, |r, k| r.max(-root.min[k]).max(root.max[k]));
         // A NaN radius (a coordinate that is not finite) is too large as well.
         let inside = radius <= MAX_COORD;
         if !inside || index.vertices.len() > (!TARGET_VERTEX) as usize {
@@ -644,8 +604,8 @@ impl Layout {
                 index.vertices.len()
             )));
         }
-        let parts = cut(index, &centre, part_bytes.max(MIN_PART_BYTES))?;
-        Ok(Self { centre, radius, abs_scale, parts })
+        let parts = cut(index, part_bytes.max(MIN_PART_BYTES))?;
+        Ok(Self { centre: index.centre, radius, abs_scale: index.scale, parts })
     }
 
     /// Whether the index has no face (every query is answered on the host).
@@ -662,12 +622,12 @@ impl Layout {
 /// The parts of an index: from the root down, the first subtree whose nodes, slots and corners
 /// each fit `part_bytes` is a part, else its two children are tried; the parts come in the order
 /// of the tree. A node's box holds those of its children (the CPU build pads each box by a share
-/// of its own size, and the device rounds outward), so a part's walk meets the same leaves as a
+/// of its own size and rounds outward), so a part's walk meets the same leaves as a
 /// walk of the whole tree. The roots are chosen from the node and face counts under each node
 /// (cheap, in order; the CPU tree's nodes under a root bound the part's, which leaves out the
 /// inner nodes between a node and its group); the parts are then made side by side, each with its own corner numbers, and
 /// a part whose corners do not fit is replaced by its two children in the next round.
-fn cut(index: &SurfaceIndex, centre: &Vector3<f64>, part_bytes: u64) -> Result<Vec<Part>, GpuError> {
+fn cut(index: &SurfaceIndex, part_bytes: u64) -> Result<Vec<Part>, GpuError> {
     use rayon::prelude::*;
 
     let count = index.nodes.len();
@@ -678,7 +638,7 @@ fn cut(index: &SurfaceIndex, centre: &Vector3<f64>, part_bytes: u64) -> Result<V
         under[i] = if n.count > 0 {
             (1, u64::from(n.count))
         } else {
-            let (l, r) = (under[n.first as usize], under[n.right as usize]);
+            let [l, r] = n.children().map(|c| under[c]);
             (1u64.saturating_add(l.0).saturating_add(r.0), l.1.saturating_add(r.1))
         };
     }
@@ -718,7 +678,7 @@ fn cut(index: &SurfaceIndex, centre: &Vector3<f64>, part_bytes: u64) -> Result<V
                     let n = &index.nodes[i];
                     if fits(under[i].0, NODE_BYTES) && fits(under[i].1, SLOT_BYTES) {
                         corners.current += 1;
-                        let part = extract(index, centre, i, corners);
+                        let part = extract(index, i, corners);
                         if fits(part.corners.len() as u64, CORNER_BYTES) {
                             return Ok(vec![Item::Done(part)]);
                         }
@@ -726,7 +686,7 @@ fn cut(index: &SurfaceIndex, centre: &Vector3<f64>, part_bytes: u64) -> Result<V
                     if n.count > 0 {
                         return Err(too_large(n));
                     }
-                    Ok(vec![Item::Todo(n.first as usize), Item::Todo(n.right as usize)])
+                    Ok(n.children().map(Item::Todo).into())
                 },
             )
             .collect();
@@ -747,12 +707,9 @@ fn cut(index: &SurfaceIndex, centre: &Vector3<f64>, part_bytes: u64) -> Result<V
 /// its corners in the order they are met. The group of an inner node is the CPU tree's nodes two
 /// levels under it, or one where a child is a leaf: two to [`GROUP`] nodes side by side
 /// (module document, "The walk").
-fn extract(index: &SurfaceIndex, centre: &Vector3<f64>, root: usize, corners: &mut Corners) -> Part {
-    let mut part = Part {
-        nodes: vec![node_words(&index.nodes[root], centre, 0, 0)],
-        slots: Vec::new(),
-        corners: Vec::new(),
-    };
+fn extract(index: &SurfaceIndex, root: usize, corners: &mut Corners) -> Part {
+    let mut part =
+        Part { nodes: vec![node_words(&index.nodes[root], 0, 0)], slots: Vec::new(), corners: Vec::new() };
     let mut todo = vec![(0usize, root)];
     while let Some((at, i)) = todo.pop() {
         let n = &index.nodes[i];
@@ -761,24 +718,23 @@ fn extract(index: &SurfaceIndex, centre: &Vector3<f64>, root: usize, corners: &m
             part.nodes[at][7] = n.count;
             for &f in &index.order[n.first as usize..(n.first + n.count) as usize] {
                 let t = index.triangles[f as usize];
-                let c = t.map(|v| corners.number(v, &mut part.corners, index, centre));
+                let c = t.map(|v| corners.number(v, &mut part.corners, index));
                 part.slots.push([f, c[0], c[1], c[2]]);
             }
         } else {
             // The group of an inner node: each child, or the two children of an inner child.
             let mut group = [0usize; GROUP];
             let mut count = 0;
-            for c in [n.first as usize, n.right as usize] {
+            for c in n.children() {
                 let child = &index.nodes[c];
-                let below: &[usize] =
-                    if child.count > 0 { &[c] } else { &[child.first as usize, child.right as usize] };
+                let below: &[usize] = if child.count > 0 { &[c] } else { &child.children() };
                 for &g in below {
                     group[count] = g;
                     count += 1;
                 }
             }
             let base = part.nodes.len();
-            part.nodes.extend(group[..count].iter().map(|&g| node_words(&index.nodes[g], centre, 0, 0)));
+            part.nodes.extend(group[..count].iter().map(|&g| node_words(&index.nodes[g], 0, 0)));
             part.nodes[at][3] = base as u32;
             part.nodes[at][7] = INNER | count as u32;
             // The left subtree first: the stack takes the last one pushed.

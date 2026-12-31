@@ -427,6 +427,7 @@ impl EngineClient for ConfinedClient {
             Query::JobAgain { project, .. } => ("job.again", project),
             Query::CloudHistogram { project, .. } => ("cloud.histogram", project),
             Query::CloudPoints { project, .. } => ("cloud.points", project),
+            Query::CloudLevels { project, .. } => ("cloud.levels", project),
             Query::ImagesList { project, .. } => ("images.list", project),
             Query::ImagesSensors { project } => ("images.sensors", project),
             Query::ImagesFiles { project, .. } => ("images.files", project),

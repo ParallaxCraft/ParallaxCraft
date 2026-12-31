@@ -9,7 +9,6 @@ use std::sync::atomic::AtomicBool;
 use nalgebra::Vector3;
 
 use super::*;
-use crate::LEAF_FACES;
 use crate::gpu::{CASES, FACINGS, GpuRays, case, confirmed_answers, cpu_answers, split_bytes};
 
 thread_local! {
@@ -304,12 +303,6 @@ fn seen(s: Seen) -> u32 {
     }
 }
 
-/// The depth in groups of the tree under node `i` of a part (a leaf: 0).
-fn depth(part: &Part, i: usize) -> u32 {
-    let n = part.nodes[i];
-    group(n[3], n[7]).map(|k| 1 + depth(part, k)).max().unwrap_or(0)
-}
-
 /// The cut into parts (module document, "The parts"): at every part size, from a leaf's to the
 /// whole index, each part's nodes, slots and corners fit the size, each face is in one slot of
 /// one part with its own corners (positions and vertex ids), every node of a part is reached
@@ -375,26 +368,12 @@ fn the_parts_change_no_answer() {
     }
 }
 
-/// The stack bound (module document): the median split gives the depth `⌈log₂⌈n/4⌉⌉`, half of
-/// it in groups (rounded up), so the deepest tree a `u32` face count can make needs 1 + 3·15
-/// entries of the stack of 48. The face counts just past a power of two make the deepest trees
-/// of their size. A tree deeper than the stack (one read from a damaged cache) makes the query
-/// close, never a wrong answer.
+/// The stack bound (module document): the build's deepest tree (`the_tree_is_no_deeper_than_the_walk_holds`)
+/// has half its depth in groups, so it needs 1 + 3·15 entries of the stack of 48. A tree deeper
+/// than the stack makes the query close, never a wrong answer.
 #[test]
 fn the_stack_holds_the_deepest_tree_and_a_deeper_one_is_close() {
-    let binary = |n: u64| (n.div_ceil(LEAF_FACES as u64) as f64).log2().ceil().max(0.0) as u32;
-    let bound = |n: u64| binary(n).div_ceil(2);
-    assert!((GROUP as u32 - 1) * bound(u64::from(u32::MAX)) < STACK as u32);
-    for n in [1usize, 4, 5, 9, 17, 4 * 64 + 1, 4 * 256 + 1] {
-        let (mut positions, mut faces) = (Vec::new(), Vec::new());
-        for f in 0..n {
-            let x = f as f64;
-            positions.extend([[x, 0.0, 0.0], [x + 0.5, 1.0, 0.0], [x, 0.0, 1.0]]);
-            faces.push([3 * f as u32, 3 * f as u32 + 1, 3 * f as u32 + 2]);
-        }
-        let layout = Layout::of(&SurfaceIndex::new(&positions, &faces).unwrap()).unwrap();
-        assert_eq!(depth(&layout.parts[0], 0), bound(n as u64), "{n} faces");
-    }
+    assert!((GROUP - 1) * usize::from(crate::split::MAX_DEPTH).div_ceil(2) < STACK);
     // A chain of inner nodes, each with the next one and a leaf in its group, so that the leaves
     // wait on the stack; the ray meets every box and misses the face. 40 fit the stack, 60 do
     // not.

@@ -41,7 +41,7 @@ pub use record::{
     TaskSpec, TaskStats, least_cpu, least_share,
 };
 pub use state::{
-    AttemptState, Commit, DeviceTime, GrantPass, INVALID_RESULT, JobState, JobStatus, LOST_LIMIT,
-    MEMORY_END_LIMIT, NODE_SIDE_LIMIT, Named, PassTimes, Pause, RETRY_LIMIT, Refusal, Report, Reused,
-    StageState, StateError, TaskState,
+    AttemptState, CPU_STANDS_IN_MILLI, Commit, DeviceTime, GrantPass, INVALID_RESULT, JobState, JobStatus,
+    LOST_LIMIT, MEMORY_END_LIMIT, NODE_SIDE_LIMIT, Named, PassTimes, Pause, RETRY_LIMIT, Refusal, Report,
+    Reused, StageState, StateError, TaskState,
 };

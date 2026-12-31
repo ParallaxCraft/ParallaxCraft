@@ -525,6 +525,8 @@ mod tests {
             reads_sources: false,
             splits: false,
             cpu_per_gpu_milli: 0,
+            cpu_work: 0,
+            gpu_work: 0,
         };
         TaskState {
             spec,

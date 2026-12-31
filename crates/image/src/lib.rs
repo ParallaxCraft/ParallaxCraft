@@ -28,6 +28,7 @@
 use craft_jpeg::Limits;
 
 pub mod circle;
+pub mod fringe;
 pub mod mask;
 mod profile;
 pub mod reduce;

@@ -20,6 +20,7 @@ use parallaxcraft_pipeline::stages::c01q_image_quality::{Sharpness, read_quality
 use parallaxcraft_pipeline::stages::c04_model_frame::read_state;
 use parallaxcraft_pipeline::stages::c05_depth::ItemOutcome;
 use parallaxcraft_pipeline::stages::c10_orthomosaic;
+use parallaxcraft_pointcloud::levels::{LEVEL_ROLE_PREFIX, LEVELS_ROLE};
 use parallaxcraft_project::{OpenMode, Project, ProjectError, Revision};
 use parallaxcraft_store::{ArtifactStore, READ_BUDGET};
 use parallaxcraft_types::sensor::{FrameTerm, StartSource, TermState};
@@ -342,6 +343,11 @@ fn content_of(store: &dyn parallaxcraft_store::ArtifactStore, header: &ContentHa
         if let Some(n) = parallaxcraft_types::u64_text::parse(value) {
             row.counts.insert(key.clone(), n);
         }
+    }
+    // The octree of a dense cloud: a view then draws it by its levels of detail.
+    if content.payloads.iter().any(|p| p.role == LEVELS_ROLE) {
+        let nodes = content.payloads.iter().filter(|p| p.role.starts_with(LEVEL_ROLE_PREFIX)).count();
+        row.counts.insert(parallaxcraft_commands::LEVEL_NODES.into(), nodes as u64);
     }
     for limit in &content.limits {
         let mut text = format!("{}: {}", limit.code, limit.detail);

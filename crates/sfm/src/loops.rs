@@ -84,9 +84,13 @@ pub(crate) struct LoopSet {
 }
 
 /// An image that no part posed, with the camera it would take.
+#[derive(Clone, Copy)]
 pub(crate) struct LoopImage {
     pub image: u32,
     pub camera: Camera,
+    /// The reprojection spread that its residuals are judged in: the widest of the sets of its
+    /// loop ([`solve_block`] sets it).
+    pub sigma0: f64,
 }
 
 /// The record of the joint decision of one loop.
@@ -431,6 +435,13 @@ fn solve_block(
             return (None, taken_out);
         };
         let in_block: BTreeSet<usize> = block.iter().copied().collect();
+        let spreads = block.iter().filter_map(|&n| match nodes[n] {
+            Node::Set(s) => Some(sets[s].sigma0),
+            Node::Image(_) => None,
+        });
+        let sigma0 = spreads.fold(1.0, f64::max);
+        let images: Vec<LoopImage> = images.iter().map(|im| LoopImage { sigma0, ..*im }).collect();
+        let images = images.as_slice();
         let edges: Vec<&Edge> =
             all_edges.iter().filter(|e| in_block.contains(&e.a) && in_block.contains(&e.b)).collect();
         let links_in: Vec<usize> = loop_links
@@ -636,11 +647,11 @@ fn node_images(n: usize, nodes: &[Node], sets: &[LoopSet], images: &[LoopImage])
 }
 
 /// The camera of an image and the reprojection spread its residuals are judged in: its set's,
-/// or for an image that no part posed the widest of the sets.
+/// or for an image that no part posed the widest of the sets of the loop.
 fn node_camera(node: Node, sets: &[LoopSet], images: &[LoopImage], i: u32) -> Option<(Camera, f64)> {
     match node {
         Node::Set(s) => Some((*sets[s].cameras.get(&i)?, sets[s].sigma0)),
-        Node::Image(k) => Some((images[k].camera, sets.iter().map(|s| s.sigma0).fold(1.0, f64::max))),
+        Node::Image(k) => Some((images[k].camera, images[k].sigma0)),
     }
 }
 

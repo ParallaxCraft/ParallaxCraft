@@ -1,7 +1,7 @@
 # Katyan, Das, Kumar, Two-grid preconditioned solver for bundle adjustment (WACV 2020)
 
 - **DOI:** 10.1109/WACV45572.2020.9093265 · **Link:** https://doi.org/10.1109/WACV45572.2020.9093265 · **Open copy:** https://openaccess.thecvf.com/content_WACV_2020/papers/Katyan_Two-Grid_Preconditioned_Solver_for_Bundle_Adjustment_WACV_2020_paper.pdf
-- **Areas:** sparse · **Used by:** none yet (watch list `docs/papers/newer.md`); would apply to `plans/fv/sparse.md` §5.6 "The large problem" (the stronger preconditioner), bead pxc-773z · **Reference facts:** none
+- **Areas:** sparse · **Used by:** `plans/fv/sparse.md` §5.6 "The large problem" (the two-level form of the preconditioner; `crates/ba/src/precond.rs`), `plans/speed.md` §S4 decision 4 · **Reference facts:** none
 - **Reference code:** none known
 
 ## What it does
@@ -18,10 +18,11 @@ A two-level preconditioner for the linear step of bundle adjustment: a block-Jac
 
 ## What we take
 
-Nothing adopted. Two things matter for pxc-773z:
+The two-level form, a local solve and a coarse one (pxc-78m3), with both parts changed:
 
-- **A coarse space of five vectors already helps.** That supports trying a cheap coarse space first. Ours would not be eigenvectors (computing them needs a sparse eigen-solver on the full matrix per linearisation, which our matrix-free path does not have) but the collective motions of sub-models (`byrod2009-multiscale-preconditioning`), which are known before the solve.
-- **We stay with PCG.** The plan's reduced system and preconditioner are symmetric positive definite (sparse §5.6); GMRES needs a growing basis or restarts and has no short recurrence. A symmetric two-level form (smoother, coarse solve, smoother) keeps PCG valid; the paper's one-sided multiplicative form does not.
+- **The coarse space is not eigenvectors** (computing them needs a sparse eigen-solver per linearisation) but the collective motions of camera groups (`byrod2009-multiscale-preconditioning`), which are known from the poses before the solve.
+- **The two are added, not multiplied, and we stay with PCG.** The plan's reduced system and preconditioner are symmetric positive definite (sparse §5.6); GMRES needs a growing basis or restarts and has no short recurrence. The paper's one-sided multiplicative form is not symmetric; a symmetric one (local, coarse, local) needs two more products with the system per iteration. The sum is symmetric positive definite and needs none.
+- **The local part** is the blocks of overlapping clusters of cameras, not single camera blocks (`kushal2012-visibility-preconditioning`).
 
 ## Pitfalls
 

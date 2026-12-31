@@ -34,6 +34,9 @@ pub struct Image {
     pub rgba: Vec<u8>,
     /// The adapter that drew it.
     pub adapter: String,
+    /// The time from the submission of the frame to its pixels, its vertices uploaded before: a
+    /// frame of a view whose buffers the GPU holds, with the copy of its pixels.
+    pub frame: std::time::Duration,
 }
 
 impl Image {
@@ -206,12 +209,18 @@ pub(crate) fn render_with(
         },
         size,
     );
+    let finish = || {
+        let done = device.poll(wgpu::PollType::wait_indefinitely());
+        done.map(|_| ()).map_err(|e| format!("the GPU did not finish the image: {e}"))
+    };
+    queue.submit([]);
+    finish()?;
+    let start = std::time::Instant::now();
     queue.submit([encoder.finish()]);
     let slice = buffer.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .map_err(|e| format!("the GPU did not finish the image: {e}"))?;
+    finish()?;
+    let frame = start.elapsed();
     let mapped = slice.get_mapped_range().map_err(|e| format!("cannot read the image back: {e}"))?;
     let mut rgba = Vec::with_capacity((row * height) as usize);
     for line in mapped.chunks(padded as usize).take(height as usize) {
@@ -219,7 +228,7 @@ pub(crate) fn render_with(
     }
     drop(mapped);
     buffer.unmap();
-    Ok(Image { width, height, rgba, adapter: gpu.adapter.clone() })
+    Ok(Image { width, height, rgba, adapter: gpu.adapter.clone(), frame })
 }
 
 #[cfg(test)]

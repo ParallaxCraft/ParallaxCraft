@@ -353,6 +353,9 @@ pub struct GlobalParams {
     pub engine: Engine,
     /// The rotation averaging ([`crate::rotavg`]).
     pub rotation: crate::rotavg::RotationParams,
+    /// The rotations of the pairs and the calibration that they are read with
+    /// ([`crate::evidence`]).
+    pub evidence: crate::evidence::EvidenceParams,
     /// The Huber knee of the position residual `|v − d (X − c)|` (unit rays: about the sine of
     /// the angle between the ray and the direction to the point).
     pub position_huber: f64,
@@ -374,6 +377,7 @@ impl Default for GlobalParams {
         Self {
             engine: Engine::Incremental,
             rotation: crate::rotavg::RotationParams::default(),
+            evidence: crate::evidence::EvidenceParams::default(),
             position_huber: 0.1,
             position_iterations: 100,
             position_condition_limit: 1e-10,

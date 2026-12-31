@@ -43,6 +43,9 @@
 //!    kernel version, its content is taken after the read (a content key: hash and decoder
 //!    inputs, no path), so a second ingest reads and hashes every file again and decodes
 //!    nothing; only the metadata is read again from the bytes.
+//!    The thumbnails that the task makes are packed in its item manifest (plans/fv/platform.md
+//!    §3.4 "Pack files"): one publication a task, not one a photo (pxc-nqob). Each keeps its
+//!    own name; a thumbnail taken from the inventory before stays in the pack that holds it.
 //! 3. `c01.index` (reduce, required): the inventory ([`inventory`]): one record for each
 //!    physical image in the canonical order (root order of the block, then path bytes), with
 //!    the records of the inventory before kept by content hash.
@@ -131,7 +134,7 @@ pub use self::inventory::{
 use crate::info::C01 as INFO;
 use crate::stage::{
     Assembled, Names, Planned, PlannedTask, StageError, StageInfo, StageInputs, StagePackage, get_json,
-    put_json,
+    put_json, put_json_packed,
 };
 use crate::task::{KindInfo, STAT_WORK_PHOTOS, STAT_WORK_PIXELS, TaskEnv, TaskFailure, TaskInput, TaskKind};
 
@@ -752,10 +755,17 @@ impl TaskKind for List {
     }
 }
 
+/// A thumbnail made by a read task: its name and its bytes, for the pack of the task.
+type Thumbnail = (ContentHash, Vec<u8>);
+
 /// The content of checked bytes: a reduced decode, metadata, thumbnail, image circle; or the
 /// stable item error of these bytes. Every byte of the file is read by the reduced decode too, so
 /// a damaged file is found here and not by a later stage.
-fn describe(env: &dyn TaskEnv, bytes: &[u8], hash: ContentHash) -> Result<ItemResult, TaskFailure> {
+fn describe(
+    env: &dyn TaskEnv,
+    bytes: &[u8],
+    hash: ContentHash,
+) -> Result<(ItemResult, Option<Thumbnail>), TaskFailure> {
     // Bytes of no supported format are a warning; a supported format that fails to decode is a
     // stable item error (owner decision pxc-8mm).
     let failed = |e: parallaxcraft_image::DecodeError| {
@@ -768,7 +778,7 @@ fn describe(env: &dyn TaskEnv, bytes: &[u8], hash: ContentHash) -> Result<ItemRe
     };
     let header = match parallaxcraft_image::read_header(bytes) {
         Ok(h) => h,
-        Err(e) => return Ok(failed(e)),
+        Err(e) => return Ok((failed(e), None)),
     };
     let at_level = |level: u8| {
         let _decode = tracing::info_span!("decode", bytes = bytes.len(), level).entered();
@@ -776,7 +786,7 @@ fn describe(env: &dyn TaskEnv, bytes: &[u8], hash: ContentHash) -> Result<ItemRe
     };
     let small = match at_level(review::thumbnail_level(header.width, header.height)) {
         Ok(d) => d,
-        Err(e) => return Ok(failed(e)),
+        Err(e) => return Ok((failed(e), None)),
     };
     env.check_cancel()?;
     let metadata = parallaxcraft_meta::read(bytes);
@@ -786,15 +796,15 @@ fn describe(env: &dyn TaskEnv, bytes: &[u8], hash: ContentHash) -> Result<ItemRe
         let level = circle::work_level(header.width, header.height);
         match at_level(level) {
             Ok(d) => circle::image_circle(&review::luma(&d), d.width, d.height, level),
-            Err(e) => return Ok(failed(e)),
+            Err(e) => return Ok((failed(e), None)),
         }
     } else {
         None
     };
     let thumb = review::thumbnail(&small, metadata.orientation.0)
         .map_err(|e| TaskFailure::Error { code: "thumbnail".into(), detail: e })?;
-    let thumbnail = env.store().put(env.scope(), &thumb.jpeg, NameRule::Plain)?.name;
-    Ok(ItemResult::Image(Box::new(ImageContent {
+    let thumbnail = parallaxcraft_artifact::plain_hash(&thumb.jpeg);
+    let content = ItemResult::Image(Box::new(ImageContent {
         hash,
         decoder: DECODER_VERSION.into(),
         kernel: review::KERNEL_VERSION,
@@ -808,7 +818,8 @@ fn describe(env: &dyn TaskEnv, bytes: &[u8], hash: ContentHash) -> Result<ItemRe
         thumbnail_size: [thumb.width, thumb.height],
         circle,
         profile: parallaxcraft_image::decode_profile(bytes).ok().flatten(),
-    })))
+    }));
+    Ok((content, Some((thumbnail, thumb.jpeg))))
 }
 
 fn read_item(
@@ -817,7 +828,7 @@ fn read_item(
     root: &str,
     path: &str,
     known: &BTreeMap<ContentHash, &ImageContent>,
-) -> Result<Item, TaskFailure> {
+) -> Result<(Item, Option<Thumbnail>), TaskFailure> {
     let read = match read_source(dir, Path::new(path), MAX_FILE_BYTES, env.cancel()) {
         Ok(r) => r,
         Err(SourceError::Cancelled) => return Err(TaskFailure::Cancelled),
@@ -837,19 +848,19 @@ fn read_item(
     });
     // The metadata is read again (no decode): a content of an earlier kernel gains the fields
     // read since (the capture time and position of pair selection, pxc-o58).
-    let result = match reuse {
-        Some(content) => ItemResult::Image(Box::new(ImageContent {
-            metadata: parallaxcraft_meta::read(&read.bytes),
-            ..(*content).clone()
-        })),
+    let (result, thumbnail) = match reuse {
+        Some(content) => {
+            let metadata = parallaxcraft_meta::read(&read.bytes);
+            (ItemResult::Image(Box::new(ImageContent { metadata, ..(*content).clone() })), None)
+        }
         None => describe(env, &read.bytes, read.hash)?,
     };
-    Ok(Item { root: root.into(), path: path.into(), bytes: read.bytes.len() as u64, result })
+    Ok((Item { root: root.into(), path: path.into(), bytes: read.bytes.len() as u64, result }, thumbnail))
 }
 
 impl TaskKind for Read {
     fn info(&self) -> KindInfo {
-        KindInfo { id: "c01.read", version: 9, required: false, input_errors: &[], variants: 1 }
+        KindInfo { id: "c01.read", version: 10, required: false, input_errors: &[], variants: 1 }
     }
 
     /// One CPU slot per file (the scheduler grants at most the node's slots): the files are
@@ -896,12 +907,14 @@ impl TaskKind for Read {
                 read_item(env, &dir, root, path, &known)
             })
             .collect();
-        let manifest = ItemManifest { items: read.into_iter().collect::<Result<_, _>>()? };
-        let thumbnails = manifest.items.iter().filter_map(|i| match &i.result {
+        let read = read.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let (items, made): (Vec<_>, Vec<_>) = read.into_iter().unzip();
+        let names = Names::needs(items.iter().filter_map(|i: &Item| match &i.result {
             ItemResult::Image(content) => Some(content.thumbnail),
             _ => None,
-        });
-        put_json(env.store(), env.scope(), ITEMS_KIND, &manifest, &Names::needs(thumbnails))
+        }));
+        let packed = made.into_iter().flatten().collect();
+        put_json_packed(env.store(), env.scope(), ITEMS_KIND, &ItemManifest { items }, &names, packed)
     }
 }
 

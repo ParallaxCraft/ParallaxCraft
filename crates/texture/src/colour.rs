@@ -1350,13 +1350,13 @@ fn level_samples<S: ColourSource>(
                     if bits & PRESENT == 0 {
                         continue;
                     }
-                    asked += 1;
                     let (x, y) = (x0 + dx, y0 + dy);
                     let near = match bits & 3 {
-                        FAR => false,
-                        NEAR => true,
+                        state @ (FAR | NEAR) => {
+                            asked += 1;
+                            state == NEAR
+                        }
                         state => {
-                            cpu += 1;
                             let id = (4 * j + c) as u32;
                             let a = match listed.binary_search_by_key(&id, |e| e.0) {
                                 Ok(at) if state == LISTED => {
@@ -1367,6 +1367,9 @@ fn level_samples<S: ColourSource>(
                             let t0 = std::time::Instant::now();
                             let direction = pixels.direction(x, y);
                             busy.direction += since(t0);
+                            // A texel that the device did not look at may have no ray, so no test.
+                            asked += u64::from(direction.is_some());
+                            cpu += u64::from(direction.is_some());
                             let t0 = std::time::Instant::now();
                             let near = direction.is_some_and(|direction| {
                                 let d = to_scene * direction;
@@ -1521,38 +1524,49 @@ pub fn finish<P: Copy + Into<Vector3<f64>>>(
     stored: &[Option<[u8; 3]>],
 ) -> Finished {
     let n = positions.len();
-    // The neighbours of the vertices that no image saw, the only ones whose colour they make
-    // (pxc-pi5n: a list for every vertex was most of the finish's memory before its encode).
-    let mut slot = vec![u32::MAX; n];
-    let mut neighbours: Vec<Vec<u32>> = Vec::new();
-    for (v, _) in stored.iter().enumerate().filter(|(_, s)| s.is_none()) {
-        slot[v] = neighbours.len() as u32;
-        neighbours.push(Vec::new());
+    // The observed neighbours of the vertices that no image saw, which alone make their colours, in
+    // one list, each once per face: at most two a face, whichever vertices those are (pxc-29kb: a
+    // list of its own for each such vertex took more than the surface when no vertex was seen).
+    let pairs = |f: &[u32; 3]| {
+        let [a, b, c] = *f;
+        [(a, b), (b, a), (b, c), (c, b), (c, a), (a, c)]
+            .into_iter()
+            .filter(|(v, u)| stored[*v as usize].is_none() && stored[*u as usize].is_some())
+    };
+    // The place after the list of each vertex; while the lists are filled, that of its next entry.
+    let mut end = vec![0usize; n + 1];
+    for (v, _) in faces.iter().flat_map(pairs) {
+        end[v as usize + 1] += 1;
     }
+    let mut count = 0;
+    for e in &mut end {
+        count += *e;
+        *e = count;
+    }
+    let mut neighbours = vec![0u32; count];
     let mut not_observed_area = 0.0;
     for f in faces {
-        for j in 0..3 {
-            let (a, b) = (f[j], f[(j + 1) % 3]);
-            if let Some(l) = neighbours.get_mut(slot[a as usize] as usize) {
-                l.push(b);
-            }
-            if let Some(l) = neighbours.get_mut(slot[b as usize] as usize) {
-                l.push(a);
-            }
+        for (v, u) in pairs(f) {
+            let e = &mut end[v as usize];
+            neighbours[*e] = u;
+            *e += 1;
         }
         let [a, b, c]: [Vector3<f64>; 3] = f.map(|i| positions[i as usize].into());
         let third = (b - a).cross(&(c - a)).norm() / 6.0;
         not_observed_area += third * f.iter().filter(|v| stored[**v as usize].is_none()).count() as f64;
     }
+    let mut start = 0;
     let colours = (0..n)
         .map(|v| match stored[v] {
             Some(c) => c,
             None => {
-                let mut list = std::mem::take(&mut neighbours[slot[v] as usize]);
+                let list = &mut neighbours[start..end[v]];
+                start = end[v];
                 list.sort_unstable();
-                list.dedup();
-                let seen: Vec<[f64; 3]> =
-                    list.iter().filter_map(|u| stored[*u as usize].map(to_linear)).collect();
+                let seen: Vec<[f64; 3]> = list
+                    .chunk_by(|a, b| a == b)
+                    .filter_map(|u| stored[u[0] as usize].map(to_linear))
+                    .collect();
                 if seen.is_empty() {
                     NEUTRAL
                 } else {

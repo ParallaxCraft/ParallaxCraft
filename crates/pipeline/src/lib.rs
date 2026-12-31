@@ -42,6 +42,8 @@ pub mod workflow;
 #[cfg(feature = "adapters")]
 pub mod controls;
 #[cfg(feature = "adapters")]
+pub(crate) mod held_rays;
+#[cfg(feature = "adapters")]
 pub mod photo;
 #[cfg(feature = "adapters")]
 pub mod sizing;

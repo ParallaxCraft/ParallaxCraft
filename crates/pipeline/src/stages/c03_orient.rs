@@ -12,11 +12,25 @@
 //! | `c03.plan` | required | one | the input of the method from the image list and the matches, the components of the accepted view graph, the adjustment groups ([`OrientPlan`], in the form of [`PLAN_SCHEMA`]) |
 //! | `c03.reconstruct` | required; a chain of segments | one chain for each component of the view graph | a segment state ([`crate::stage::put_segment`]) of the reconstruction of the component: poses, its own calibration copy, points ([`parallaxcraft_sfm::ReconRecord`], with the growth state while the chain goes on, and the finished reconstructions of the starts before the current one) |
 //! | `c03.links` | required | one, after every reconstruction chain | the link decision on the geometry built without the provisional links, and the check of the stationary candidates ([`parallaxcraft_sfm::link`]: the link-decision record; when it joined parts or tracks or checked candidates, the plan with its tracks built again and the parts after the joins; [`LinkOutput`]) |
-//! | `c03.adjust` | required; a chain of segments | one chain for each adjustment group (of the parts after the joins, when the link task joined any) | a segment state: the state of the end sequence after a round, or inside the solve of a round ([`EndState`], [`parallaxcraft_sfm::SolveCut`]); at the end, converged and checked components, or the reason ([`GroupOutcome`]); the last segment also verifies again the ordinary links of a sensor whose calibration changed past the stated amount (it reads their stored candidates and verified pairs, [`again`]), runs the track extension with known poses on the published components (it reads their C1 feature sets), and the end sequence again on the tracks extended or added ([`parallaxcraft_sfm::adjust_after_end`]) |
+//! | `c03.adjust` | required; a chain of segments | one chain for each adjustment group (of the parts after the joins, when the link task joined any) | a segment state: the state of the end sequence after a round, or inside the solve of a round ([`EndState`], [`parallaxcraft_sfm::SolveCut`]); at the end, converged and checked components, or the reason ([`GroupOutcome`]); the last segment also verifies again the ordinary links of a sensor whose calibration changed past the stated amount (it reads their stored candidates and verified pairs, [`again`]), tries the images that merged sub-models left without a pose ([`parallaxcraft_sfm::grow_after_end`]), runs the track extension with known poses on the published components (it reads their C1 feature sets), and the end sequence again on the tracks extended or added ([`parallaxcraft_sfm::adjust_after_end`]) |
 //!
 //! References (plans/fv/platform.md §3.4): a segment envelope needs its state; the link output
-//! needs its joined plan and parts; the review names a continued orientation's base, and a
-//! component each camera's feature set, for provenance only.
+//! needs its joined plan and parts; a plan needs the blocks of its tracks; the review names a
+//! continued orientation's base, and a component each camera's feature set, for provenance only.
+//!
+//! # Memory
+//!
+//! No task holds the tracks of the whole set (pxc-jp5z). The plan task reads the observations of
+//! the matches as a stream and writes the tracks of its plan in blocks as they come ([`blocks`]);
+//! of all of them it keeps the images of each track ([`TrackImages`]), which the partition, the
+//! sizes and the tie-point ladders are counted from. A reconstruction or adjustment chain reads
+//! the tracks of its own images ([`TrackSlice`]), block by block, so its memory follows its
+//! component, sub-model or group ([`chain_memory`]). The link task works on one cluster at a
+//! time of the components that share something ([`clusters`]), and holds the tracks and the
+//! reconstructions of that one ([`links_memory`]); in the review mode, which joins no
+//! sub-models, it holds one sub-model at a time and what they share ([`links_apart_memory`]). A
+//! continued run holds the whole plan in each of them: its base has points of tracks all over
+//! the set.
 //!
 //! # Chains
 //!
@@ -80,16 +94,17 @@
 //! limits otherwise. No published component: `no_valid_solution`, nothing is published.
 
 pub mod again;
+pub mod blocks;
 pub mod continued;
 pub mod reduce;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use parallaxcraft_artifact::NameRule;
-use parallaxcraft_artifact::container::{ContainerWriter, Head};
+use parallaxcraft_artifact::container::{ContainerWriter, Head, ReferenceKind};
 use parallaxcraft_artifact::matches::{
-    Candidates, Critical, FeatureSet, FocalStart, LinkState, PairState, SupportKind as MatchSupport,
-    Verified, VerifyOutcome,
+    CandidateMatch, Candidates, Critical, FeatureSet, FocalStart, LinkState, PairState,
+    SupportKind as MatchSupport, Verified, VerifyOutcome,
 };
 use parallaxcraft_artifact::orientation::{
     AddedObservation, BorderReview, COMPONENT_KIND, COMPONENT_ROLE, Calibration, CalibrationReview, Camera,
@@ -101,11 +116,13 @@ use parallaxcraft_artifact::orientation::{
 };
 use parallaxcraft_artifact::product::{ItemTally, Limit, LocalEntity, ProductContent, RoleHash};
 use parallaxcraft_artifact::schema::{ANY_SIZE, ChunkSpec, Schema};
+use parallaxcraft_sfm::clusters::{self, Cluster, ClusterStore};
 use parallaxcraft_sfm::end::{ComponentResult, GroupResult};
 use parallaxcraft_sfm::extend::{ExtendRecord, ImageKeys, Key, KeySource};
 use parallaxcraft_sfm::{
     EndState, ImageIn, LinkIn, LinkMatch, ObsIn, PairIn, Params, PointRecord, ReconRecord, ReducedMethod,
-    RoundEnd, SegmentEnd, SensorIn, SensorStart, SfmInput, SupportKind, TrackIn, WaitMatch, WaitingIn,
+    RoundEnd, SegmentEnd, SensorIn, SensorStart, SfmInput, SupportKind, TrackImages, TrackIn, TrackSlice,
+    WaitMatch, WaitingIn,
 };
 use parallaxcraft_store::{ArtifactStore, READ_BUDGET, TempScope};
 use parallaxcraft_types::sensor::{FrameTerm, FrameTermStates, StartSource, TermState};
@@ -115,7 +132,7 @@ use parallaxcraft_types::{
 use serde::{Deserialize, Serialize};
 
 use super::c01_ingest::{Inventory, read_inventory};
-use super::c02_match::read_matches;
+use super::c02_match::{MatchesTable, read_matches_table};
 use super::method_values;
 use crate::info::{
     AUTO_TERMS, BASE, BASE_ADJUST, BASE_KEEP, C03 as INFO, FOCAL_LENGTH, FOCAL_LENGTH_PRIOR,
@@ -129,10 +146,11 @@ use crate::stage::{
 };
 use crate::task::{KindInfo, TaskEnv, TaskFailure, TaskInput, TaskKind};
 use crate::workflow::TIE_POINT_LIMIT;
+use blocks::{Block, BlockWriter};
 
 /// The version of the three kinds: the method of `parallaxcraft-sfm`, its parameters, and the
 /// checks. Raise it when any of them changes.
-pub const KERNEL_VERSION: u32 = 43;
+pub const KERNEL_VERSION: u32 = 47;
 /// The reservation of a segment of either chain: its poses, points and solves run side by side,
 /// with the same result on any number of threads, so it declares the whole node
 /// ([`Resources::TASK_PARALLEL`]; plans/fv/platform.md §3.10 rule 4). The chains of a block of
@@ -141,11 +159,11 @@ pub const KERNEL_VERSION: u32 = 43;
 /// held one chain alone on gopro-415 to 7.3 of 32 cores (pxc-ooow).
 const CHAIN_RESOURCES: Resources = Resources::TASK_PARALLEL;
 /// The parts of [`chain_memory`]: the runner process, its threads and the plan's header; per
-/// observation of the plan, which every task of both chains and the link task reads whole
-/// ([`read_plan`]: its tracks, the method's indices over them), whatever its component; then per
-/// observation and per point of the task's own component, group or block. Measured on fresh
-/// runners, one task each, replaying the recorded tasks of kept runs (pxc-g2jn, kit
-/// /data/pxc-bench/c3-mem-kit-g2jn): fullframe-2047 at 1/4 (a plan of 9.41 M observations; a
+/// observation of the plan that the task reads ([`blocks`]: its tracks, the method's indices over
+/// them), those of its part, of its cluster in the link task, or all of them in a continued run;
+/// then per observation and per point of the task's own component, group or block. Measured on
+/// fresh runners, one task each, replaying the recorded tasks of kept runs (pxc-g2jn), where every
+/// task read the whole plan: fullframe-2047 at 1/4 (a plan of 9.41 M observations; a
 /// reconstruction of 5 images peaked at 971 MiB, nearly all of it the plan; the first round of
 /// the end sequence of 2,047 images, 9.34 M observations and 1.60 M points, at 7,556 MiB, the
 /// largest round of the run at 9,042 MiB), phone-42-checker at 1/4 (195 k observations and 34 k
@@ -154,22 +172,56 @@ const CHAIN_MEMORY_BASE: u64 = 256 << 20;
 const CHAIN_MEMORY_PER_PLAN_OBSERVATION: u64 = 128;
 const CHAIN_MEMORY_PER_OBSERVATION: u64 = 768;
 const CHAIN_MEMORY_PER_POINT: u64 = 1024;
-/// Per observation and per point of the link task ([`links_memory`]): fullframe-2047 at 1/4
-/// (9.41 M observations, 1.57 M points, the plan of 9.41 M) peaked at 3,244 MiB,
-/// phone-42-checker at 45 MiB (pxc-g2jn).
+/// The copies of the factor of the reduced system that a task holds at once with the factored
+/// method: the end sequence keeps the rows of its check system and their factor, and a component
+/// checked on its own beside it has its rows, their factor and the shifted copy of its rank proof.
+/// A solve holds one.
+const FACTOR_COPIES: u64 = 5;
+/// The most unknowns of an image (its pose, its own principal point and focal length) and of a
+/// sensor (every term free).
+const IMAGE_UNKNOWNS: usize = 6 + 2 + 1;
+const SENSOR_UNKNOWNS: usize = FrameTerm::ALL.len();
+/// Per observation and per point of the parts that the link task holds at once
+/// ([`links_memory`]): fullframe-2047 at 1/4 (9.41 M observations, 1.57 M points, the plan of
+/// 9.41 M) peaked at 3,244 MiB, phone-42-checker at 45 MiB (pxc-g2jn).
 const LINKS_MEMORY_PER_OBSERVATION: u64 = 256;
 const LINKS_MEMORY_PER_POINT: u64 = 512;
-/// The parts of the reservation of the plan task ([`PlanTask`]): it reads the whole matches
-/// product, tracks and observations (all of them, not only the tie-point selection), and writes
-/// the plan. Measured as [`CHAIN_MEMORY_BASE`] (pxc-g2jn): fullframe-2047 at 1/4 (14.19 M
-/// observations in the matches) peaked at 1,692 MiB, phone-42-checker (283 k) at 43 MiB.
-const PLAN_MEMORY_BASE: u64 = 64 << 20;
-const PLAN_MEMORY_PER_OBSERVATION: u64 = 144;
-/// Per image of the matrix-free method ([`chain_memory`]): the diagonal block of its camera
-/// (eight unknowns at most) and that block's factor, its place in the node lists, and its part
-/// of the vectors of the inner solves and of the rank check (about forty vectors of the reduced
-/// system). Stated from the sizes of the method's arrays, not measured (pxc-773z).
-const CHAIN_MEMORY_PER_IMAGE_FREE: u64 = 4096;
+/// Per observation of the whole plan, of which the link task keeps the images of each track for
+/// the plan after a merge or a join: 5 bytes and those of the track ([`TrackImages`]), twice
+/// while they are put in order.
+const LINKS_MEMORY_PER_SET_OBSERVATION: u64 = 16;
+/// The parts of [`links_apart_memory`]. Per observation and per point of the sub-model that the
+/// link task of the review mode holds: the fit to the one calibration takes the most. Measured
+/// on generated flights (pxc-l3tw): a largest sub-model of 1.01 M observations and 0.23 M points
+/// (13.03 M observations in 14 sub-models) peaked at 696 MiB, one of 2.38 M and 0.52 M at 1,465
+/// MiB, 589 bytes an observation between them with its points.
+const LINKS_APART_MEMORY_PER_OBSERVATION: u64 = 640;
+const LINKS_APART_MEMORY_PER_POINT: u64 = 512;
+/// Per track that two sub-models share: its point in both with its tolerance, 112 bytes each,
+/// and its place in the lists of the border.
+const LINKS_APART_MEMORY_PER_SHARED_TRACK: u64 = 256;
+/// Per observation of the whole plan, while the plan of the parts is made: 438 MiB of the process
+/// for 13.03 M observations.
+const LINKS_APART_MEMORY_PER_SET_OBSERVATION: u64 = 32;
+/// The parts of the reservation of the plan task ([`PlanTask`]): the process with a block of the
+/// plan being written, and per observation of the matches, which pass through it, what it keeps
+/// of them: the header of the matches with its pairs, the spans of the tracks, and the images of
+/// the tracks of the plan ([`TrackImages`]). Measured (pxc-jp5z): gopro-415 (2.43 M observations
+/// in the matches) 149 MiB, 185 copies of phone-28 side by side (13.07 M) 456 MiB. A continued
+/// run holds its tracks too: as measured when every plan task held them (pxc-g2jn;
+/// fullframe-2047 at 1/4, 14.19 M observations in the matches, 1,692 MiB).
+const PLAN_MEMORY_BASE: u64 = 128 << 20;
+const PLAN_MEMORY_PER_OBSERVATION: u64 = 40;
+const PLAN_MEMORY_PER_OBSERVATION_CONTINUED: u64 = 144;
+/// Per image of the matrix-free method ([`chain_memory`]): its part of the preconditioner's
+/// clusters (a dense factor for a group of 8 images with four neighbours each, at most 40
+/// images of eight unknowns: 102 kB an image when no two share a neighbour) and of its coarse
+/// system (the sparse rows of the groups, held up to 64 times while they are summed: 40 kB on
+/// a generated block of 600 images, more on a larger one); the diagonal block of its camera and
+/// that block's factor, its place in the node lists, and its part of the vectors of the inner
+/// solves and of the rank check (about forty vectors of the reduced system: 4 kB). Stated from
+/// the sizes of the method's arrays (pxc-773z, pxc-78m3).
+const CHAIN_MEMORY_PER_IMAGE_FREE: u64 = 256 << 10;
 /// The internal trial switch of the method of the reduced system (pxc-773z, M2-09): set to
 /// `matrix_free`, the chains use the matrix-free method also where the factored one fits the
 /// budget. It is in the keys through the tasks' `reduced` parameter; production runs never set
@@ -204,14 +256,11 @@ const GROUP_KIND: &str = "c03.group";
 const END_KIND: &str = "c03.end";
 
 const PLAN_HEADER: u32 = 1;
-const PLAN_TRACKS: u32 = 2;
-const PLAN_OBSERVATIONS: u32 = 3;
+const PLAN_BLOCKS: u32 = 2;
 const PLAN_BASE_POINTS: u32 = 4;
 const PLAN_BASE_SUPPORT: u32 = 5;
 const PLAN_KEPT: u32 = 6;
 const PLAN_AGAIN: u32 = 7;
-const PLAN_TRACK_LEN: usize = 8;
-const PLAN_OBSERVATION_LEN: usize = 24;
 const PLAN_BASE_POINT_LEN: usize = 36;
 const PLAN_BASE_SUPPORT_LEN: usize = 4;
 const PLAN_KEPT_LEN: usize = 12;
@@ -221,33 +270,32 @@ const fn plan_chunk(id: u32, name: &'static str, element_size: Option<u64>) -> C
     ChunkSpec { id, name, required: true, max_elements, max_bytes: ANY_SIZE, element_size }
 }
 
-/// The container of an [`OrientPlan`] ([`put_plan`], [`read_plan`]): the plan in canonical JSON
-/// with no tracks, then its tracks as arrays. Every task of both chains reads the plan, and
-/// almost all of it is tracks: on 415 photos they were 593 of the 595 MB of a plan in JSON alone
-/// (pxc-h2x3).
+/// The container of an [`OrientPlan`] ([`put_plan`], [`StoredPlan`]): the plan in canonical JSON
+/// with no tracks, then the arrays of a continued plan and of the verification again. Its tracks
+/// are in containers of their own that it names ([`blocks`]): almost all of a plan is tracks (on
+/// 415 photos they were 593 of the 595 MB of a plan in JSON alone, pxc-h2x3), and a task reads
+/// those of its own part.
 ///
 /// | Chunk | One element (little-endian) |
 /// | --- | --- |
-/// | `tracks` | track id `u32`, number of observations `u32` |
-/// | `observations` | image `u32`, pixel `f32` × 2, scale `f32`, as the matches product has them, location id `u32`, flags `u32` (bit 0: added by the orientation, [`ObsIn::added`]) |
+/// | `blocks` | the blocks of the tracks ([`blocks::Block`]): name 32 bytes, tracks and observations `u64` |
 /// | `base_points` | the base points of a continued plan ([`parallaxcraft_sfm::BasePoint`]): place of its component in the base input `u32`, track `u32`, number of support images `u32`, x, y, z `f64` |
 /// | `base_support` | image `u32`, by base point, in the order of its support |
 /// | `kept` | the kept points ([`continued::KeptPoint`]): base component id `u32`, place in its points `u32`, track `u32` |
 /// | `again` | the links of the verification again ([`again::AgainPair`]): images a, b `u32`, candidates and verified pair 32 bytes each |
 pub const PLAN_SCHEMA: Schema = Schema {
     kind: PLAN_KIND,
-    version: 5,
+    version: 6,
     chunks: &[
         plan_chunk(PLAN_HEADER, "plan", None),
-        plan_chunk(PLAN_TRACKS, "tracks", Some(PLAN_TRACK_LEN as u64)),
-        plan_chunk(PLAN_OBSERVATIONS, "observations", Some(PLAN_OBSERVATION_LEN as u64)),
+        plan_chunk(PLAN_BLOCKS, "blocks", Some(Block::LEN as u64)),
         plan_chunk(PLAN_BASE_POINTS, "base_points", Some(PLAN_BASE_POINT_LEN as u64)),
         plan_chunk(PLAN_BASE_SUPPORT, "base_support", Some(PLAN_BASE_SUPPORT_LEN as u64)),
         plan_chunk(PLAN_KEPT, "kept", Some(PLAN_KEPT_LEN as u64)),
         plan_chunk(PLAN_AGAIN, "again", Some(again::PAIR_LEN as u64)),
     ],
-    max_references: 0,
-    record_order: "tracks by their number in the matches product; observations by track, in the order of the track",
+    max_references: ANY_SIZE,
+    record_order: "blocks as they were written",
 };
 
 /// An image of the plan: the local index of the method is its place in `OrientPlan::images`.
@@ -298,12 +346,9 @@ impl KeySource for PlanKeys<'_> {
 pub struct OrientPlan {
     pub params: Params,
     /// The input of the method, with local image and sensor indices. Its tracks are those of the
-    /// tie-point selection, and the stationary candidates: the method reads no other.
+    /// tie-point selection, and the stationary candidates: the method reads no other. They are
+    /// stored apart from this header ([`blocks`]).
     pub input: SfmInput,
-    /// The stationary candidates among the tracks, by id (their flag: the tracks are stored
-    /// apart from this header).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub stationary: Vec<u32>,
     /// The eligible images, by id.
     pub images: Vec<PlanImage>,
     /// The sensors, by local index.
@@ -331,6 +376,12 @@ pub struct OrientPlan {
     /// empty when no group has one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reductions: Vec<Vec<reduce::Rung>>,
+    /// The observations that the adjustment of each group reads ([`TrackSlice::adjustment`]).
+    pub group_reads: Vec<u64>,
+    /// The clusters of images that share nothing ([`clusters::clusters`]): the link task holds
+    /// one at a time. None in a plan that it built again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clusters: Vec<Cluster>,
     /// Images that no task orients, with the reason (local index).
     pub not_oriented: Vec<(u32, String)>,
     /// The limits of the inputs, passed on.
@@ -388,22 +439,80 @@ impl OrientPlan {
         out
     }
 
+    /// The cluster that needs the most memory in the link task: the number of its reconstruction
+    /// chains, the sum of their sizes, and the observations of its tracks.
+    fn largest_cluster(&self) -> (usize, ComponentSize, u64) {
+        let of: HashMap<u32, usize> = self
+            .clusters
+            .iter()
+            .enumerate()
+            .flat_map(|(c, x)| x.images.iter().map(move |i| (*i, c)))
+            .collect();
+        let mut sums: Vec<(usize, ComponentSize, u64)> =
+            self.clusters.iter().map(|c| (0, ComponentSize::default(), c.observations)).collect();
+        for (images, size) in self.units().iter().zip(self.unit_sizes()) {
+            let cluster = images.first().and_then(|i| of.get(i)).and_then(|c| sums.get_mut(*c));
+            if let Some((units, sum, _)) = cluster {
+                *units += 1;
+                *sum = sum.add(*size);
+            }
+        }
+        sums.into_iter().max_by_key(|&(_, size, read)| links_memory(size, read, 0)).unwrap_or_default()
+    }
+
+    /// Whether the link task goes over the sub-models one at a time: the review mode, which joins
+    /// none ([`clusters`]).
+    fn links_apart(&self) -> bool {
+        !self.params.global_adjustment && !self.partitions.is_empty() && self.input.base.is_none()
+    }
+
+    /// The sub-model that needs the most memory in the link task of the review mode, and the
+    /// tracks that sub-models share, over all borders ([`links_apart_memory`]).
+    fn largest_chain(&self) -> (ComponentSize, u64) {
+        let largest = self.unit_sizes().iter().copied().max_by_key(|s| links_apart_memory(*s, 0, 0));
+        let borders = self.partitions.iter().flat_map(|p| &p.borders);
+        (largest.unwrap_or_default(), borders.map(|b| u64::from(b.tracks)).sum())
+    }
+
     /// The images of a group.
     pub fn group_images(&self, g: usize) -> BTreeSet<u32> {
         let members = self.groups.get(g).map_or(&[][..], Vec::as_slice);
         members.iter().filter_map(|&k| self.components.get(k)).flatten().copied().collect()
     }
 
-    /// The tracks of a group in the order of the reduction ([`reduce`]).
-    pub fn group_tracks(&self, g: usize) -> reduce::GroupTracks {
-        reduce::GroupTracks::new(&self.input, &self.group_images(g), &self.primary_submodels())
+    /// The tracks of a group in the order of the reduction ([`reduce`]), from those of the plan
+    /// or of the group's slice.
+    pub fn group_tracks<'a>(&self, tracks: &'a TrackImages, g: usize) -> reduce::GroupTracks<'a> {
+        reduce::GroupTracks::new(&self.input.images, tracks, &self.group_images(g), &self.primary_submodels())
     }
 
-    /// The ladder of each group ([`OrientPlan::reductions`]); none when no group has one.
-    pub fn plan_reductions(&mut self) {
+    /// What the adjustment of each group reads and may leave out, from the tracks of the plan:
+    /// its ladder ([`OrientPlan::reductions`]; none when no group has one) and the observations
+    /// of its slice ([`OrientPlan::group_reads`]).
+    pub fn plan_groups(&mut self, tracks: &TrackImages) {
         let ladders: Vec<Vec<reduce::Rung>> =
-            (0..self.groups.len()).map(|g| reduce::ladder(&self.group_tracks(g))).collect();
+            (0..self.groups.len()).map(|g| reduce::ladder(&self.group_tracks(tracks, g))).collect();
         self.reductions = if ladders.iter().all(Vec::is_empty) { vec![] } else { ladders };
+        // The groups of each image: more than one for a copy in the sub-model review mode.
+        let mut groups_of: Vec<Vec<usize>> = vec![vec![]; self.input.images.len()];
+        for g in 0..self.groups.len() {
+            for i in self.group_images(g) {
+                if let Some(of) = groups_of.get_mut(i as usize) {
+                    of.push(g);
+                }
+            }
+        }
+        self.group_reads = vec![0; self.groups.len()];
+        let mut seen: Vec<usize> = Vec::new();
+        for t in tracks.iter() {
+            seen.clear();
+            seen.extend(t.images.iter().filter_map(|i| groups_of.get(*i as usize)).flatten());
+            seen.sort_unstable();
+            seen.dedup();
+            for &g in &seen {
+                self.group_reads[g] += t.images.len() as u64;
+            }
+        }
     }
 }
 
@@ -411,38 +520,13 @@ fn plan_error(detail: impl std::fmt::Display) -> TaskFailure {
     TaskFailure::Error { code: "encode".into(), detail: format!("the orientation plan: {detail}") }
 }
 
-/// Writes a plan in the form of [`PLAN_SCHEMA`].
-pub fn put_plan(
+/// Writes a plan, in the form of [`PLAN_SCHEMA`], whose tracks are in `blocks`.
+fn put_plan(
     store: &dyn ArtifactStore,
     scope: &TempScope,
     mut plan: OrientPlan,
+    blocks: &[Block],
 ) -> Result<ContentHash, TaskFailure> {
-    let tracks = std::mem::take(&mut plan.input.tracks);
-    plan.stationary = tracks.iter().filter(|t| t.stationary).map(|t| t.id).collect();
-    let count: usize = tracks.iter().map(|t| t.obs.len()).sum();
-    let mut spans = Vec::with_capacity(tracks.len() * PLAN_TRACK_LEN);
-    let mut observations = Vec::with_capacity(count * PLAN_OBSERVATION_LEN);
-    for t in &tracks {
-        if t.selected == t.stationary {
-            return Err(plan_error(format!("track {} is not one of the selection or the candidates", t.id)));
-        }
-        let len = u32::try_from(t.obs.len()).map_err(plan_error)?;
-        spans.extend_from_slice(&t.id.to_le_bytes());
-        spans.extend_from_slice(&len.to_le_bytes());
-        for o in &t.obs {
-            observations.extend_from_slice(&o.image.to_le_bytes());
-            for v in [o.pixel[0], o.pixel[1], o.scale] {
-                // The values come from the `f32` of the matches product, so this loses nothing.
-                let stored = v as f32;
-                if f64::from(stored).to_bits() != v.to_bits() {
-                    return Err(plan_error(format!("track {}: {v} is not a 32-bit value", t.id)));
-                }
-                observations.extend_from_slice(&stored.to_le_bytes());
-            }
-            observations.extend_from_slice(&o.location.to_le_bytes());
-            observations.extend_from_slice(&u32::from(o.added).to_le_bytes());
-        }
-    }
     let (mut base_points, mut base_support) = (Vec::new(), Vec::new());
     let (mut points, mut support) = (0u64, 0u64);
     for (c, comp) in plan.input.base.iter_mut().flat_map(|b| b.components.iter_mut()).enumerate() {
@@ -471,9 +555,11 @@ pub fn put_plan(
     let again_pairs = std::mem::take(&mut plan.again_pairs);
     let header = parallaxcraft_types::canonical::to_canonical_json(&plan).map_err(plan_error)?;
     let mut w = ContainerWriter::new(PLAN_KIND, PLAN_SCHEMA.version).map_err(plan_error)?;
+    for b in blocks {
+        w.reference(b.name, ReferenceKind::NeedsBytes);
+    }
     w.chunk(PLAN_HEADER, 1, header)
-        .and_then(|w| w.chunk(PLAN_TRACKS, tracks.len() as u64, spans))
-        .and_then(|w| w.chunk(PLAN_OBSERVATIONS, count as u64, observations))
+        .and_then(|w| w.chunk(PLAN_BLOCKS, blocks.len() as u64, Block::encode(blocks)))
         .and_then(|w| w.chunk(PLAN_BASE_POINTS, points, base_points))
         .and_then(|w| w.chunk(PLAN_BASE_SUPPORT, support, base_support))
         .and_then(|w| w.chunk(PLAN_KEPT, kept.len() as u64, kept_bytes))
@@ -483,47 +569,55 @@ pub fn put_plan(
     Ok(store.put(scope, &bytes, NameRule::Container)?.name)
 }
 
-/// The plan without its tracks, and the checked head: all that the planning and the product of
-/// the stage read.
-fn read_plan_header(
-    store: &dyn ArtifactStore,
-    name: &ContentHash,
-) -> Result<(OrientPlan, Head), TaskFailure> {
-    let bad = |e: String| wrong_input(format!("the plan {name}: {e}"));
-    let head = store.head(name, &READ_BUDGET)?;
-    PLAN_SCHEMA.check_head(&head).map_err(|e| bad(e.to_string()))?;
-    let json = store.chunk(name, &head, PLAN_HEADER, &READ_BUDGET)?;
-    Ok((serde_json::from_slice(&json).map_err(|e| bad(e.to_string()))?, head))
+/// A stored plan without its tracks: all that the planning and the product of the stage read,
+/// and from where a task reads the tracks of its part ([`StoredPlan::read`]).
+#[derive(Clone, Debug)]
+pub struct StoredPlan {
+    pub plan: OrientPlan,
+    name: ContentHash,
+    head: Head,
+    blocks: Vec<Block>,
 }
 
-/// Reads a plan of [`put_plan`], checked.
-pub fn read_plan(store: &dyn ArtifactStore, name: &ContentHash) -> Result<OrientPlan, TaskFailure> {
-    let (mut plan, head) = read_plan_header(store, name)?;
-    let spans = store.chunk(name, &head, PLAN_TRACKS, &READ_BUDGET)?;
-    let observations = store.chunk(name, &head, PLAN_OBSERVATIONS, &READ_BUDGET)?;
-    let mut rest = observations.as_chunks::<PLAN_OBSERVATION_LEN>().0.iter();
-    let candidates: BTreeSet<u32> = plan.stationary.iter().copied().collect();
-    plan.input.tracks = Vec::with_capacity(spans.len() / PLAN_TRACK_LEN);
-    for span in spans.as_chunks::<PLAN_TRACK_LEN>().0 {
-        let [id, len] = words(span);
-        let len = len as usize;
-        if len > rest.len() {
-            return Err(wrong_input(format!("the plan {name}: track {id} is longer than the observations")));
-        }
-        let obs = rest.by_ref().take(len).map(|o| {
-            let [image, x, y, scale, location, flags] = words(o);
-            let value = |bits: u32| f64::from(f32::from_bits(bits));
-            ObsIn { image, pixel: [value(x), value(y)], scale: value(scale), location, added: flags & 1 != 0 }
-        });
-        let stationary = candidates.contains(&id);
-        plan.input.tracks.push(TrackIn { id, selected: !stationary, obs: obs.collect(), stationary });
+impl StoredPlan {
+    pub fn open(store: &dyn ArtifactStore, name: &ContentHash) -> Result<Self, TaskFailure> {
+        let bad = |e: String| wrong_input(format!("the plan {name}: {e}"));
+        let head = store.head(name, &READ_BUDGET)?;
+        PLAN_SCHEMA.check_head(&head).map_err(|e| bad(e.to_string()))?;
+        let json = store.chunk(name, &head, PLAN_HEADER, &READ_BUDGET)?;
+        let blocks = Block::decode(&store.chunk(name, &head, PLAN_BLOCKS, &READ_BUDGET)?);
+        let plan = serde_json::from_slice(&json).map_err(|e| bad(e.to_string()))?;
+        Ok(Self { plan, name: *name, head, blocks })
     }
-    if rest.len() != 0 {
-        return Err(wrong_input(format!("the plan {name}: {} observations of no track", rest.len())));
+
+    /// The observations of all its tracks.
+    pub fn observations(&self) -> u64 {
+        self.blocks.iter().map(|b| b.observations).sum()
     }
-    if let Some(base) = plan.input.base.as_mut() {
-        let points = store.chunk(name, &head, PLAN_BASE_POINTS, &READ_BUDGET)?;
-        let support = store.chunk(name, &head, PLAN_BASE_SUPPORT, &READ_BUDGET)?;
+
+    /// The plan with the tracks of `slice` and all else that it stores, checked.
+    pub fn read(mut self, store: &dyn ArtifactStore, slice: &TrackSlice) -> Result<OrientPlan, TaskFailure> {
+        self.read_arrays(store)?;
+        self.plan.input.tracks = blocks::read_tracks(store, &self.blocks, slice)?;
+        Ok(self.plan)
+    }
+
+    /// Fills the plan with all that it stores beside its header but the tracks.
+    fn read_arrays(&mut self, store: &dyn ArtifactStore) -> Result<(), TaskFailure> {
+        self.plan.kept = self.kept(store)?;
+        self.plan.again_pairs = again::decode_pairs(&self.chunk(store, PLAN_AGAIN)?);
+        self.read_base_points(store)
+    }
+
+    fn chunk(&self, store: &dyn ArtifactStore, id: u32) -> Result<Vec<u8>, TaskFailure> {
+        Ok(store.chunk(&self.name, &self.head, id, &READ_BUDGET)?)
+    }
+
+    fn read_base_points(&mut self, store: &dyn ArtifactStore) -> Result<(), TaskFailure> {
+        let Some(mut base) = self.plan.input.base.take() else { return Ok(()) };
+        let bad = |e: String| wrong_input(format!("the plan {}: {e}", self.name));
+        let points = self.chunk(store, PLAN_BASE_POINTS)?;
+        let support = self.chunk(store, PLAN_BASE_SUPPORT)?;
         let mut rest = support.as_chunks::<PLAN_BASE_SUPPORT_LEN>().0.iter().map(|w| u32::from_le_bytes(*w));
         for record in points.as_chunks::<PLAN_BASE_POINT_LEN>().0 {
             let [c, track, len] = words(&record[..12]);
@@ -533,35 +627,52 @@ pub fn read_plan(store: &dyn ArtifactStore, name: &ContentHash) -> Result<Orient
             let comp = base
                 .components
                 .get_mut(c as usize)
-                .ok_or_else(|| wrong_input(format!("the plan {name}: a base point of no component")))?;
+                .ok_or_else(|| bad("a base point of no component".into()))?;
             if support.len() != len as usize {
-                return Err(wrong_input(format!(
-                    "the plan {name}: base point {track} is longer than the support"
-                )));
+                return Err(bad(format!("base point {track} is longer than the support")));
             }
             comp.changed.push(parallaxcraft_sfm::BasePoint { track, x: [f(0), f(1), f(2)], support });
         }
+        self.plan.input.base = Some(base);
+        Ok(())
     }
-    plan.kept = read_kept(store, name, &head)?;
-    plan.again_pairs = again::decode_pairs(&store.chunk(name, &head, PLAN_AGAIN, &READ_BUDGET)?);
-    Ok(plan)
-}
 
-fn read_kept(
-    store: &dyn ArtifactStore,
-    name: &ContentHash,
-    head: &Head,
-) -> Result<Vec<continued::KeptPoint>, TaskFailure> {
-    let kept = store.chunk(name, head, PLAN_KEPT, &READ_BUDGET)?;
-    Ok(kept
-        .as_chunks::<PLAN_KEPT_LEN>()
-        .0
-        .iter()
-        .map(|r| {
-            let [component, point, track] = words(r);
-            continued::KeptPoint { component, point, track }
-        })
-        .collect())
+    /// The kept points of a continued plan.
+    fn kept(&self, store: &dyn ArtifactStore) -> Result<Vec<continued::KeptPoint>, TaskFailure> {
+        let kept = self.chunk(store, PLAN_KEPT)?;
+        Ok(kept
+            .as_chunks::<PLAN_KEPT_LEN>()
+            .0
+            .iter()
+            .map(|r| {
+                let [component, point, track] = words(r);
+                continued::KeptPoint { component, point, track }
+            })
+            .collect())
+    }
+
+    /// The observations that the reconstruction chain of a component or sub-model of this size
+    /// reads ([`StoredPlan::growth_slice`]).
+    fn growth_reads(&self, size: ComponentSize) -> u64 {
+        if self.plan.input.base.is_some() { self.observations() } else { size.observations }
+    }
+
+    /// The observations that the adjustment of group `g` reads ([`StoredPlan::group_slice`]).
+    fn group_reads(&self, g: usize) -> u64 {
+        let own = self.plan.group_reads.get(g).copied().filter(|_| self.plan.input.base.is_none());
+        own.unwrap_or_else(|| self.observations())
+    }
+
+    /// The tracks that the reconstruction chain of `images` reads. A continued plan is read
+    /// whole by every chain: its base holds points of tracks all over the set.
+    fn growth_slice(&self, images: &BTreeSet<u32>) -> TrackSlice {
+        if self.plan.input.base.is_some() { TrackSlice::whole() } else { TrackSlice::growth(images) }
+    }
+
+    /// The tracks that the adjustment of the group of `images` reads.
+    fn group_slice(&self, images: &BTreeSet<u32>) -> TrackSlice {
+        if self.plan.input.base.is_some() { TrackSlice::whole() } else { TrackSlice::adjustment(images) }
+    }
 }
 
 /// The little-endian 32-bit words of a record.
@@ -919,6 +1030,10 @@ pub struct GroupOutcome {
     pub records: Vec<ReconRecord>,
     /// `None` when no component of the group started.
     pub result: Option<GroupResult>,
+    /// The images that merged sub-models left without a pose and that got one on the adjusted
+    /// model ([`parallaxcraft_sfm::grow_after_end`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub posed_after: Vec<u32>,
     /// The record of the track extension after the end sequence, when it ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension: Option<ExtendRecord>,
@@ -940,11 +1055,8 @@ fn tie_point_reduction(
     let missing = || wrong_input("an adjustment with fewer tie points has no size");
     let get = |k: &str| params.get(k).and_then(|v| v.parse::<u64>().ok()).ok_or_else(missing);
     let size = ComponentSize::of_params(params).ok_or_else(missing)?;
-    let all = ComponentSize {
-        images: size.images,
-        points: get(PARAM_ALL_POINTS)?,
-        observations: get(PARAM_ALL_OBSERVATIONS)?,
-    };
+    let all =
+        ComponentSize { points: get(PARAM_ALL_POINTS)?, observations: get(PARAM_ALL_OBSERVATIONS)?, ..size };
     let read = plan_observations_of(params).ok_or_else(missing)?;
     Ok(TiePointReduction {
         limit,
@@ -1028,7 +1140,8 @@ pub struct LinkTrack {
 /// What C3 reads from the matches product, with persistent image ids.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Links {
-    /// The tracks of the tie-point selection: the method reads no other.
+    /// The tracks of the tie-point selection and the stationary candidates: the method reads no
+    /// other. Empty where they pass one by one ([`each_track`]).
     pub tracks: Vec<LinkTrack>,
     /// The tracks of the matches outside the stationary candidates, selected or not.
     pub track_count: usize,
@@ -1065,18 +1178,91 @@ pub struct WaitingImage {
     pub matches: Vec<(u32, [f64; 2], f64, u32)>,
 }
 
+/// Gives each track of the matches that the method reads (the tie-point selection and the
+/// stationary candidates) in order, read in bounded parts: what `each` made of them counts only
+/// when this gives `Ok` ([`MatchesTable::each_track`]).
+pub fn each_track(
+    store: &dyn ArtifactStore,
+    m: &MatchesTable,
+    each: &mut dyn FnMut(&LinkTrack) -> Result<(), TaskFailure>,
+) -> Result<(), TaskFailure> {
+    let images = &m.tracks.header.images;
+    let mut t = LinkTrack::default();
+    m.each_track(store, &mut |k, observations| {
+        // A stationary candidate takes no part in the orientation until its check after the
+        // reconstruction keeps it (sparse §5.4 "Stationary tracks"): it is read, never selected.
+        let flag = |flags: &[bool]| flags.get(k as usize).copied().unwrap_or(false);
+        t.id = k;
+        t.stationary = flag(&m.tracks.stationary);
+        t.selected = !t.stationary && flag(&m.selection.selected);
+        if !t.selected && !t.stationary {
+            return Ok(());
+        }
+        t.obs.clear();
+        t.locations.clear();
+        for o in observations {
+            let image = images
+                .get(o.image as usize)
+                .ok_or_else(|| wrong_input(format!("image index {}", o.image)))?;
+            t.obs.push((image.image, [f64::from(o.x), f64::from(o.y)], f64::from(o.sigma)));
+            t.locations.push(o.location);
+        }
+        each(&t)
+    })
+}
+
+/// The selected track at each of `ends` (image index in the matches, location), where there is
+/// one: one read of the observations, none for no end.
+fn tracks_at(
+    store: &dyn ArtifactStore,
+    m: &MatchesTable,
+    ends: impl Iterator<Item = (u32, u32)>,
+) -> Result<HashMap<(u32, u32), u32>, TaskFailure> {
+    let mut at: HashMap<(u32, u32), Option<u32>> = ends.map(|e| (e, None)).collect();
+    if !at.is_empty() {
+        m.each_track(store, &mut |k, observations| {
+            let flag = |flags: &[bool]| flags.get(k as usize).copied().unwrap_or(false);
+            if flag(&m.selection.selected) && !flag(&m.tracks.stationary) {
+                for o in observations {
+                    if let Some(t) = at.get_mut(&(o.image, o.location)) {
+                        *t = Some(k);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(at.into_iter().filter_map(|(e, t)| Some((e, t?))).collect())
+}
+
+/// The matches of a verified pair that the descriptor search gave: guided ones are never the
+/// evidence of a link.
+fn searched(pair: &Verified) -> impl Iterator<Item = &CandidateMatch> {
+    let guided = |k: usize| pair.guided.get(k).copied().unwrap_or(false);
+    pair.inliers.iter().enumerate().filter(move |(k, _)| !guided(*k)).map(|(_, m)| m)
+}
+
+/// The key points of a feature set (no descriptors).
+fn key_points(
+    store: &dyn ArtifactStore,
+    features: &ContentHash,
+) -> Result<Vec<parallaxcraft_artifact::matches::KeyPoint>, TaskFailure> {
+    let set = FeatureSet::decode_points(&store.get(features, &READ_BUDGET)?, features, &READ_BUDGET)
+        .map_err(|e| wrong_input(format!("{features}: {e}")))?;
+    Ok(set.keypoints)
+}
+
 /// The candidate matches of the images `waiting` (of sensors with no start) to the images that
 /// are not waiting (sparse §5.5 "Images with no calibration start"): each candidate match of
 /// such a pair whose location in the other image is in a selected track. They join no track.
 pub fn read_waiting(
     store: &dyn ArtifactStore,
-    matches: &ContentHash,
+    m: &MatchesTable,
     waiting: &BTreeSet<ImageId>,
 ) -> Result<Vec<WaitingImage>, TaskFailure> {
     if waiting.is_empty() {
         return Ok(vec![]);
     }
-    let m = read_matches(store, matches)?;
     let images = &m.tracks.header.images;
     let index_of: BTreeMap<ImageId, u32> =
         images.iter().enumerate().map(|(k, i)| (i.image, k as u32)).collect();
@@ -1087,27 +1273,10 @@ pub fn read_waiting(
         .iter()
         .filter(|p| p.candidates.is_some() && waiting.contains(&p.a) != waiting.contains(&p.b))
         .collect();
-    let others: BTreeSet<u32> = pairs
-        .iter()
-        .filter_map(|p| index_of.get(if waiting.contains(&p.a) { &p.b } else { &p.a }).copied())
-        .collect();
-    let mut track_at: BTreeMap<(u32, u32), u32> = BTreeMap::new();
-    for (k, &(first, len)) in m.tracks.spans.iter().enumerate() {
-        let stationary = m.tracks.stationary.get(k).copied().unwrap_or(false);
-        if stationary || !m.selection.selected.get(k).copied().unwrap_or(false) {
-            continue;
-        }
-        let range = first as usize..first as usize + len as usize;
-        for o in m.tracks.observations.get(range).unwrap_or_default() {
-            if others.contains(&o.image) {
-                track_at.insert((o.image, o.location), k as u32);
-            }
-        }
-    }
-    // By image: (location, track) to (pixel, scale), the first match of each.
-    type Found = BTreeMap<(u32, u32), ([f64; 2], f64)>;
-    let mut found: BTreeMap<ImageId, Found> = BTreeMap::new();
-    let mut points: BTreeMap<ContentHash, Vec<parallaxcraft_artifact::matches::KeyPoint>> = BTreeMap::new();
+    // Per pair: the waiting image, the index of the other, and per candidate match the key point
+    // of the one and the location in the other.
+    type Ends = Vec<(u32, u32)>;
+    let mut listed: Vec<(ImageId, u32, Ends)> = Vec::new();
     for p in pairs {
         let (w, other) = if waiting.contains(&p.a) { (p.a, p.b) } else { (p.b, p.a) };
         let (Some(&wi), Some(&oi)) = (index_of.get(&w), index_of.get(&other)) else { continue };
@@ -1115,28 +1284,31 @@ pub fn read_waiting(
         let Some(name) = p.candidates else { continue };
         let c = Candidates::decode(&store.get(&name, &READ_BUDGET)?, &name, &READ_BUDGET)
             .map_err(|e| wrong_input(format!("{name}: {e}")))?;
-        let w_is_a = if c.header.features_a == features {
-            true
+        let ends = if c.header.features_a == features {
+            c.matches.iter().map(|m| (m.feature_a, m.location_b)).collect()
         } else if c.header.features_b == features {
-            false
+            c.matches.iter().map(|m| (m.feature_b, m.location_a)).collect()
         } else {
             return Err(wrong_input(format!("{name}: no feature set of image {w}")));
         };
-        if let std::collections::btree_map::Entry::Vacant(e) = points.entry(features) {
-            let set =
-                FeatureSet::decode_points(&store.get(&features, &READ_BUDGET)?, &features, &READ_BUDGET)
-                    .map_err(|e| wrong_input(format!("{features}: {e}")))?;
-            e.insert(set.keypoints);
+        listed.push((w, oi, ends));
+    }
+    let ends = listed.iter().flat_map(|(_, oi, ends)| ends.iter().map(move |(_, l)| (*oi, *l)));
+    let track_at = tracks_at(store, m, ends)?;
+    // By image: (location, track) to (pixel, scale), the first match of each.
+    type Found = BTreeMap<(u32, u32), ([f64; 2], f64)>;
+    let mut found: BTreeMap<ImageId, Found> = BTreeMap::new();
+    let mut points: BTreeMap<ImageId, Vec<parallaxcraft_artifact::matches::KeyPoint>> = BTreeMap::new();
+    for (w, oi, ends) in listed {
+        if let std::collections::btree_map::Entry::Vacant(e) = points.entry(w)
+            && let Some(features) = images[index_of[&w] as usize].features
+        {
+            e.insert(key_points(store, &features)?);
         }
-        let key_points = &points[&features];
         let list = found.entry(w).or_default();
-        for cm in &c.matches {
-            let (feature, location) =
-                if w_is_a { (cm.feature_a, cm.location_b) } else { (cm.feature_b, cm.location_a) };
-            let (Some(&track), Some(kp)) = (track_at.get(&(oi, location)), key_points.get(feature as usize))
-            else {
-                continue;
-            };
+        for (feature, location) in ends {
+            let point = points.get(&w).and_then(|p| p.get(feature as usize));
+            let (Some(&track), Some(kp)) = (track_at.get(&(oi, location)), point) else { continue };
             list.entry((kp.location, track))
                 .or_insert(([f64::from(kp.x), f64::from(kp.y)], f64::from(kp.sigma)));
         }
@@ -1200,14 +1372,26 @@ fn matches_observations(store: &dyn ArtifactStore, matches: &ContentHash) -> Res
         .ok_or_else(|| StageError::Invalid(format!("the matches {matches} count no observations")))
 }
 
-/// Reads the links of a matches product of C2 (through its checked reader): the tracks of the
-/// tie-point selection and the count of all, the accepted links of the view graph with the
-/// relative-pose hypotheses of their verified pair (in the frames of the start calibrations
-/// that C3 starts from too), and the images with no result in the matches.
+/// Reads the links of a matches product of C2 with its tracks in memory ([`links_of`],
+/// [`each_track`]).
 pub fn read_links(store: &dyn ArtifactStore, matches: &ContentHash) -> Result<Links, TaskFailure> {
-    let m = read_matches(store, matches)?;
+    let m = read_matches_table(store, matches)?;
+    let mut links = links_of(store, &m)?;
+    each_track(store, &m, &mut |t| {
+        links.tracks.push(t.clone());
+        Ok(())
+    })?;
+    Ok(links)
+}
+
+/// The links of a matches product of C2 without its tracks: the count of all, the accepted links
+/// of the view graph with the relative-pose hypotheses of their verified pair (in the frames of
+/// the start calibrations that C3 starts from too), the provisional links, and the images with
+/// no result in the matches.
+pub fn links_of(store: &dyn ArtifactStore, m: &MatchesTable) -> Result<Links, TaskFailure> {
     let images = &m.tracks.header.images;
-    let mut links = Links::default();
+    let stationary = m.tracks.stationary.iter().filter(|s| **s).count();
+    let mut links = Links { track_count: m.tracks.spans.len() - stationary, ..Links::default() };
     for image in images {
         if let Some(reason) = &image.absent {
             links.absent.push((image.image, format!("absent_in_matches: {reason}")));
@@ -1216,43 +1400,12 @@ pub fn read_links(store: &dyn ArtifactStore, matches: &ContentHash) -> Result<Li
             links.features.insert(image.image, f);
         }
     }
-    for (k, &(first, len)) in m.tracks.spans.iter().enumerate() {
-        // A stationary candidate takes no part in the orientation until its check after the
-        // reconstruction keeps it (sparse §5.4 "Stationary tracks"): it is read, never selected.
-        let stationary = m.tracks.stationary.get(k).copied().unwrap_or(false);
-        if !stationary {
-            links.track_count += 1;
-        }
-        // The method reads the tracks of the tie-point selection and the candidates alone: no
-        // other track is copied (pxc-m3zo).
-        let selected = !stationary && m.selection.selected.get(k).copied().unwrap_or(false);
-        if !selected && !stationary {
-            continue;
-        }
-        let range = first as usize..first as usize + len as usize;
-        let observations = m
-            .tracks
-            .observations
-            .get(range)
-            .ok_or_else(|| wrong_input(format!("{matches}: track {k} span")))?;
-        let mut obs = Vec::with_capacity(observations.len());
-        let mut locations = Vec::with_capacity(observations.len());
-        for o in observations {
-            let image = images
-                .get(o.image as usize)
-                .ok_or_else(|| wrong_input(format!("{matches}: image index {}", o.image)))?;
-            obs.push((image.image, [f64::from(o.x), f64::from(o.y)], f64::from(o.sigma)));
-            locations.push(o.location);
-        }
-        links.tracks.push(LinkTrack { id: k as u32, selected, obs, locations, stationary });
-    }
     for p in &m.tracks.header.pairs {
         if p.state != PairState::Verified || p.link != Some(LinkState::Accepted) {
             continue;
         }
-        let name = p
-            .verified
-            .ok_or_else(|| wrong_input(format!("{matches}: link ({}, {}) has no pair", p.a, p.b)))?;
+        let name =
+            p.verified.ok_or_else(|| wrong_input(format!("the link ({}, {}) has no pair", p.a, p.b)))?;
         let bytes = store.get(&name, &READ_BUDGET)?;
         let pair =
             Verified::decode(&bytes, &name, &READ_BUDGET).map_err(|e| wrong_input(format!("{name}: {e}")))?;
@@ -1288,30 +1441,22 @@ pub fn read_links(store: &dyn ArtifactStore, matches: &ContentHash) -> Result<Li
     }
     let index_of: BTreeMap<ImageId, u32> =
         images.iter().enumerate().map(|(k, i)| (i.image, k as u32)).collect();
-    let ends: BTreeSet<u32> =
-        held.iter().flat_map(|p| [p.a, p.b]).filter_map(|i| index_of.get(&i).copied()).collect();
-    let selected: BTreeSet<u32> = links.tracks.iter().filter(|t| t.selected).map(|t| t.id).collect();
-    let mut track_at: BTreeMap<(u32, u32), u32> = BTreeMap::new();
-    for (k, &(first, len)) in m.tracks.spans.iter().enumerate() {
-        if !selected.contains(&(k as u32)) {
-            continue;
-        }
-        let range = first as usize..first as usize + len as usize;
-        for o in m.tracks.observations.get(range).unwrap_or_default() {
-            if ends.contains(&o.image) {
-                track_at.insert((o.image, o.location), k as u32);
-            }
-        }
-    }
-    let mut points: BTreeMap<ContentHash, Vec<parallaxcraft_artifact::matches::KeyPoint>> = BTreeMap::new();
+    let mut read = Vec::with_capacity(held.len());
     for p in held {
         let (Some(&ia), Some(&ib)) = (index_of.get(&p.a), index_of.get(&p.b)) else { continue };
-        let name = p
-            .verified
-            .ok_or_else(|| wrong_input(format!("{matches}: link ({}, {}) has no pair", p.a, p.b)))?;
+        let name =
+            p.verified.ok_or_else(|| wrong_input(format!("the link ({}, {}) has no pair", p.a, p.b)))?;
         let bytes = store.get(&name, &READ_BUDGET)?;
         let pair =
             Verified::decode(&bytes, &name, &READ_BUDGET).map_err(|e| wrong_input(format!("{name}: {e}")))?;
+        read.push((p, ia, ib, name, pair));
+    }
+    let ends = read.iter().flat_map(|(_, ia, ib, _, pair)| {
+        searched(pair).flat_map(move |m| [(*ia, m.location_a), (*ib, m.location_b)])
+    });
+    let track_at = tracks_at(store, m, ends)?;
+    let mut points: BTreeMap<ContentHash, Vec<parallaxcraft_artifact::matches::KeyPoint>> = BTreeMap::new();
+    for (p, ia, ib, name, pair) in read {
         let hypotheses = match &pair.header.outcome {
             VerifyOutcome::Verified { poses, .. } => poses.clone(),
             _ => vec![],
@@ -1319,19 +1464,13 @@ pub fn read_links(store: &dyn ArtifactStore, matches: &ContentHash) -> Result<Li
         // The key points of the two feature sets, for the ends in no selected track.
         for features in [pair.header.features_a, pair.header.features_b] {
             if let std::collections::btree_map::Entry::Vacant(e) = points.entry(features) {
-                let set =
-                    FeatureSet::decode_points(&store.get(&features, &READ_BUDGET)?, &features, &READ_BUDGET)
-                        .map_err(|e| wrong_input(format!("{features}: {e}")))?;
-                e.insert(set.keypoints);
+                e.insert(key_points(store, &features)?);
             }
         }
         let (kp_a, kp_b) = (&points[&pair.header.features_a], &points[&pair.header.features_b]);
         let mut tracks: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut free: Vec<LinkMatch> = Vec::new();
-        for (k, m) in pair.inliers.iter().enumerate() {
-            if pair.guided.get(k).copied().unwrap_or(false) {
-                continue;
-            }
+        for m in searched(&pair) {
             let (ta, tb) =
                 (track_at.get(&(ia, m.location_a)).copied(), track_at.get(&(ib, m.location_b)).copied());
             if let (Some(ta), Some(tb)) = (ta, tb) {
@@ -1541,8 +1680,42 @@ impl Settings {
     }
 }
 
-/// The plan of an orientation from the inventory and the links (a pure function).
-pub fn make_plan(inventory: &Inventory, links: &Links, settings: &Settings) -> OrientPlan {
+/// The plan of an orientation from the inventory and the links with their tracks in memory
+/// ([`plan_of`]).
+pub fn make_plan(
+    inventory: &Inventory,
+    links: &Links,
+    settings: &Settings,
+) -> Result<OrientPlan, TaskFailure> {
+    let mut tracks = Vec::new();
+    let (mut plan, _) = plan_of(
+        inventory,
+        links,
+        settings,
+        |each| links.tracks.iter().try_for_each(each),
+        |t| {
+            tracks.push(t);
+            Ok(())
+        },
+    )?;
+    plan.input.tracks = tracks;
+    Ok(plan)
+}
+
+/// What [`plan_of`] does with each track of the matches.
+type EachTrack<'a> = &'a mut dyn FnMut(&LinkTrack) -> Result<(), TaskFailure>;
+
+/// The plan of an orientation from the inventory and the links, without its tracks. `tracks`
+/// gives those of the matches in order ([`each_track`]; `links` holds none), and `planned` takes
+/// each one that the method reads as the plan has it: the plan itself needs their images alone,
+/// which it gives too, so no two of them are held at once (pxc-jp5z).
+fn plan_of(
+    inventory: &Inventory,
+    links: &Links,
+    settings: &Settings,
+    tracks: impl FnOnce(EachTrack<'_>) -> Result<(), TaskFailure>,
+    mut planned: impl FnMut(TrackIn) -> Result<(), TaskFailure>,
+) -> Result<(OrientPlan, TrackImages), TaskFailure> {
     let params = settings.params();
     let mut eligible: Vec<_> = inventory.eligible().collect();
     eligible.sort_by_key(|i| i.id);
@@ -1599,37 +1772,51 @@ pub fn make_plan(inventory: &Inventory, links: &Links, settings: &Settings) -> O
             not_oriented.push((k, format!("no_features: {reason}")));
         }
     }
-    let tracks: Vec<TrackIn> = links
-        .tracks
+    // The tracks that the provisional links and the images with no start name, and those of them
+    // that the plan has in its selection.
+    let named: HashSet<u32> = links
+        .provisional
         .iter()
+        .flat_map(|l| {
+            let free = l.free.iter().flat_map(|m| [m.track_a, m.track_b]).flatten();
+            l.tracks.iter().flat_map(|&(x, y)| [x, y]).chain(free)
+        })
+        .chain(links.waiting.iter().flat_map(|w| w.matches.iter().map(|m| m.3)))
+        .collect();
+    let mut in_plan: HashSet<u32> = HashSet::new();
+    let mut track_images = TrackImages::new(&images, &sensor_in);
+    tracks(&mut |t| {
         // The method reads the tracks of the tie-point selection, and the stationary candidates
         // for their check.
-        .filter(|t| t.selected || t.stationary)
-        .filter_map(|t| {
-            let location = |n: usize| t.locations.get(n).copied().unwrap_or(0);
-            let obs: Vec<_> = t
-                .obs
-                .iter()
-                .enumerate()
-                .filter(|(_, (i, _, _))| !absent.contains(i))
-                .filter_map(|(n, (i, px, s))| {
-                    local.get(i).map(|&k| ObsIn {
-                        image: k,
-                        pixel: *px,
-                        scale: *s,
-                        location: location(n),
-                        added: false,
-                    })
+        if !t.selected && !t.stationary {
+            return Ok(());
+        }
+        let location = |n: usize| t.locations.get(n).copied().unwrap_or(0);
+        let obs: Vec<_> = t
+            .obs
+            .iter()
+            .enumerate()
+            .filter(|(_, (i, _, _))| !absent.contains(i))
+            .filter_map(|(n, (i, px, s))| {
+                local.get(i).map(|&k| ObsIn {
+                    image: k,
+                    pixel: *px,
+                    scale: *s,
+                    location: location(n),
+                    added: false,
                 })
-                .collect();
-            (obs.len() >= 2).then_some(TrackIn {
-                id: t.id,
-                selected: t.selected,
-                obs,
-                stationary: t.stationary,
             })
-        })
-        .collect();
+            .collect();
+        if obs.len() < 2 {
+            return Ok(());
+        }
+        if t.selected && named.contains(&t.id) {
+            in_plan.insert(t.id);
+        }
+        let track = TrackIn { id: t.id, selected: t.selected, obs, stationary: t.stationary };
+        track_images.push(&track);
+        planned(track)
+    })?;
     // The inverse relative pose (x_a = Rᵀ x_b − Rᵀ t), with |t| = 1 kept.
     let inverse = |p: &Pose| {
         let r = p.rotation.inverse();
@@ -1649,7 +1836,6 @@ pub fn make_plan(inventory: &Inventory, links: &Links, settings: &Settings) -> O
         })
         .collect();
     // The provisional links between eligible images, their tracks those of the plan.
-    let planned: BTreeSet<u32> = tracks.iter().filter(|t| t.selected).map(|t| t.id).collect();
     let links_in: Vec<LinkIn> = links
         .provisional
         .iter()
@@ -1658,11 +1844,11 @@ pub fn make_plan(inventory: &Inventory, links: &Links, settings: &Settings) -> O
             let mut tracks: Vec<(u32, u32)> = l
                 .tracks
                 .iter()
-                .filter(|(x, y)| planned.contains(x) && planned.contains(y))
+                .filter(|(x, y)| in_plan.contains(x) && in_plan.contains(y))
                 .map(|&(x, y)| if ka < kb { (x, y) } else { (y, x) })
                 .collect();
             tracks.sort_unstable();
-            let planned_track = |t: Option<u32>| t.filter(|t| planned.contains(t));
+            let planned_track = |t: Option<u32>| t.filter(|t| in_plan.contains(t));
             let free: Vec<LinkMatch> = l
                 .free
                 .iter()
@@ -1703,7 +1889,7 @@ pub fn make_plan(inventory: &Inventory, links: &Links, settings: &Settings) -> O
             let matches: Vec<WaitMatch> = w
                 .matches
                 .iter()
-                .filter(|m| planned.contains(&m.3))
+                .filter(|m| in_plan.contains(&m.3))
                 .map(|&(location, pixel, scale, track)| WaitMatch { location, pixel, scale, track })
                 .collect();
             Some(WaitingIn { image, matches })
@@ -1719,7 +1905,7 @@ pub fn make_plan(inventory: &Inventory, links: &Links, settings: &Settings) -> O
     let input = SfmInput {
         sensors: sensor_in,
         images,
-        tracks,
+        tracks: vec![],
         pairs,
         links: links_in,
         waiting,
@@ -1734,10 +1920,8 @@ pub fn make_plan(inventory: &Inventory, links: &Links, settings: &Settings) -> O
     }
     not_oriented.sort();
     let groups = parallaxcraft_sfm::adjustment_groups(&input, &components);
-    let sizes = component_sizes(&input, &components);
-    OrientPlan {
-        // Filled from the tracks when the plan is written.
-        stationary: vec![],
+    let sizes = component_sizes(&input.images, &track_images, &components, &params);
+    let plan = OrientPlan {
         images: eligible
             .iter()
             .map(|i| PlanImage {
@@ -1757,6 +1941,8 @@ pub fn make_plan(inventory: &Inventory, links: &Links, settings: &Settings) -> O
         submodel_sizes: vec![],
         submodel_of: vec![],
         reductions: vec![],
+        group_reads: vec![],
+        clusters: vec![],
         not_oriented,
         upstream: vec![],
         upstream_partial: false,
@@ -1780,7 +1966,8 @@ pub fn make_plan(inventory: &Inventory, links: &Links, settings: &Settings) -> O
         input,
         continuation: None,
         kept: vec![],
-    }
+    };
+    Ok((plan, track_images))
 }
 
 /// The size of a view-graph component in the plan: its images, and the selected tracks with
@@ -1791,35 +1978,46 @@ pub struct ComponentSize {
     pub images: u64,
     pub points: u64,
     pub observations: u64,
+    /// The bytes of one copy of the sparse factor of its reduced camera system, from the images
+    /// that these tracks couple, in the order of the solver
+    /// ([`parallaxcraft_sfm::CameraGraph::factor_bytes`]). An adjustment of fewer tracks or with
+    /// held terms has a smaller one, but for the ties of the ordering.
+    pub factor: u64,
 }
 
 impl ComponentSize {
+    /// The size of two components in one adjustment group. They meet in sensor terms only, which
+    /// are eliminated last, so their factors add (the block of a shared sensor counted twice).
     fn add(self, other: Self) -> Self {
         Self {
             images: self.images + other.images,
             points: self.points + other.points,
             observations: self.observations + other.observations,
+            factor: self.factor + other.factor,
         }
     }
 
+    /// The adjustment of the same images on the tracks of a rung ([`reduce`]): the factor of the
+    /// whole set bounds its own.
+    fn of_rung(self, rung: reduce::Rung) -> Self {
+        Self { points: rung.points, observations: rung.observations, ..self }
+    }
+
     /// As task parameters (they set the reservation, [`chain_memory`]).
-    fn params(self) -> [(String, String); 3] {
+    fn params(self) -> [(String, String); 4] {
         [
             (PARAM_IMAGES.into(), self.images.to_string()),
             (PARAM_POINTS.into(), self.points.to_string()),
             (PARAM_OBSERVATIONS.into(), self.observations.to_string()),
+            (PARAM_FACTOR.into(), self.factor.to_string()),
         ]
     }
 
-    /// As the parameters of a chain task, with the observations of the plan it reads and the
+    /// As the parameters of a chain task, with the observations of the plan that it reads and the
     /// method of the reduced system of its solves and checks.
-    fn chain_params(
-        self,
-        plan_observations: u64,
-        reduced: ReducedMethod,
-    ) -> impl Iterator<Item = (String, String)> {
+    fn chain_params(self, read: u64, reduced: ReducedMethod) -> impl Iterator<Item = (String, String)> {
         self.params().into_iter().chain([
-            (PARAM_PLAN_OBSERVATIONS.to_string(), plan_observations.to_string()),
+            (PARAM_PLAN_OBSERVATIONS.to_string(), read.to_string()),
             (PARAM_REDUCED.to_string(), reduced.name().to_string()),
         ])
     }
@@ -1830,6 +2028,7 @@ impl ComponentSize {
             images: get(PARAM_IMAGES)?,
             points: get(PARAM_POINTS)?,
             observations: get(PARAM_OBSERVATIONS)?,
+            factor: get(PARAM_FACTOR)?,
         })
     }
 }
@@ -1837,34 +2036,36 @@ impl ComponentSize {
 const PARAM_IMAGES: &str = "images";
 const PARAM_POINTS: &str = "points";
 const PARAM_OBSERVATIONS: &str = "observations";
+const PARAM_FACTOR: &str = "factor_bytes";
 const PARAM_REDUCED: &str = "reduced";
 /// The lower tie-point limit of an adjustment with fewer tie points ([`Adjustment`]), and the
 /// points and observations of the group's whole set (its reservation, [`reduced_chain_memory`]).
 const PARAM_TIE_LIMIT: &str = "tie_limit";
 const PARAM_ALL_POINTS: &str = "all_points";
 const PARAM_ALL_OBSERVATIONS: &str = "all_observations";
-/// The observations of the plan that a task of either chain or the link task reads (they set
-/// its reservation, [`chain_memory`]).
+/// The observations of the plan that a task of either chain or the link task holds: those of its
+/// own part or cluster, or all ([`blocks`]; they set its reservation, [`chain_memory`],
+/// [`links_memory`]).
 const PARAM_PLAN_OBSERVATIONS: &str = "plan_observations";
+/// The observations of the whole plan, for the reservation of the link task ([`links_memory`]).
+const PARAM_SET_OBSERVATIONS: &str = "set_observations";
+/// The tracks that sub-models share, for the reservation of the link task in the review mode
+/// ([`links_apart_memory`]; the size is then that of its largest sub-model).
+const PARAM_SHARED_TRACKS: &str = "shared_tracks";
 /// The observations of the matches product that the plan task reads (they set its reservation,
 /// [`plan_memory`]).
 const PARAM_MATCHES_OBSERVATIONS: &str = "matches_observations";
 
-/// The observations of the plan that a task reads, from the plan's [`plan_observations`]
-/// parameter.
+/// The observations of the plan that a task holds, from its parameters.
 fn plan_observations_of(params: &BTreeMap<String, String>) -> Option<u64> {
     params.get(PARAM_PLAN_OBSERVATIONS)?.parse().ok()
 }
 
-/// The observations of a stored plan, from its container table (no chunk is read).
-fn plan_observations(head: &Head) -> u64 {
-    head.entry(PLAN_OBSERVATIONS).map_or(0, |e| e.element_count)
-}
-
-/// The reservation of the plan task: the matches product it reads whole, and the plan it
-/// writes ([`PLAN_MEMORY_BASE`]).
-pub fn plan_memory(matches_observations: u64) -> u64 {
-    PLAN_MEMORY_BASE.saturating_add(matches_observations.saturating_mul(PLAN_MEMORY_PER_OBSERVATION))
+/// The reservation of the plan task ([`PLAN_MEMORY_BASE`]), from the observations of the matches
+/// that pass through it; a continued run holds those of its plan.
+pub fn plan_memory(matches_observations: u64, continued: bool) -> u64 {
+    let each = if continued { PLAN_MEMORY_PER_OBSERVATION_CONTINUED } else { PLAN_MEMORY_PER_OBSERVATION };
+    PLAN_MEMORY_BASE.saturating_add(matches_observations.saturating_mul(each))
 }
 
 /// The lower tie-point limit of an adjustment task, from its parameters (none: the whole set).
@@ -1886,11 +2087,8 @@ fn chain_task_memory(params: &BTreeMap<String, String>) -> Option<u64> {
         return Some(chain_memory(size, read, method));
     }
     let get = |k: &str| params.get(k)?.parse::<u64>().ok();
-    let all = ComponentSize {
-        images: size.images,
-        points: get(PARAM_ALL_POINTS)?,
-        observations: get(PARAM_ALL_OBSERVATIONS)?,
-    };
+    let all =
+        ComponentSize { points: get(PARAM_ALL_POINTS)?, observations: get(PARAM_ALL_OBSERVATIONS)?, ..size };
     let rung = reduce::Rung { limit: 0, points: size.points, observations: size.observations };
     Some(reduced_chain_memory(all, rung, read, method))
 }
@@ -1904,8 +2102,7 @@ pub fn reduced_chain_memory(
     plan_observations: u64,
     reduced: ReducedMethod,
 ) -> u64 {
-    let adjusted = ComponentSize { images: all.images, points: rung.points, observations: rung.observations };
-    chain_memory(adjusted, plan_observations, reduced)
+    chain_memory(all.of_rung(rung), plan_observations, reduced)
         .saturating_add(all.points.saturating_mul(HELD_MEMORY_PER_POINT))
         .saturating_add(all.observations.saturating_mul(HELD_MEMORY_PER_OBSERVATION))
 }
@@ -1977,8 +2174,7 @@ impl Adjustment {
     /// kept tracks, and the whole set apart), the plan it reads, the method, the limit.
     fn params(self, size: ComponentSize, plan_observations: u64) -> Vec<(String, String)> {
         let Some(r) = self.rung else { return size.chain_params(plan_observations, self.reduced).collect() };
-        let adjusted = ComponentSize { images: size.images, points: r.points, observations: r.observations };
-        adjusted
+        size.of_rung(r)
             .chain_params(plan_observations, self.reduced)
             .chain([
                 (PARAM_TIE_LIMIT.to_string(), r.limit.to_string()),
@@ -2114,70 +2310,138 @@ fn reduced_forced() -> Result<bool, StageError> {
     }
 }
 
-fn component_sizes(input: &SfmInput, components: &[BTreeSet<u32>]) -> Vec<ComponentSize> {
-    let mut of_image: BTreeMap<u32, usize> = BTreeMap::new();
+/// The size of each component in the plan ([`ComponentSize`]); the bit graph of its images, which
+/// gives the size of its factor, takes an eighth of a byte per pair of images while it is made.
+/// An image can be in more than one of them (the copies of a sub-model).
+fn component_sizes(
+    images: &[ImageIn],
+    tracks: &TrackImages,
+    components: &[BTreeSet<u32>],
+    params: &Params,
+) -> Vec<ComponentSize> {
+    let sensor_of: BTreeMap<u32, usize> = images.iter().map(|i| (i.id, i.sensor)).collect();
+    // Per image: its components, and its place and its sensor's among those of each.
+    type Place = (usize, usize);
+    let mut of_image: HashMap<u32, Vec<(usize, Place)>> = HashMap::new();
+    let mut graphs: Vec<parallaxcraft_sfm::CameraGraph> = Vec::with_capacity(components.len());
     for (c, images) in components.iter().enumerate() {
-        of_image.extend(images.iter().map(|&i| (i, c)));
+        let mut sensors: BTreeMap<usize, usize> = BTreeMap::new();
+        for (k, i) in images.iter().enumerate() {
+            let next = sensors.len();
+            let s = *sensors.entry(sensor_of.get(i).copied().unwrap_or(0)).or_insert(next);
+            of_image.entry(*i).or_default().push((c, (k, s)));
+        }
+        graphs.push(parallaxcraft_sfm::CameraGraph::new(images.len(), sensors.len()));
     }
     let mut sizes: Vec<ComponentSize> = components
         .iter()
         .map(|c| ComponentSize { images: c.len() as u64, ..ComponentSize::default() })
         .collect();
-    let mut seen: Vec<(usize, u64)> = Vec::new();
-    for t in &input.tracks {
+    let mut seen: Vec<(usize, Vec<Place>)> = Vec::new();
+    for t in tracks.iter() {
         seen.clear();
-        for o in &t.obs {
-            let Some(&c) = of_image.get(&o.image) else { continue };
+        for &(c, at) in t.images.iter().filter_map(|i| of_image.get(i)).flatten() {
             match seen.iter_mut().find(|(k, _)| *k == c) {
-                Some((_, n)) => *n += 1,
-                None => seen.push((c, 1)),
+                Some((_, images)) => images.push(at),
+                None => seen.push((c, vec![at])),
             }
         }
-        for &(c, n) in seen.iter().filter(|(_, n)| *n >= 2) {
-            sizes[c].points += 1;
-            sizes[c].observations += n;
+        for (c, images) in seen.iter().filter(|(_, images)| images.len() >= 2) {
+            sizes[*c].points += 1;
+            sizes[*c].observations += images.len() as u64;
+            graphs[*c].point(images);
         }
+    }
+    let own = 2 * usize::from(params.principal_point_per_image) + usize::from(params.focal_length_per_image);
+    for (size, graph) in sizes.iter_mut().zip(graphs) {
+        size.factor = graph.factor_bytes(6 + own, SENSOR_UNKNOWNS);
     }
     sizes
 }
 
+/// The most bytes of one copy of the factor of the reduced system of `images` images: dense, its
+/// lower triangle.
+fn dense_factor(images: u64) -> u64 {
+    let unknowns = (IMAGE_UNKNOWNS as u64).saturating_mul(images).saturating_add(SENSOR_UNKNOWNS as u64);
+    unknowns.saturating_mul(unknowns).saturating_mul(4)
+}
+
 /// The peak memory of a task of either chain (`c03.reconstruct`, `c03.adjust`), from the size of
-/// its component, group or block and the observations of the plan it reads (plans/fv/sparse.md
-/// §5.6 "The large problem": counted from the cameras, observations and tracks before the start;
-/// plans/fv/jobs.md §4.3 "Memory bound"). Per observation of the plan: its copy and the method's
-/// indices over it, read whole by every task. Per observation of the task's own problem: three
+/// its component, group or block and the observations of the plan it reads ([`blocks`];
+/// plans/fv/sparse.md §5.6 "The large problem": counted from the cameras, observations and tracks
+/// before the start; plans/fv/jobs.md §4.3 "Memory bound"). Per observation read: its copy and
+/// the method's indices over it. Per observation of the task's own problem: three
 /// adjustment problems of the end sequence, and the solver's Jacobian and E blocks of one
 /// linearisation; per point: its state and its blocks. A growth that orients its whole component
 /// ends with a global adjustment of it, so a reconstruction counts as an adjustment
 /// (phone-42-checker: 203 MiB against 244). Then by the method of the reduced system of its
-/// solves: factored, the reduced camera system, at most dense with eight unknowns an image, in its rows and in the
-/// copy that the checks factor; matrix-free, its blocks and vectors per image
-/// ([`CHAIN_MEMORY_PER_IMAGE_FREE`]) and the Krylov basis that the rank check may keep
-/// (`rank_basis_bytes` of [`Params::checks`]).
+/// solves: factored, the copies of the sparse factor of the reduced camera system that the checks
+/// hold ([`FACTOR_COPIES`] of [`ComponentSize::factor`], known from the tracks before the start;
+/// a dense bound in its place grew with the square of the images and gave the factored method up
+/// where a corridor of images still has a factor of a few megabytes, pxc-fmoc); matrix-free, its
+/// preconditioner, blocks and vectors per image ([`CHAIN_MEMORY_PER_IMAGE_FREE`]) and the Krylov
+/// basis that the rank check may keep (`rank_basis_bytes` of [`Params::checks`]).
 pub fn chain_memory(size: ComponentSize, plan_observations: u64, reduced: ReducedMethod) -> u64 {
     let common = CHAIN_MEMORY_BASE
         .saturating_add(plan_observations.saturating_mul(CHAIN_MEMORY_PER_PLAN_OBSERVATION))
         .saturating_add(size.observations.saturating_mul(CHAIN_MEMORY_PER_OBSERVATION))
         .saturating_add(size.points.saturating_mul(CHAIN_MEMORY_PER_POINT));
     match reduced {
-        ReducedMethod::Factored => {
-            let unknowns = 8 * size.images;
-            common.saturating_add(unknowns.saturating_mul(unknowns).saturating_mul(8))
-        }
+        ReducedMethod::Factored => common.saturating_add(size.factor.saturating_mul(FACTOR_COPIES)),
         ReducedMethod::MatrixFree => common
             .saturating_add(size.images.saturating_mul(CHAIN_MEMORY_PER_IMAGE_FREE))
             .saturating_add(Params::default().checks.rank_basis_bytes as u64),
     }
 }
 
-/// The peak memory of the link task (`c03.links`): it solves nothing, and holds the plan twice
-/// where a merge or a join rebuilds it ([`CHAIN_MEMORY_BASE`]), then the parts of the
-/// reconstruction: per observation and per point of all of them.
-pub fn links_memory(size: ComponentSize, plan_observations: u64) -> u64 {
+/// The peak memory of the link task (`c03.links`), which holds one cluster of parts at a time
+/// ([`clusters`]; the largest one counts): it solves nothing, and holds the tracks of the cluster
+/// (`plan_observations`) twice where a join rebuilds them ([`CHAIN_MEMORY_BASE`]), then its parts
+/// of the reconstruction, per observation and per point (`size`); of the whole plan
+/// (`set_observations`) it keeps the images of each track.
+pub fn links_memory(size: ComponentSize, plan_observations: u64, set_observations: u64) -> u64 {
     CHAIN_MEMORY_BASE
         .saturating_add(plan_observations.saturating_mul(2 * CHAIN_MEMORY_PER_PLAN_OBSERVATION))
         .saturating_add(size.observations.saturating_mul(LINKS_MEMORY_PER_OBSERVATION))
         .saturating_add(size.points.saturating_mul(LINKS_MEMORY_PER_POINT))
+        .saturating_add(set_observations.saturating_mul(LINKS_MEMORY_PER_SET_OBSERVATION))
+}
+
+/// The peak memory of the link task in the review mode, which holds one sub-model at a time
+/// ([`parallaxcraft_sfm::clusters`]; the largest one counts, `size`): the observations that it
+/// grew on, its state as stored and as worked on, and the solve that fits it to the one
+/// calibration of its sensor, and of all sub-models the evidence of the tracks they share
+/// (`shared_tracks`). When no sub-model is held any more, it counts the plan of the parts from
+/// the images of each track of the whole plan (`set_observations`).
+pub fn links_apart_memory(size: ComponentSize, shared_tracks: u64, set_observations: u64) -> u64 {
+    let sub_model = (size.observations.saturating_mul(LINKS_APART_MEMORY_PER_OBSERVATION))
+        .saturating_add(size.points.saturating_mul(LINKS_APART_MEMORY_PER_POINT))
+        .saturating_add(size.factor)
+        .saturating_add(shared_tracks.saturating_mul(LINKS_APART_MEMORY_PER_SHARED_TRACK));
+    let set = set_observations.saturating_mul(LINKS_APART_MEMORY_PER_SET_OBSERVATION);
+    CHAIN_MEMORY_BASE.saturating_add(sub_model.max(set))
+}
+
+/// The parameters of the link task of a plan of `set` observations, which give its reservation
+/// ([`links_memory`], in the review mode [`links_apart_memory`]); refused when the node cannot
+/// hold it, before any chain runs.
+fn links_params(
+    plan: &OrientPlan,
+    set: u64,
+    budget: &Resources,
+) -> Result<BTreeMap<String, String>, StageError> {
+    let (size, read, shared, needs, what) = if plan.links_apart() {
+        let (size, shared) = plan.largest_chain();
+        let what = format!("the links of a sub-model of {} images", size.images);
+        (size, size.observations, Some(shared), links_apart_memory(size, shared, set), what)
+    } else {
+        let (parts, size, read) = plan.largest_cluster();
+        (size, read, None, links_memory(size, read, set), format!("the links of {parts} parts"))
+    };
+    Room::of(budget, 1).holds(needs, &what)?;
+    let counts = [(PARAM_PLAN_OBSERVATIONS, read), (PARAM_SET_OBSERVATIONS, set)];
+    let counts = counts.into_iter().chain(shared.map(|n| (PARAM_SHARED_TRACKS, n)));
+    Ok(size.params().into_iter().chain(counts.map(|(k, n)| (k.to_string(), n.to_string()))).collect())
 }
 
 /// The task parameter of the node's memory, bytes: the plan task sizes the sub-models by it
@@ -2185,14 +2449,15 @@ pub fn links_memory(size: ComponentSize, plan_observations: u64) -> u64 {
 const PARAM_NODE_MEMORY: &str = "node_memory";
 
 /// The most own images of a sub-model of a component of this size whose growth fits `memory`
-/// with the factored solver ([`chain_memory`], beside the plan of `plan_observations` that its
-/// tasks read), its copies counted at the most a sub-model of
+/// with the factored solver ([`chain_memory`]), its copies counted at the most a sub-model of
 /// two borders takes ([`parallaxcraft_sfm::partition::PartitionParams`]); the sub-model's points
-/// and observations at the component's rates. The whole component when it fits, and when no
+/// and observations at the component's rates, and its factor too (a factor grows faster than its
+/// images, so a part has less), at most dense. Its growth reads its own observations, or in a
+/// continued run the `whole` plan ([`blocks`]). The whole component when it fits, and when no
 /// sub-model of at least three images fits (a partition cannot help it then).
 pub fn submodel_limit(
     size: ComponentSize,
-    plan_observations: u64,
+    whole: Option<u64>,
     memory: u64,
     params: &parallaxcraft_sfm::partition::PartitionParams,
 ) -> u64 {
@@ -2200,9 +2465,15 @@ pub fn submodel_limit(
         let copies = 2.0 * (params.overlap_share * n as f64).ceil().max(params.overlap_cameras as f64);
         let m = n + copies as u64;
         let rate = |v: u64| (u128::from(v) * u128::from(m) / u128::from(size.images.max(1))) as u64;
-        ComponentSize { images: m, points: rate(size.points), observations: rate(size.observations) }
+        ComponentSize {
+            images: m,
+            points: rate(size.points),
+            observations: rate(size.observations),
+            factor: rate(size.factor).min(dense_factor(m)),
+        }
     };
-    let factored = |s| chain_memory(s, plan_observations, ReducedMethod::Factored);
+    let factored =
+        |s: ComponentSize| chain_memory(s, whole.unwrap_or(s.observations), ReducedMethod::Factored);
     let fits = |n: u64| factored(of(n)) <= memory;
     if size.images < 3 || factored(size) <= memory || !fits(3) {
         return size.images;
@@ -2216,11 +2487,11 @@ pub fn submodel_limit(
 }
 
 /// The sub-model size of one component under the settings (step settings `partition` and
-/// `submodel_size`): `None` when it is not cut.
+/// `submodel_size`; `whole` as in [`submodel_limit`]): `None` when it is not cut.
 pub fn component_limit(
     settings: &Settings,
     size: ComponentSize,
-    plan_observations: u64,
+    whole: Option<u64>,
     node_memory: Option<u64>,
     params: &parallaxcraft_sfm::partition::PartitionParams,
 ) -> Option<u64> {
@@ -2229,43 +2500,52 @@ pub fn component_limit(
         PartitionMode::Auto if size.images < params.min_images as u64 => return None,
         _ => match settings.submodel_size {
             Some(n) => n as u64,
-            None => submodel_limit(size, plan_observations, node_memory?, params),
+            None => submodel_limit(size, whole, node_memory?, params),
         },
     };
     (size.images > limit).then_some(limit)
 }
 
-/// The partition of the plan's components (plans/fv/sparse.md §5.5 "Partition and merge"): each
-/// component the settings cut is planned into overlapping sub-models
+/// The partition of the plan's components (plans/fv/sparse.md §5.5 "Partition and merge"), from
+/// the images of its tracks: each component the settings cut is planned into overlapping sub-models
 /// ([`parallaxcraft_sfm::partition::partition`]). The plan keeps no partition when none is cut
 /// and the global adjustment is on: each component is then one chain, as before. A continued
 /// plan is cut on its targets, the size counted on their rates ("Scale and partition": the base
 /// is not cut again); call it after the continuation. The global engine of the M1-18 trial has
 /// no partition into sub-models (sparse §5.5).
-pub fn plan_partitions(plan: &mut OrientPlan, settings: &Settings, node_memory: Option<u64>) {
+pub fn plan_partitions(
+    plan: &mut OrientPlan,
+    tracks: &TrackImages,
+    settings: &Settings,
+    node_memory: Option<u64>,
+) {
     if plan.params.global.engine == parallaxcraft_sfm::Engine::Global {
         return;
     }
     let params = plan.params.partition;
-    let plan_observations: u64 = plan.input.tracks.iter().map(|t| t.obs.len() as u64).sum();
+    let whole = plan.input.base.is_some().then_some(tracks.observations() as u64);
     let mut cut = false;
     let own: Vec<BTreeSet<u32>> = plan
         .components
         .iter()
         .map(|c| parallaxcraft_sfm::partition::own_images(&plan.input, &c.iter().copied().collect()))
         .collect();
-    let own_sizes =
-        if plan.input.base.is_some() { component_sizes(&plan.input, &own) } else { plan.sizes.clone() };
+    let own_sizes = if plan.input.base.is_some() {
+        component_sizes(&plan.input.images, tracks, &own, &plan.params)
+    } else {
+        plan.sizes.clone()
+    };
     let partitions: Vec<parallaxcraft_sfm::Partition> = plan
         .components
         .iter()
         .zip(&own_sizes)
         .map(|(c, size)| {
             let images: BTreeSet<u32> = c.iter().copied().collect();
-            match component_limit(settings, *size, plan_observations, node_memory, &params) {
+            match component_limit(settings, *size, whole, node_memory, &params) {
                 Some(limit) => {
                     let p = parallaxcraft_sfm::partition::partition(
                         &plan.input,
+                        tracks,
                         &images,
                         limit as usize,
                         &params,
@@ -2285,7 +2565,7 @@ pub fn plan_partitions(plan: &mut OrientPlan, settings: &Settings, node_memory: 
     }
     plan.partitions = partitions;
     let units: Vec<BTreeSet<u32>> = plan.units().into_iter().map(|u| u.into_iter().collect()).collect();
-    plan.submodel_sizes = component_sizes(&plan.input, &units);
+    plan.submodel_sizes = component_sizes(&plan.input.images, tracks, &units, &plan.params);
 }
 
 #[derive(Debug)]
@@ -2313,7 +2593,7 @@ impl TaskKind for PlanTask {
     }
 
     fn memory(&self, _items: &[String], params: &BTreeMap<String, String>) -> Option<u64> {
-        Some(plan_memory(params.get(PARAM_MATCHES_OBSERVATIONS)?.parse().ok()?))
+        Some(plan_memory(params.get(PARAM_MATCHES_OBSERVATIONS)?.parse().ok()?, params.contains_key(START)))
     }
 
     /// The plan holds the values that every later task reads.
@@ -2321,7 +2601,9 @@ impl TaskKind for PlanTask {
         Settings::read(settings).map(|s| method_values(&[("orient", &s.params())])).unwrap_or_default()
     }
 
-    /// The image list and the matches, and for a continued run the base.
+    /// The image list and the matches, and for a continued run the base. The tracks go from the
+    /// matches into the plan's blocks as they are read; a continued run holds them, to compare
+    /// each one with the points of the base.
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
         let (images, matches, base) = match input.inputs.as_slice() {
             [images, matches] => (images, matches, None),
@@ -2329,8 +2611,9 @@ impl TaskKind for PlanTask {
             _ => return Err(wrong_input("the image list, the matches, and the base of a continued run")),
         };
         let inventory = read_inventory(env.store(), images)?;
-        let mut links = read_links(env.store(), matches)?;
-        links.waiting = read_waiting(env.store(), matches, &no_start_images(&inventory, &links))?;
+        let table = read_matches_table(env.store(), matches)?;
+        let mut links = links_of(env.store(), &table)?;
+        links.waiting = read_waiting(env.store(), &table, &no_start_images(&inventory, &links))?;
         env.check_cancel()?;
         let settings = Settings::read(&input.params).map_err(wrong_input)?;
         let node_memory = match input.params.get(PARAM_NODE_MEMORY) {
@@ -2338,11 +2621,28 @@ impl TaskKind for PlanTask {
             None if settings.needs_node_memory() => return Err(wrong_input("no node_memory")),
             None => None,
         };
-        let mut plan = make_plan(&inventory, &links, &settings);
+        let mut writer = BlockWriter::new(env.store(), env.scope(), blocks::BLOCK_OBSERVATIONS);
+        let mut held: Vec<TrackIn> = Vec::new();
+        let (mut plan, tracks) = plan_of(
+            &inventory,
+            &links,
+            &settings,
+            |each| each_track(env.store(), &table, each),
+            |t| {
+                writer.push(&t)?;
+                if base.is_some() {
+                    held.push(t);
+                }
+                Ok(())
+            },
+        )?;
+        let blocks = writer.finish()?;
+        drop(table);
+        env.check_cancel()?;
         // A continued orientation is cut after its continuation, on its targets (plans/fv/
         // sparse.md §5.5 "Scale and partition").
         if base.is_none() {
-            plan_partitions(&mut plan, &settings, node_memory);
+            plan_partitions(&mut plan, &tracks, &settings, node_memory);
         }
         // The image list is bound by its inventory payload: its limits come from the inventory.
         plan.upstream.extend(super::c01_ingest::image_list_limits(&inventory));
@@ -2355,13 +2655,16 @@ impl TaskKind for PlanTask {
         if let Some(base) = base {
             let base = continued::read_base(env.store(), base)?;
             env.check_cancel()?;
-            let (c, kept) = continued::continue_plan(&mut plan, &links, &base, matches)?;
+            plan.input.tracks = held;
+            let (c, kept) = continued::continue_plan(&mut plan, &tracks, &links, &base, matches)?;
+            plan.input.tracks = vec![];
             plan.continuation = Some(c);
             plan.kept = kept;
-            plan_partitions(&mut plan, &settings, node_memory);
+            plan_partitions(&mut plan, &tracks, &settings, node_memory);
         }
-        plan.plan_reductions();
-        put_plan(env.store(), env.scope(), plan)
+        plan.clusters = clusters::clusters(&plan.input, &tracks);
+        plan.plan_groups(&tracks);
+        put_plan(env.store(), env.scope(), plan, &blocks)
     }
 }
 
@@ -2414,7 +2717,8 @@ impl TaskKind for ReconstructTask {
     }
 
     /// One segment of the reconstruction chain of a component ([`parallaxcraft_sfm::reconstruct_segment`]):
-    /// the plan, and for segment k > 1 the state of segment k − 1.
+    /// the plan, of whose tracks it reads those of the component ([`blocks`]), and for segment
+    /// k > 1 the state of segment k − 1.
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
         let k = index_item(input)?;
         let (plan, previous) = match input.inputs.as_slice() {
@@ -2422,18 +2726,21 @@ impl TaskKind for ReconstructTask {
             [plan, previous] => (plan, Some(previous)),
             _ => return Err(wrong_input("the plan, then the state of the segment before")),
         };
-        let plan = read_plan(env.store(), plan)?;
-        let (index, max) = segment_of(self, input, plan.params.growth_max_segments)?;
+        let stored = StoredPlan::open(env.store(), plan)?;
+        let (index, max) = segment_of(self, input, stored.plan.params.growth_max_segments)?;
         if (index == 1) != previous.is_none() {
             return Err(wrong_input(format!("segment {index} with {} inputs", input.inputs.len())));
         }
-        let images: BTreeSet<u32> = plan
+        let images: BTreeSet<u32> = stored
+            .plan
             .units()
             .get(k)
             .ok_or_else(|| wrong_input(format!("the plan has no component or sub-model {k}")))?
             .iter()
             .copied()
             .collect();
+        let slice = stored.growth_slice(&images);
+        let plan = stored.read(env.store(), &slice)?;
         let previous: Option<ReconRecord> = match previous {
             Some(p) => Some(read_reconstruction(env.store(), &continued(env.store(), p)?)?),
             None => None,
@@ -2465,100 +2772,182 @@ impl TaskKind for LinksTask {
         kind_info("c03.links")
     }
 
-    /// It holds every part of the reconstruction at once, and solves nothing.
+    /// It holds the parts of one cluster at a time, in the review mode one sub-model.
     fn memory(&self, _items: &[String], params: &BTreeMap<String, String>) -> Option<u64> {
-        Some(links_memory(ComponentSize::of_params(params)?, plan_observations_of(params)?))
+        let size = ComponentSize::of_params(params)?;
+        let set = params.get(PARAM_SET_OBSERVATIONS)?.parse().ok()?;
+        match params.get(PARAM_SHARED_TRACKS) {
+            Some(shared) => Some(links_apart_memory(size, shared.parse().ok()?, set)),
+            None => Some(links_memory(size, plan_observations_of(params)?, set)),
+        }
     }
 
-    /// The merge of the sub-models when the plan has a partition ([`parallaxcraft_sfm::merge_parts`]:
-    /// kept apart in the review mode), then the link decision ([`parallaxcraft_sfm::link::decide`];
-    /// none in the review mode): the plan, then the end state of the reconstruction chain of each
-    /// component or sub-model, in order. A merge or a join gives the parts after it with their plan.
+    /// The merge of the sub-models when the plan has a partition (kept apart in the review mode),
+    /// then the link decision (none in the review mode), one cluster of parts at a time
+    /// ([`clusters::link_clusters`]): the plan, then the end state of the reconstruction chain of
+    /// each component or sub-model, in order. A merge or a join gives the parts after it with
+    /// their plan.
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
         let Some((plan, ends)) = input.inputs.split_first() else {
             return Err(wrong_input("the plan, then the reconstructions"));
         };
-        let plan = read_plan(env.store(), plan)?;
+        let mut stored = StoredPlan::open(env.store(), plan)?;
+        stored.read_arrays(env.store())?;
+        let plan = &stored.plan;
         if ends.len() != plan.unit_sizes().len() {
             return Err(wrong_input("one reconstruction for each component or sub-model"));
         }
-        let mut records: Vec<ReconRecord> = Vec::with_capacity(ends.len());
-        for end in ends {
-            let s = read_segment(env.store(), end)?;
-            let record = read_reconstruction(env.store(), &s.state)?;
-            if !s.status.done() || record.growth.is_some() {
-                return Err(wrong_input(format!("the reconstruction {end} has not ended")));
-            }
-            records.push(record);
-        }
-        let (parts, merge) = if plan.partitions.is_empty() {
-            (records.iter().flat_map(ReconRecord::parts).collect(), None)
-        } else {
-            let (parts, record) =
-                parallaxcraft_sfm::merge_parts(&plan.input, &plan.params, &plan.partitions, &records);
-            (parts, Some(record))
-        };
-        drop(records);
         // A continued run under `keep` never moves a kept base ([`parallaxcraft_sfm::link::decide_with`]).
         let keep =
             plan.input.base.is_some() && input.params.get(BASE).map(String::as_str) != Some(BASE_ADJUST);
-        env.check_cancel()?;
-        let decided = if plan.params.global_adjustment {
-            parallaxcraft_sfm::link::decide_with(&plan.input, &plan.params, &parts, keep)
-        } else {
-            let n = parts.len() as u32;
-            let record =
-                parallaxcraft_sfm::LinkRecord { round: 1, parts_in: n, parts_out: n, ..Default::default() };
-            parallaxcraft_sfm::Joined { record, joined: None }
+        let mut parts = LinkedParts {
+            env,
+            stored: &stored,
+            ends,
+            writer: BlockWriter::new(env.store(), env.scope(), blocks::BLOCK_OBSERVATIONS),
+            images: TrackImages::new(&plan.input.images, &plan.input.sensors),
+            rebuilt: BTreeSet::new(),
         };
+        let units = plan.units();
+        let units = clusters::Units { images: &units, partitions: &plan.partitions };
+        let linked =
+            clusters::link_clusters(&plan.input, &plan.params, &plan.clusters, units, keep, &mut parts)?;
         env.check_cancel()?;
-        let after = match decided.joined {
-            Some(joined) => Some(joined),
-            None if merge.is_some() => Some((plan.input.clone(), parts)),
-            None => None,
-        };
-        let joined = match after {
-            None => None,
-            Some((rebuilt, records)) => {
-                let groups = parallaxcraft_sfm::part_groups(&rebuilt, &plan.params, &records);
-                let components: Vec<BTreeSet<u32>> =
-                    records.iter().map(|r| r.images.iter().copied().collect()).collect();
-                let sizes = component_sizes(&rebuilt, &components);
-                // A kept point whose track a join changed is triangulated again.
-                let changed: BTreeSet<u32> =
-                    rebuilt.base.iter().flat_map(|b| b.changed.iter().copied()).collect();
-                let tracks: BTreeSet<u32> = rebuilt.tracks.iter().map(|t| t.id).collect();
-                let kept = plan
-                    .kept
-                    .iter()
-                    .copied()
-                    .filter(|k| tracks.contains(&k.track) && !changed.contains(&k.track))
-                    .collect();
-                let submodel_of = plan.primary_submodels().into_iter().collect();
-                let mut next = OrientPlan {
-                    kept,
-                    input: rebuilt,
-                    components: components.iter().map(|c| c.iter().copied().collect()).collect(),
-                    groups,
-                    sizes,
-                    partitions: vec![],
-                    submodel_sizes: vec![],
-                    submodel_of,
-                    reductions: vec![],
-                    ..plan
-                };
-                next.plan_reductions();
-                let plan = put_plan(env.store(), env.scope(), next)?;
-                let mut hashes = Vec::with_capacity(records.len());
-                for r in records {
-                    let state = put_reconstruction(env.store(), env.scope(), r)?;
-                    hashes.push(put_segment(env.store(), env.scope(), ChainStatus::NoMoreImages, state)?);
-                }
-                Some(JoinedParts { plan, parts: hashes })
+        let joined = match linked.parts {
+            Some(list) => {
+                let (tracks, blocks) = parts.tracks_after()?;
+                let plan = plan_after(stored.plan, linked.joined, &list, &tracks);
+                let plan = put_plan(env.store(), env.scope(), plan, &blocks)?;
+                Some(JoinedParts { plan, parts: list.into_iter().map(|p| p.segment).collect() })
             }
+            None => None,
         };
-        let output = LinkOutput { record: decided.record, merge, joined };
+        let output = LinkOutput { record: linked.record, merge: linked.merge, joined };
         put_json(env.store(), env.scope(), LINKS_KIND, &output, &output.names())
+    }
+}
+
+/// The plan of the parts after a merge or a join, whose tracks are those of `tracks`; `joined`:
+/// its input when a join changed it.
+fn plan_after(
+    plan: OrientPlan,
+    joined: Option<SfmInput>,
+    parts: &[LinkedPart],
+    tracks: &TrackImages,
+) -> OrientPlan {
+    let submodel_of = plan.primary_submodels().into_iter().collect();
+    let input = joined.unwrap_or(plan.input);
+    let components: Vec<BTreeSet<u32>> = parts.iter().map(|p| p.images.iter().copied().collect()).collect();
+    // A kept point whose track a join changed is triangulated again.
+    let mut kept = plan.kept;
+    if !kept.is_empty() {
+        let changed: BTreeSet<u32> = input.base.iter().flat_map(|b| b.changed.iter().copied()).collect();
+        let left: BTreeSet<u32> = tracks.iter().map(|t| t.id).filter(|t| !changed.contains(t)).collect();
+        kept.retain(|k| left.contains(&k.track));
+    }
+    let mut next = OrientPlan {
+        kept,
+        groups: parallaxcraft_sfm::part_groups(&input, &plan.params, &components),
+        sizes: component_sizes(&input.images, tracks, &components, &plan.params),
+        components: components.into_iter().map(|c| c.into_iter().collect()).collect(),
+        input,
+        partitions: vec![],
+        submodel_sizes: vec![],
+        submodel_of,
+        reductions: vec![],
+        clusters: vec![],
+        ..plan
+    };
+    next.plan_groups(tracks);
+    next
+}
+
+/// Where the link task reads the clusters of a plan and puts what it makes of them.
+struct LinkedParts<'a> {
+    env: &'a dyn TaskEnv,
+    stored: &'a StoredPlan,
+    /// The end of each reconstruction chain.
+    ends: &'a [ContentHash],
+    /// The tracks of the clusters that joined something, and which these are.
+    writer: BlockWriter<'a>,
+    images: TrackImages,
+    rebuilt: BTreeSet<usize>,
+}
+
+/// A part that the link task wrote: a finished reconstruction, and its images.
+#[derive(Clone)]
+struct LinkedPart {
+    segment: ContentHash,
+    images: Vec<u32>,
+}
+
+impl LinkedParts<'_> {
+    /// The tracks after the joins: the images of each, by track id, and the blocks. Those of the
+    /// clusters that joined nothing pass from the plan's blocks into the new ones; with no join
+    /// the blocks stay.
+    fn tracks_after(mut self) -> Result<(TrackImages, Vec<Block>), TaskFailure> {
+        let joined = !self.rebuilt.is_empty();
+        let clusters = self.stored.plan.clusters.iter().enumerate();
+        let left = clusters.filter(|(c, _)| !self.rebuilt.contains(c)).flat_map(|(_, c)| &c.images);
+        let left: BTreeSet<u32> = left.copied().collect();
+        blocks::each_track(
+            self.env.store(),
+            &self.stored.blocks,
+            &TrackSlice::adjustment(&left),
+            &mut |t| {
+                self.images.push(&t);
+                if joined { self.writer.push(&t) } else { Ok(()) }
+            },
+        )?;
+        let blocks = if joined { self.writer.finish()? } else { self.stored.blocks.clone() };
+        Ok((self.images.by_id(), blocks))
+    }
+}
+
+impl ClusterStore for LinkedParts<'_> {
+    type Part = LinkedPart;
+    type Error = TaskFailure;
+
+    fn tracks(&self, cluster: usize) -> Result<Vec<TrackIn>, TaskFailure> {
+        self.env.check_cancel()?;
+        let images = self.stored.plan.clusters[cluster].images.iter().copied().collect();
+        blocks::read_tracks(self.env.store(), &self.stored.blocks, &TrackSlice::adjustment(&images))
+    }
+
+    fn grown_on(&self, images: &BTreeSet<u32>) -> Result<Vec<TrackIn>, TaskFailure> {
+        self.env.check_cancel()?;
+        blocks::read_tracks(self.env.store(), &self.stored.blocks, &TrackSlice::growth(images))
+    }
+
+    fn unit(&self, unit: usize) -> Result<ReconRecord, TaskFailure> {
+        self.env.check_cancel()?;
+        let end = &self.ends[unit];
+        let s = read_segment(self.env.store(), end)?;
+        let record = read_reconstruction(self.env.store(), &s.state)?;
+        if !s.status.done() || record.growth.is_some() {
+            return Err(wrong_input(format!("the reconstruction {end} has not ended")));
+        }
+        Ok(record)
+    }
+
+    fn put(&mut self, part: ReconRecord) -> Result<LinkedPart, TaskFailure> {
+        let images = part.images.clone();
+        let state = put_reconstruction(self.env.store(), self.env.scope(), part)?;
+        let segment = put_segment(self.env.store(), self.env.scope(), ChainStatus::NoMoreImages, state)?;
+        Ok(LinkedPart { segment, images })
+    }
+
+    fn part(&self, part: &LinkedPart) -> Result<ReconRecord, TaskFailure> {
+        read_reconstruction(self.env.store(), &read_segment(self.env.store(), &part.segment)?.state)
+    }
+
+    fn rebuilt(&mut self, cluster: usize, tracks: Vec<TrackIn>) -> Result<(), TaskFailure> {
+        self.rebuilt.insert(cluster);
+        for t in &tracks {
+            self.images.push(t);
+            self.writer.push(t)?;
+        }
+        Ok(())
     }
 }
 
@@ -2575,26 +2964,34 @@ impl TaskKind for AdjustTask {
         chain_task_memory(params)
     }
 
-    /// One round of the end sequence of a group ([`parallaxcraft_sfm::end_round`]): the plan,
-    /// the end state of the reconstruction chain of each component of the group, and for
-    /// segment k > 1 the state of segment k − 1.
+    /// One round of the end sequence of a group ([`parallaxcraft_sfm::end_round`]): the plan, of
+    /// whose tracks it reads those that the group sees ([`blocks`]), the end state of the
+    /// reconstruction chain of each component of the group, and for segment k > 1 the state of
+    /// segment k − 1.
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
         let g = index_item(input)?;
         let Some((plan, rest)) = input.inputs.split_first() else {
             return Err(wrong_input("the plan, then the reconstructions"));
         };
-        let mut plan = read_plan(env.store(), plan)?;
+        let stored = StoredPlan::open(env.store(), plan)?;
         // `base` = `adjust`: the ordinary end sequence, the base gives start values only.
         let keep = input.params.get(BASE).map(String::as_str) != Some(BASE_ADJUST);
         let steps = solve_steps_of(&input.params)?;
-        let planned = adjust_chain_max(&plan.params, steps, keep && plan.input.base.is_some());
+        let planned = adjust_chain_max(&stored.plan.params, steps, keep && stored.plan.input.base.is_some());
         let (index, _) = segment_of(self, input, planned)?;
-        let members =
-            plan.groups.get(g).cloned().ok_or_else(|| wrong_input(format!("the plan has no group {g}")))?;
+        let members = stored
+            .plan
+            .groups
+            .get(g)
+            .cloned()
+            .ok_or_else(|| wrong_input(format!("the plan has no group {g}")))?;
+        let images = stored.plan.group_images(g);
+        let slice = stored.group_slice(&images);
+        let mut plan = stored.read(env.store(), &slice)?;
         // Fewer tie points (plans/fv/sparse.md §5.6): the tracks the lower limit leaves out are
         // not selected for the end sequence and the track extension, and are triangulated after.
         let deferred = match tie_limit_of(&input.params) {
-            Some(limit) => plan.group_tracks(g).deferred(limit),
+            Some(limit) => plan.group_tracks(&TrackImages::of(&plan.input), g).deferred(limit),
             None => vec![],
         };
         for &ti in &deferred {
@@ -2629,6 +3026,7 @@ impl TaskKind for AdjustTask {
                 group: g as u32,
                 records,
                 result: None,
+                posed_after: vec![],
                 extension: None,
                 verified_again: None,
                 tie_points: None,
@@ -2677,12 +3075,20 @@ impl TaskKind for AdjustTask {
                     changed = joined;
                     verified_again = Some(record);
                 }
+                // The images that merged sub-models left without a pose are tried on the adjusted
+                // model (sparse §5.5 "Images that no sub-model posed").
+                let left = if params.global_adjustment && !plan.submodel_of.is_empty() {
+                    parallaxcraft_sfm::left_after_end(&records, &result)
+                } else {
+                    BTreeSet::new()
+                };
+                let current = changed.as_ref().unwrap_or(&plan.input);
+                let after = parallaxcraft_sfm::grow_after_end(current, &params, &result, left, keep);
+                env.check_cancel()?;
                 if params.extend.on && result.failure.is_none() {
                     let keys = PlanKeys { store: env.store(), images: &plan.images };
-                    let records = parallaxcraft_sfm::published_records(&result);
-                    let current = changed.as_ref().unwrap_or(&plan.input);
                     let (extended, record) =
-                        parallaxcraft_sfm::extend::extend(current, &params, &records, &keys)
+                        parallaxcraft_sfm::extend::extend(current, &params, &after.records, &keys)
                             .map_err(|e| wrong_input(format!("the track extension: {e}")))?;
                     env.check_cancel()?;
                     if extended.is_some() {
@@ -2690,13 +3096,30 @@ impl TaskKind for AdjustTask {
                     }
                     extension = Some(record);
                 }
-                if let Some(input) = &changed {
-                    let again = parallaxcraft_sfm::adjust_after_end(input, &params, &result, keep);
+                let mut posed_after = Vec::new();
+                if changed.is_some() || !after.posed.is_empty() {
+                    let input = changed.as_ref().unwrap_or(&plan.input);
+                    let again = parallaxcraft_sfm::adjust_after_end(
+                        input,
+                        &params,
+                        &result,
+                        &after,
+                        changed.is_some(),
+                        keep,
+                    );
                     env.check_cancel()?;
-                    if let Some(r) = verified_again.as_mut() {
+                    if let Some(r) = verified_again.as_mut().filter(|_| changed.is_some()) {
                         (r.adjusted, r.kept) = (true, again.is_some());
                     }
-                    if let Some(again) = again {
+                    if let Some((again, grown)) = again {
+                        if grown {
+                            for r in &mut records {
+                                r.not_oriented.retain(|(i, _)| !after.posed.contains(i));
+                            }
+                            let posed = again.components.iter().flat_map(|c| &c.images).map(|p| p.image);
+                            posed_after = posed.filter(|i| after.posed.contains(i)).collect();
+                            posed_after.sort_unstable();
+                        }
                         status = if again.components.iter().all(|c| c.settled) {
                             ChainStatus::Converged
                         } else {
@@ -2723,6 +3146,7 @@ impl TaskKind for AdjustTask {
                     group: g as u32,
                     records,
                     result: Some(result),
+                    posed_after,
                     extension,
                     verified_again,
                     tie_points,
@@ -2743,32 +3167,30 @@ impl TaskKind for AdjustTask {
 /// joined parts, each reading its parts from the link task's output.
 fn adjust_round(
     inputs: &StageInputs<'_>,
-    plan: &OrientPlan,
-    read: u64,
+    first: StoredPlan,
     output: ContentHash,
 ) -> Result<Planned, StageError> {
     let state: LinkOutput = get_json(inputs.store, &task_output(inputs, "links")?, LINKS_KIND)?;
-    let joined = match &state.joined {
-        Some(j) => {
-            let (p, head) = read_plan_header(inputs.store, &j.plan)?;
-            Some((p, plan_observations(&head), j))
-        }
-        None => None,
+    let joined = state.joined.as_ref();
+    let stored = match joined {
+        Some(j) => StoredPlan::open(inputs.store, &j.plan)?,
+        None => first,
     };
-    let (plan, read) = joined.as_ref().map_or((plan, read), |(p, r, _)| (p, *r));
+    let plan = &stored.plan;
     let (budget, forced, trial) = (inputs.budget, reduced_forced()?, tie_limit_trial()?);
     let steps_trial = solve_steps_trial()?;
     let base = base_param(inputs, plan)?;
     let mut tasks = Vec::new();
     for (g, members) in plan.groups.iter().enumerate() {
         let size = group_size(plan, members);
+        let read = stored.group_reads(g);
         let ladder = plan.reductions.get(g).map_or(&[][..], Vec::as_slice);
         let adjustment = adjustment_for(size, ladder, read, &budget, forced, trial)?;
         let steps = steps_trial.or(adjustment.solve_steps(size, plan.params.solve.max_iterations));
         let kept_base = base.as_ref().is_some_and(|(_, word)| word == BASE_KEEP);
         let (inputs, after) = match &joined {
             None => (vec![output], members.iter().map(|k| format!("reconstruct-{k}")).collect()),
-            Some((_, _, j)) => {
+            Some(j) => {
                 let mut list = vec![j.plan];
                 for &k in members {
                     list.push(
@@ -2900,8 +3322,10 @@ impl StagePackage for OrientPackage {
                 params.insert(PARAM_NODE_MEMORY.to_string(), inputs.budget.memory.to_string());
             }
             let observations = matches_observations(inputs.store, &bound("c02")?)?;
-            Room::of(&inputs.budget, 1)
-                .holds(plan_memory(observations), &format!("the plan of {observations} observations"))?;
+            Room::of(&inputs.budget, 1).holds(
+                plan_memory(observations, params.contains_key(START)),
+                &format!("the plan of {observations} observations"),
+            )?;
             params.insert(PARAM_MATCHES_OBSERVATIONS.to_string(), observations.to_string());
             let task = PlannedTask {
                 name: "plan".into(),
@@ -2916,11 +3340,11 @@ impl StagePackage for OrientPackage {
             return Ok(Planned { tasks: vec![task], complete: false });
         }
         let output = task_output(inputs, "plan")?;
-        let (plan, head) = read_plan_header(inputs.store, &output)?;
-        let read = plan_observations(&head);
+        let stored = StoredPlan::open(inputs.store, &output)?;
         if inputs.tasks.iter().any(|t| t.name == "links") {
-            return adjust_round(inputs, &plan, read, output);
+            return adjust_round(inputs, stored, output);
         }
+        let plan = &stored.plan;
         // The second round: the reconstruction chains of the components or sub-models, from the
         // plan (each task starts a chain named by it), and the link task after all of them.
         let mut tasks = Vec::new();
@@ -2932,11 +3356,13 @@ impl StagePackage for OrientPackage {
             let trial = tie_limit_trial()?;
             for (g, members) in plan.groups.iter().enumerate() {
                 let ladder = plan.reductions.get(g).map_or(&[][..], Vec::as_slice);
-                adjustment_for(group_size(&plan, members), ladder, read, &inputs.budget, forced, trial)?;
+                let (size, read) = (group_size(plan, members), stored.group_reads(g));
+                adjustment_for(size, ladder, read, &inputs.budget, forced, trial)?;
             }
         }
         let sizes = plan.unit_sizes();
         for (k, &size) in sizes.iter().enumerate() {
+            let read = stored.growth_reads(size);
             let reduced = reduced_for(size, read, &inputs.budget, forced)?;
             tasks.push(PlannedTask {
                 name: format!("reconstruct-{k}"),
@@ -2956,11 +3382,7 @@ impl StagePackage for OrientPackage {
         if sizes.is_empty() {
             return Ok(Planned { tasks, complete: true });
         }
-        // The link task holds every part at once: one unit, refused before any chain runs when
-        // the node cannot hold it.
-        let all = sizes.iter().copied().fold(ComponentSize::default(), ComponentSize::add);
-        Room::of(&inputs.budget, 1)
-            .holds(links_memory(all, read), &format!("the links of {} parts", sizes.len()))?;
+        let links = links_params(plan, stored.observations(), &inputs.budget)?;
         tasks.push(PlannedTask {
             name: "links".into(),
             kind: &LINKS,
@@ -2969,28 +3391,23 @@ impl StagePackage for OrientPackage {
             inputs: vec![output],
             after: (0..sizes.len()).map(|k| format!("reconstruct-{k}")).collect(),
             after_items: vec![],
-            params: BTreeMap::from_iter(
-                all.params()
-                    .into_iter()
-                    .chain([(PARAM_PLAN_OBSERVATIONS.to_string(), read.to_string())])
-                    .chain(base_param(inputs, &plan)?),
-            ),
+            params: links.into_iter().chain(base_param(inputs, plan)?).collect(),
         });
         Ok(Planned { tasks, complete: false })
     }
 
     fn assemble(&self, inputs: &StageInputs<'_>, scope: &TempScope) -> Result<Assembled, StageError> {
-        let mut plan_name = task_output(inputs, "plan")?;
-        let (mut plan, _) = read_plan_header(inputs.store, &plan_name)?;
+        let mut stored = StoredPlan::open(inputs.store, &task_output(inputs, "plan")?)?;
+        let plan = &stored.plan;
         // A continued run with nothing to orient: its base stays the product.
         if let Some(c) = plan.continuation.as_ref().filter(|c| c.up_to_date) {
             let content = product_of(inputs.store, &c.base)?;
             return Ok(Assembled::Product { header: c.base, content: Box::new(content) });
         }
         let links = link_output(inputs)?;
-        let partition = match links.as_ref().and_then(|l| l.merge.as_ref()) {
+        let mut partition = match links.as_ref().and_then(|l| l.merge.as_ref()) {
             Some(m) => Some(
-                partition_review(&plan, m).map_err(|e| StageError::Invalid(format!("product check: {e}")))?,
+                partition_review(plan, m).map_err(|e| StageError::Invalid(format!("product check: {e}")))?,
             ),
             None => None,
         };
@@ -2999,9 +3416,10 @@ impl StagePackage for OrientPackage {
             .map(|l| parallaxcraft_sfm::attach::reasons(&plan.input, &l.record.attached))
             .unwrap_or_default();
         if let Some(j) = links.as_ref().and_then(|l| l.joined.as_ref()) {
-            plan = read_plan_header(inputs.store, &j.plan)?.0;
-            plan_name = j.plan;
+            stored = StoredPlan::open(inputs.store, &j.plan)?;
         }
+        let kept = stored.kept(inputs.store)?;
+        let mut plan = stored.plan;
         // The images with no start that the link task tried: oriented, or not with its reason.
         for (image, why) in tried {
             plan.not_oriented.retain(|(k, _)| *k != image);
@@ -3017,8 +3435,6 @@ impl StagePackage for OrientPackage {
             None => build_product(&plan, &outcomes),
             Some(c) => {
                 let base = continued::read_base(inputs.store, &c.base)?;
-                let (_, head) = read_plan_header(inputs.store, &plan_name)?;
-                let kept = read_kept(inputs.store, &plan_name, &head)?;
                 let keep = base_param(inputs, &plan)?.is_some_and(|(_, w)| w == BASE_KEEP);
                 continued::build_continued(&plan, &outcomes, &base, &kept, keep)
             }
@@ -3027,6 +3443,17 @@ impl StagePackage for OrientPackage {
         let Some(mut built) = built else {
             return Ok(Assembled::NoValidSolution { reason: no_component_reason(&plan, &outcomes) });
         };
+        if let Some(p) = partition.as_mut() {
+            // Those posed at the merge and those posed on the adjusted model, with a pose at the end.
+            for &i in outcomes.iter().flat_map(|o| &o.posed_after) {
+                p.posed_after.extend(plan.images.get(i as usize).map(|m| m.id));
+            }
+            let posed: BTreeSet<ImageId> =
+                built.components.iter().flat_map(|c| &c.cameras).map(|k| k.image).collect();
+            p.posed_after.retain(|i| posed.contains(i));
+            p.posed_after.sort();
+            p.posed_after.dedup();
+        }
         built.review.partition = partition;
         let mut extension: Option<ExtendRecord> = None;
         for record in outcomes.iter().filter_map(|o| o.extension.as_ref()) {
@@ -3198,6 +3625,7 @@ pub fn partition_review(
         parts_out: m.merged.len() as u32,
         copies_replaced: m.copies_replaced,
         copies_removed: m.copies_removed,
+        posed_after: ids(&m.posed_after)?,
     })
 }
 
@@ -3807,7 +4235,36 @@ pub fn read_orientation(
 mod tests {
     use std::collections::BTreeSet;
 
+    use parallaxcraft_camera::{CameraModel, Projection};
+    use parallaxcraft_types::sensor::{CameraModelKind, FrameTerms};
+
     use super::*;
+
+    /// What a task of a test runs in: a store in a folder.
+    struct Env(parallaxcraft_store::LocalFolder, TempScope, std::sync::atomic::AtomicBool);
+
+    impl Env {
+        fn open(folder: &std::path::Path) -> Self {
+            let root = cap_std::fs::Dir::open_ambient_dir(folder, cap_std::ambient_authority()).unwrap();
+            let store = parallaxcraft_store::LocalFolder::open(root).unwrap();
+            Self(store, TempScope::new("test", "links").unwrap(), false.into())
+        }
+    }
+
+    impl TaskEnv for Env {
+        fn store(&self) -> &dyn ArtifactStore {
+            &self.0
+        }
+        fn scope(&self) -> &TempScope {
+            &self.1
+        }
+        fn source_root(&self, root: &str) -> Result<cap_std::fs::Dir, TaskFailure> {
+            Err(TaskFailure::SourceUnreadable(root.into()))
+        }
+        fn cancel(&self) -> &std::sync::atomic::AtomicBool {
+            &self.2
+        }
+    }
 
     /// pxc-773z (plans/fv/sparse.md §5.6 "The large problem", M2-09): the method of the reduced
     /// system follows the node's memory: factored where its estimate fits, matrix-free where
@@ -3816,7 +4273,8 @@ mod tests {
     /// key), and its reservation follows it.
     #[test]
     fn the_reduced_method_follows_the_memory_budget() {
-        let size = ComponentSize { images: 2000, points: 300_000, observations: 1_500_000 };
+        let size =
+            ComponentSize { images: 2000, points: 300_000, observations: 1_500_000, factor: 300_000_000 };
         let read = 2_000_000;
         let (factored, free) = (
             chain_memory(size, read, ReducedMethod::Factored),
@@ -3839,13 +4297,50 @@ mod tests {
         }
     }
 
+    /// pxc-fmoc (plans/fv/sparse.md §5.6 "The large problem"): the factored method is counted by
+    /// the factor that the tracks give, not by the images. A corridor of 3,000 images, each
+    /// track in three neighbours, needs less memory factored than matrix-free, and its factor
+    /// grows with its length; with the dense bound it was given up. Images that all see one
+    /// track have the dense factor.
+    #[test]
+    fn a_corridor_is_counted_by_its_sparse_factor() {
+        let sized = |images: u32, tracks: Vec<Vec<u32>>| {
+            let input = SfmInput {
+                images: (0..images).map(|id| ImageIn { id, sensor: 0 }).collect(),
+                tracks: tracks
+                    .into_iter()
+                    .map(|t| TrackIn {
+                        id: t[0],
+                        selected: true,
+                        obs: t.into_iter().map(|image| ObsIn { image, ..ObsIn::default() }).collect(),
+                        stationary: false,
+                    })
+                    .collect(),
+                ..SfmInput::default()
+            };
+            let tracks = TrackImages::of(&input);
+            component_sizes(&input.images, &tracks, &[(0..images).collect()], &Params::default())[0]
+        };
+        let corridor = |n: u32| sized(n, (0..n - 2).map(|k| vec![k, k + 1, k + 2]).collect());
+        let long = corridor(3_000);
+        assert_eq!((long.images, long.points, long.observations), (3_000, 2_998, 8_994));
+        let memory = |m| chain_memory(long, long.observations, m);
+        assert!(memory(ReducedMethod::Factored) < memory(ReducedMethod::MatrixFree), "{long:?}");
+        let grown = long.factor as f64 / corridor(1_500).factor as f64;
+        assert!((1.9..2.1).contains(&grown), "{grown}");
+        let all = sized(60, vec![(0..60).collect()]);
+        let triangle = 4 * (6 * 60 + SENSOR_UNKNOWNS as u64).pow(2);
+        assert!(all.factor > triangle && all.factor < dense_factor(60), "{} {triangle}", all.factor);
+    }
+
     /// pxc-1ifc (plans/fv/sparse.md §5.6 "Fewer tie points for the large problem"): the whole
     /// set where it fits; else the highest rung that fits, factored where it can; else a refusal
     /// that names the memory and what to change. The task's reservation is the estimate the
     /// choice was made on, so a reduced task is never admitted at a size that does not fit.
     #[test]
     fn fewer_tie_points_only_when_the_whole_set_does_not_fit() {
-        let size = ComponentSize { images: 400, points: 2_000_000, observations: 9_000_000 };
+        let size =
+            ComponentSize { images: 400, points: 2_000_000, observations: 9_000_000, factor: 10_000_000 };
         let read = 9_000_000;
         let ladder = [
             reduce::Rung { limit: 2000, points: 900_000, observations: 4_000_000 },
@@ -3885,13 +4380,24 @@ mod tests {
     fn the_reservations_hold_the_measured_peaks() {
         const MIB: u64 = 1 << 20;
         let read = 9_412_910;
-        let size = |images, points, observations| ComponentSize { images, points, observations };
+        let size = |images, points, observations| ComponentSize { images, points, observations, factor: 0 };
         let factored = |s| chain_memory(s, read, ReducedMethod::Factored);
         assert!(factored(size(5, 7_347, 17_648)) >= 971 * MIB);
         let whole = size(2_047, 1_603_912, 9_335_756);
         assert!(factored(whole) >= 9_042 * MIB && factored(whole) <= 12 << 30, "{}", factored(whole) / MIB);
-        assert!(links_memory(size(2_047, 1_572_575, 9_412_910), read) >= 3_244 * MIB);
-        assert!(plan_memory(14_194_346) >= 1_692 * MIB);
+        assert!(links_memory(size(2_047, 1_572_575, 9_412_910), read, read) >= 3_244 * MIB);
+        assert!(plan_memory(14_194_346, true) >= 1_692 * MIB);
+        // gopro-415, and 185 copies of phone-28 side by side, of which a node of 2 GiB holds the
+        // plan (pxc-jp5z).
+        assert!(plan_memory(2_425_019, false) >= 149 * MIB);
+        let copies = plan_memory(13_067_660, false);
+        assert!((456 * MIB..=1_568 * MIB).contains(&copies), "{}", copies / MIB);
+        // One component of 13 M observations in the review mode, whose links a node of 2 GiB
+        // holds, and one with larger sub-models (pxc-l3tw).
+        let apart = links_apart_memory(size(465, 231_539, 1_010_571), 280_335, 13_032_064);
+        assert!((696 * MIB..=1_568 * MIB).contains(&apart), "{}", apart / MIB);
+        let larger = links_apart_memory(size(1_129, 515_113, 2_379_150), 43_109, 6_429_939);
+        assert!(larger >= 1_465 * MIB, "{}", larger / MIB);
         // phone-42-checker at 1/4: the reconstruction and the end sequence of 42 images.
         assert!(chain_memory(size(42, 34_114, 195_267), 195_267, ReducedMethod::Factored) >= 244 * MIB);
     }
@@ -3914,7 +4420,6 @@ mod tests {
         };
         let plan = OrientPlan {
             params: Params::default(),
-            stationary: vec![],
             input: SfmInput {
                 tracks: vec![
                     TrackIn {
@@ -3951,11 +4456,13 @@ mod tests {
             sensors: vec![SensorId(4)],
             components: vec![vec![0, 1, 2]],
             groups: vec![vec![0]],
-            sizes: vec![ComponentSize { images: 3, points: 2, observations: 5 }],
+            sizes: vec![ComponentSize { images: 3, points: 2, observations: 5, factor: 7 }],
             partitions: vec![],
             submodel_sizes: vec![],
             submodel_of: vec![(1, 0)],
             reductions: vec![vec![reduce::Rung { limit: 1000, points: 1, observations: 2 }]],
+            group_reads: vec![5],
+            clusters: vec![Cluster { images: vec![0, 1, 2], tracks: 2, observations: 5, stationary: 0 }],
             not_oriented: vec![(3, "no_verified_pairs".into())],
             upstream: vec![],
             upstream_partial: true,
@@ -3969,9 +4476,16 @@ mod tests {
                 verified: ContentHash::from_bytes([4; 32]),
             }],
         };
-        let name = put_plan(&store, &scope, plan.clone()).unwrap();
-        assert_eq!(read_plan(&store, &name).unwrap(), plan);
-        let (header, _) = read_plan_header(&store, &name).unwrap();
+        let write = |mut plan: OrientPlan, full: usize| {
+            let mut writer = BlockWriter::new(&store, &scope, full);
+            std::mem::take(&mut plan.input.tracks).iter().try_for_each(|t| writer.push(t))?;
+            put_plan(&store, &scope, plan, &writer.finish()?)
+        };
+        let name = write(plan.clone(), blocks::BLOCK_OBSERVATIONS).unwrap();
+        let stored = StoredPlan::open(&store, &name).unwrap();
+        assert_eq!(stored.observations(), 5);
+        let header = stored.plan.clone();
+        assert_eq!(stored.read(&store, &TrackSlice::whole()).unwrap(), plan);
         let mut no_tracks = SfmInput { tracks: vec![], ..plan.input.clone() };
         no_tracks.base.as_mut().unwrap().components[0].changed.clear();
         assert_eq!(
@@ -3981,27 +4495,390 @@ mod tests {
 
         let mut unselected = plan.clone();
         unselected.input.tracks[0].selected = false;
-        assert!(put_plan(&store, &scope, unselected).is_err());
+        assert!(write(unselected, blocks::BLOCK_OBSERVATIONS).is_err());
 
-        // A track that names more observations than the plan has.
-        let json = parallaxcraft_types::canonical::to_canonical_json(&header).unwrap();
-        let mut w = ContainerWriter::new(PLAN_KIND, PLAN_SCHEMA.version).unwrap();
-        let span = [7u32.to_le_bytes(), 2u32.to_le_bytes()].concat();
-        w.chunk(PLAN_HEADER, 1, json)
-            .unwrap()
-            .chunk(PLAN_TRACKS, 1, span)
-            .unwrap()
-            .chunk(PLAN_OBSERVATIONS, 1, vec![0; PLAN_OBSERVATION_LEN])
-            .unwrap()
-            .chunk(PLAN_BASE_POINTS, 0, vec![])
-            .unwrap()
-            .chunk(PLAN_BASE_SUPPORT, 0, vec![])
-            .unwrap()
-            .chunk(PLAN_KEPT, 0, vec![])
+        // Cut into blocks of a few tracks, the plan reads the same, and each slice gives the
+        // tracks that the rule takes of the whole plan, from the blocks that have its images. The
+        // reads that the plan states are those of the slices.
+        let tracks: Vec<TrackIn> = (0..60u32)
+            .map(|k| TrackIn {
+                id: 3 * k,
+                selected: k % 9 != 0,
+                obs: (k / 10..k / 10 + 2 + k % 3).map(|i| obs(i, (k + i) as f32)).collect(),
+                stationary: k % 9 == 0,
+            })
+            .collect();
+        let mut cut = OrientPlan {
+            input: SfmInput {
+                images: (0..10).map(|id| ImageIn { id, sensor: 0 }).collect(),
+                ..SfmInput::default()
+            },
+            components: vec![vec![0, 1, 2, 3], vec![5, 6, 7]],
+            groups: vec![vec![0], vec![1]],
+            kept: vec![],
+            again: None,
+            again_pairs: vec![],
+            ..plan.clone()
+        };
+        cut.input.tracks.clone_from(&tracks);
+        let images = TrackImages::of(&cut.input);
+        cut.plan_groups(&images);
+        let sets = [0, 1].map(|g| cut.group_images(g));
+        cut.sizes = component_sizes(&cut.input.images, &images, &sets, &cut.params);
+        let stored = StoredPlan::open(&store, &write(cut, 7).unwrap()).unwrap();
+        assert!(stored.blocks.len() > 10, "{} blocks", stored.blocks.len());
+        let count = |tracks: &[TrackIn]| tracks.iter().map(|t| t.obs.len() as u64).sum::<u64>();
+        assert_eq!(stored.observations(), count(&tracks));
+        let read = |slice: &TrackSlice| stored.clone().read(&store, slice).unwrap().input.tracks;
+        assert_eq!(read(&TrackSlice::whole()), tracks);
+        for (g, set) in sets.iter().enumerate() {
+            let inside = |t: &TrackIn| t.obs.iter().filter(|o| set.contains(&o.image)).count();
+            let within: Vec<TrackIn> = tracks
+                .iter()
+                .filter(|t| inside(t) >= 2)
+                .map(|t| {
+                    let obs = t.obs.iter().filter(|o| set.contains(&o.image)).copied().collect();
+                    TrackIn { obs, ..t.clone() }
+                })
+                .collect();
+            let touching: Vec<TrackIn> = tracks.iter().filter(|t| inside(t) >= 1).cloned().collect();
+            assert!(!within.is_empty() && within.len() < touching.len() && touching.len() < tracks.len());
+            assert_eq!(read(&stored.growth_slice(set)), within);
+            assert_eq!(read(&stored.group_slice(set)), touching);
+            assert_eq!(stored.growth_reads(stored.plan.sizes[g]), count(&within));
+            assert_eq!(stored.group_reads(g), count(&touching));
+        }
+
+        // A plan that counts more observations than its block has.
+        let mut blocks = StoredPlan::open(&store, &name).unwrap().blocks;
+        blocks[0].observations += 1;
+        let long = put_plan(&store, &scope, header, &blocks).unwrap();
+        let read = StoredPlan::open(&store, &long).unwrap().read(&store, &TrackSlice::whole());
+        assert!(matches!(read, Err(TaskFailure::Error { .. })));
+    }
+
+    /// The link task reads the tracks of one cluster at a time and loses none: the plan after a
+    /// join has the tracks of the joined cluster as the join made them and every other as it was,
+    /// in the order of their ids; with no join it keeps the blocks of the plan before.
+    #[test]
+    fn the_plan_after_a_join_has_the_tracks_of_every_cluster() {
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::open(tmp.path());
+        // Track k is in the images of cluster k % 3: 0, 3, 6 and 9; 1, 4, 7 and 10; 2, 5, 8 and 11.
+        let of = |t: &TrackIn| (t.obs[0].image % 3) as usize;
+        let tracks: Vec<TrackIn> = (0..90u32)
+            .map(|k| {
+                let first = k / 3 % 3;
+                let image = |i: u32| ObsIn {
+                    image: 3 * i + k % 3,
+                    pixel: [f64::from(k), f64::from(i)],
+                    scale: 1.0,
+                    location: k,
+                    added: false,
+                };
+                let obs = (first..first + 2).map(image).collect();
+                TrackIn { id: 2 * k, selected: k % 7 != 0, obs, stationary: k % 7 == 0 }
+            })
+            .collect();
+        let settings = Settings::read(&BTreeMap::new()).unwrap();
+        let mut plan = make_plan(&Inventory::default(), &Links::default(), &settings).unwrap();
+        plan.input.images = (0..12).map(|id| ImageIn { id, sensor: 0 }).collect();
+        let whole = |tracks: &[TrackIn]| {
+            TrackImages::of(&SfmInput {
+                tracks: tracks.to_vec(),
+                images: plan.input.images.clone(),
+                ..Default::default()
+            })
+        };
+        plan.clusters = clusters::clusters(&plan.input, &whole(&tracks));
+        assert_eq!(plan.clusters.len(), 3);
+        let mut writer = BlockWriter::new(env.store(), env.scope(), 7);
+        tracks.iter().for_each(|t| writer.push(t).unwrap());
+        let before = writer.finish().unwrap();
+        let name = put_plan(env.store(), env.scope(), plan.clone(), &before).unwrap();
+        let stored = StoredPlan::open(env.store(), &name).unwrap();
+        let parts = || LinkedParts {
+            env: &env,
+            stored: &stored,
+            ends: &[],
+            writer: BlockWriter::new(env.store(), env.scope(), 7),
+            images: TrackImages::new(&plan.input.images, &[]),
+            rebuilt: BTreeSet::new(),
+        };
+        for c in 0..3 {
+            let own: Vec<TrackIn> = tracks.iter().filter(|t| of(t) == c).cloned().collect();
+            assert_eq!(parts().tracks(c).unwrap(), own);
+        }
+        // A chain of images 0, 1, 3 and 4 grew on the tracks with two observations in them.
+        let grown = parts().grown_on(&BTreeSet::from([0, 1, 3, 4])).unwrap();
+        let own = |t: &&TrackIn| t.obs.iter().all(|o| [0, 1, 3, 4].contains(&o.image));
+        assert_eq!(grown, tracks.iter().filter(own).cloned().collect::<Vec<_>>());
+        let (images, blocks) = parts().tracks_after().unwrap();
+        assert!(images == whole(&tracks) && blocks == before);
+
+        // Cluster 1 joined: two tracks are one, a candidate went, a new track was built.
+        let mut rebuilt: Vec<TrackIn> = tracks.iter().filter(|t| of(t) == 1).cloned().collect();
+        let mut taken = rebuilt.remove(4);
+        rebuilt[2].obs.append(&mut taken.obs);
+        rebuilt.retain(|t| !t.stationary);
+        rebuilt.push(TrackIn { id: parallaxcraft_sfm::input::BUILT_TRACKS, ..rebuilt[0].clone() });
+        let mut after: Vec<TrackIn> = tracks.iter().filter(|t| of(t) != 1).chain(&rebuilt).cloned().collect();
+        after.sort_by_key(|t| t.id);
+        let mut joined = parts();
+        joined.rebuilt(1, rebuilt).unwrap();
+        let (images, blocks) = joined.tracks_after().unwrap();
+        assert!(images == whole(&after));
+        assert_eq!(blocks::read_tracks(env.store(), &blocks, &TrackSlice::whole()).unwrap(), after);
+    }
+
+    /// A flight of `rows` strips of `row` photos over a hilly ground, every track made of its
+    /// number alone: a set of any size that no one holds.
+    struct Flight {
+        row: u32,
+        sensor: SensorIn,
+        camera: parallaxcraft_camera::Camera,
+        poses: Vec<Pose>,
+    }
+
+    impl Flight {
+        /// The photos are this far apart along a strip, and the strips.
+        const STEP: [f64; 2] = [2.2, 3.3];
+        const POINTS_PER_IMAGE: u32 = 480;
+
+        fn new(row: u32, rows: u32) -> Self {
+            let terms = FrameTerms::pinhole(3600.0);
+            let sensor = SensorIn {
+                model: CameraModelKind::Frame,
+                width: 4000,
+                height: 3000,
+                terms,
+                states: FrameTermStates::default(),
+                start: parallaxcraft_sfm::SensorStart::Usable,
+            };
+            let camera = parallaxcraft_camera::Camera::new(sensor.model, 4000, 3000, terms).unwrap();
+            let pose = |i: u32| {
+                let mut off = Self::offsets(1, i);
+                let [x, y] = [f64::from(i % row) * Self::STEP[0], f64::from(i / row) * Self::STEP[1]];
+                let centre = nalgebra::Vector3::new(x + off(0.2), y + off(0.2), off(0.5) - 10.0);
+                let turn = nalgebra::UnitQuaternion::from_euler_angles(off(0.1), off(0.1), off(0.05));
+                Pose::from_centre(turn, &centre)
+            };
+            Self { row, sensor, camera, poses: (0..row * rows).map(pose).collect() }
+        }
+
+        /// Draws of `key`, each within ± what it is asked for.
+        fn offsets(kind: u64, key: u32) -> impl FnMut(f64) -> f64 {
+            let mut s = (kind << 32) | u64::from(key);
+            move |by| {
+                // SplitMix64.
+                s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let z = (s ^ (s >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                by * ((z ^ (z >> 31)) as f64 / (u64::MAX / 2) as f64 - 1.0)
+            }
+        }
+
+        fn images(&self) -> u32 {
+            self.poses.len() as u32
+        }
+
+        fn points(&self) -> u32 {
+            self.images() * Self::POINTS_PER_IMAGE
+        }
+
+        fn point(&self, k: u32) -> nalgebra::Vector3<f64> {
+            let mut off = Self::offsets(2, k);
+            let half = |n: u32, step: f64| f64::from(n) * step / 2.0;
+            let (x, y) = (half(self.row, Self::STEP[0]), half(self.images() / self.row, Self::STEP[1]));
+            nalgebra::Vector3::new(x + off(x), y + off(y), off(1.5))
+        }
+
+        /// The track of a point: about a third of the photos that see it, to 0.4 pixels.
+        fn track(&self, k: u32) -> TrackIn {
+            let x = self.point(k);
+            let mut off = Self::offsets(3, k);
+            let near = |at: f64, step: f64, by: i64, n: u32| {
+                let c = (at / step).round() as i64;
+                (c - by).max(0)..=(c + by).min(i64::from(n) - 1)
+            };
+            let mut obs = Vec::new();
+            for r in near(x.y, Self::STEP[1], 3, self.images() / self.row) {
+                for c in near(x.x, Self::STEP[0], 4, self.row) {
+                    let image = r as u32 * self.row + c as u32;
+                    let at = self.poses[image as usize].scene_to_camera(&x);
+                    let seen = self.camera.project(&at);
+                    let (Projection::InRaster(px), true) = (seen, off(1.0) > 0.28) else { continue };
+                    // The blocks hold 32-bit pixels.
+                    let pixel = [px.x, px.y].map(|v| f64::from((v + off(0.4)) as f32));
+                    obs.push(ObsIn { image, pixel, scale: 2.0, location: k, added: false });
+                }
+            }
+            TrackIn { id: k, selected: true, obs, stationary: false }
+        }
+
+        /// The finished reconstruction of a sub-model at the truth, but for its focal length.
+        fn state(&self, images: &BTreeSet<u32>, tracks: &[TrackIn], f: f64) -> ReconRecord {
+            let point = |t: &TrackIn| {
+                let active = t.obs.iter().map(|o| o.image).collect();
+                PointRecord { track: t.id, component: 0, x: self.point(t.id).into(), active, on: true }
+            };
+            ReconRecord {
+                images: images.iter().copied().collect(),
+                sensors: vec![(0, FrameTerms { f, ..self.sensor.terms })],
+                poses: images.iter().map(|&i| (i, self.poses[i as usize])).collect(),
+                reference: images.first().copied(),
+                points: tracks.iter().map(point).collect(),
+                principal: vec![],
+                focal: vec![],
+                start: None,
+                not_oriented: vec![],
+                growth: None,
+                earlier: vec![],
+                base: vec![],
+                base_links: vec![],
+            }
+        }
+    }
+
+    /// The most memory that this process held, bytes.
+    fn peak_memory() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:")).unwrap();
+        line.trim().trim_end_matches("kB").trim().parse::<u64>().unwrap() << 10
+    }
+
+    const LINKS_WORK: &str = "PXC_LINKS_WORK";
+    const LINKS_ROWS: &str = "PXC_LINKS_ROWS";
+    const LINKS_NODE_MIB: &str = "PXC_LINKS_NODE_MIB";
+
+    /// Tier 2 (`jobs.py run --cpus 16`, no GPU, `--profile trial`): the link task of one
+    /// component of 13 million observations in the review mode, on a node of 2 GiB (1.75 GiB for
+    /// tasks): it is cut into the sub-models of that node, and the task stays inside what it
+    /// declares, which the node has room for. The sub-models are written as their growth would
+    /// leave them, the second largest with a focal length of its own, so it is fitted to that of
+    /// the largest (the most memory a fit takes, and one fit is enough to show it). The task runs
+    /// in a process of its own, this test again with the folder of its store. `PXC_LINKS_ROWS`,
+    /// `PXC_LINKS_NODE_MIB`: other than 60 strips of 100 photos and 1,792 MiB.
+    #[test]
+    #[ignore = "tier 2: the links of a component of 13 M observations on a node of 2 GiB"]
+    fn the_links_of_a_large_component_fit_a_small_node() {
+        if let Some(work) = std::env::var_os(LINKS_WORK) {
+            let env = Env::open(std::path::Path::new(&work));
+            let task = std::fs::read(std::path::Path::new(&work).join("task.json")).unwrap();
+            let (inputs, params): (Vec<ContentHash>, BTreeMap<String, String>) =
+                serde_json::from_slice(&task).unwrap();
+            let input = TaskInput {
+                kind: LINKS_KIND.into(),
+                kind_version: KERNEL_VERSION,
+                items: vec![],
+                item_specs: vec![],
+                inputs,
+                params,
+                segment: None,
+                profile: "cpu".into(),
+                variant: 0,
+            };
+            let output = LINKS.run(&input, &env).unwrap();
+            println!("\nlinks: {output} {}", peak_memory());
+            return;
+        }
+        let clock = std::time::Instant::now();
+        let set_to = |name: &str, or: u32| std::env::var(name).map_or(or, |n| n.parse().unwrap());
+        let rows = set_to(LINKS_ROWS, 60);
+        let flight = Flight::new(100, rows);
+        let memory = u64::from(set_to(LINKS_NODE_MIB, 1792)) << 20;
+        let budget = Resources { memory, ..Resources::TASK_DEFAULT };
+        let tmp = tempfile::tempdir().unwrap();
+        let env = Env::open(tmp.path());
+
+        let review = BTreeMap::from([(GLOBAL_ADJUSTMENT.to_string(), "off".to_string())]);
+        let settings = Settings::read(&review).unwrap();
+        let mut plan = make_plan(&Inventory::default(), &Links::default(), &settings).unwrap();
+        plan.input.sensors = vec![flight.sensor.clone()];
+        plan.input.images = (0..flight.images()).map(|id| ImageIn { id, sensor: 0 }).collect();
+        for a in 0..flight.images() {
+            for (r, c) in [(0, 1), (0, 2), (1, 0), (1, 1)] {
+                if a % flight.row + c < flight.row && a / flight.row + r < rows {
+                    let (b, kind) = (a + r * flight.row + c, parallaxcraft_sfm::SupportKind::General);
+                    plan.input.pairs.push(PairIn { a, b, kind, inliers: 100, hypotheses: vec![] });
+                }
+            }
+        }
+        let mut writer = BlockWriter::new(env.store(), env.scope(), blocks::BLOCK_OBSERVATIONS);
+        let mut tracks = TrackImages::new(&plan.input.images, &plan.input.sensors);
+        for t in (0..flight.points()).map(|k| flight.track(k)).filter(|t| t.obs.len() >= 2) {
+            tracks.push(&t);
+            writer.push(&t).unwrap();
+        }
+        let blocks = writer.finish().unwrap();
+        let whole: BTreeSet<u32> = (0..flight.images()).collect();
+        plan.components = vec![whole.iter().copied().collect()];
+        plan.sizes = component_sizes(&plan.input.images, &tracks, std::slice::from_ref(&whole), &plan.params);
+        plan_partitions(&mut plan, &tracks, &settings, Some(budget.memory));
+        plan.clusters = clusters::clusters(&plan.input, &tracks);
+        assert_eq!(plan.clusters.len(), 1);
+        let set = tracks.observations() as u64;
+        drop(tracks);
+        let mut inputs = vec![put_plan(env.store(), env.scope(), plan.clone(), &blocks).unwrap()];
+        let mut by_size: Vec<usize> = (0..plan.unit_sizes().len()).collect();
+        by_size.sort_by_key(|&k| std::cmp::Reverse(plan.unit_sizes()[k].observations));
+        for (k, images) in plan.units().iter().enumerate() {
+            let images: BTreeSet<u32> = images.iter().copied().collect();
+            let own = blocks::read_tracks(env.store(), &blocks, &TrackSlice::growth(&images)).unwrap();
+            let state = flight.state(&images, &own, if k == by_size[1] { 3601.0 } else { 3600.0 });
+            let state = put_reconstruction(env.store(), env.scope(), state).unwrap();
+            inputs.push(put_segment(env.store(), env.scope(), ChainStatus::NoMoreImages, state).unwrap());
+        }
+        let params = links_params(&plan, set, &budget).unwrap();
+        let declared = LINKS.memory(&[], &params).unwrap();
+        let (chain, shared) = plan.largest_chain();
+        let (_, cluster, read) = plan.largest_cluster();
+        eprintln!(
+            "{set} observations, {} sub-models, the largest {chain:?}, {shared} shared tracks; {:.0} s\n\
+             the link task declares {} MiB, the whole cluster {} MiB",
+            plan.units().len(),
+            clock.elapsed().as_secs_f64(),
+            declared >> 20,
+            links_memory(cluster, read, set) >> 20,
+        );
+
+        std::fs::write(tmp.path().join("task.json"), serde_json::to_vec(&(&inputs, &params)).unwrap())
             .unwrap();
-        let (_, bytes) = w.finish().unwrap();
-        let short = store.put(&scope, &bytes, NameRule::Container).unwrap().name;
-        assert!(matches!(read_plan(&store, &short), Err(TaskFailure::Error { .. })));
+        let clock = std::time::Instant::now();
+        let name = "stages::c03_orient::tests::the_links_of_a_large_component_fit_a_small_node";
+        // ubs:ignore[rust.security.command-executable] This test's own executable.
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--ignored", "--nocapture"])
+            .env(LINKS_WORK, tmp.path())
+            .env("RAYON_NUM_THREADS", "16")
+            // As a runner has them (`parallaxcraft-worker`, `RUNNER_TUNABLES`).
+            .env("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1:glibc.malloc.mmap_threshold=8388608")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&ran.stdout);
+        let line = text.lines().find_map(|l| l.strip_prefix("links: "));
+        let Some((output, peak)) = line.and_then(|l| l.split_once(' ')) else {
+            std::panic::panic_any(format!("{text}\n{}", String::from_utf8_lossy(&ran.stderr)))
+        };
+        let peak: u64 = peak.parse().unwrap();
+        eprintln!("it held {} MiB at most; {:.0} s", peak >> 20, clock.elapsed().as_secs_f64());
+
+        let output: LinkOutput = get_json(env.store(), &output.parse().unwrap(), LINKS_KIND).unwrap();
+        let merge = output.merge.unwrap();
+        let accepted =
+            merge.decisions.iter().filter(|d| d.outcome == parallaxcraft_sfm::link::Outcome::Accepted);
+        assert!(accepted.count() + 1 >= plan.units().len(), "{:?}", merge.decisions);
+        let parts = output.joined.unwrap().parts;
+        assert_eq!(parts.len(), plan.units().len());
+        let (mut posed, mut terms) = (BTreeSet::new(), BTreeSet::new());
+        for p in &parts {
+            let state = read_segment(env.store(), p).unwrap().state;
+            let part = read_reconstruction(env.store(), &state).unwrap();
+            assert!(part.poses.iter().all(|(i, _)| posed.insert(*i)), "an image posed twice");
+            terms.extend(part.sensors.iter().map(|(_, t)| t.f.to_bits()));
+        }
+        assert_eq!((posed.len(), terms.len()), (whole.len(), 1), "every image, one calibration");
+        assert!(peak <= declared, "{} MiB held, {} MiB declared", peak >> 20, declared >> 20);
     }
 
     /// A state of a quarter of a million points (more than gopro-415 at 1/4 holds; a million
@@ -4224,7 +5101,7 @@ mod tests {
         // whole, `on` does not; `auto` sizes from the memory: a set whose growth fits the node is
         // one part, one that does not is cut into sub-models that fit.
         let p = parallaxcraft_sfm::partition::PartitionParams::default();
-        let small = ComponentSize { images: 150, points: 30_000, observations: 120_000 };
+        let small = ComponentSize { images: 150, points: 30_000, observations: 120_000, factor: 2_000_000 };
         let at = |partition: &str, size: &str| {
             Settings::read(&BTreeMap::from([
                 (PARTITION.to_string(), partition.to_string()),
@@ -4232,25 +5109,34 @@ mod tests {
             ]))
             .unwrap()
         };
-        assert_eq!(component_limit(&at("off", "50"), small, 0, None, &p), None);
-        assert_eq!(component_limit(&at("auto", "50"), small, 0, None, &p), None);
-        assert_eq!(component_limit(&at("on", "50"), small, 0, None, &p), Some(50));
-        assert_eq!(component_limit(&at("on", "150"), small, 0, None, &p), None);
-        let large = ComponentSize { images: 20_000, points: 4_000_000, observations: 16_000_000 };
+        assert_eq!(component_limit(&at("off", "50"), small, None, None, &p), None);
+        assert_eq!(component_limit(&at("auto", "50"), small, None, None, &p), None);
+        assert_eq!(component_limit(&at("on", "50"), small, None, None, &p), Some(50));
+        assert_eq!(component_limit(&at("on", "150"), small, None, None, &p), None);
+        let large =
+            ComponentSize { images: 20_000, points: 4_000_000, observations: 16_000_000, factor: 8 << 30 };
         let read = large.observations;
         let whole = chain_memory(large, read, ReducedMethod::Factored);
-        let limit = |memory| component_limit(&at("auto", "auto"), large, read, memory, &p);
+        let of = |held, memory| component_limit(&at("auto", "auto"), large, held, memory, &p);
+        let limit = |memory| of(None, memory);
         assert_eq!(limit(Some(whole)), None, "fits: one part");
         let budget = whole / 4;
         let n = limit(Some(budget)).expect("cut");
         assert!(n > 1000 && n < large.images, "{n}");
         let rate = |v: u64| v * n / large.images;
-        let sub =
-            ComponentSize { images: n, points: rate(large.points), observations: rate(large.observations) };
-        assert!(chain_memory(sub, read, ReducedMethod::Factored) <= budget);
+        let sub = ComponentSize {
+            images: n,
+            points: rate(large.points),
+            observations: rate(large.observations),
+            factor: rate(large.factor),
+        };
+        assert!(chain_memory(sub, sub.observations, ReducedMethod::Factored) <= budget);
         assert_eq!(limit(None), None, "no memory given");
-        // Every task reads the whole plan: a node that cannot hold it beside a sub-model of
-        // three images leaves the component whole (the planner refuses it then).
-        assert_eq!(limit(Some(CHAIN_MEMORY_BASE + read * CHAIN_MEMORY_PER_PLAN_OBSERVATION)), None);
+        // A growth reads its own part alone: a node that holds no whole plan cuts the component
+        // too. In a continued run every growth reads the plan whole, and the component is left
+        // whole there (the planner refuses it then).
+        let little = Some(CHAIN_MEMORY_BASE + read * CHAIN_MEMORY_PER_PLAN_OBSERVATION);
+        assert!(limit(little).is_some_and(|m| m < large.images));
+        assert_eq!(of(Some(read), little), None);
     }
 }

@@ -46,6 +46,8 @@ fn task(id: &str, required: bool, items: &[&str]) -> TaskSpec {
         reads_sources: false,
         splits: false,
         cpu_per_gpu_milli: 0,
+        cpu_work: 0,
+        gpu_work: 0,
     }
 }
 
@@ -1255,6 +1257,9 @@ fn a_cpu_variant_runs_for_a_busy_gpu_only_when_it_ends_first() {
     let (cheap, dear) = (declared(1500), declared(3500));
     assert_eq!(granted(&rule(&cheap, &grants, 3, &ms(None))), granted(&instead));
     assert!(rule(&dear, &grants, 3, &ms(None)).is_empty());
+    // Declared that slow, a task stays with the GPU also once its class is measured faster: the
+    // C8 solve blocks of many leaves took the slots and memory of the GPU's (pxc-j4u1).
+    assert!(rule(&dear, &grants, 3, &faster).is_empty());
     // No slot left for it.
     assert!(rule(&state, &grants, 1, &faster).is_empty());
 

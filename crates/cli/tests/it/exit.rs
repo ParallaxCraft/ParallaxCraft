@@ -702,8 +702,12 @@ fn fv07_gui_run_pipeline_relink_and_changed_photo() {
         gui.job(name);
         gui.jobs.last().cloned().unwrap()
     };
+    // Per stage: tasks, those that ran (committed less the cache hits), whether it was reused.
     let tasks = |r: &CommandResult| -> Vec<(String, u64, u64, bool)> {
-        r.stages.iter().map(|s| (s.stage.clone(), s.tasks, s.committed, s.reused.is_some())).collect()
+        r.stages
+            .iter()
+            .map(|s| (s.stage.clone(), s.tasks, s.committed - s.hits, s.reused.is_some()))
+            .collect()
     };
     // A part in a process of its own opens the project the first part made.
     let project = work.join("project.pxc");
@@ -746,8 +750,8 @@ fn fv07_gui_run_pipeline_relink_and_changed_photo() {
         let computed: Vec<_> = second
             .stages
             .iter()
-            .filter(|s| PROCESSING[1..].contains(&s.stage.as_str()) && s.committed > 0 && s.reused.is_none())
-            .map(|s| (s.stage.clone(), s.committed))
+            .filter(|s| PROCESSING[1..].contains(&s.stage.as_str()) && s.committed > s.hits)
+            .map(|s| (s.stage.clone(), s.committed - s.hits))
             .collect();
         assert!(computed.is_empty(), "after the relink these computed again: {computed:?}");
     }
@@ -760,8 +764,10 @@ fn fv07_gui_run_pipeline_relink_and_changed_photo() {
     // reads, so the picture is the same and only the content hash differs.
     let mut names: Vec<PathBuf> = fs::read_dir(&moved).unwrap().map(|e| e.unwrap().path()).collect();
     names.sort();
-    let changed =
-        names.iter().find(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg"))).unwrap();
+    let jpeg = |p: &&PathBuf| {
+        p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
+    };
+    let changed = names.iter().find(jpeg).expect("a JPEG photo");
     let mut bytes = fs::read(changed).unwrap();
     bytes.extend_from_slice(b"pxc-7q75 changed bytes");
     fs::write(changed, bytes).unwrap();
@@ -795,9 +801,10 @@ fn fv07_gui_run_pipeline_relink_and_changed_photo() {
         again.elapsed().as_secs_f64(),
         tasks(&fourth)
     );
+    // C2 runs the work of the changed photo; the work of the others comes from the cache.
     let features = stage(&fourth, "c02");
     assert!(
-        features.reused.is_none() && features.committed > 0 && features.committed < features.tasks,
+        features.reused.is_none() && features.hits > 0 && features.committed > features.hits,
         "only the work of {label} computes again in C2: {features:?}"
     );
     for s in &fourth.stages {

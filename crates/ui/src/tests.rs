@@ -16,7 +16,7 @@ use parallaxcraft_client::{
     CloudPoint, Command, CommandResult, FileRow, ImageRow, JobControl, OrientedCamera, ProductRow, Query,
     QueryResult, SensorRow, Status, SupportCounts, SurfaceFace, ThresholdChoice, WorkflowSource,
 };
-use parallaxcraft_commands::{COMMANDS, ImageQuality, ImageSort};
+use parallaxcraft_commands::{COMMANDS, CloudLevelNode, CloudLevels, ImageQuality, ImageSort};
 use parallaxcraft_view3d::layer::{Topology, compose};
 use parallaxcraft_view3d::memory::ViewMemory;
 use parallaxcraft_view3d::render::FACE_VERTEX_BYTES;
@@ -153,6 +153,23 @@ fn not_reached(f: &mut Fixture, presses: usize) -> Vec<String> {
         }
     }
     wanted.into_iter().filter(|(k, _)| !reached.contains(k)).map(|(_, what)| what).collect()
+}
+
+/// The shown texts with a character the app's font does not have, which draws as an empty box
+/// (pxc-owsc: the state marks were such characters; a mark is an icon, [`crate::icons::Mark`]).
+fn undrawable(f: &Fixture) -> Vec<String> {
+    let tree = f.tree();
+    let font = egui::FontId::proportional(13.0);
+    tree.keys()
+        .into_iter()
+        .flat_map(|k| [tree.value_of(k), tree.name_of(k), tree.description_of(k)])
+        .flatten()
+        .filter(|text| {
+            let drawn = text.replace('\n', "");
+            !f.ctx().fonts_mut(|fonts| fonts.has_glyphs(&font, &drawn))
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 /// Every pane and dialog of the shell, and the dialog host with a stub schema: each control has
@@ -516,6 +533,8 @@ fn every_command_has_gui_cli_and_mcp_path() {
         "points.export",
         // The point layer of a shown dense cloud (C6, pxc-7mb) reads its pages.
         "cloud.points",
+        // ... and the nodes of its octree by level of detail, when it has one (M4-05).
+        "cloud.levels",
         // The surface layer of a shown surface (C8, pxc-lhw) reads its pages.
         "surface.mesh",
         // ... and its tiles by level of detail, once the engine has made its display tree (M5-08).
@@ -1000,15 +1019,16 @@ fn the_inventory_view_shows_what_c1_gives_and_ingest_runs_from_the_process_menu(
         "Acme One (1)",
         "12.5",
         "1.25 px",
-        "● eligible",
+        "eligible",
         "not measured",
-        "○ not eligible",
+        "not eligible",
         "source changed",
         "Thumbnail of IMG_0",
     ] {
         assert!(shown.iter().any(|t| t == part), "{part:?} is not shown: {shown:?}");
     }
     assert_eq!(w.borrow().shell.thumbnails.len(), 2, "the thumbnails of the visible rows");
+    assert_eq!(undrawable(&f), Vec::<String>::new());
 
     // A click on the caption of a column the engine sorts by asks for the list in that order.
     let sharpness = f.by_label("Sharpness").expect("the Sharpness caption");
@@ -1019,18 +1039,21 @@ fn the_inventory_view_shows_what_c1_gives_and_ingest_runs_from_the_process_menu(
         "{:?}",
         sent.last()
     );
-    assert!(texts(&mut f).iter().any(|t| t == "Sharpness ▲"), "the caption marks the order");
+    let marks = texts(&mut f).iter().filter(|t| *t == "sorted, lowest first").count();
+    assert_eq!(marks, 1, "one caption has the mark of the order");
 
     let sensors = f.by_label("Sensors").expect("the Sensors part");
     f.click(&sensors).idle(2);
     let shown = texts(&mut f);
-    assert!(has(&shown, "◇ No focal length: the images have no focal length"), "{shown:?}");
+    assert!(has(&shown, "No focal length: the images have no focal length"), "{shown:?}");
     assert!(has(&shown, "Split by: lens_model"), "{shown:?}");
+    assert_eq!(undrawable(&f), Vec::<String>::new());
 
     let report = f.by_label("File report").expect("the file report part");
     f.click(&report).idle(3);
     let shown = texts(&mut f);
-    assert!(has(&shown, "○ /s  copy.JPG  duplicate: the same bytes as IMG_0"), "{shown:?}");
+    assert!(has(&shown, "/s  copy.JPG  duplicate: the same bytes as IMG_0"), "{shown:?}");
+    assert_eq!(undrawable(&f), Vec::<String>::new());
 
     let process = f.by_label("Process").expect("the Process menu");
     f.click(&process).idle(2);
@@ -1051,7 +1074,8 @@ const BLOCK: u64 = 1 << 16;
 
 /// Answers `cloud.points` like the engine, in pages of at most `limit` points, from a cloud of
 /// `total` points in blocks of [`BLOCK`] (point `i` lies at x = `i`): all of them in order, or
-/// the even sample of a `spread` (the bit-reversed rank of the index in its block).
+/// the even sample of a `spread` (the bit-reversed rank of the index in its block). Answers
+/// `cloud.levels` with a root of 16 of them over two leaves of a half each.
 #[derive(Clone)]
 struct PointsEngine {
     total: u64,
@@ -1062,6 +1086,40 @@ struct PointsEngine {
 impl Backend for PointsEngine {
     fn submit(&mut self, ticket: u64, request: Request) {
         let Request::Query(query) = request else { return };
+        let point = |i: u64| CloudPoint {
+            key: format!("point:{i:016x}"),
+            position: [i as f64, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            colour: Some([1, 2, 3]),
+            support: 1,
+        };
+        if let Query::CloudLevels { node, .. } = &query {
+            let half = self.total / 2;
+            let mut r = QueryResult::new("cloud.levels", Status::Ok);
+            let node_of = |from: u64, to: u64, children: Vec<u32>, points: u64| CloudLevelNode {
+                lo: [from as f64, -1.0, -1.0],
+                hi: [to as f64, 1.0, 1.0],
+                error: if children.is_empty() { 0.0 } else { self.total as f64 / 16.0 },
+                children,
+                points,
+            };
+            match node {
+                None => {
+                    let nodes = vec![
+                        node_of(0, self.total, vec![1, 2], 16),
+                        node_of(0, half, vec![], half),
+                        node_of(half, self.total, vec![], self.total - half),
+                    ];
+                    r.cloud_levels = Some(Box::new(CloudLevels { stored_points: self.total, nodes }));
+                }
+                Some(0) => r.points = (0..16).map(|i| point(i * (self.total - 1) / 15)).collect(),
+                Some(1) => r.points = (0..half).map(point).collect(),
+                Some(_) => r.points = (half..self.total).map(point).collect(),
+            }
+            if let Ok(mut a) = self.answers.lock() {
+                a.push((ticket, Answer::Query(r)));
+            }
+        }
         if let Query::CloudPoints { from, limit, spread, .. } = &query {
             let keeps = |i: u64| match spread {
                 None => true,
@@ -1076,16 +1134,7 @@ impl Backend for PointsEngine {
             let mut kept = (start..self.total).filter(|&i| keeps(i));
             let page: Vec<u64> = kept.by_ref().take(*limit as usize).collect();
             let mut r = QueryResult::new("cloud.points", Status::Ok);
-            r.points = page
-                .iter()
-                .map(|&i| CloudPoint {
-                    key: i.to_string(),
-                    position: [i as f64, 0.0, 0.0],
-                    normal: [0.0, 0.0, 1.0],
-                    colour: Some([1, 2, 3]),
-                    support: 1,
-                })
-                .collect();
+            r.points = page.iter().map(|&i| CloudPoint { key: i.to_string(), ..point(i) }).collect();
             r.next = kept.next().map(|i| i.to_string());
             if let Ok(mut a) = self.answers.lock() {
                 a.push((ticket, Answer::Query(r)));
@@ -1147,6 +1196,55 @@ fn a_shown_dense_cloud_is_read_page_by_page() {
     assert_eq!(shell.layers.len(), 1);
     assert_eq!(drawn_x(&shell).len(), 25_001, "every point drawn");
     assert_eq!(shell.layers[0].shows_less(), None, "the whole cloud fits the view budget");
+}
+
+/// A dense cloud with an octree is drawn by its nodes and never read page by page: its root comes
+/// first and frames the whole cloud, then the nodes the camera needs; an answer for the layer
+/// before (hidden and shown again) is dropped; with room for the root and a leaf only, the view
+/// stays at the root and says that it draws a coarser level.
+#[test]
+fn a_shown_cloud_with_an_octree_is_drawn_by_its_levels() {
+    let (engine, mut shell, mut row) = cloud_shell(20_000);
+    row.counts.insert(parallaxcraft_commands::LEVEL_NODES.into(), 3);
+    let viewport = [800.0, 600.0];
+    shell.show_product(&row);
+    let mut now = 0.0;
+    let mut step = |shell: &mut Shell| {
+        now += 1.0;
+        shell.read_tiles(now, viewport);
+    };
+    step(&mut shell);
+    shell.poll();
+    step(&mut shell);
+    // The root is on its way: the product is hidden and shown again.
+    shell.hide_product(&row.header);
+    shell.show_product(&row);
+    shell.poll();
+    assert!(drawn_x(&shell).is_empty() && shell.layers[0].outline().next().is_none(), "a late root");
+    step(&mut shell);
+    shell.poll();
+    step(&mut shell);
+    shell.poll();
+    assert!(!shell.view_fitted, "the root frames the view");
+    shell.frame_products();
+    let camera = shell.view.camera;
+    assert!((camera.target[0] - 19_999.0 / 2.0).abs() < 1.0, "{camera:?}");
+    for _ in 0..3 {
+        step(&mut shell);
+        shell.poll();
+    }
+    step(&mut shell);
+    assert_eq!(drawn_x(&shell).len(), 20_000, "every point the screen needs");
+    assert_eq!(shell.layers[0].shows_less(), None);
+    assert!(shell.view_fitted && shell.view.camera == camera, "the leaves do not move the camera");
+    let asked = engine.asked.lock().map(|a| a.clone()).unwrap_or_default();
+    assert!(asked.iter().all(|q| matches!(q, Query::CloudLevels { .. })), "{asked:?}");
+
+    shell.view_memory = ViewMemory { gpu: 15_000 * FACE_VERTEX_BYTES, available: || None };
+    step(&mut shell);
+    assert_eq!(drawn_x(&shell).len(), 16);
+    let less = shell.layers[0].shows_less().unwrap_or_default();
+    assert!(less.contains("coarser") && less.contains("16 of 20000 points"), "{less}");
 }
 
 /// Answers `orientation.points` and `surface.mesh` like the engine, in pages of at most `limit`
@@ -1793,6 +1891,7 @@ fn the_review_pane_is_keyboard_reachable_and_never_shows_a_guess() {
         assert!(found.is_empty(), "{part:?}: {found:?}");
         let missed = not_reached(&mut f, 200);
         assert!(missed.is_empty(), "{part:?}: controls with no keyboard path: {missed:?}");
+        assert_eq!(undrawable(&f), Vec::<String>::new(), "{part:?}");
         let tree = f.tree();
         let texts: Vec<&str> =
             tree.keys().into_iter().filter_map(|k| tree.value_of(k).or(tree.name_of(k))).collect();
@@ -1802,7 +1901,8 @@ fn the_review_pane_is_keyboard_reachable_and_never_shows_a_guess() {
                     texts.iter().any(|t| t.starts_with("Image position precision: not available")),
                     "{texts:?}"
                 );
-                assert!(texts.iter().any(|t| t.contains("◆+0.95")), "the strong correlation is marked");
+                assert!(texts.contains(&"+0.95"), "{texts:?}");
+                assert!(texts.contains(&"strong"), "the strong correlation is marked: {texts:?}");
             }
             ReviewTab::Cameras => {
                 assert!(texts.contains(&"not available"), "a missing precision: {texts:?}");

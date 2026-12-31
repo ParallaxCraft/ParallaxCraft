@@ -8,9 +8,11 @@
 //! takes, per point, `Eᵀ x` of its blocks and a solve with the Cholesky factor of its damped
 //! block (factored once per damping value: triangular solves, no inverse), then per node the
 //! sum of `E` times those point values; with `Uλ x` beside it. The right-hand side
-//! (`−g + E Vλ⁻¹ g_p`) and the block-Jacobi preconditioner (the diagonal blocks of `S`, each a
-//! Cholesky factor) come from the same linearisation, the same damping and the same blocks. A
-//! shared sensor is a node of its own: it is never eliminated as if it belonged to one camera.
+//! (`−g + E Vλ⁻¹ g_p`) and the preconditioner come from the same linearisation, the same damping
+//! and the same blocks. The preconditioner of the solves is the two-level one of
+//! [`crate::precond`] ([`Operator::strengthen`]); block Jacobi (the diagonal blocks of `S`, each
+//! a Cholesky factor) stands in where that one does not factor. A shared sensor is a node of its
+//! own: it is never eliminated as if it belonged to one camera.
 //!
 //! Every sum runs in a stated order that does not depend on the threads (D24): a point sums its
 //! blocks in block order; a node sums its points in point order, in chunks of a stated number of
@@ -26,6 +28,7 @@ use nalgebra::{DVector, Matrix3, Vector3};
 use rayon::prelude::*;
 
 use crate::lm::Normal;
+use crate::precond::{Plan, Preconditioner};
 use crate::problem::{Layout, Problem};
 
 /// The pairs of a node summed by one task (each node's pairs in point order). No result
@@ -48,19 +51,25 @@ pub(crate) struct Nodes {
     /// Per node: its first reduced unknown and its width.
     pub offset: Vec<usize>,
     pub width: Vec<usize>,
+    /// Per camera node: its pose unknowns, the first of its width.
+    pub pose_width: Vec<usize>,
     /// The camera nodes come first: this many.
     pub cameras: usize,
     /// The reduced unknowns of the camera nodes: `0..camera_unknowns` (the sensors' terms
     /// follow, [`Layout`]).
     pub camera_unknowns: usize,
     /// Per node: (point, global block index) of each of its blocks, by point.
-    pairs: Vec<Vec<(u32, u32)>>,
+    pub pairs: Vec<Vec<(u32, u32)>>,
     /// The work items of a gather: (node, first pair, end pair).
     items: Vec<(usize, usize, usize)>,
     /// Per sensor: its camera nodes' cameras, in camera order.
-    sensor_cameras: Vec<Vec<usize>>,
+    pub sensor_cameras: Vec<Vec<usize>>,
     /// Per camera: its sensor.
     camera_sensor: Vec<usize>,
+    /// Per sensor: its node (`usize::MAX`: no free term).
+    sensor_node: Vec<usize>,
+    /// The groups of the preconditioner, made at its first use.
+    pub plan: std::sync::OnceLock<Plan>,
 }
 
 impl Nodes {
@@ -68,6 +77,7 @@ impl Nodes {
         let mut node = Vec::new();
         let mut offset = Vec::new();
         let mut width = Vec::new();
+        let mut pose_width = Vec::new();
         let mut node_of_offset = vec![usize::MAX; layout.reduced];
         let mut sensor_cameras = vec![Vec::new(); problem.sensors.len()];
         for (j, cam) in problem.cameras.iter().enumerate() {
@@ -76,6 +86,7 @@ impl Nodes {
                 node.push(Node::Camera(j));
                 offset.push(layout.camera_offset[j]);
                 width.push(layout.camera_width[j]);
+                pose_width.push(layout.pose_width[j]);
                 sensor_cameras[cam.sensor].push(j);
             }
         }
@@ -113,11 +124,57 @@ impl Nodes {
         // The layout puts every camera's unknowns before the sensors' terms.
         let camera_unknowns = layout.sensor_offset.first().copied().unwrap_or(layout.reduced);
         let camera_sensor = problem.cameras.iter().map(|c| c.sensor).collect();
-        Self { node, offset, width, cameras, camera_unknowns, pairs, items, sensor_cameras, camera_sensor }
+        let mut sensor_node = vec![usize::MAX; problem.sensors.len()];
+        for (n, kind) in node.iter().enumerate() {
+            if let Node::Sensor(s) = *kind {
+                sensor_node[s] = n;
+            }
+        }
+        Self {
+            node,
+            offset,
+            width,
+            pose_width,
+            cameras,
+            camera_unknowns,
+            pairs,
+            items,
+            sensor_cameras,
+            camera_sensor,
+            sensor_node,
+            plan: std::sync::OnceLock::new(),
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
         self.node.len()
+    }
+
+    /// The node of the sensor of a camera node; `None` for a sensor node, and for a sensor
+    /// without a free term.
+    pub(crate) fn sensor_of(&self, n: usize) -> Option<usize> {
+        match self.node[n] {
+            Node::Camera(j) => Some(self.sensor_node[self.camera_sensor[j]]).filter(|&s| s != usize::MAX),
+            Node::Sensor(_) => None,
+        }
+    }
+
+    /// The entries of the block of `U` of a node with itself, undamped.
+    pub(crate) fn own_block<'n>(
+        &self,
+        normal: &'n Normal,
+        n: usize,
+    ) -> Box<dyn Fn(usize, usize) -> f64 + 'n> {
+        match self.node[n] {
+            Node::Camera(j) => {
+                let m = &normal.cam[j];
+                Box::new(move |r, q| m[(r, q)])
+            }
+            Node::Sensor(s) => {
+                let m = &normal.sensor[s];
+                Box::new(move |r, q| m[(r, q)])
+            }
+        }
     }
 }
 
@@ -167,6 +224,18 @@ impl Chol3 {
         let x1 = (y.y - l21 * x2) / l11;
         let x0 = (y.x - l10 * x1 - l20 * x2) / l00;
         Vector3::new(x0, x1, x2)
+    }
+
+    /// `L⁻¹ b` of the first `w` columns of `b` in place (`b[k][q]`: entry `k` of column `q`).
+    #[inline]
+    pub(crate) fn lower_columns(&self, b: &mut [[f64; 13]; 3], w: usize) {
+        let [l00, l10, l11, l20, l21, l22] = self.0;
+        let [b0, b1, b2] = b;
+        for ((x, y), z) in b0.iter_mut().zip(b1).zip(b2).take(w) {
+            *x /= l00;
+            *y = (*y - l10 * *x) / l11;
+            *z = (*z - l20 * *x - l21 * *y) / l22;
+        }
     }
 }
 
@@ -227,17 +296,19 @@ pub(crate) enum Unformed {
 
 /// The reduced system of one linearisation at one damping value.
 pub(crate) struct Operator<'a> {
-    layout: &'a Layout,
-    normal: &'a Normal,
+    pub layout: &'a Layout,
+    pub normal: &'a Normal,
     nodes: &'a Nodes,
     /// The damping added to each reduced unknown (`λ` times its damping diagonal; zero
     /// undamped).
-    damp: Vec<f64>,
+    pub damp: Vec<f64>,
     /// Per point: the factor of its damped block (`None`: no observation).
-    factors: Vec<Option<Chol3>>,
+    pub factors: Vec<Option<Chol3>>,
     /// Per node: its diagonal block of `S` (row-major, full) and that block's factor.
     pub diagonal: Vec<Vec<f64>>,
     factor: Vec<Vec<f64>>,
+    /// The two-level preconditioner ([`Self::strengthen`]); `None`: block Jacobi.
+    strong: Option<Preconditioner<'a>>,
 }
 
 /// The damping of an operator: `lambda` times the damping diagonals of the reduced unknowns
@@ -275,7 +346,16 @@ impl<'a> Operator<'a> {
             .collect();
         let factors: Vec<Option<Chol3>> =
             factors.into_iter().collect::<Result<_, usize>>().map_err(Unformed::Point)?;
-        let mut op = Self { layout, normal, nodes, damp, factors, diagonal: Vec::new(), factor: Vec::new() };
+        let mut op = Self {
+            layout,
+            normal,
+            nodes,
+            damp,
+            factors,
+            diagonal: Vec::new(),
+            factor: Vec::new(),
+            strong: None,
+        };
         op.diagonal = op.diagonal_blocks();
         let factored: Vec<Option<Vec<f64>>> = op
             .diagonal
@@ -292,6 +372,20 @@ impl<'a> Operator<'a> {
         }
         op.factor = factor;
         Ok(op)
+    }
+
+    /// Gives the operator its two-level preconditioner ([`crate::precond`]), with `cameras_only`
+    /// the one of its camera block alone (then only [`Self::apply_cameras`] is solved with it);
+    /// block Jacobi stays where it does not factor.
+    pub(crate) fn strengthen(&mut self, problem: &Problem, cameras_only: bool) {
+        let plan = self.nodes.plan.get_or_init(|| Plan::new(self.layout, self.nodes));
+        self.strong = Preconditioner::new(plan, self, problem, cameras_only);
+    }
+
+    /// `λ` with `D⁻¹ ⪯ λ M⁻¹` for the two-level preconditioner `M` of the system it was made for
+    /// ([`Preconditioner::bound`]); `None` with block Jacobi.
+    pub(crate) fn strong_bound(&self) -> Option<f64> {
+        self.strong.as_ref().map(|s| s.bound)
     }
 
     /// The diagonal block of each node of `S`: its block of `U` with the damping, less
@@ -331,19 +425,10 @@ impl<'a> Operator<'a> {
         }
         for (n, (o, s)) in out.iter_mut().zip(&sums).enumerate() {
             let w = nodes.width[n];
-            let own = match nodes.node[n] {
-                Node::Camera(j) => {
-                    let m = &normal.cam[j];
-                    (0..w * w).map(|k| m[(k / w, k % w)]).collect::<Vec<f64>>()
-                }
-                Node::Sensor(s) => {
-                    let m = &normal.sensor[s];
-                    (0..w * w).map(|k| m[(k / w, k % w)]).collect()
-                }
-            };
+            let own = nodes.own_block(normal, n);
             for r in 0..w {
                 for q in 0..=r {
-                    let v = own[r * w + q] - s[r * w + q];
+                    let v = own(r, q) - s[r * w + q];
                     o[r * w + q] = v;
                     o[q * w + r] = v;
                 }
@@ -527,10 +612,13 @@ impl<'a> Operator<'a> {
         u
     }
 
-    /// `z = M⁻¹ r` with the block-Jacobi preconditioner (camera nodes only when
-    /// `cameras_only`; the other entries zero).
+    /// `z = M⁻¹ r` with the two-level preconditioner, or block Jacobi without it (camera nodes
+    /// only when `cameras_only`; the other entries zero).
     pub(crate) fn precondition(&self, r: &[f64], z: &mut [f64], cameras_only: bool) {
         let nodes = self.nodes;
+        if let Some(strong) = &self.strong {
+            return strong.apply(nodes, r, z, cameras_only);
+        }
         for v in z.iter_mut() {
             *v = 0.0;
         }

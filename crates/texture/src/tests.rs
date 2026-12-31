@@ -7,6 +7,7 @@ use parallaxcraft_visibility::rays::Mirror;
 
 use crate::colour::{ColourError, ColourSource, Observed, Rays};
 use crate::gpu::{CHECKER, Paint, Scene, level_shots, scene, scene_of};
+use crate::index::fins;
 
 /// The known scene from one camera straight ahead. The front vertices come out red, the seen
 /// back vertices blue with no red bled in at the silhouette (also through the gap between the
@@ -34,6 +35,19 @@ fn check_known_scene(s: &Scene, seen: &Observed) {
             assert!(c.is_none(), "back vertex {v} at {:?} is hidden", p[v]);
         }
     }
+}
+
+/// The fins of a large surface are made from its edges in ranges of the vertices (pxc-vy2k): the
+/// same fins in the same order as from all of them at once, two at each of the 4 × 10 + 4 × 20
+/// open edges. Their numbers are those of the index, and so of a kept tree of it.
+#[test]
+fn the_fins_do_not_depend_on_the_ranges() -> Result<(), String> {
+    let s = scene(&[([0.0, 0.0, -5.0], [0.0; 3])])?;
+    let (positions, faces) = s.hiding.surface();
+    let whole = fins(positions, faces, 0.1, 1);
+    assert_eq!(whole.1.len(), 2 * (4 * 10 + 4 * 20));
+    assert_eq!(fins(positions, faces, 0.1, 7), whole);
+    Ok(())
 }
 
 /// The known scene on the CPU path, and on the device path with the kernel's `f32` mirror in
@@ -131,9 +145,10 @@ fn twelve_cameras() -> Result<Scene, String> {
 }
 
 /// The finish: a vertex that no image saw takes the mean in linear light of its observed
-/// neighbours along edges, else the neutral grey (pxc-pi5n keeps neighbour lists for those
-/// vertices only); a fan whose centre no image saw and a lone triangle none saw, and the
-/// unobserved share of the area (a third of a face per unobserved corner).
+/// neighbours along edges, else the neutral grey (the neighbours of all those vertices are in
+/// one list, pxc-29kb); a fan whose centre no image saw, a corner none saw beside it with other
+/// neighbours, a lone triangle none saw, and the unobserved share of the area (a third of a face
+/// per unobserved corner).
 #[test]
 fn unobserved_vertices_take_the_mean_of_their_observed_neighbours() {
     use crate::colour::{NEUTRAL, finish, to_linear, to_srgb};
@@ -145,20 +160,19 @@ fn unobserved_vertices_take_the_mean_of_their_observed_neighbours() {
         [5.0, 5.0, 0.0],
         [6.0, 5.0, 0.0],
         [5.0, 6.0, 0.0],
+        [1.0, 1.0, 0.0],
     ];
-    let faces = [[0, 1, 2], [0, 2, 3], [4, 5, 6]];
+    let faces = [[0, 1, 2], [0, 2, 3], [4, 5, 6], [1, 7, 2]];
     let (red, blue, green) = ([200, 10, 10], [10, 10, 200], [10, 200, 10]);
-    let stored = [None, Some(red), Some(blue), Some(green), None, None, None];
+    let stored = [None, Some(red), Some(blue), Some(green), None, None, None, None];
     let done = finish(&positions, &faces, &stored);
-    let mean =
-        to_srgb([0, 1, 2].map(|c| [red, blue, green].iter().map(|s| to_linear(*s)[c]).sum::<f64>() / 3.0));
-    assert_eq!(done.colours, vec![mean, red, blue, green, NEUTRAL, NEUTRAL, NEUTRAL]);
-    assert_eq!(done.observed, vec![false, true, true, true, false, false, false]);
-    assert!(
-        (done.not_observed_area - (1.0 / 6.0 + 1.0 / 6.0 + 0.5)).abs() < 1e-12,
-        "{}",
-        done.not_observed_area
-    );
+    let mean = |of: &[[u8; 3]]| {
+        to_srgb([0, 1, 2].map(|c| of.iter().map(|s| to_linear(*s)[c]).sum::<f64>() / of.len() as f64))
+    };
+    let (fan, corner) = (mean(&[red, blue, green]), mean(&[red, blue]));
+    assert_eq!(done.colours, vec![fan, red, blue, green, NEUTRAL, NEUTRAL, NEUTRAL, corner]);
+    assert_eq!(done.observed, vec![false, true, true, true, false, false, false, false]);
+    assert!((done.not_observed_area - (3.0 / 6.0 + 0.5)).abs() < 1e-12, "{}", done.not_observed_area);
 }
 
 /// pxc-crrd: the images are summed as they finish, in image order, a few ahead of the sums: the
@@ -399,6 +413,59 @@ fn the_tap_path_gives_the_colours_of_the_cpu() -> Result<(), String> {
     let cpu = s.observe(Rays::Cpu).map_err(|e| format!("{e:?}"))?;
     assert!(cpu.levels.len() > 2, "{:?}", cpu.levels);
     assert_eq!(s.observe(Rays::Taps(&taps)).map_err(|e| format!("{e:?}"))?, cpu);
+    Ok(())
+}
+
+/// The taps of a device that another task holds at every second batch.
+struct SometimesHeld {
+    taps: crate::taps::MirrorTaps,
+    batches: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::taps::Taps for SometimesHeld {
+    fn rays(&self) -> &dyn parallaxcraft_visibility::rays::RayService {
+        self.taps.rays()
+    }
+    fn tables(&self, cameras: &[Camera]) -> Result<Vec<Option<usize>>, parallaxcraft_gpu::GpuError> {
+        self.taps.tables(cameras)
+    }
+    fn table_size(&self, table: usize) -> (u32, u32) {
+        self.taps.table_size(table)
+    }
+    fn most_vertices(&self) -> usize {
+        self.taps.most_vertices()
+    }
+    fn batch(
+        &self,
+        image: &crate::taps::TapImage,
+        segments: &[parallaxcraft_visibility::rays::Segment],
+        vertices: &[crate::taps::TapVertex],
+        words: &mut Vec<u32>,
+        listed: &mut Vec<(u32, [u32; parallaxcraft_visibility::rays::FIRST_WORDS])>,
+    ) -> Result<(), parallaxcraft_gpu::GpuError> {
+        if self.batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 2 == 0 {
+            words.extend(vertices.iter().map(crate::taps::undecided_word));
+            return Ok(());
+        }
+        self.taps.batch(image, segments, vertices, words, listed)
+    }
+    fn decided_on_cpu(&self, n: u64) {
+        self.taps.decided_on_cpu(n);
+    }
+}
+
+/// pxc-b8p8: a batch that finds the device held by another task is the CPU's: the same colours and
+/// the same count of ray tests, at every level and in photos whose edge texels have no ray.
+#[test]
+fn a_tap_batch_without_the_device_gives_the_same_colours() -> Result<(), String> {
+    for s in [twelve_cameras()?, scene_of(&level_shots()?, Paint::Checker(CHECKER))?] {
+        let taps = crate::taps::MirrorTaps::new(s.hiding.index(), s.hiding.first_fin())
+            .map_err(|e| e.to_string())?;
+        let held = SometimesHeld { taps, batches: std::sync::atomic::AtomicUsize::new(0) };
+        let cpu = s.observe(Rays::Cpu).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(s.observe(Rays::Taps(&held)).map_err(|e| format!("{e:?}"))?, cpu);
+        assert!(held.batches.into_inner() > 1);
+    }
     Ok(())
 }
 

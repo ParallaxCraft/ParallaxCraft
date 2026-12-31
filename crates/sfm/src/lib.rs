@@ -48,8 +48,10 @@
 
 pub mod again;
 pub mod attach;
+pub mod clusters;
 pub mod continued;
 pub mod end;
+pub mod evidence;
 pub mod extend;
 pub mod global;
 pub mod grow;
@@ -79,12 +81,12 @@ pub use grow::{
 };
 pub use input::{
     BaseCamera, BaseComponentIn, BaseIn, BasePoint, ImageIn, LinkIn, LinkMatch, ObsIn, PairIn, SensorIn,
-    SensorStart, SfmInput, SupportKind, TrackIn, WaitMatch, WaitingIn,
+    SensorStart, SfmInput, SupportKind, TrackImages, TrackIn, TrackSlice, WaitMatch, WaitingIn,
 };
 pub use link::{Joined, LinkRecord};
 pub use merge::MergeRecord;
 pub use model::{Ctx, Point, Recon};
-pub use parallaxcraft_ba::ReducedMethod;
+pub use parallaxcraft_ba::{CameraGraph, ReducedMethod};
 pub use params::{Engine, GlobalParams, LinkParams, Params};
 pub use partition::{Partition, SubModel};
 
@@ -363,13 +365,8 @@ impl ReconRecord {
     /// calibration has no valid region); the starts before it are apart ([`ReconRecord::parts`]).
     pub fn recon(&self, input: &SfmInput) -> Option<Recon> {
         let reference = self.reference?;
-        let mut cameras = BTreeMap::new();
-        for (s, terms) in &self.sensors {
-            let sensor = input.sensors.get(*s)?;
-            cameras.insert(*s, Camera::new(sensor.model, sensor.width, sensor.height, *terms).ok()?);
-        }
         Some(Recon {
-            cameras,
+            cameras: self.cameras(input)?,
             poses: self.poses.iter().copied().collect(),
             component_of: self.poses.iter().map(|(i, _)| (*i, 0)).collect(),
             references: vec![reference],
@@ -390,6 +387,24 @@ impl ReconRecord {
             principal: Recon::principal_from(&self.principal),
             focal: Recon::focal_from(&self.focal),
         })
+    }
+
+    /// The calibrations of the state that [`ReconRecord::recon`] gives (`None` as there).
+    pub(crate) fn cameras(&self, input: &SfmInput) -> Option<BTreeMap<usize, Camera>> {
+        self.reference?;
+        self.sensors
+            .iter()
+            .map(|(s, terms)| {
+                let sensor = input.sensors.get(*s)?;
+                Some((*s, Camera::new(sensor.model, sensor.width, sensor.height, *terms).ok()?))
+            })
+            .collect()
+    }
+
+    /// What tells the part from the others in the seed of a trial of an image on it: its lowest
+    /// oriented image, which does not depend on the parts beside it in the task ([`clusters`]).
+    pub(crate) fn seed(&self) -> u64 {
+        self.poses.iter().map(|(i, _)| u64::from(*i)).min().unwrap_or(u64::MAX)
     }
 }
 
@@ -431,15 +446,18 @@ pub fn partitions(
     components: &[BTreeSet<u32>],
     params: &Params,
 ) -> Vec<partition::Partition> {
+    // The global engine has no partition into sub-models (sparse §5.5).
+    let cut = |c: &BTreeSet<u32>| {
+        params.submodel_size > 0
+            && params.global.engine != Engine::Global
+            && partition::own_images(input, c).len() > params.submodel_size
+    };
+    let tracks = if components.iter().any(cut) { TrackImages::of(input) } else { TrackImages::default() };
     components
         .iter()
         .map(|c| {
-            // The global engine has no partition into sub-models (sparse §5.5).
-            if params.submodel_size > 0
-                && params.global.engine != Engine::Global
-                && partition::own_images(input, c).len() > params.submodel_size
-            {
-                partition::partition(input, c, params.submodel_size, &params.partition)
+            if cut(c) {
+                partition::partition(input, &tracks, c, params.submodel_size, &params.partition)
             } else {
                 partition::Partition {
                     submodels: vec![partition::SubModel {
@@ -501,12 +519,12 @@ pub fn merges(partitions: &[partition::Partition], params: &Params) -> bool {
 }
 
 /// The parts of the sub-models' reconstructions, merged ([`merge::merge`]; the review mode: kept
-/// apart, with one held calibration, [`merge::hold_calibration`]). `records` are the
-/// reconstructions of the sub-models of `partitions`, in their order.
-pub fn merge_parts(
+/// apart, each with its own calibration, [`clusters`]). `records` are the reconstructions of the
+/// sub-models of `partitions`, in their order.
+pub fn merge_parts<'a>(
     input: &SfmInput,
     params: &Params,
-    partitions: &[partition::Partition],
+    partitions: impl IntoIterator<Item = &'a partition::Partition>,
     records: &[ReconRecord],
 ) -> (Vec<ReconRecord>, merge::MergeRecord) {
     let mut parts = Vec::new();
@@ -517,75 +535,128 @@ pub fn merge_parts(
             submodel.push(u);
         }
     }
+    let sources = merge::Sources { submodel: &submodel, primary: &primary_submodels(partitions) };
+    merge::merge(input, params, &parts, sources, params.global_adjustment)
+}
+
+/// The sub-model that holds each image as its own, numbered over all of `partitions`.
+fn primary_submodels<'a>(
+    partitions: impl IntoIterator<Item = &'a partition::Partition>,
+) -> BTreeMap<u32, usize> {
     let mut primary = BTreeMap::new();
     let mut first = 0usize;
     for p in partitions {
-        for (i, k) in p.primary() {
-            primary.insert(i, first + k);
-        }
+        primary.extend(p.primary().into_iter().map(|(i, k)| (i, first + k)));
         first += p.submodels.len();
     }
-    let sources = merge::Sources { submodel: &submodel, primary: &primary };
-    let (mut out, record) = merge::merge(input, params, &parts, sources, params.global_adjustment);
-    if !params.global_adjustment {
-        merge::hold_calibration(input, params, &mut out);
-    }
-    (out, record)
+    primary
 }
 
-/// The adjustment groups of parts that are each a component: in the review mode each part alone
-/// (its calibration held, it shares no free term), else by [`adjustment_groups`].
-pub fn part_groups(input: &SfmInput, params: &Params, parts: &[ReconRecord]) -> Vec<Vec<usize>> {
+/// The adjustment groups of parts (their images) that are each a component: in the review mode
+/// each part alone (its calibration held, it shares no free term), else by
+/// [`adjustment_groups`].
+pub fn part_groups(input: &SfmInput, params: &Params, parts: &[BTreeSet<u32>]) -> Vec<Vec<usize>> {
     if !params.global_adjustment {
         return (0..parts.len()).map(|k| vec![k]).collect();
     }
-    let sets: Vec<BTreeSet<u32>> = parts.iter().map(|p| p.images.iter().copied().collect()).collect();
-    adjustment_groups(input, &sets)
+    adjustment_groups(input, parts)
 }
 
 /// The track extension with known poses after the end sequence of a group (plans/fv/sparse.md
 /// §5.5 "Track extension with known poses"): the tracks of `input` extended by the published
-/// components of `result` ([`extend::extend`]), then the end sequence again from these
-/// components on the extended tracks. `None` when the extension added nothing, or when the end
-/// sequence after it did not publish every image that `result` published (then `result`
-/// stands). Also the record of the extension. `keep`: the end sequence holds a continued input's
-/// base ([`Ctx::without_base`] when not).
+/// components of `result`, grown or not ([`extend::extend`]), then the end sequence again from
+/// them ([`adjust_after_end`]). `None` when nothing was added, or when `result` stands. Also
+/// the record of the extension. `keep`: the end sequence holds a continued input's base
+/// ([`Ctx::without_base`] when not).
 pub fn extend_after_end(
     input: &SfmInput,
     params: &Params,
     result: &GroupResult,
-    keys: &dyn extend::KeySource,
+    after: &AfterEnd,
+    keys: Option<&dyn extend::KeySource>,
     keep: bool,
-) -> Result<(Option<GroupResult>, extend::ExtendRecord), String> {
+) -> Result<(Option<(GroupResult, bool)>, extend::ExtendRecord), String> {
     if result.failure.is_some() || result.components.is_empty() {
         return Ok((None, extend::ExtendRecord::default()));
     }
-    let records = published_records(result);
-    let (extended, record) = extend::extend(input, params, &records, keys)?;
-    let Some(extended) = extended else { return Ok((None, record)) };
-    Ok((adjust_after_end(&extended, params, result, keep), record))
+    let (extended, record) = match keys {
+        Some(keys) => extend::extend(input, params, &after.records, keys)?,
+        None => (None, extend::ExtendRecord::default()),
+    };
+    let changed = extended.is_some();
+    let input = extended.as_ref().unwrap_or(input);
+    Ok((adjust_after_end(input, params, result, after, changed, keep), record))
 }
 
-/// The end sequence again from the published components of `result`, on `input`: the input of
-/// the end sequence with tracks extended or added after it (the track extension, the verification
-/// again after a calibration change, [`again`]). The new result is kept only when it publishes and
-/// orients no fewer images; else `None`, and the first result stands.
+/// The published components of an end sequence as the parts that the steps after it start from
+/// ([`published_records`]), grown on images that it left without a pose ([`grow_after_end`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AfterEnd {
+    pub records: Vec<ReconRecord>,
+    /// The images that the growth gave a pose.
+    pub posed: BTreeSet<u32>,
+}
+
+/// The published components of `result`, grown on `left`, the images of its group that have no
+/// pose ([`merge::grow_parts`]): for a group of merged sub-models. An image that the cut left
+/// without its support has it again in the merged model, and a weakly joined one passes its pose
+/// checks only once that model is adjusted.
+pub fn grow_after_end(
+    input: &SfmInput,
+    params: &Params,
+    result: &GroupResult,
+    left: BTreeSet<u32>,
+    keep: bool,
+) -> AfterEnd {
+    let mut records = published_records(result);
+    if result.failure.is_some() || left.is_empty() {
+        return AfterEnd { records, posed: BTreeSet::new() };
+    }
+    let ctx = if keep { Ctx::new(input, params) } else { Ctx::new(input, params).without_base() };
+    let (posed, _) = merge::grow_parts(&ctx, &mut records, left);
+    AfterEnd { records, posed }
+}
+
+/// The images of a group of merged sub-models that have no pose after its end sequence: those
+/// that its parts (`starts`) had none for, and those that the end sequence removed.
+pub fn left_after_end(starts: &[ReconRecord], result: &GroupResult) -> BTreeSet<u32> {
+    let before = starts.iter().flat_map(|r| r.not_oriented.iter().map(|(i, _)| *i));
+    before.chain(result.not_oriented.keys().copied()).collect()
+}
+
+/// The end sequence again from the published components of `result` (`after`), when they grew or
+/// `changed` says that `input` has tracks extended or added after it (the track extension, the
+/// verification again after a calibration change, [`again`]). The new result is kept only when it
+/// publishes and orients no fewer images. When the grown components do not, the published ones
+/// alone are tried on the changed input. Gives the kept result and whether it is the grown one;
+/// `None`: `result` stands.
 pub fn adjust_after_end(
     input: &SfmInput,
     params: &Params,
     result: &GroupResult,
+    after: &AfterEnd,
+    changed: bool,
     keep: bool,
-) -> Option<GroupResult> {
+) -> Option<(GroupResult, bool)> {
     if result.failure.is_some() || result.components.is_empty() {
         return None;
     }
-    let records = published_records(result);
     let ctx = if keep { Ctx::new(input, params) } else { Ctx::new(input, params).without_base() };
-    let parts: Vec<Recon> = records.iter().filter_map(|r| r.recon(input)).collect();
-    let again = adjust_group(&ctx, &parts);
     let posed = |g: &GroupResult| g.components.iter().map(|c| c.images.len()).sum::<usize>();
-    let kept = again.failure.is_none() && posed(&again) >= posed(result);
-    kept.then_some(again)
+    let run = |records: &[ReconRecord]| {
+        let parts: Vec<Recon> = records.iter().filter_map(|r| r.recon(input)).collect();
+        let again = adjust_group(&ctx, &parts);
+        (again.failure.is_none() && posed(&again) >= posed(result)).then_some(again)
+    };
+    let grown = !after.posed.is_empty();
+    if grown && let Some(again) = run(&after.records) {
+        return Some((again, true));
+    }
+    if !changed {
+        return None;
+    }
+    let again = if grown { run(&published_records(result)) } else { run(&after.records) };
+    again.map(|r| (r, false))
 }
 
 /// Runs plan, reconstruction, and adjustment in one call, without the track extension (it reads
@@ -625,23 +696,14 @@ pub fn orient_with_keys(
         .enumerate()
         .map(|(u, imgs)| ReconRecord::of(imgs, &grow::reconstruct(&ctx, imgs, component_seed(seed, u))))
         .collect();
-    let merged = merges(&partitions, params).then(|| merge_parts(input, params, &partitions, &records));
-    let all: Vec<ReconRecord> = match &merged {
-        Some((parts, _)) => parts.clone(),
-        None => records.iter().flat_map(ReconRecord::parts).collect(),
-    };
     // The review mode decides no link: a join would make one component of sub-models adjusted
     // apart.
-    let links = if params.global_adjustment {
-        link::decide_with(input, params, &all, keep)
-    } else {
-        let n = all.len() as u32;
-        Joined {
-            record: LinkRecord { round: 1, parts_in: n, parts_out: n, ..Default::default() },
-            joined: None,
-        }
-    };
-    for (image, why) in attach::reasons(input, &links.record.attached) {
+    let clusters = clusters::clusters(input, &TrackImages::of(input));
+    let images: Vec<Vec<u32>> = units.iter().map(|u| u.iter().copied().collect()).collect();
+    let cut: &[partition::Partition] = if merges(&partitions, params) { &partitions } else { &[] };
+    let chains = clusters::Units { images: &images, partitions: cut };
+    let linked = clusters::link_in_memory(input, params, &clusters, chains, &records, keep);
+    for (image, why) in attach::reasons(input, &linked.record.attached) {
         match why {
             None => not_oriented.remove(&image),
             Some(why) => not_oriented.insert(image, why),
@@ -652,7 +714,8 @@ pub fn orient_with_keys(
     // component of its own.
     type Groups = Vec<(Vec<usize>, Vec<ReconRecord>)>;
     let groups_of = |input: &SfmInput, parts: &[ReconRecord]| -> Groups {
-        part_groups(input, params, parts)
+        let sets: Vec<BTreeSet<u32>> = parts.iter().map(|p| p.images.iter().copied().collect()).collect();
+        part_groups(input, params, &sets)
             .into_iter()
             .map(|g| {
                 let starts = g.iter().map(|&c| parts[c].clone()).collect();
@@ -660,8 +723,12 @@ pub fn orient_with_keys(
             })
             .collect()
     };
-    let (input, groups_of): (&SfmInput, Groups) = match (&links.joined, &merged) {
-        (None, None) => (
+    let (input, groups_of): (&SfmInput, Groups) = match (linked.joined.as_ref(), &linked.parts) {
+        (joined, Some(parts)) => {
+            let input = joined.unwrap_or(input);
+            (input, groups_of(input, parts))
+        }
+        (_, None) => (
             input,
             adjustment_groups(input, &components)
                 .into_iter()
@@ -671,8 +738,6 @@ pub fn orient_with_keys(
                 })
                 .collect(),
         ),
-        (None, Some((parts, _))) => (input, groups_of(input, parts)),
-        (Some((rebuilt, parts)), _) => (rebuilt, groups_of(rebuilt, parts)),
     };
     let ctx = if keep { Ctx::new(input, params) } else { Ctx::new(input, params).without_base() };
     let mut groups = Vec::new();
@@ -686,11 +751,19 @@ pub fn orient_with_keys(
             continue;
         }
         let mut result = adjust_group(&ctx, &parts);
-        if let Some(keys) = keys {
-            let (again, record) = extend_after_end(input, params, &result, keys, keep)?;
-            if let Some(again) = again {
-                result = again;
+        let left = match &linked.merge {
+            Some(_) if params.global_adjustment => left_after_end(&starts, &result),
+            _ => BTreeSet::new(),
+        };
+        let after = grow_after_end(input, params, &result, left, keep);
+        let (again, record) = extend_after_end(input, params, &result, &after, keys, keep)?;
+        if let Some((again, grown)) = again {
+            if grown {
+                not_oriented.retain(|i, _| !after.posed.contains(i));
             }
+            result = again;
+        }
+        if keys.is_some() {
             let total = extension.get_or_insert_with(extend::ExtendRecord::default);
             total.add(&record);
         }
@@ -703,8 +776,8 @@ pub fn orient_with_keys(
         components,
         partitions,
         records,
-        merge: merged.map(|(_, r)| r),
-        links,
+        merge: linked.merge,
+        links: Joined { record: linked.record, joined: linked.joined.zip(linked.parts) },
         extension,
         groups,
         not_oriented,

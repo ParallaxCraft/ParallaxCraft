@@ -512,8 +512,9 @@ fn mix(z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// The priority of a point: a hash of its stored bytes.
-fn priority(p: &Point) -> u64 {
+/// The priority of a point: a hash of its stored bytes. A node holds its points as the cloud's
+/// blocks do, so it also names a point in every node that holds it.
+pub fn priority(p: &Point) -> u64 {
     let n = p.normal.map(f32::to_bits);
     let c = p.colour.map_or(1 << 24, |c| u32::from(c[0]) | u32::from(c[1]) << 8 | u32::from(c[2]) << 16);
     let words = [

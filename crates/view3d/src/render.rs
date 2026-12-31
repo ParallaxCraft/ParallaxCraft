@@ -185,10 +185,9 @@ pub struct VertexBytes {
     pub triangles: Vec<u8>,
 }
 
-/// The anchor of layers: their first vertex, or the origin when they have none.
+/// The anchor of layers: that of the first with one ([`Layer::anchor`]), or the origin.
 pub fn anchor_of(layers: &[&dyn Layer]) -> [f64; 3] {
-    let mut vertices = layers.iter().flat_map(|l| l.geometry()).flat_map(|g| &g.vertices);
-    vertices.next().map_or([0.0; 3], |v| v.position)
+    layers.iter().find_map(|l| l.anchor()).unwrap_or_default()
 }
 
 /// Appends the whole primitives of `g` to `bytes` as offsets from `anchor` (the subtraction in
@@ -298,13 +297,9 @@ impl DrawList {
 /// The bytes of a batch by its key, none when the renderer holds it ([`draw_list`]).
 pub type BytesOf<'a> = dyn FnMut(u64, &Geometry) -> Option<Arc<Vec<u8>>> + 'a;
 
-/// The anchor of a view: the first vertex of its product layers, else of its small geometry.
+/// The anchor of a view: that of its product layers, else of its small geometry.
 pub fn view_anchor(products: &[&dyn Layer], small: &[&dyn Layer]) -> [f64; 3] {
-    if products.iter().any(|l| l.geometry().iter().any(|g| !g.vertices.is_empty())) {
-        anchor_of(products)
-    } else {
-        anchor_of(small)
-    }
+    products.iter().chain(small).find_map(|l| l.anchor()).unwrap_or_default()
 }
 
 /// The draw list of `products` (product layers, held batch by batch) at `anchor`

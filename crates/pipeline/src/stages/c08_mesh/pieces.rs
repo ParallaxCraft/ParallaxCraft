@@ -17,10 +17,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use parallaxcraft_artifact::surface::{CandidatePiece, CandidatePieces, Candidates, CandidatesHeader};
-use parallaxcraft_meshproc::Carried;
+use parallaxcraft_meshproc::{Carried, VertexStates};
 use parallaxcraft_store::ArtifactStore;
 use parallaxcraft_surface::pieces::{self, Checker, Gatherer, Reduced, Refused, Selector};
 use parallaxcraft_surface::select::{CONTAINMENT_TOLERANCE, join, work_volume};
@@ -31,7 +32,7 @@ use super::blocks::{PARAM_SLOTS, read_container, reservation, slots, write_conta
 use super::{
     PARAM_DETAIL, PARAM_MEMORY, PARAM_THRESHOLD, SELECT_KIND_VERSION, STAT_DETAIL_FACES,
     STAT_DETAIL_SOURCE_FACES, STAT_SELECT_US, candidates_header, count_us, detail_tolerance,
-    effective_threshold, kind_info, put, read_candidates, unpacked, wrong_input,
+    effective_threshold, kind_info, put, put_surface, read_candidates, unpacked, wrong_input,
 };
 use crate::stage::{PlannedTask, StageError, StageInputs};
 use crate::task::{KindInfo, TaskEnv, TaskFailure, TaskInput, TaskKind};
@@ -45,26 +46,37 @@ pub(super) const PARAM_SELECT_BUDGET: &str = "select_budget";
 // The memory model of the kinds (bytes per four unpacked bytes): a base, and per byte of the
 // piece (the check: the piece, its kept faces and their sides; the piece: the piece, its selected
 // surface and the reduction's state), of the largest neighbour (one is read at a time), and of the
-// reduced pieces (the gather: the pieces added one at a time, the joined surface and its state,
-// the reduction, the topology). pxc-hxps, gopro-415 in fresh CPU runners, pieces and neighbours
-// of 0.31 GiB: the check peaked 1.10-1.12 GiB, the piece 1.83; of 0.62 GiB: 2.15-2.26 and
-// 3.59-3.62 (a line through both meets zero near no base: 3.65 and 5.8 a byte of piece and
-// neighbour, where a 0.5 GiB base and 2.25 and 4.75 left the larger under); the gather 3.41 and
-// 3.32 over 0.95 and 0.94 GiB of reduced pieces, and 1.95 over 0.95 once its reduction took the
-// joined surface and its state instead of copying them (pxc-pi5n: same output, the peak now in
-// the encode, the reduction 1.65). The check has no more base than its runner's
-// own (it is 3.6 a byte of piece through both: on the common base, 0.84 of its declaration at the
-// 0.31 GiB pieces of a 6 GiB node, 0.91 at 0.62; on its own, 0.91 and 0.95).
+// reduced pieces (the gather: the pieces added one at a time, the joined surface, the states of
+// one group of the reduction's tiles, the topology; and per thread one tile of the reduction with
+// what the allocator keeps for that thread). pxc-hxps, gopro-415 in fresh CPU runners, pieces and
+// neighbours of 0.31 GiB: the check peaked 1.10-1.12 GiB, the piece 1.83; of 0.62 GiB: 2.15-2.26
+// and 3.59-3.62 (a line through both meets zero near no base: 3.65 and 5.8 a byte of piece and
+// neighbour, where a 0.5 GiB base and 2.25 and 4.75 left the larger under). The check has no more
+// base than its runner's own (it is 3.6 a byte of piece through both: on the common base, 0.84 of
+// its declaration at the 0.31 GiB pieces of a 6 GiB node, 0.91 at 0.62; on its own, 0.91 and
+// 0.95). The gather over 0.95 GiB of reduced pieces: 3.41 at first; 1.95 once its reduction took
+// the joined surface and its state instead of copying them (pxc-pi5n); 1.10 on 8 threads and 1.21
+// on 16, with a runner's allocator settings, once the states stayed in the pieces, read for one
+// group of tiles at a time (pxc-vy2k, 1.31 declared); and 0.87 to 0.91 on 8 threads, 1.00 to 1.06
+// on 16 and 1.25 to 1.31 on 32 once each layer was coded and written before the next was made
+// (pxc-29kb). Its peak is then in the reduction, 0.69 a byte of the pieces in the surface's own
+// arrays, and 0.99, 1.15 and 1.46 are declared.
 const BASE: u64 = 128 << 20;
 const CHECK_BASE: u64 = 32 << 20;
 const CHECK_PER_FOUR_BYTES: u64 = 11;
 const PIECE_PER_FOUR_BYTES: u64 = 20;
 const NEIGHBOUR_PER_FOUR_BYTES: u64 = 4;
-const GATHER_PER_FOUR_BYTES: u64 = 9;
+const GATHER_PER_FOUR_BYTES: u64 = 3;
+const GATHER_PER_THREAD: u64 = 20 << 20;
 
 /// `per` bytes for every four of `bytes`.
 fn quarters(per: u64, bytes: u64) -> u64 {
     per * bytes / 4
+}
+
+/// The memory of the gather of `bytes` of reduced pieces on a node: it gets up to all its slots.
+fn gather_memory(bytes: u64, node: &Resources) -> u64 {
+    BASE + GATHER_PER_THREAD * u64::from(node.cpu.max(1)) + quarters(GATHER_PER_FOUR_BYTES, bytes)
 }
 
 /// The bytes of a piece's candidates for a node whose one task may hold `budget`: a piece task
@@ -219,8 +231,21 @@ fn read_refused(store: &dyn ArtifactStore, name: &ContentHash) -> Result<Refused
     Ok(Refused { keys, area: h.area })
 }
 
+/// The version of `c08.piece` and `c08.gather`: 8 since a reduced piece stores its vertices'
+/// states in blocks (pxc-vy2k; the surfaces are the same). `c08.check` has the selection's.
+const PIECE_KIND_VERSION: u32 = 8;
+/// The chunk of the first [`STATE_BLOCK`] vertices' states in a `c08.reduced` artifact; those of
+/// the next block follow it.
+const STATE_CHUNKS: u32 = 100;
+/// The vertices of one chunk of states (5.5 MB): the gather reads the states of a part of space at
+/// a time, so a read's bytes are those of the blocks it needs, not of the piece.
+const STATE_BLOCK: usize = 1 << 16;
+/// The bytes of a vertex's state: the quadric's ten terms and the area weight.
+const STATE_BYTES: usize = 88;
+
 /// The header of a `c08.reduced` artifact; its chunks: 10 the identities, 11 the positions, 12
-/// the supports, 13 the quadrics (ten terms), 14 the area weights, 15 the fan marks, 16 the faces.
+/// the supports, 13 the fan marks, 14 the faces, and from [`STATE_CHUNKS`] on the states of the
+/// vertices, a chunk for each block of them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReducedHeader {
@@ -252,55 +277,96 @@ fn write_reduced(env: &dyn TaskEnv, r: &Reduced) -> Result<ContentHash, TaskFail
         collapses: r.collapses,
     };
     let flat = |v: &[f64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-    write_container(
-        env,
-        REDUCED_KIND,
-        &header,
-        vec![
-            (10, n, r.identities.iter().flat_map(|v| v.to_le_bytes()).collect(), [8, 2]),
-            (11, n, flat(r.positions.as_flattened()), [8, 3]),
-            (12, n, r.support.iter().flat_map(|v| v.to_le_bytes()).collect(), [4, 1]),
-            (13, n, flat(r.carried.quadric.as_flattened()), [8, 10]),
-            (14, n, flat(&r.carried.weight), [8, 1]),
-            (15, n, r.carried.fan.iter().map(|f| u8::from(*f)).collect(), [1, 1]),
-            (
-                16,
-                r.faces.len() as u64,
-                r.faces.iter().flatten().flat_map(|v| v.to_le_bytes()).collect(),
-                [4, 3],
-            ),
-        ],
-    )
+    let mut chunks = vec![
+        (10, n, r.identities.iter().flat_map(|v| v.to_le_bytes()).collect(), [8, 2]),
+        (11, n, flat(r.positions.as_flattened()), [8, 3]),
+        (12, n, r.support.iter().flat_map(|v| v.to_le_bytes()).collect(), [4, 1]),
+        (13, n, r.carried.fan.iter().map(|f| u8::from(*f)).collect(), [1, 1]),
+        (14, r.faces.len() as u64, r.faces.iter().flatten().flat_map(|v| v.to_le_bytes()).collect(), [4, 3]),
+    ];
+    let blocks = r.carried.quadric.chunks(STATE_BLOCK).zip(r.carried.weight.chunks(STATE_BLOCK));
+    for (id, (quadrics, weights)) in (STATE_CHUNKS..).zip(blocks) {
+        let mut bytes = Vec::with_capacity(STATE_BYTES * quadrics.len());
+        for (q, w) in quadrics.iter().zip(weights) {
+            bytes.extend(q.iter().chain([w]).flat_map(|x| x.to_le_bytes()));
+        }
+        chunks.push((id, quadrics.len() as u64, bytes, [8, 11]));
+    }
+    write_container(env, REDUCED_KIND, &header, chunks)
 }
 
+/// A reduced piece without its vertices' quadrics and weights, which the gather reads as it needs
+/// them ([`PieceStates`]).
 fn read_reduced(store: &dyn ArtifactStore, name: &ContentHash) -> Result<Reduced, TaskFailure> {
-    let (h, c): (ReducedHeader, _) =
-        read_container(store, name, REDUCED_KIND, &[10, 11, 12, 13, 14, 15, 16])?;
+    let (h, c): (ReducedHeader, _) = read_container(store, name, REDUCED_KIND, &[10, 11, 12, 13, 14])?;
     let u32s = |b: &[u8]| b.as_chunks::<4>().0.iter().map(|x| u32::from_le_bytes(*x)).collect::<Vec<_>>();
     let r = Reduced {
         identities: c[0].as_chunks::<16>().0.iter().map(|b| u128::from_le_bytes(*b)).collect(),
         positions: f64s::<3>(&c[1]),
         support: u32s(&c[2]),
-        carried: Carried {
-            quadric: f64s::<10>(&c[3]),
-            weight: f64s::<1>(&c[4]).into_iter().map(|w| w[0]).collect(),
-            fan: c[5].iter().map(|f| *f != 0).collect(),
-        },
-        faces: u32s(&c[6]).as_chunks::<3>().0.to_vec(),
+        carried: Carried { fan: c[3].iter().map(|f| *f != 0).collect(), ..Carried::default() },
+        faces: u32s(&c[4]).as_chunks::<3>().0.to_vec(),
         source_faces: h.source_faces,
         refused_patches: h.refused_patches,
         refused_area: h.refused_area,
         collapses: h.collapses,
     };
     let n = r.identities.len();
-    if [r.positions.len(), r.support.len(), r.carried.len(), r.carried.weight.len(), r.carried.fan.len()]
-        .iter()
-        .any(|l| *l != n)
+    if [r.positions.len(), r.support.len(), r.carried.fan.len()].iter().any(|l| *l != n)
         || r.faces.iter().flatten().any(|v| *v as usize >= n)
     {
         return Err(wrong_input(format!("the reduced piece {name} has layers of other lengths")));
     }
     Ok(r)
+}
+
+/// The quadrics and weights of the reduced pieces' vertices, read from the store when the gather's
+/// reduction asks for them: a part for each block of each piece.
+struct PieceStates<'a> {
+    env: &'a dyn TaskEnv,
+    /// The piece and the chunk of each block, and its vertices.
+    blocks: Vec<(&'a ContentHash, u32, u32)>,
+    /// Why a block could not be read: the task ends with it.
+    failed: Mutex<Option<TaskFailure>>,
+}
+
+impl<'a> PieceStates<'a> {
+    /// The blocks of the next piece, of `vertices`.
+    fn add(&mut self, piece: &'a ContentHash, vertices: usize) {
+        let first = (0..vertices).step_by(STATE_BLOCK);
+        let of = |(id, v)| (piece, id, STATE_BLOCK.min(vertices - v) as u32);
+        self.blocks.extend((STATE_CHUNKS..).zip(first).map(of));
+    }
+
+    fn of_block(&self, part: usize, at: &[u32]) -> Result<Vec<([f64; 10], f64)>, TaskFailure> {
+        self.env.check_cancel()?;
+        let (name, chunk, _) = self.blocks[part];
+        let (_, c): (serde::de::IgnoredAny, _) =
+            read_container(self.env.store(), name, REDUCED_KIND, &[chunk])?;
+        let states = c[0].as_chunks::<STATE_BYTES>().0;
+        at.iter()
+            .map(|k| {
+                let [quadric @ .., weight] = states.get(*k as usize)?.as_chunks::<8>().0 else { return None };
+                let quadric: &[[u8; 8]; 10] = quadric.try_into().ok()?;
+                Some((quadric.map(f64::from_le_bytes), f64::from_le_bytes(*weight)))
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(|| wrong_input(format!("the reduced piece {name} has layers of other lengths")))
+    }
+}
+
+impl VertexStates for PieceStates<'_> {
+    fn lengths(&self) -> Vec<u32> {
+        self.blocks.iter().map(|(_, _, n)| *n).collect()
+    }
+
+    fn read(&self, part: usize, at: &[u32]) -> Result<Vec<([f64; 10], f64)>, String> {
+        self.of_block(part, at).map_err(|e| {
+            let text = e.to_string();
+            self.failed.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert(e);
+            text
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -367,7 +433,7 @@ impl TaskKind for CheckTask {
 
 impl TaskKind for PieceTask {
     fn info(&self) -> KindInfo {
-        KindInfo { version: SELECT_KIND_VERSION, ..kind_info("c08.piece") }
+        KindInfo { version: PIECE_KIND_VERSION, ..kind_info("c08.piece") }
     }
 
     fn method(&self, settings: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -427,7 +493,7 @@ impl TaskKind for PieceTask {
 
 impl TaskKind for GatherTask {
     fn info(&self) -> KindInfo {
-        KindInfo { version: SELECT_KIND_VERSION, ..kind_info("c08.gather") }
+        KindInfo { version: PIECE_KIND_VERSION, ..kind_info("c08.gather") }
     }
 
     fn method(&self, settings: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -457,21 +523,26 @@ impl TaskKind for GatherTask {
         }
         let start = Instant::now();
         let mut gather = Gatherer::default();
+        let mut states = PieceStates { env, blocks: Vec::new(), failed: Mutex::default() };
         for r in reduced {
             env.check_cancel()?;
-            gather.add(read_reduced(env.store(), r)?)?;
+            let piece = read_reduced(env.store(), r)?;
+            states.add(r, piece.identities.len());
+            gather.add(piece)?;
         }
         let header = CandidatesHeader { pieces: None, ..header };
         let cancel = env.cancel();
-        let (mut mesh, report) =
-            gather.finish(&header, threshold, tolerance, &|| cancel.load(Ordering::Relaxed))?;
+        let done = gather.finish(&header, threshold, tolerance, &states, &|| cancel.load(Ordering::Relaxed));
+        if let Some(e) = states.failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            return Err(e);
+        }
+        let (mut mesh, report) = done?;
         env.count(STAT_DETAIL_SOURCE_FACES, report.source_faces);
         env.count(STAT_DETAIL_FACES, report.faces);
         tracing::info!(?report, "c08 detail in pieces");
         count_us(env, STAT_SELECT_US, start.elapsed());
         mesh.needs = vec![*index];
-        let (_, bytes) = mesh.into_encoded().map_err(|e| wrong_input(e.to_string()))?;
-        put(env, &bytes)
+        put_surface(env, mesh)
     }
 }
 
@@ -563,5 +634,5 @@ pub(super) fn round(
         bytes += unpacked(inputs.store, &out)?;
         list.push(out);
     }
-    Ok(vec![task("select".into(), &GATHER, list, BASE + quarters(GATHER_PER_FOUR_BYTES, bytes), &[])])
+    Ok(vec![task("select".into(), &GATHER, list, gather_memory(bytes, &inputs.budget), &[])])
 }

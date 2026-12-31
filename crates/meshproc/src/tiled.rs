@@ -224,8 +224,9 @@ pub(crate) fn decimate_tiled_with(
                 rim_times: RIM_TIMES,
             };
             let split = PASS_SPLITS[pass % PASS_SPLITS.len()];
-            let done = tracing::info_span!("decimate.tiles", pass)
-                .in_scope(|| tile_pass(&mut s, split, tile_faces, margin, None, goal, volume, cancelled))?;
+            let done = tracing::info_span!("decimate.tiles", pass).in_scope(|| {
+                tile_pass(&mut s, split, tile_faces, margin, None, None, goal, volume, cancelled)
+            })?;
             passes += 1;
             faces -= done.removed;
             report.collapses += done.collapses;

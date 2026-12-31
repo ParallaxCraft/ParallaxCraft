@@ -29,7 +29,7 @@
 //! first, then the candidates after the selected one).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use nalgebra::{Vector2, Vector3};
 use parallaxcraft_camera::CameraModel as _;
@@ -234,15 +234,82 @@ enum Failed {
 }
 
 /// The footprint of an output pixel in a photo that passed the facing, valid-region and mask
-/// tests: the photo position of the top point, and the sub-samples (on the plane of the top
-/// face, with their photo positions), `k × k` of them.
+/// tests: its sub-samples (on the plane of the top face), `k × k` of them.
 struct Footprint {
-    centre: Vector2<f64>,
-    subs: Vec<(Vector3<f64>, Vector2<f64>)>,
+    subs: Vec<Vector3<f64>>,
     k: u32,
 }
 
-/// The sub-samples of a valid sample with the CPU operation, or why the camera gives none;
+impl Footprint {
+    /// Every sub-sample, as seen.
+    fn all(&self) -> Samples {
+        if self.k == 1 {
+            return Samples::CENTRE;
+        }
+        Samples { k: self.k as u8, seen: u16::MAX >> (u16::BITS - self.k * self.k) }
+    }
+}
+
+/// The visible samples of a footprint, without their positions: those are worked out again when
+/// the pass writes them ([`Samples::positions`]). A task holds a choice or two of a million
+/// pixels; a list of positions for each filled the heap with small blocks that stayed with the
+/// process (pxc-i8ie).
+#[derive(Clone, Copy, Debug)]
+struct Samples {
+    /// The sub-samples are `k × k`.
+    k: u8,
+    /// The visible sub-samples, a bit each by place (row, then column); none: the photo position
+    /// of the top point alone.
+    seen: u16,
+}
+
+const _: () = assert!(MAX_SUBSAMPLES * MAX_SUBSAMPLES <= u16::BITS);
+
+impl Samples {
+    /// The photo position of the top point alone.
+    const CENTRE: Samples = Samples { k: 1, seen: 0 };
+
+    fn len(self) -> u32 {
+        self.seen.count_ones().max(1)
+    }
+
+    /// Adds the photo positions of the samples of camera `camera` at pixel `(i, j)` of top point
+    /// `top` to `out`: the ones of [`footprint`].
+    fn positions(
+        self,
+        scene: &Scene<'_>,
+        grid: &Grid,
+        (camera, top): (usize, &Top),
+        (i, j): (u32, u32),
+        out: &mut Vec<Vector2<f64>>,
+    ) {
+        let cam = &scene.cameras[camera];
+        if self.seen == 0 {
+            out.extend(cam.pixel(&top.point));
+        } else {
+            let k = u32::from(self.k);
+            out.extend(
+                (0..k * k)
+                    .filter(|s| self.seen >> s & 1 == 1)
+                    .filter_map(|s| cam.pixel(&sub_sample(scene, grid, top, (i, j), (s % k, s / k, k))?)),
+            );
+        }
+    }
+}
+
+/// Sub-sample `(a, b)` of the `k × k` of pixel `(i, j)`: on the plane of the top face.
+fn sub_sample(
+    scene: &Scene<'_>,
+    grid: &Grid,
+    top: &Top,
+    (i, j): (u32, u32),
+    (a, b, k): (u32, u32, u32),
+) -> Option<Vector3<f64>> {
+    let (ci, cj) = (i as f64 + (a as f64 + 0.5) / k as f64, j as f64 + (b as f64 + 0.5) / k as f64);
+    scene.on_plane(&top.point, &top.normal, grid.plan_at(ci, cj))
+}
+
+/// The visible samples of a valid sample with the CPU operation, or why the camera gives none;
 /// adds the segments it asked to `queries`.
 fn camera_sample(
     scene: &Scene<'_>,
@@ -251,7 +318,7 @@ fn camera_sample(
     top: &Top,
     (i, j): (u32, u32),
     queries: &mut u64,
-) -> Result<Vec<Vector2<f64>>, Failed> {
+) -> Result<Samples, Failed> {
     let fp = footprint(scene, grid, camera, top, i, j)?;
     let cam = &scene.cameras[camera];
     let sees = |p: &Vector3<f64>| scene.sees(cam, p, top.face);
@@ -259,9 +326,9 @@ fn camera_sample(
     if sees(&top.point) != Seen::Visible {
         return Err(Failed::Occlusion);
     }
-    let subs: Vec<Seen> = if fp.k == 1 { Vec::new() } else { fp.subs.iter().map(|(p, _)| sees(p)).collect() };
+    let subs: Vec<Seen> = if fp.k == 1 { Vec::new() } else { fp.subs.iter().map(sees).collect() };
     *queries += subs.len() as u64;
-    Ok(visible(fp, &subs))
+    Ok(visible(fp.k, &subs))
 }
 
 /// Whether camera `camera` gives pixel `(i, j)` of top point `top` a valid sample (the tests of
@@ -282,13 +349,9 @@ pub(crate) fn sees_sample(
 /// The top point decides whether the camera sees the pixel; a sub-sample decides only whether it
 /// enters the mean (pxc-fol5: on a steep, rough surface the plane of the top face passes behind
 /// its neighbours, and a share of visible sub-samples left pixels with no camera).
-fn visible(fp: Footprint, subs: &[Seen]) -> Vec<Vector2<f64>> {
-    let seen: Vec<Vector2<f64>> = if fp.k == 1 {
-        Vec::new()
-    } else {
-        fp.subs.iter().zip(subs).filter(|(_, s)| **s == Seen::Visible).map(|(s, _)| s.1).collect()
-    };
-    if seen.is_empty() { vec![fp.centre] } else { seen }
+fn visible(k: u32, subs: &[Seen]) -> Samples {
+    let seen = subs.iter().rev().fold(0, |bits, s| bits << 1 | u16::from(*s == Seen::Visible));
+    if k == 1 || seen == 0 { Samples::CENTRE } else { Samples { k: k as u8, seen } }
 }
 
 /// The tests of a camera before visibility (facing, valid region, mask), and its footprint.
@@ -317,32 +380,28 @@ fn footprint_in(
     j: u32,
 ) -> Result<Footprint, Failed> {
     let cam = &scene.cameras[camera];
-    let at = |ci: f64, cj: f64| -> Result<(Vector3<f64>, Vector2<f64>), Failed> {
-        let p = scene.on_plane(&top.point, &top.normal, grid.plan_at(ci, cj)).ok_or(Failed::NoValidImage)?;
+    let photo = |p: Option<Vector3<f64>>| -> Result<(Vector3<f64>, Vector2<f64>), Failed> {
+        let p = p.ok_or(Failed::NoValidImage)?;
         let px = cam.pixel(&p).ok_or(Failed::NoValidImage)?;
         Ok((p, px))
     };
     let (fi, fj) = (i as f64, j as f64);
     let mut corners = [Vector2::zeros(); 4];
     for (k, (di, dj)) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].into_iter().enumerate() {
-        corners[k] = at(fi + di, fj + dj)?.1;
+        corners[k] = photo(scene.on_plane(&top.point, &top.normal, grid.plan_at(fi + di, fj + dj)))?.1;
     }
     let centre = cam.pixel(&top.point).ok_or(Failed::NoValidImage)?;
     let side = (0..4).map(|k| (corners[(k + 1) % 4] - corners[k]).norm()).fold(0.0, f64::max);
     let k = (side.ceil() as u32).clamp(1, MAX_SUBSAMPLES);
-    let mut subs = Vec::with_capacity((k * k) as usize);
-    for b in 0..k {
-        for a in 0..k {
-            let (ci, cj) = (fi + (a as f64 + 0.5) / k as f64, fj + (b as f64 + 0.5) / k as f64);
-            subs.push(at(ci, cj)?);
-        }
-    }
     // The mask over the whole footprint: corners, centre, and sub-samples.
-    if corners.iter().chain(std::iter::once(&centre)).chain(subs.iter().map(|s| &s.1)).any(|p| cam.masked(p))
-    {
-        return Err(Failed::Mask);
+    let mut masked = corners.iter().chain(std::iter::once(&centre)).any(|p| cam.masked(p));
+    let mut subs = Vec::with_capacity((k * k) as usize);
+    for s in 0..k * k {
+        let (p, px) = photo(sub_sample(scene, grid, top, (i, j), (s % k, s / k, k)))?;
+        masked = masked || cam.masked(&px);
+        subs.push(p);
     }
-    Ok(Footprint { centre, subs, k })
+    if masked { Err(Failed::Mask) } else { Ok(Footprint { subs, k }) }
 }
 
 /// How far about a rectangle the rim rule reads the selection (crate document, "Colour", the rim
@@ -516,7 +575,7 @@ fn rim_part(
                 return None;
             }
             let fp = footprint_in(scene, grid, c, &top, i, j).ok()?;
-            Some(if fp.k == 1 { vec![fp.centre] } else { fp.subs.iter().map(|s| s.1).collect() })
+            Some(fp.all())
         };
         if let Some(samples) = take(most) {
             out.push((p, (most, samples)));
@@ -575,11 +634,11 @@ pub(crate) fn candidates(scene: &Scene<'_>, grid: &Grid, rect: &Rect, tops: &[Op
 }
 
 /// A camera with the visible samples of a pixel.
-type Sampled = (usize, Vec<Vector2<f64>>);
+type Sampled = (usize, Samples);
 
 /// A further valid source of a pixel ([`Sources::Seams`]): the camera, its visible samples, and
 /// its score.
-type Scored = (usize, Vec<Vector2<f64>>, f64);
+type Scored = (usize, Samples, f64);
 
 /// With [`Sources::Seams`]: the score of a pixel's selected camera and its further valid sources
 /// in score order.
@@ -639,7 +698,7 @@ pub fn tile_geometry(
                 ghosted: &vec![Ghosted::default(); n],
                 more: vec![None; n],
             };
-            finish(scene, rect, part, 0, None)
+            finish(scene, grid, rect, part, 0, None)
         }
     }
 }
@@ -651,7 +710,7 @@ struct Part {
     rect: Rect,
     at: Vec<(u32, u32, [f64; 2])>,
     tops: Vec<Option<Top>>,
-    cams: Vec<usize>,
+    cams: Arc<[usize]>,
     slopes: Slopes,
     /// The slopes of the score's height error (its normal).
     normals: Slopes,
@@ -672,7 +731,7 @@ impl Part {
         at: Vec<(u32, u32, [f64; 2])>,
         tops: Vec<Option<Top>>,
     ) -> Part {
-        let cams = candidates(scene, grid, &rect, &tops);
+        let cams = candidates(scene, grid, &rect, &tops).into();
         let slopes = Slopes::new(scene, grid, &rect);
         let normals = Slopes::with_step(scene, grid, &rect, crate::NORMAL_STEP);
         let n = tops.len();
@@ -884,9 +943,9 @@ struct Walk {
     /// With [`Sources::Seams`]: the further sources wanted, the score of the selected camera
     /// (when passed over), and the sources found.
     more: Option<(usize, Option<f64>, Vec<Scored>)>,
-    /// The candidate whose segments are asked this round: the camera, its footprint, and the
-    /// first of its queries in the round's batch; and its score.
-    asked: Option<(usize, Footprint, usize)>,
+    /// The candidate whose segments are asked this round: the camera, the side `k` of its `k × k`
+    /// sub-samples, and the first of its queries in the round's batch; and its score.
+    asked: Option<(usize, u32, usize)>,
     asked_score: f64,
     /// The segments of the candidate, until they join the batch.
     segments: Vec<Segment>,
@@ -995,13 +1054,9 @@ impl Walk {
                     let target = Target::Face { face: top.face };
                     self.segments.push(Segment { centre, point: top.point, target });
                     if fp.k > 1 {
-                        self.segments.extend(fp.subs.iter().map(|(p, _)| Segment {
-                            centre,
-                            point: *p,
-                            target,
-                        }));
+                        self.segments.extend(fp.subs.iter().map(|&point| Segment { centre, point, target }));
                     }
-                    self.asked = Some((c, fp, 0));
+                    self.asked = Some((c, fp.k, 0));
                     return;
                 }
                 Err(f) if self.first.is_none() => self.failed = self.failed.max(f),
@@ -1021,12 +1076,12 @@ impl Walk {
     /// Reads the seen classes of the round's batch for the asked candidate; the selection holds
     /// a valid sample that the ghosting filter rejected and goes on (as [`cpu_select`]).
     fn answer(&mut self, seen: &[Seen], scene: &Scene<'_>, part: &Part, masks: Option<&Masks>) {
-        let Some((c, fp, first)) = self.asked.take() else { return };
+        let Some((c, k, first)) = self.asked.take() else { return };
         let result = if seen[first] != Seen::Visible {
             Err(Failed::Occlusion)
         } else {
-            let count = if fp.k > 1 { fp.subs.len() } else { 0 };
-            Ok(visible(fp, &seen[first + 1..first + 1 + count]))
+            let count = if k > 1 { (k * k) as usize } else { 0 };
+            Ok(visible(k, &seen[first + 1..first + 1 + count]))
         };
         let (i, j, _) = part.at[self.pixel as usize];
         match (result, self.first.take()) {
@@ -1307,10 +1362,10 @@ pub fn tiles_geometry_with(
         more_sources(scene, grid, &mut parts, sources.count() - 1, rays, window, masks)?;
     }
     Ok(parts
-        .into_iter()
+        .into_par_iter()
         .map(|p| {
             let part = Finished { tops: &p.tops, choices: p.choices, ghosted: &p.ghosted, more: p.more };
-            finish(scene, p.rect, part, p.queries, masks)
+            finish(scene, grid, p.rect, part, p.queries, masks)
         })
         .collect())
 }
@@ -1328,6 +1383,7 @@ struct Finished<'a> {
 /// the ghosting filter.
 fn finish(
     scene: &Scene<'_>,
+    grid: &Grid,
     rect: Rect,
     part: Finished<'_>,
     queries: u64,
@@ -1350,12 +1406,27 @@ fn finish(
     let id = |c: usize| {
         u32::try_from(scene.cameras[c].image).ok().filter(|&i| i != NO_SOURCE).unwrap_or(NO_SOURCE)
     };
+    // The samples of every choice, so that their lists are allocated once.
+    let (sources, samples) = choices
+        .iter()
+        .flatten()
+        .flatten()
+        .flat_map(|(first, second)| std::iter::once(first).chain(second))
+        .map(|(_, s)| s)
+        .chain(more.iter().flatten().flat_map(|(_, found)| found).map(|(_, s, _)| s))
+        .fold((0, 0), |(n, len), s| (n + 1, len + s.len() as usize));
+    out.assignments.reserve_exact(sources);
+    out.samples.reserve_exact(samples);
     for (p, choice) in choices.into_iter().enumerate() {
+        // A pixel with a choice has a top point.
+        let (Some(choice), Some(top)) = (choice, &tops[p]) else { continue };
+        let (i, j) = (rect.x0 + p as u32 % rect.w, rect.y0 + p as u32 / rect.w);
+        let positions = |c: usize, samples: Samples, out: &mut Vec<Vector2<f64>>| {
+            samples.positions(scene, grid, (c, top), (i, j), out);
+        };
         match choice {
-            None => {}
-            Some(Ok(((c, samples), second))) => {
+            Ok(((c, samples), second)) => {
                 if let (Some(g), Some(m)) = (ghost.as_mut(), masks) {
-                    let (i, j) = (rect.x0 + p as u32 % rect.w, rect.y0 + p as u32 / rect.w);
                     g.add(m.class_at(i, j), ghosted[p].changed, ghosted[p].kept);
                 }
                 out.pixels.state[p] = State::Observed as u8;
@@ -1367,11 +1438,11 @@ fn finish(
                     camera: c as u32,
                     image: id(c),
                     first: out.samples.len() as u32,
-                    count: samples.len() as u32,
+                    count: samples.len(),
                     rank: 0,
                     score,
                 });
-                out.samples.extend(samples);
+                positions(c, samples, &mut out.samples);
                 // The further sources (with seams by content); one whose image id does not fit
                 // is not used.
                 for (c, samples, score) in further.into_iter().filter(|(c, _, _)| id(*c) != NO_SOURCE) {
@@ -1381,11 +1452,11 @@ fn finish(
                         camera: c as u32,
                         image: id(c),
                         first: out.samples.len() as u32,
-                        count: samples.len() as u32,
+                        count: samples.len(),
                         rank,
                         score,
                     });
-                    out.samples.extend(samples);
+                    positions(c, samples, &mut out.samples);
                 }
                 // A second source whose image id does not fit is not used (the pixel keeps one).
                 if let Some((c2, samples)) = second.filter(|(c2, _)| id(*c2) != NO_SOURCE) {
@@ -1395,14 +1466,14 @@ fn finish(
                         camera: c2 as u32,
                         image: id(c2),
                         first: out.samples.len() as u32,
-                        count: samples.len() as u32,
+                        count: samples.len(),
                         rank: 1,
                         score: 0.0,
                     });
-                    out.samples.extend(samples);
+                    positions(c2, samples, &mut out.samples);
                 }
             }
-            Some(Err(failed)) => {
+            Err(failed) => {
                 out.pixels.reason[p] = match failed {
                     Failed::NoValidImage => Reason::NoValidImage,
                     Failed::Mask => Reason::Mask,

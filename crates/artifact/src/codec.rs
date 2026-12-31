@@ -177,8 +177,9 @@ pub fn coder_of(kind: &str) -> Coder {
         // C8 and C9: the artifacts between the tasks of the mesh step, and the surfaces.
         "c08.cubes" | "c08.field" | "c08.part" | "c08.reduced" | "c08.refused" => Coder::Lz4,
         "pxc.surface" | "pxc.surface.candidates" | "pxc.surface.voxels" | "pxc.surface.colours" => Coder::Lz4,
-        // C10: the sample positions that the colour tasks ask of the windows (records of f64).
-        "c10.requests" => Coder::Lz4,
+        // C10: the sample positions that the colour tasks ask of the windows (records of f64), and
+        // the parts of the surface that its tasks hold.
+        "c10.requests" | "c10.parts" => Coder::Lz4,
         _ => Coder::None,
     }
 }
@@ -199,13 +200,19 @@ pub fn encode(coder: Coder, layout: &[Segment], bytes: &[u8]) -> Option<(Codec, 
     }
     let (codec, out) = if layout.iter().any(|s| s.mode != Mode::Copy) {
         let stream = filter(layout, bytes)?;
-        let mut out = Vec::with_capacity(4 + layout.len() * SEGMENT_BYTES + bytes.len() / 2);
-        out.extend_from_slice(&(layout.len() as u32).to_le_bytes());
+        let mut head = Vec::with_capacity(4 + layout.len() * SEGMENT_BYTES);
+        head.extend_from_slice(&(layout.len() as u32).to_le_bytes());
         for s in layout {
-            out.extend_from_slice(&s.len.to_le_bytes());
-            out.extend_from_slice(&[s.lane, s.lanes, s.mode.code(), 0, 0, 0, 0, 0]);
+            head.extend_from_slice(&s.len.to_le_bytes());
+            head.extend_from_slice(&[s.lane, s.lanes, s.mode.code(), 0, 0, 0, 0, 0]);
         }
-        out.extend_from_slice(&lz4_flex::block::compress(&stream));
+        // The LZ4 block goes to its place after the layout: the coded bytes are held once.
+        let mut out = vec![0u8; head.len() + lz4_flex::block::get_maximum_output_size(stream.len())];
+        let (start, block) = out.split_at_mut(head.len());
+        start.copy_from_slice(&head);
+        let coded = lz4_flex::block::compress_into(&stream, block).ok()?;
+        out.truncate(head.len() + coded);
+        out.shrink_to_fit();
         (Codec::FilteredLz4, out)
     } else {
         (Codec::Lz4, lz4_flex::block::compress(bytes))

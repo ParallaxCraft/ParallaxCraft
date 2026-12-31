@@ -113,27 +113,52 @@ fn back_face_hides_and_self_hits_do_not() {
     assert_eq!(index.point_visible(&above, &Vector3::new(0.0, 0.5, 6.0)), Seen::Visible);
 }
 
-/// A kept tree gives back the index that the build makes (the scratch cache of the colour
-/// tasks), and a tree that does not fit the faces is refused, never walked: one of fewer faces,
-/// a cut one, and one whose child points back to its parent (a walk that would never end).
+/// A kept face order gives back the index that the build makes (the scratch cache of the colour
+/// tasks), and an order that does not have each face once is refused and the index built instead:
+/// one of other faces, a cut one, one with a face twice (another would never be hit), and one whose
+/// shape is of no tree.
 #[test]
-fn kept_tree_is_the_built_one_or_refused() {
+fn kept_order_gives_the_built_index_or_is_refused() {
     let (mut p, mut t) = square(0.0, 1.0, 0);
     for k in 1..6 {
         let (q, u) = square(f64::from(k), 1.0 + f64::from(k), p.len() as u32);
         p.extend(q);
         t.extend(u);
     }
-    let built = SurfaceIndex::new(&p, &t).unwrap();
-    let tree = built.tree_bytes();
-    let kept = SurfaceIndex::with_tree(&p, &t, &tree).unwrap().unwrap();
-    assert_eq!(kept.tree_bytes(), tree);
-    assert!(SurfaceIndex::with_tree(&p, &t[..4], &tree).unwrap().is_none());
-    assert!(SurfaceIndex::with_tree(&p, &t, &tree[..tree.len() - 1]).unwrap().is_none());
-    // The root's left child (node 1, an inner node of 12 faces) made to point at the root.
-    let mut cycle = tree.clone();
-    let at = 8 + 4 * t.len() + NODE_BYTES + 48;
-    assert_eq!(u32::from_le_bytes(cycle[at + 4..at + 8].try_into().unwrap()), 0, "node 1 is inner");
-    cycle[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
-    assert!(SurfaceIndex::with_tree(&p, &t, &cycle).unwrap().is_none());
+    let order = SurfaceIndex::new(&p, &t).unwrap().order_bytes();
+    // Whether `kept` was used for the first `faces` faces; the index is the built one either way.
+    let used = |faces: usize, kept: &[u8]| {
+        let vertices = p.iter().map(|q| Vector3::from(*q)).collect();
+        let (index, used) = SurfaceIndex::with_order(vertices, t[..faces].to_vec(), kept).unwrap();
+        let built = SurfaceIndex::new(&p, &t[..faces]).unwrap();
+        assert_eq!((index.order, index.nodes), (built.order, built.nodes));
+        used
+    };
+    assert!(used(t.len(), &order));
+    assert!(!used(4, &order));
+    assert!(!used(t.len(), &order[..order.len() - 1]));
+    let mut twice = order.clone();
+    twice.copy_within(0..4, 4);
+    assert!(!used(t.len(), &twice));
+    let mut shape = order.clone();
+    shape[4 * t.len()..].fill(0);
+    assert!(!used(t.len(), &shape));
+}
+
+/// Faces that shrink towards the centre of the index one after the other, for which the least cost
+/// takes one leaf off at a time: no leaf is deeper than the stack of the device's walk holds (a
+/// deeper tree makes its queries close, all for the CPU).
+#[test]
+fn the_tree_is_no_deeper_than_the_walk_holds() {
+    let p: Vec<[f64; 3]> = (0..161)
+        .flat_map(|k| {
+            // The last face puts the centre of the box at 0, where `f32` keeps the small ones apart.
+            let s = if k == 160 { -1.0 } else { 0.6f64.powi(k) };
+            [[s, 0.0, 0.0], [s, 0.1 * s, 0.0], [s, 0.0, 0.1 * s]]
+        })
+        .collect();
+    let t: Vec<[u32; 3]> = (0..161).map(|k| [3 * k, 3 * k + 1, 3 * k + 2]).collect();
+    let bytes = SurfaceIndex::new(&p, &t).unwrap().order_bytes();
+    // The splits lie above the leaves, and these faces reach the limit.
+    assert_eq!(bytes[4 * t.len()..].iter().max(), Some(&(split::MAX_DEPTH - 1)));
 }

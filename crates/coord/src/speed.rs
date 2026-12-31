@@ -75,7 +75,8 @@ impl StageTiming {
 /// speed history of the workstation).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KindUse {
-    /// Attempts that reported their use, and the items (work size) of their tasks.
+    /// Attempts that reported their use, and the work of their tasks: their items, or what their
+    /// kind counts in place of them (`TaskSpec::work_size`).
     pub attempts: u64,
     pub items: u64,
     /// Their wall time, less their start-up.
@@ -129,7 +130,7 @@ impl KindUse {
 }
 
 impl KindUse {
-    /// Adds the use of one attempt of a task with `items` items.
+    /// Adds the use of one attempt of a task of `items` items (its work size).
     pub fn add(&mut self, items: u64, usage: &Usage) {
         let startup = usage.startup_ms.unwrap_or(0);
         self.attempts += 1;

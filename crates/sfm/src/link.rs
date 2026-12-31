@@ -205,6 +205,53 @@ pub struct Joined {
     pub joined: Option<(SfmInput, Vec<ReconRecord>)>,
 }
 
+/// The calibration of each sensor in the largest part that has it (the last of two of a size):
+/// what an image of that sensor in no part is judged with ([`decide_sets_in_loops`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Calibrations(BTreeMap<usize, (usize, Camera)>);
+
+impl Calibrations {
+    /// The next part, with its oriented images and its calibrations ([`ReconRecord::cameras`]).
+    pub(crate) fn add(&mut self, images: usize, cameras: &BTreeMap<usize, Camera>) {
+        for (s, c) in cameras {
+            if self.0.get(s).is_none_or(|(n, _)| images >= *n) {
+                self.0.insert(*s, (images, *c));
+            }
+        }
+    }
+}
+
+/// What the decision on some of the parts of a run knows of the run ([`crate::clusters`]).
+#[derive(Debug)]
+pub(crate) struct RunOf<'a> {
+    /// The number of each of the parts in the run: what the record names them by.
+    pub numbers: &'a [u32],
+    /// Over every part of the run.
+    pub calibrations: &'a Calibrations,
+    /// The least id of a track built here ([`crate::input::BUILT_TRACKS`]).
+    pub next_track: u32,
+}
+
+/// What [`decide_in`] decided.
+#[derive(Debug)]
+pub(crate) struct Decided {
+    pub record: LinkRecord,
+    /// The decisions from here on, and [`LinkRecord::attached`], number the parts as they are
+    /// after the joins, these alone: from 0 in the order of [`Joins::parts`], or with no join in
+    /// the order given.
+    pub after: usize,
+    pub joins: Option<Joins>,
+}
+
+/// The parts and the input after the joins.
+#[derive(Debug)]
+pub(crate) struct Joins {
+    pub input: SfmInput,
+    pub parts: Vec<ReconRecord>,
+    /// The number in the run of the first part that each was made of.
+    pub roots: Vec<u32>,
+}
+
 /// A similarity as a map of frames.
 pub(crate) fn compose(second: &Similarity, first: &Similarity) -> Similarity {
     Similarity {
@@ -315,13 +362,35 @@ impl PartView {
         let c = Cholesky::new(h)?.inverse();
         c.iter().all(|v| v.is_finite()).then_some(c)
     }
+
+    /// The point of a track as evidence ([`PartView::point`]).
+    pub(crate) fn point_at(&self, ctx: &Ctx<'_>, track: u32) -> Option<PointAt> {
+        let p = self.point(ctx, track)?;
+        let covariance = self.covariance(ctx, track, p)?;
+        let mut d: Vec<f64> =
+            p.active.iter().filter_map(|i| Some((p.x - self.recon.poses.get(i)?.centre()).norm())).collect();
+        d.sort_by(f64::total_cmp);
+        let depth = d.get(d.len() / 2).copied().unwrap_or(0.0);
+        Some(PointAt { x: p.x, covariance, depth })
+    }
+}
+
+/// A point of a part as evidence of a decision, in the part's own frame: all that a decision
+/// reads of it, so a part need not stay in memory beside the others ([`crate::merge`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PointAt {
+    pub x: Vector3<f64>,
+    pub covariance: Matrix3<f64>,
+    /// Its median distance from the cameras of its active observations: the arm at which the
+    /// deformation floor acts on it.
+    pub depth: f64,
 }
 
 /// One correspondence: the track in part A and the track in part B.
 pub(crate) type Pair = (u32, u32);
 
-/// A correspondence with the covariances of its two points, each in its own frame.
-pub(crate) type Tolerant = (Pair, Matrix3<f64>, Matrix3<f64>);
+/// A correspondence with its two points, each in its own frame.
+pub(crate) type Tolerant = (Pair, PointAt, PointAt);
 
 /// A camera posed in both parts of a decision (overlapping sub-models, [`crate::merge`]): its
 /// pose in each, with the standard deviations of its centre (that part's units) and rotation.
@@ -384,17 +453,11 @@ fn camera_evidence(cameras: &[CameraPair], scale: f64, floor: f64) -> Vec<[Share
 
 /// The evidence of the correspondences: frame A → frame B. With a transform the tolerance of
 /// the point of A is moved by it; without, it is taken isotropic at the scale `scale`.
-fn evidence(
-    a: &PartView,
-    b: &PartView,
-    pairs: &[Tolerant],
-    transform: Option<&Similarity>,
-    scale: f64,
-) -> Vec<(Pair, Shared)> {
+fn evidence(pairs: &[Tolerant], transform: Option<&Similarity>, scale: f64) -> Vec<(Pair, Shared)> {
     pairs
         .iter()
-        .filter_map(|&((ta, tb), ca, cb)| {
-            let (pa, pb) = (a.recon.points.get(&(ta, 0))?, b.recon.points.get(&(tb, 0))?);
+        .map(|&((ta, tb), pa, pb)| {
+            let ca = pa.covariance;
             let moved = match transform {
                 Some(t) => {
                     let q = t.rotation.to_rotation_matrix().into_inner();
@@ -403,34 +466,15 @@ fn evidence(
                 None => Matrix3::identity() * (ca.trace() / 3.0 * scale * scale),
             };
             let key = (u64::from(ta) << 32) | u64::from(tb);
-            Some((
-                (ta, tb),
-                Shared { key, evidence: Evidence::Point { a: pa.x, b: pb.x, covariance: cb + moved } },
-            ))
-        })
-        .collect()
-}
-
-/// The median distance of the point of each track of part B from the cameras of its active
-/// observations: the arm at which the deformation floor acts on it.
-fn depths(b: &PartView, shared: &[(Pair, Shared)]) -> BTreeMap<u32, f64> {
-    shared
-        .iter()
-        .filter_map(|((_, tb), _)| {
-            let p = b.recon.points.get(&(*tb, 0))?;
-            let mut d: Vec<f64> =
-                p.active.iter().filter_map(|i| Some((p.x - b.recon.poses.get(i)?.centre()).norm())).collect();
-            if d.is_empty() {
-                return None;
-            }
-            d.sort_by(f64::total_cmp);
-            Some((*tb, d[d.len() / 2]))
+            let covariance = pb.covariance + moved;
+            ((ta, tb), Shared { key, evidence: Evidence::Point { a: pa.x, b: pb.x, covariance } })
         })
         .collect()
 }
 
 /// The point evidence with the deformation floor `floor` (radians): the covariance of each
-/// point grows by `(floor · depth)²` in every direction.
+/// point grows by `(floor · depth)²` in every direction, `depth` that of its track in part B
+/// ([`PointAt::depth`]).
 fn floored(shared: &[(Pair, Shared)], depth: &BTreeMap<u32, f64>, floor: f64) -> Vec<(Pair, Shared)> {
     shared
         .iter()
@@ -516,10 +560,9 @@ pub(crate) struct Judged {
 /// the most precise points (gopro-415, pxc-lo62: points of many views off by a median 6 of their
 /// own standard deviations, points of few views by 2). The fit and the held-out rule then run on
 /// those tolerances; a false merge, whose residuals are those of a wrong transform, stays far
-/// above any floor up to `floor_max`.
+/// above any floor up to `floor_max`. `length`: that of part B ([`PartView::length`]).
 pub(crate) fn judge(
-    a: &PartView,
-    b: &PartView,
+    length: &dyn Fn() -> f64,
     pairs: &[Tolerant],
     cameras: &[CameraPair],
     params: &SimilarityParams,
@@ -545,10 +588,8 @@ pub(crate) fn judge(
         }
         (fit, check)
     };
-    let mut xa: Vec<Vector3<f64>> =
-        pairs.iter().filter_map(|((t, _), _, _)| Some(a.recon.points.get(&(*t, 0))?.x)).collect();
-    let mut xb: Vec<Vector3<f64>> =
-        pairs.iter().filter_map(|((_, t), _, _)| Some(b.recon.points.get(&(*t, 0))?.x)).collect();
+    let mut xa: Vec<Vector3<f64>> = pairs.iter().map(|(_, a, _)| a.x).collect();
+    let mut xb: Vec<Vector3<f64>> = pairs.iter().map(|(_, _, b)| b.x).collect();
     if xa.len() < 2 {
         // Too few points for a spread: the shared camera centres.
         xa = cameras.iter().map(|c| c.a.pose.centre()).collect();
@@ -556,14 +597,14 @@ pub(crate) fn judge(
     }
     let (sa, sb) = (spread(&xa), spread(&xb));
     let scale = if sa > 0.0 && sb > 0.0 { sb / sa } else { 1.0 };
-    let first = evidence(a, b, pairs, None, scale);
+    let first = evidence(pairs, None, scale);
     let (fit_first, _) = split(&first, &camera_evidence(cameras, scale, 0.0));
     let mut floor = 0.0;
     let (shared, cams) = match similarity::fit(&fit_first, params) {
         SimilarityFit::Fitted { transform, .. } => {
-            let shared = evidence(a, b, pairs, Some(&transform), scale);
+            let shared = evidence(pairs, Some(&transform), scale);
             if let Some(max) = floor_max {
-                let depth = depths(b, &shared);
+                let depth: BTreeMap<u32, f64> = pairs.iter().map(|((_, t), _, b)| (*t, b.depth)).collect();
                 let fit_of = |f: f64| {
                     split(&floored(&shared, &depth, f), &camera_evidence(cameras, transform.scale, f)).0
                 };
@@ -595,7 +636,7 @@ pub(crate) fn judge(
                 .sum::<f64>();
             let n = (fit_set.len() + check_set.len()).max(1) as f64;
             let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
-            let length = b.length();
+            let length = length();
             let record = FitRecord {
                 scale: finite(transform.scale),
                 rotation_deg: finite(transform.rotation.angle().to_degrees()),
@@ -686,14 +727,9 @@ pub(crate) fn correspondences(
                 (Some(x), Some(y)) => x.keys().all(|i| !y.contains_key(i)),
                 _ => false,
             };
-        let tolerances = match (a.point(ctx, ta), b.point(ctx, tb)) {
-            (Some(pa), Some(pb)) if one_to_one && apart => {
-                a.covariance(ctx, ta, pa).zip(b.covariance(ctx, tb, pb))
-            }
-            _ => None,
-        };
-        match tolerances {
-            Some((ca, cb)) => out.push(((ta, tb), ca, cb)),
+        let points = if one_to_one && apart { a.point_at(ctx, ta).zip(b.point_at(ctx, tb)) } else { None };
+        match points {
+            Some((pa, pb)) => out.push(((ta, tb), pa, pb)),
             None => dropped += 1,
         }
     }
@@ -756,6 +792,27 @@ pub const LOOP_IN_KEPT_BASE: &str = "loop_in_kept_base";
 /// Under either value a set keeps the frame of its part with kept cameras, the largest such
 /// part, so the base keeps its reference and scale anchor.
 pub fn decide_with(input: &SfmInput, params: &Params, parts: &[ReconRecord], keep: bool) -> Joined {
+    let numbers: Vec<u32> = (0..).take(parts.len()).collect();
+    let mut calibrations = Calibrations::default();
+    for p in parts {
+        calibrations.add(p.poses.len(), &p.cameras(input).unwrap_or_default());
+    }
+    let run =
+        RunOf { numbers: &numbers, calibrations: &calibrations, next_track: crate::input::BUILT_TRACKS };
+    let decided = decide_in(input, params, parts, keep, &run);
+    Joined { record: decided.record, joined: decided.joins.map(|j| (j.input, j.parts)) }
+}
+
+/// [`decide_with`] on some of the parts of a run, with all that a track, a link or a match of a
+/// waiting image of `input` joins to them.
+pub(crate) fn decide_in(
+    input: &SfmInput,
+    params: &Params,
+    parts: &[ReconRecord],
+    keep: bool,
+    run: &RunOf<'_>,
+) -> Decided {
+    let number = |k: usize| run.numbers.get(k).copied().unwrap_or(k as u32);
     let ctx = Ctx::new(input, params);
     let is_base = |k: usize| parts.get(k).is_some_and(|p| !p.base.is_empty());
     let held = |k: usize| keep && is_base(k);
@@ -835,7 +892,7 @@ pub fn decide_with(input: &SfmInput, params: &Params, parts: &[ReconRecord], kee
             candidates.insert(if flip { (y, x) } else { (x, y) });
         }
         let (pairs, dropped) = correspondences(&ctx, va, vb, &candidates);
-        let mut j = judge(va, vb, &pairs, &[], &sp, params.link.check_every, None);
+        let mut j = judge(&|| vb.length(), &pairs, &[], &sp, params.link.check_every, None);
         if held(a) && held(b) && j.outcome == Outcome::Accepted {
             j.outcome = Outcome::Rejected;
             j.reason = Some(KEPT_BASES.into());
@@ -843,7 +900,7 @@ pub fn decide_with(input: &SfmInput, params: &Params, parts: &[ReconRecord], kee
         }
         let shared_kept = pairs.iter().filter(|((x, y), _, _)| x == y).count() as u32;
         record.decisions.push(Decision {
-            parts: vec![a as u32, b as u32],
+            parts: vec![number(a), number(b)],
             part_images: vec![va.recon.poses.len() as u32, vb.recon.poses.len() as u32],
             links: c.links.clone(),
             shared: shared_kept,
@@ -878,9 +935,9 @@ pub fn decide_with(input: &SfmInput, params: &Params, parts: &[ReconRecord], kee
         }
         let candidates: BTreeSet<Pair> = l.tracks.iter().copied().filter(|(x, y)| x != y).collect();
         let (pairs, dropped) = correspondences(&ctx, v, v, &candidates);
-        let j = judge(v, v, &pairs, &[], &sp, params.link.check_every, None);
+        let j = judge(&|| v.length(), &pairs, &[], &sp, params.link.check_every, None);
         record.decisions.push(Decision {
-            parts: vec![p as u32],
+            parts: vec![number(p)],
             part_images: vec![v.recon.poses.len() as u32],
             links: vec![(l.a, l.b)],
             shared: 0,
@@ -993,8 +1050,9 @@ pub fn decide_with(input: &SfmInput, params: &Params, parts: &[ReconRecord], kee
     let kept_sets: BTreeMap<usize, Vec<usize>> =
         kept_sets.into_iter().filter_map(|key| members.remove_entry(&key)).collect();
     let loop_joins_of_sets =
-        decide_sets_in_loops(&ctx, input, &views, &mut members, &mut to_root, &mut frame_of, &mut record);
+        decide_sets_in_loops(&ctx, run, &views, &mut members, &mut to_root, &mut frame_of, &mut record);
     members.extend(kept_sets);
+    let after = record.decisions.len();
     let candidates = input.tracks.iter().filter(|t| t.stationary).count() as u32;
     record.stationary_candidates = candidates;
     // Images waiting for a start, and links with an unposed end, are decided on the parts after
@@ -1003,7 +1061,7 @@ pub fn decide_with(input: &SfmInput, params: &Params, parts: &[ReconRecord], kee
     let looped = !loop_joins_of_sets.is_empty();
     if accepted.is_empty() && loop_joins.is_empty() && candidates == 0 && !waiting && !looped {
         record.parts_out = record.parts_in;
-        return Joined { record, joined: None };
+        return Decided { record, after, joins: None };
     }
 
     // Tracks built again from the accepted correspondences whose points explain each other's
@@ -1067,7 +1125,7 @@ pub fn decide_with(input: &SfmInput, params: &Params, parts: &[ReconRecord], kee
     if accepted.is_empty() && record.tracks_joined == 0 && candidates == 0 && !waiting && !looped {
         // Loops accepted with every join refused: nothing changes.
         record.parts_out = record.parts_in;
-        return Joined { record, joined: None };
+        return Decided { record, after, joins: None };
     }
     let mut rep: BTreeMap<u32, u32> = BTreeMap::new();
     for t in parent.keys().copied().collect::<Vec<_>>() {
@@ -1153,7 +1211,7 @@ pub fn decide_with(input: &SfmInput, params: &Params, parts: &[ReconRecord], kee
         })
         .collect();
     let mut tracks = tracks;
-    extend_by_loop_matches(&mut tracks, &loop_joins_of_sets, &rep_of);
+    extend_by_loop_matches(&mut tracks, &loop_joins_of_sets, &rep_of, run.next_track);
     let accepted_links: BTreeSet<(u32, u32)> = record
         .decisions
         .iter()
@@ -1212,9 +1270,22 @@ pub fn decide_with(input: &SfmInput, params: &Params, parts: &[ReconRecord], kee
         // Images with no start tried and links with an unposed end decided, none joined:
         // nothing changes.
         record.parts_out = record.parts_in;
-        return Joined { record, joined: None };
+        return Decided { record, after, joins: None };
     }
-    Joined { record, joined: Some((rebuilt, out)) }
+    let roots = out_keys.into_iter().map(number).collect();
+    Decided { record, after, joins: Some(Joins { input: rebuilt, parts: out, roots }) }
+}
+
+/// Parts that no decision changed, as a join elsewhere in the run leaves them: an image that no
+/// part oriented is in the first part that has it, so their images are apart ([`decide_in`]).
+pub(crate) fn apart(parts: &mut [ReconRecord]) {
+    let posed: BTreeSet<u32> = parts.iter().flat_map(|p| p.poses.iter().map(|(i, _)| *i)).collect();
+    let mut claimed: BTreeSet<u32> = BTreeSet::new();
+    for p in parts {
+        let own: BTreeSet<u32> = p.poses.iter().map(|(i, _)| *i).collect();
+        p.images.retain(|i| own.contains(i) || (!posed.contains(i) && claimed.insert(*i)));
+        p.not_oriented.retain(|(i, _)| !own.contains(i) && p.images.binary_search(i).is_ok());
+    }
 }
 
 /// A loop of sets that passed ([`crate::loops`]), as the joins apply it: the set that keeps its
@@ -1233,13 +1304,14 @@ struct LoopApplied {
 /// the frame of its largest set (`members`, `to_root` and `frame_of` updated).
 fn decide_sets_in_loops(
     ctx: &Ctx<'_>,
-    input: &SfmInput,
+    run: &RunOf<'_>,
     views: &[Option<PartView>],
     members: &mut BTreeMap<usize, Vec<usize>>,
     to_root: &mut BTreeMap<usize, Similarity>,
     frame_of: &mut BTreeMap<usize, usize>,
     record: &mut LinkRecord,
 ) -> Vec<LoopApplied> {
+    let input = ctx.input;
     if input.links.is_empty() && members.len() < 2 {
         return vec![];
     }
@@ -1293,17 +1365,12 @@ fn decide_sets_in_loops(
         }
         let Some(s) = ctx.usable_sensor(im.id) else { continue };
         // The sensor's calibration in the largest part that has it, else its start.
-        let adjusted = views
-            .iter()
-            .flatten()
-            .filter_map(|v| Some((v.recon.poses.len(), *v.recon.cameras.get(&s)?)))
-            .max_by_key(|(n, _)| *n)
-            .map(|(_, c)| c);
+        let adjusted = run.calibrations.0.get(&s).map(|(_, c)| *c);
         let sensor = &input.sensors[s];
         let camera =
             adjusted.or_else(|| Camera::new(sensor.model, sensor.width, sensor.height, sensor.terms).ok());
         if let Some(camera) = camera {
-            images.push(LoopImage { image: im.id, camera });
+            images.push(LoopImage { image: im.id, camera, sigma0: 1.0 });
         }
     }
     if sets.len() + images.len() < 3 {
@@ -1324,8 +1391,10 @@ fn decide_sets_in_loops(
         } else {
             Outcome::Rejected
         };
+        let named: Vec<u32> =
+            o.record.sets.iter().map(|&k| run.numbers.get(k as usize).copied().unwrap_or(k)).collect();
         record.decisions.push(Decision {
-            parts: o.record.sets.clone(),
+            parts: named.clone(),
             part_images,
             links: o.links.clone(),
             shared: 0,
@@ -1337,7 +1406,7 @@ fn decide_sets_in_loops(
             reason: o.reason.clone(),
             fit: None,
             held_out: o.held_out,
-            joint: Some(o.record.clone()),
+            joint: Some(JointRecord { sets: named, ..o.record.clone() }),
         });
         let Some(j) = o.accepted else { continue };
         let root = sets[j.root].key;
@@ -1392,9 +1461,14 @@ fn add_image(input: &SfmInput, part: &mut ReconRecord, u: u32, pose: Pose) {
 /// of the loop that only such matches hold would otherwise have no point and leave its length a
 /// null direction of the group's end sequence (pxc-616h: the M1 corridor's step 25|26, 319
 /// matches and no track, lost all 28 photos).
-fn extend_by_loop_matches(tracks: &mut Vec<TrackIn>, applied: &[LoopApplied], rep_of: &dyn Fn(u32) -> u32) {
+fn extend_by_loop_matches(
+    tracks: &mut Vec<TrackIn>,
+    applied: &[LoopApplied],
+    rep_of: &dyn Fn(u32) -> u32,
+    first: u32,
+) {
     let index: BTreeMap<u32, usize> = tracks.iter().enumerate().map(|(k, t)| (t.id, k)).collect();
-    let mut next = crate::input::next_built_track(tracks);
+    let mut next = crate::input::next_built_track(tracks).max(first);
     let mut built: Vec<TrackIn> = Vec::new();
     for (a, b, m) in applied.iter().flat_map(|j| j.free.iter()) {
         let (track, image, pixel, scale, location) = match (m.track_a, m.track_b) {
@@ -1612,7 +1686,7 @@ fn pose_unposed_ends(
         let states: Vec<Option<Recon>> = parts.iter().map(|r| r.recon(input)).collect();
         for (&(u, p), list) in &ends {
             let links: Vec<&LinkIn> = list.iter().map(|&li| &input.links[li]).collect();
-            let seed = mix_seed(&[POSE_SEED, u64::from(u), p as u64]);
+            let seed = mix_seed(&[POSE_SEED, u64::from(u), parts[p].seed()]);
             let sigma0 = spreads.get(p).copied().unwrap_or(1.0);
             let h = hypothesis(&ctx, states[p].as_ref(), u, &links, sigma0, seed);
             judged.push(((u, p), links.iter().map(|l| (l.a, l.b)).collect(), h));

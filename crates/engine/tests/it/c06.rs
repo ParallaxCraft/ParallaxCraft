@@ -396,6 +396,51 @@ fn the_fuse_writes_nothing_to_the_scratch_cache() {
     assert_eq!(clouds[0], clouds[1]);
 }
 
+/// The 3D view's levels of detail of a published cloud (`cloud.levels`, M4-05): the product row says
+/// how many nodes there are; the leaves hold the stored points `stored` (sorted by their
+/// position), each once; every point of another node is one of them by the same key; a node that is
+/// not there and a cloud that is not published here are refused.
+fn the_view_reads_the_octree(h: &StageHarness, cloud: &ContentHash, stored: &[Point]) {
+    use parallaxcraft_client::{EngineClient, Query, Status};
+    let mut client = parallaxcraft_engine::InProcessClient {
+        node: "test".into(),
+        execution: parallaxcraft_engine::Execution::Threads { slots: 1 },
+    };
+    let project = h.engine().project().path().to_path_buf();
+    let mut ask = |cloud: &ContentHash, node: Option<u32>| {
+        client.query(Query::CloudLevels { project: project.clone(), cloud: cloud.to_hex(), node })
+    };
+    let tree = *ask(cloud, None).cloud_levels.expect("the octree");
+    assert_eq!(tree.stored_points, stored.len() as u64);
+    let mut leaves = BTreeMap::new();
+    let mut inner = Vec::new();
+    for (i, n) in tree.nodes.iter().enumerate() {
+        let r = ask(cloud, Some(i as u32));
+        assert_eq!((r.status, r.points.len() as u64), (Status::Ok, n.points));
+        let inside = |p: [f64; 3]| (0..3).all(|k| (n.lo[k]..=n.hi[k]).contains(&p[k]));
+        assert!(r.points.iter().all(|p| inside(p.position)));
+        assert!(n.children.iter().all(|c| *c as usize > i) && (n.error == 0.0) == n.children.is_empty());
+        for p in r.points {
+            if n.children.is_empty() {
+                assert!(leaves.insert(p.key, p.position.map(f64::to_bits)).is_none(), "a point once");
+            } else {
+                inner.push((p.key, p.position.map(f64::to_bits)));
+            }
+        }
+    }
+    let mut positions: Vec<[u64; 3]> = leaves.values().copied().collect();
+    positions.sort_unstable();
+    assert!(
+        positions.iter().eq(stored.iter().map(|p| p.position.map(f64::to_bits)).collect::<Vec<_>>().iter())
+    );
+    assert!(inner.iter().all(|(key, position)| leaves.get(key) == Some(position)));
+    assert_eq!(ask(cloud, Some(tree.nodes.len() as u32)).status, Status::Refused);
+    assert_eq!(ask(&ContentHash::from_bytes([3; 32]), None).status, Status::Refused);
+    let list = client.query(Query::ProductsList { project });
+    let row = list.products.iter().find(|r| r.header == cloud.to_hex()).expect("the cloud is listed");
+    assert_eq!(row.counts.get(parallaxcraft_commands::LEVEL_NODES), Some(&(tree.nodes.len() as u64)));
+}
+
 /// The contract cases of plan §8.2 for C6: an empty fusion publishes nothing; a changed density
 /// is not reused, a saved threshold computes nothing again; an absent depth item gives a partial
 /// cloud only when the step permits partial input.
@@ -453,6 +498,7 @@ fn c06_publishes_only_checked_clouds_and_follows_its_inputs() {
     }
     leaves.sort_by_key(key);
     assert!(leaves == a, "the leaves hold the cloud");
+    the_view_reads_the_octree(&h, &first, &a);
 
     // The saved threshold is not an input: the same cloud.
     h.save_setting("dense.confidence_threshold", "3").unwrap();

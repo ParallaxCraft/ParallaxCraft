@@ -52,7 +52,7 @@ use parallaxcraft_artifact::depth::{
     Absent, DepthEstimate, DepthMap, DepthView, EstimateLevel, MAX_NEIGHBOURS, STORED_LEVELS,
 };
 use parallaxcraft_gpu::GpuError;
-use parallaxcraft_gpu::runner::{Buffer, PassStats, Runner};
+use parallaxcraft_gpu::runner::{Buffer, PassStats, Runner, STAGING_BYTES};
 
 use super::{GROUP, Passes, Pipeline, Words, bind_group, row_passes, too_large, words_of};
 use crate::filter::FilterCounts;
@@ -95,9 +95,17 @@ pub fn bytes_per_pixel(planned: usize) -> u64 {
 }
 
 /// The GPU memory of a filter on the GPU whose largest map has `map_pixels` pixels and whose view
-/// has `planned` planned neighbours.
+/// has `planned` planned neighbours: [`bytes_per_pixel`], or its textures with what
+/// [`VoteMaps::stage`] holds beside them where that is more: the staging of a level's layers (all of
+/// them, or less than [`STAGING_BYTES`] and one more layer), and the inliers with theirs. The
+/// staging is device memory too on a GPU whose memory the host maps whole (resizable BAR,
+/// pxc-dmci); it is free before the task holds the device and makes its other buffers.
 pub fn gpu_memory(map_pixels: u64, planned: usize) -> u64 {
-    bytes_per_pixel(planned).saturating_mul(map_pixels).saturating_add(16 << 20)
+    let layers = 1 + planned.min(MAX_NEIGHBOURS) as u64;
+    let of = |bytes: u64| bytes.saturating_mul(map_pixels);
+    let staged = of(layers * 8).min(STAGING_BYTES.saturating_add(of(8)));
+    let staging = of((layers * 8 + 2 * 4) * 21 / 16 + 1).saturating_add(staged);
+    of(bytes_per_pixel(planned)).max(staging).saturating_add(16 << 20)
 }
 
 /// The host bytes of the GPU vote per map pixel beyond the decoded maps: the packed texels of
@@ -326,7 +334,8 @@ impl VoteMaps {
         let params_buffer = runner.upload("mvs.vote.params", &p.0, wgpu::BufferUsages::UNIFORM)?;
         let neighbours_buffer = runner.upload("mvs.vote.neighbours", &nb.0, wgpu::BufferUsages::STORAGE)?;
         // One texture array per level: the reference, then each neighbour; packed in parallel, a
-        // level at a time.
+        // level at a time. Their copies run now, not with the first pass: a filter whose texels all
+        // stayed staged until then held them twice on the device (pxc-dmci).
         let (mut textures, mut views) =
             (Vec::with_capacity(STORED_LEVELS), Vec::with_capacity(STORED_LEVELS));
         for m in 0..STORED_LEVELS {
@@ -337,12 +346,10 @@ impl VoteMaps {
                 layers.iter().map(|l| l.map_or((1, 1), |l| (l.width, l.height))).collect();
             let mut texels: Vec<Option<Vec<u8>>> =
                 layers.par_iter().map(|l| l.map(|l| level_texels(l.depth, l.normal, l.valid))).collect();
-            let (texture, view) = runner.stage_texture_array(
-                "mvs.vote.levels",
-                wgpu::TextureFormat::Rg32Uint,
-                &sizes,
-                |z| Some(texels.get_mut(z).and_then(Option::take).unwrap_or_else(|| vec![0; 8])),
-            )?;
+            let (texture, view) =
+                runner.texture_array("mvs.vote.levels", wgpu::TextureFormat::Rg32Uint, &sizes, |z| {
+                    Some(texels.get_mut(z).and_then(Option::take).unwrap_or_else(|| vec![0; 8]))
+                })?;
             textures.push(texture);
             views.push(view);
         }
@@ -1198,6 +1205,31 @@ mod tests {
         }
         let two = [vec![(19, 13), (19, 13)]];
         assert!(matches!(ByImage::stage(&runner, &maps[1], &two, 1, &rule, &p), Err(GpuError::TooLarge(_))));
+        Ok(())
+    }
+
+    /// A filter with the most neighbours holds no more device memory than it reserves, its staged
+    /// texels counted (pxc-dmci: they stayed staged until the first pass, each held twice, and a
+    /// 12 MP filter took 5.2 GB of 2.6 reserved). No GPU: the runner's own count on the noop
+    /// device, which runs the staging and the passes.
+    #[test]
+    fn a_filter_stays_within_its_reservation() -> Result<(), String> {
+        let runner = parallaxcraft_gpu::runner::noop().ok_or("wgpu's noop device opens")?;
+        let size = (240, 180);
+        let p = DepthParams::with_settings(DepthSize::Full, FilterStrength::KeepDetail);
+        let scene = plane_scene(3, 1.0, 10.0, 0.2, size, 210.0);
+        let plan = plan(&scene.scene(2), &p).map_err(|e| e.to_string())?;
+        let mut map = scene.truth_estimate(&plan, 1, &p).ok_or("no true map")?;
+        scene.truth_coarse(&mut map, 2);
+        let neighbours = vec![vec![&map]; MAX_NEIGHBOURS];
+        let rule = p.vote.ok_or("no sum vote")?;
+        runner.reset_peak();
+        let staged = VoteMaps::stage(&runner, &map, &neighbours, 1, &rule, &p).map_err(|e| e.to_string())?;
+        votes(&runner, &staged, Passes::Paced, &AtomicBool::new(false)).map_err(|e| e.to_string())?;
+        // Of the 16 MiB for the buffers' size classes, the 1 that so small a map can need: the
+        // whole would hide the texels staged twice.
+        let reserved = gpu_memory(u64::from(size.0 * size.1), MAX_NEIGHBOURS) - (15 << 20);
+        assert!(runner.peak_bytes() <= reserved, "{} > {reserved}", runner.peak_bytes());
         Ok(())
     }
 

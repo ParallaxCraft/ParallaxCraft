@@ -341,7 +341,7 @@ pub fn cell_geometry(scene: &Scene<'_>, grid: &Grid, level: u32, rect: Rect) -> 
         })
         .collect();
     let pixels = Rect { x0: rect.x0 << level, y0: rect.y0 << level, w: rect.w << level, h: rect.h << level };
-    let cams = crate::colour::candidates(scene, grid, &pixels, &tops);
+    let cams = crate::colour::candidates(scene, grid, &pixels, &tops).into();
     let slopes = Slopes::new(scene, grid, &pixels);
     let normals = Slopes::with_step(scene, grid, &pixels, crate::NORMAL_STEP);
     let found: Vec<(Vec<(usize, Footprint)>, u64)> = (0..n)

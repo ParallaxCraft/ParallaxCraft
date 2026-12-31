@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BLOCK_SIDE, Bytes, FORMAT_VERSION, Image, MEMORY_BASE, PARAM_MEMORY, PARAM_WINDOW, PARAM_WINDOW_PHOTOS,
-    Payload, Photo, RasterPlan, WINDOW_KIND, WINDOW_PHOTOS, Window, declared_memory, encode_colours,
-    get_json, index_param, load, parse_tile, payload_chunk, payload_container, plan_of, put_packed,
+    Parts, Payload, Photo, RasterPlan, WINDOW_KIND, WINDOW_PHOTOS, Window, declared_memory, encode_colours,
+    get_json, index_param, load_part, parse_tile, payload_chunk, payload_container, plan_of, put_packed,
     read_colours, read_photo, tile_name, window_photos, wrong_input,
 };
 use crate::info::{C10 as INFO, GHOSTING_FILTER, GHOSTING_SIZE, GHOSTING_TOLERANCE, GHOSTING_VIEWS};
@@ -220,7 +220,7 @@ pub(super) fn plan_tasks(
     shared: &BTreeMap<String, String>,
     filter: &Filter,
     (photos, photo_pixels): (usize, u64),
-    scene: u64,
+    parts: &Parts,
 ) -> (Vec<PlannedTask>, Vec<String>) {
     let (s, texts) = filter;
     let s = &s.fitted(lattice((plan.grid.width, plan.grid.height), s.level));
@@ -234,9 +234,8 @@ pub(super) fn plan_tasks(
         let mut params = shared.clone();
         params.insert(size.0.clone(), size.1.clone());
         params.insert(PARAM_WINDOW_PHOTOS.to_string(), WINDOW_PHOTOS.to_string());
-        let memory = MEMORY_BASE
-            + 2 * scene
-            + group.len() as u64 * cells_of_tile * windows_per_cell * CELLS_PER_WINDOW;
+        let lists = group.len() as u64 * cells_of_tile * windows_per_cell * CELLS_PER_WINDOW;
+        let memory = MEMORY_BASE + parts.size(group).with(lists);
         params.insert(PARAM_MEMORY.to_string(), memory.to_string());
         tasks.push(PlannedTask {
             name: format!("ghost-cells-{k}"),
@@ -594,7 +593,8 @@ impl TaskKind for CellsTask {
         let plan = plan_of(env.store(), plan_name)?;
         let level = task_level(&input.params)?;
         let photos = window_photos(&input.params)?;
-        let l = tracing::info_span!("load").in_scope(|| load(env, input))?;
+        let tiles = input.items.iter().map(|i| parse_tile(i)).collect::<Result<Vec<_>, _>>()?;
+        let l = tracing::info_span!("load").in_scope(|| load_part(env, input, &plan, &tiles))?;
         let focus = super::focus::focus_of(env.store(), input)?;
         let focus = focus.for_cameras(&l.cameras);
         let sharpness = super::sharp::sharp_of(env.store(), input, &l.cameras)?;
@@ -602,9 +602,8 @@ impl TaskKind for CellsTask {
         let mut lists = Vec::with_capacity(input.items.len());
         let mut per_camera: BTreeMap<usize, Vec<Footprint>> = BTreeMap::new();
         let mut queries = 0;
-        for item in &input.items {
+        for (tx, ty) in tiles {
             env.check_cancel()?;
-            let (tx, ty) = parse_tile(item)?;
             let rect = tile_cells(&plan, level, tx, ty);
             let g = tracing::info_span!("cells").in_scope(|| cell_geometry(&scene, &plan.grid, level, rect));
             queries += g.queries;
@@ -676,7 +675,7 @@ impl TaskKind for GhostWindowTask {
             let wrong_size =
                 || wrong_input(format!("the photo {} is not {} × {}", photo.hash, size.0, size.1));
             let part = ghost::part(&all, size).ok_or_else(wrong_size)?;
-            let (w, h, bands, data) = read_photo(env, input, &photo, size, part)?;
+            let (w, h, bands, data) = read_photo(env, input, &photo, size, part, None)?;
             let image_part = Image { width: w, height: h, bands, data: &data };
             let mut sampled = ghost::colours(&all, size, &image_part, (part[0], part[1]))
                 .ok_or_else(wrong_size)?

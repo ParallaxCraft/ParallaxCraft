@@ -4,6 +4,7 @@ use parallaxcraft_artifact::product::ProductContent;
 use parallaxcraft_types::ContentHash;
 
 use crate::CloudError;
+use crate::levels::LEVELS_ROLE;
 
 /// The product kind of a dense cloud.
 pub const CLOUD_PRODUCT: &str = "dense_cloud";
@@ -30,6 +31,8 @@ pub struct CloudRefs {
     pub blocks: Vec<ContentHash>,
     /// The support histogram, when the cloud has one.
     pub histogram: Option<ContentHash>,
+    /// The hierarchy of its octree with levels of detail ([`crate::levels`]), when it has one.
+    pub levels: Option<ContentHash>,
     /// The number of points that the header states.
     pub points: u64,
 }
@@ -42,11 +45,15 @@ impl CloudRefs {
             return Err(CloudError::Invalid(format!("a {} is not a dense cloud", content.product)));
         }
         let mut blocks: Vec<(&str, ContentHash)> = Vec::new();
-        let mut histogram = None;
+        let (mut histogram, mut levels) = (None, None);
         for p in &content.payloads {
             if p.role == HISTOGRAM_ROLE {
                 if histogram.replace(p.hash).is_some() {
                     return Err(CloudError::Invalid("two support histograms".into()));
+                }
+            } else if p.role == LEVELS_ROLE {
+                if levels.replace(p.hash).is_some() {
+                    return Err(CloudError::Invalid("two octrees".into()));
                 }
             } else if p.role.starts_with(BLOCK_ROLE_PREFIX) {
                 blocks.push((p.role.as_str(), p.hash));
@@ -63,6 +70,6 @@ impl CloudRefs {
             .get(USABLE_POINTS)
             .and_then(|t| parallaxcraft_types::u64_text::parse(t))
             .ok_or_else(|| CloudError::Invalid("the cloud header states no number of points".into()))?;
-        Ok(Self { blocks: blocks.into_iter().map(|(_, h)| h).collect(), histogram, points })
+        Ok(Self { blocks: blocks.into_iter().map(|(_, h)| h).collect(), histogram, levels, points })
     }
 }

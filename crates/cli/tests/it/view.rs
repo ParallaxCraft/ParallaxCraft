@@ -221,19 +221,19 @@ fn frame_loop(project: &std::path::Path, surface: &str, label: &str) -> LoopRepo
     use parallaxcraft_commands::view::{ShownProduct, ViewCamera};
     use parallaxcraft_engine::{Execution, InProcessClient};
     use parallaxcraft_view3d::layer::Layer;
-    use parallaxcraft_view3d::lod::{Sight, TiledSurface, read_tree, read_view};
+    use parallaxcraft_view3d::lod::{Sight, Tiled, read_tree, read_view};
     use std::time::Instant;
 
     let mut client = InProcessClient { node: "test".into(), execution: Execution::Threads { slots: 1 } };
     let mut ask = |q: Query| client.query(q);
     let shown = ShownProduct { header: surface.into(), kind: "surface".into(), frame: "test".into() };
-    let mut layer = TiledSurface::new(shown.clone());
+    let mut layer = Tiled::surface(shown.clone());
     let t = Instant::now();
     read_tree(&mut layer, project, &mut ask);
     let made_s = t.elapsed().as_secs_f64();
     assert!(layer.has_tree(), "{:?}", layer.shows_less());
     let t = Instant::now();
-    let mut again = TiledSurface::new(shown);
+    let mut again = Tiled::surface(shown);
     read_tree(&mut again, project, &mut ask);
     let read_s = t.elapsed().as_secs_f64();
     let tree =
@@ -301,8 +301,8 @@ fn frame_loop(project: &std::path::Path, surface: &str, label: &str) -> LoopRepo
             let r = layer.report();
             eprintln!(
                 "{label} {name} budget {budget} vertices, {view}: {s:.3} s, drawn {} of {} faces ({} tiles, {} leaves, depths {:?}), held {} vertices, GPU {} MiB, note {:?}",
-                r.drawn_faces,
-                r.stored_faces,
+                r.drawn,
+                r.stored,
                 layer.drawn_nodes().len(),
                 r.leaves,
                 r.depths,
@@ -313,13 +313,11 @@ fn frame_loop(project: &std::path::Path, surface: &str, label: &str) -> LoopRepo
             assert!(r.drawn_vertices <= budget && r.held_vertices <= budget, "{label} {name} {view}: {r:?}");
             assert_eq!(r.missing, 0, "{label} {name} {view}: every chosen tile is read");
             if *view != "inside" {
-                assert!(r.drawn_faces > 0, "{label} {name} {view}: {r:?}");
+                assert!(r.drawn > 0, "{label} {name} {view}: {r:?}");
             }
             if name == "small" && *view == "whole" {
-                assert!(r.drawn_faces < r.stored_faces);
-                assert!(
-                    layer.shows_less().is_some_and(|s| s.contains("coarser")) || r.drawn_faces * 3 <= budget
-                );
+                assert!(r.drawn < r.stored);
+                assert!(layer.shows_less().is_some_and(|s| s.contains("coarser")) || r.drawn * 3 <= budget);
             }
             if first_frame.is_none() {
                 // The first frame: a layer whose tree is read, its tiles for this view, drawn.
@@ -389,10 +387,10 @@ fn again_layer(
     project: &std::path::Path,
     surface: &str,
     ask: &mut dyn FnMut(parallaxcraft_client::Query) -> parallaxcraft_client::QueryResult,
-) -> parallaxcraft_view3d::lod::TiledSurface {
+) -> parallaxcraft_view3d::lod::Tiled {
     use parallaxcraft_commands::view::ShownProduct;
     let shown = ShownProduct { header: surface.into(), kind: "surface".into(), frame: "test".into() };
-    let mut layer = parallaxcraft_view3d::lod::TiledSurface::new(shown);
+    let mut layer = parallaxcraft_view3d::lod::Tiled::surface(shown);
     parallaxcraft_view3d::lod::read_tree(&mut layer, project, ask);
     layer
 }
@@ -511,4 +509,138 @@ fn current_surface_by_hand(project: &std::path::Path) {
         assert!(!inputs.contains(other), "{id}: and not the other surface");
         eprintln!("phone-28: {id} surface made current; the orthomosaic {header} reads it");
     }
+}
+
+/// M4-05 tier 1 on phone-28: the dense cloud at 1/2 of a kept project (`PXC_VIEW_PROJECT`), else of
+/// a run of phone-28 through C6 here (GPU `PXC_EXIT_GPU`), drawn by its levels of detail on the real
+/// GPU from far to near and from inside. For each view: the frame time, the GPU memory and the points
+/// drawn per level, at the spacing of the view and at others (for the choice of
+/// `lod::POINT_SPACING`), with the share of the pixels of the whole cloud that they cover. The
+/// view never goes past its budget; with a budget of an eighth of the cloud it draws a coarser level
+/// where the screen needs more, and says so. Then the CLI shows and renders the same cloud.
+/// `cargo test --release -p parallaxcraft-cli --test it cloud_levels_phone28 -- --ignored --nocapture`.
+#[test]
+#[ignore = "tier 1: phone-28 C1 to C6, then its dense cloud in a headless view by levels of detail (M4-05)"]
+fn cloud_levels_phone28() {
+    use parallaxcraft_client::{EngineClient, Query};
+    use parallaxcraft_commands::view::{SurfaceDisplay, ViewCamera};
+    use parallaxcraft_engine::{Execution, InProcessClient};
+    use parallaxcraft_view3d::layer::{Layer, compose};
+    use parallaxcraft_view3d::lod::{POINT_SPACING, Sight, read_view};
+    use parallaxcraft_view3d::offscreen::{BACKGROUND, Image};
+    use std::time::Instant;
+
+    const SIZE: [u32; 2] = [1600, 1000];
+    let tmp = tempfile::tempdir().unwrap();
+    let project = match std::env::var_os("PXC_VIEW_PROJECT") {
+        Some(p) => PathBuf::from(p),
+        None => super::exit::phone28_through(tmp.path(), "mesh"),
+    };
+    let mut client = InProcessClient { node: "test".into(), execution: Execution::Threads { slots: 1 } };
+    let mut ask = |q: Query| client.query(q);
+    let list = ask(Query::ProductsList { project: project.clone() });
+    let row = list.products.iter().find(|p| p.kind == "dense_cloud" && p.current).expect("a current cloud");
+    let stored = row.counts["points"];
+    let machine = parallaxcraft_view3d::memory::ViewMemory::default().vertices();
+    let t = Instant::now();
+    let layer = parallaxcraft_view3d::products::read_layer(row, &project, machine, &mut ask).unwrap();
+    let mut layers = vec![layer];
+    let whole = ViewCamera { up: [0.0, 0.0, 1.0], ..ViewCamera::default() };
+    let fitted = parallaxcraft_commands::moves::fit(&whole, layers[0].outline()).unwrap();
+    eprintln!(
+        "phone-28 cloud: {stored} points, {} nodes, tree and root read in {:.3} s, budget {machine} points",
+        row.counts[parallaxcraft_commands::LEVEL_NODES],
+        t.elapsed().as_secs_f64()
+    );
+    // The same direction from nearer: the eye on its line to the middle of the cloud; then from the
+    // middle outward.
+    let nearer = |part: f64| ViewCamera {
+        eye: std::array::from_fn(|k| fitted.target[k] + part * (fitted.eye[k] - fitted.target[k])),
+        ..fitted
+    };
+    let inside = ViewCamera {
+        eye: fitted.target,
+        target: std::array::from_fn(|k| 2.0 * fitted.target[k] - fitted.eye[k]),
+        ..fitted
+    };
+    // Reads what `camera` needs with `spacing` pixels between points within `budget`; the limit of
+    // the layer is `POINT_SPACING`, so a viewport scaled by the ratio asks for `spacing`.
+    let mut read = |layers: &mut Vec<Box<dyn Layer>>, camera: &ViewCamera, spacing: f64, budget: u64| {
+        let k = (POINT_SPACING / spacing) as f32;
+        let d = (0..3).map(|i| (camera.target[i] - camera.eye[i]).powi(2)).sum::<f64>().sqrt();
+        let viewport = [SIZE[0] as f32 * k, SIZE[1] as f32 * k];
+        let sight = Sight::new(camera, viewport, d * 1e-3, d * 1e3, None).unwrap();
+        let tiles = layers[0].tiles().unwrap();
+        let t = Instant::now();
+        read_view(tiles, &project, &sight, budget, &mut ask);
+        let r = tiles.report();
+        assert!(r.drawn_vertices <= budget && r.held_vertices <= budget && r.missing == 0, "{r:?}");
+        (r, t.elapsed().as_secs_f64())
+    };
+    let draw = |layers: &[Box<dyn Layer>], camera: &ViewCamera| -> Image {
+        let composition = compose(layers, |a, b| a == b);
+        let mode = (None, SurfaceDisplay::Plain);
+        let mut images: Vec<Image> = (0..3)
+            .map(|_| {
+                parallaxcraft_view3d::offscreen::render(&composition, camera, mode, SIZE[0], SIZE[1], false)
+                    .unwrap()
+            })
+            .collect();
+        images.sort_by_key(|i| i.frame);
+        images.swap_remove(0)
+    };
+    for (view, camera) in
+        [("whole", fitted), ("half", nearer(0.5)), ("near", nearer(0.2)), ("inside", inside)]
+    {
+        let (all, read_s) = read(&mut layers, &camera, 1e-9, u64::MAX);
+        let full = draw(&layers, &camera);
+        assert_eq!(layers[0].shows_less(), None);
+        eprintln!(
+            "{view}: every point of the {} nodes in sight: {} points in {read_s:.2} s, frame {:.2} ms, {} pixels, on {}",
+            all.leaves,
+            all.drawn,
+            full.frame.as_secs_f64() * 1e3,
+            full.drawn_pixels(),
+            full.adapter
+        );
+        for spacing in [2.0, 1.0, 0.7, 0.5, 0.35] {
+            let (r, read_s) = read(&mut layers, &camera, spacing, machine);
+            let image = draw(&layers, &camera);
+            let lit = |i: &Image| -> Vec<bool> {
+                i.rgba.as_chunks::<4>().0.iter().map(|p| *p != BACKGROUND).collect()
+            };
+            let both = lit(&full).iter().zip(lit(&image)).filter(|(a, b)| **a && *b).count();
+            let covered = both as f64 / full.drawn_pixels().max(1) as f64;
+            eprintln!(
+                "{view} at {spacing} px: covers {:.1} % of the pixels with {} points ({:.1} %), {} tiles, by level (tiles, points) {:?}, frame {:.2} ms, GPU {} MiB, read in {read_s:.2} s",
+                covered * 100.0,
+                r.drawn,
+                r.drawn as f64 * 100.0 / all.drawn.max(1) as f64,
+                layers[0].tiles_ref().unwrap().drawn_nodes().len(),
+                r.depths,
+                image.frame.as_secs_f64() * 1e3,
+                (r.drawn_vertices * 16) >> 20,
+            );
+        }
+        let small = stored / 8;
+        let (r, _) = read(&mut layers, &camera, POINT_SPACING, small);
+        let note = layers[0].shows_less();
+        eprintln!("{view} within {small} points: {} drawn, by level {:?}, note {note:?}", r.drawn, r.depths);
+        assert_eq!(r.coarser, note.is_some_and(|n| n.contains("coarser level of detail")));
+        assert!(r.coarser || r.drawn <= small);
+    }
+    let p = project_arg(&project);
+    let (code, shown) = cli(&["--gpu", "auto", "view", "show", p, &row.header]);
+    assert_eq!(code, 0, "{shown:#}");
+    let state = tmp.path().join("state.json");
+    std::fs::write(&state, shown["state"].to_string()).unwrap();
+    let out = tmp.path().join("cloud.png");
+    let size = ["--width", "1600", "--height", "1000", "--state", state.to_str().unwrap()];
+    let t = Instant::now();
+    let args = ["--gpu", "auto", "view", "render", p, "--out", out.to_str().unwrap()];
+    let (code, drawn) = cli(&[&args[..], &size[..]].concat());
+    assert_eq!(code, 0, "{drawn:#}");
+    eprintln!("the CLI renders it in {:.2} s: {:#}", t.elapsed().as_secs_f64(), drawn["layers"]);
+    assert!(drawn["image"]["drawn_pixels"].as_u64().unwrap() > 0, "{drawn:#}");
+    assert!(drawn["layers"][0]["vertices"].as_u64().unwrap() > 65_536, "more than the root: {drawn:#}");
 }

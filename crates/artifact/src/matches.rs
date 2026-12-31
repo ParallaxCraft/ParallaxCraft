@@ -244,7 +244,12 @@ fn decode_flags(
     if c.entry(id).is_none() {
         return Ok(Vec::new());
     }
-    c.chunk(id, budget)?
+    flags_of(kind, &c.chunk(id, budget)?)
+}
+
+/// One flag a byte, each 0 or 1.
+fn flags_of(kind: &'static str, bytes: &[u8]) -> Result<Vec<bool>, MatchesError> {
+    bytes
         .iter()
         .map(|b| match b {
             0 => Ok(false),
@@ -1050,45 +1055,182 @@ pub struct Tracks {
     pub stationary: Vec<bool>,
 }
 
+/// The rules of the kind on all but the observations, of which there are `observations`: spans
+/// that cover them in order, every track at least two; one stationary flag per track, or none;
+/// the images' counts; the pairs in order.
+fn check_table(
+    header: &TracksHeader,
+    spans: &[(u32, u32)],
+    stationary: &[bool],
+    observations: u64,
+) -> Result<(), MatchesError> {
+    let k = TRACKS_KIND;
+    let mut at = 0u64;
+    for &(first, len) in spans {
+        if u64::from(first) != at || len < 2 {
+            return Err(content(k, "track spans do not cover the observations in order"));
+        }
+        at += u64::from(len);
+    }
+    if at != observations {
+        return Err(content(k, "the spans do not hold the observations"));
+    }
+    if !stationary.is_empty() && stationary.len() != spans.len() {
+        return Err(content(k, "the stationary flags are not one per track"));
+    }
+    for i in &header.images {
+        let counted = i.keypoints >= i.locations && (i.features.is_some() || i.keypoints == 0);
+        if i.features.is_some() == i.absent.is_some() || !counted {
+            return Err(content(k, "an image has features and a reason of absence, or wrong counts"));
+        }
+    }
+    if header.pairs.windows(2).any(|w| (w[0].a, w[0].b) >= (w[1].a, w[1].b)) {
+        return Err(content(k, "pairs are not unique and ordered"));
+    }
+    Ok(())
+}
+
+/// The rules of the kind on the observations of track `id`: valid, by image index, at most one
+/// per image.
+fn check_track(id: usize, obs: &[Observation], images: u32) -> Result<(), MatchesError> {
+    for (n, o) in obs.iter().enumerate() {
+        if o.track as usize != id || o.image >= images || !(o.x.is_finite() && o.y.is_finite()) {
+            return Err(content(TRACKS_KIND, "an observation is not valid"));
+        }
+        if n > 0 && obs[n - 1].image >= o.image {
+            return Err(content(TRACKS_KIND, "a track has two observations of one image"));
+        }
+    }
+    Ok(())
+}
+
+/// The tracks without their observations: what a reader that takes the observations in order
+/// ([`TracksTable::observations`]) holds of them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TracksTable {
+    pub header: TracksHeader,
+    /// As [`Tracks::spans`] and [`Tracks::stationary`].
+    pub spans: Vec<(u32, u32)>,
+    pub stationary: Vec<bool>,
+}
+
+impl TracksTable {
+    /// The chunk of the observations.
+    pub const OBSERVATIONS: u32 = 2;
+
+    /// The chunks that [`TracksTable::decode_chunks`] takes, of those that the tracks of `head`
+    /// have: all but the observations.
+    pub fn chunks_of(head: &Head) -> Vec<u32> {
+        [1, 3, 4].into_iter().filter(|id| head.entry(*id).is_some()).collect()
+    }
+
+    /// The table from the chunks [`TracksTable::chunks_of`] of some tracks, read by their checked
+    /// `head` (a ranged read that leaves the observations on disk).
+    pub fn decode_chunks(head: &Head, chunks: &[impl AsRef<[u8]>]) -> Result<Self, MatchesError> {
+        TRACKS_SCHEMA.check_head(head)?;
+        let chunk = |k: usize| chunks.get(k).map_or(&[][..], AsRef::as_ref);
+        let header = parse_json(TRACKS_KIND, chunk(0))?;
+        let spans = chunk(1).as_chunks::<SPAN_LEN>().0.iter().map(|r| (u32_at(r, 0), u32_at(r, 4))).collect();
+        let stationary = flags_of(TRACKS_KIND, chunk(2))?;
+        let t = Self { header, spans, stationary };
+        let observations = head.entry(Self::OBSERVATIONS).map_or(0, |e| e.element_count);
+        check_table(&t.header, &t.spans, &t.stationary, observations)?;
+        Ok(t)
+    }
+
+    /// The reader of the observations, from the first track.
+    pub fn observations(&self) -> ObservationStream<'_> {
+        ObservationStream { table: self, track: 0, obs: Vec::new(), rest: Vec::new() }
+    }
+}
+
+/// Makes the tracks of the bytes of the observations as they come, one after the other, each
+/// checked by the rules of the kind.
+#[derive(Debug)]
+pub struct ObservationStream<'a> {
+    table: &'a TracksTable,
+    /// The track that the next observation is of, and its observations so far.
+    track: usize,
+    obs: Vec<Observation>,
+    /// The first bytes of an observation whose others have not come.
+    rest: Vec<u8>,
+}
+
+impl ObservationStream<'_> {
+    /// The next bytes; `each` takes every track that they complete, with its observations.
+    pub fn feed(
+        &mut self,
+        mut bytes: &[u8],
+        each: &mut dyn FnMut(u32, &[Observation]),
+    ) -> Result<(), MatchesError> {
+        if !self.rest.is_empty() {
+            let (head, tail) = bytes.split_at(bytes.len().min(OBSERVATION_LEN - self.rest.len()));
+            self.rest.extend_from_slice(head);
+            bytes = tail;
+            if self.rest.len() < OBSERVATION_LEN {
+                return Ok(());
+            }
+            let whole = std::mem::take(&mut self.rest);
+            self.records(&whole, each)?;
+        }
+        let whole = bytes.len() - bytes.len() % OBSERVATION_LEN;
+        self.records(&bytes[..whole], each)?;
+        self.rest.extend_from_slice(&bytes[whole..]);
+        Ok(())
+    }
+
+    fn records(
+        &mut self,
+        bytes: &[u8],
+        each: &mut dyn FnMut(u32, &[Observation]),
+    ) -> Result<(), MatchesError> {
+        let images = self.table.header.images.len() as u32;
+        for r in bytes.as_chunks::<OBSERVATION_LEN>().0 {
+            let len = self
+                .table
+                .spans
+                .get(self.track)
+                .ok_or_else(|| content(TRACKS_KIND, "observations outside a track"))?
+                .1 as usize;
+            self.obs.push(Observation {
+                track: u32_at(r, 0),
+                image: u32_at(r, 4),
+                location: u32_at(r, 8),
+                x: f32_at(r, 12),
+                y: f32_at(r, 16),
+                sigma: f32_at(r, 20),
+            });
+            if self.obs.len() == len {
+                check_track(self.track, &self.obs, images)?;
+                each(self.track as u32, &self.obs);
+                self.track += 1;
+                self.obs.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// The end of the bytes: every track came whole.
+    pub fn finish(self) -> Result<(), MatchesError> {
+        if self.track != self.table.spans.len() || !self.obs.is_empty() || !self.rest.is_empty() {
+            return Err(content(TRACKS_KIND, "a span leaves the observations"));
+        }
+        Ok(())
+    }
+}
+
 impl Tracks {
     /// The rules of the kind: observations by track then image, every track at least two
     /// observations with at most one per image, spans that cover the observations in order.
     pub fn check(&self) -> Result<(), MatchesError> {
-        let k = TRACKS_KIND;
+        check_table(&self.header, &self.spans, &self.stationary, self.observations.len() as u64)?;
         let images = self.header.images.len() as u32;
-        let mut at = 0u32;
         for (id, &(first, len)) in self.spans.iter().enumerate() {
-            if first != at || len < 2 {
-                return Err(content(k, "track spans do not cover the observations in order"));
-            }
             let obs = self
                 .observations
-                .get(first as usize..(first + len) as usize)
-                .ok_or_else(|| content(k, "a span leaves the observations"))?;
-            for (n, o) in obs.iter().enumerate() {
-                if o.track as usize != id || o.image >= images || !(o.x.is_finite() && o.y.is_finite()) {
-                    return Err(content(k, "an observation is not valid"));
-                }
-                if n > 0 && obs[n - 1].image >= o.image {
-                    return Err(content(k, "a track has two observations of one image"));
-                }
-            }
-            at += len;
-        }
-        if at as usize != self.observations.len() {
-            return Err(content(k, "observations outside a track"));
-        }
-        if !self.stationary.is_empty() && self.stationary.len() != self.spans.len() {
-            return Err(content(k, "the stationary flags are not one per track"));
-        }
-        for i in &self.header.images {
-            let counted = i.keypoints >= i.locations && (i.features.is_some() || i.keypoints == 0);
-            if i.features.is_some() == i.absent.is_some() || !counted {
-                return Err(content(k, "an image has features and a reason of absence, or wrong counts"));
-            }
-        }
-        if self.header.pairs.windows(2).any(|w| (w[0].a, w[0].b) >= (w[1].a, w[1].b)) {
-            return Err(content(k, "pairs are not unique and ordered"));
+                .get(first as usize..first as usize + len as usize)
+                .ok_or_else(|| content(TRACKS_KIND, "a span leaves the observations"))?;
+            check_track(id, obs, images)?;
         }
         Ok(())
     }
@@ -1138,32 +1280,18 @@ impl Tracks {
 
     pub fn decode(bytes: &[u8], name: &ContentHash, budget: &ReadBudget) -> Result<Self, MatchesError> {
         let c = TRACKS_SCHEMA.open(bytes, name, budget)?;
-        let header = parse_json(TRACKS_KIND, &c.chunk(1, budget)?)?;
-        let observations = c
-            .chunk(2, budget)?
-            .as_chunks::<OBSERVATION_LEN>()
-            .0
+        let chunks: Vec<_> = TracksTable::chunks_of(c.head())
             .iter()
-            .map(|r| Observation {
-                track: u32_at(r, 0),
-                image: u32_at(r, 4),
-                location: u32_at(r, 8),
-                x: f32_at(r, 12),
-                y: f32_at(r, 16),
-                sigma: f32_at(r, 20),
-            })
-            .collect();
-        let spans = c
-            .chunk(3, budget)?
-            .as_chunks::<SPAN_LEN>()
-            .0
-            .iter()
-            .map(|r| (u32_at(r, 0), u32_at(r, 4)))
-            .collect();
-        let stationary = decode_flags(TRACKS_KIND, &c, 4, budget)?;
-        let t = Tracks { header, observations, spans, stationary };
-        t.check()?;
-        Ok(t)
+            .map(|id| c.chunk(*id, budget))
+            .collect::<Result<_, _>>()?;
+        let table = TracksTable::decode_chunks(c.head(), &chunks)?;
+        let stored = c.chunk(TracksTable::OBSERVATIONS, budget)?;
+        let mut observations = Vec::with_capacity(stored.len() / OBSERVATION_LEN);
+        let mut stream = table.observations();
+        stream.feed(&stored, &mut |_, obs| observations.extend_from_slice(obs))?;
+        stream.finish()?;
+        let TracksTable { header, spans, stationary } = table;
+        Ok(Tracks { header, observations, spans, stationary })
     }
 }
 

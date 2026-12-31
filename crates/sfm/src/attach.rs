@@ -256,7 +256,7 @@ pub fn attach(input: &mut SfmInput, params: &Params, parts: &mut [ReconRecord]) 
             let mut best: Option<(usize, String)> = None;
             for (k, state) in states.iter().enumerate() {
                 let Some(state) = state else { continue };
-                let seed = mix_seed(&[SEED, u64::from(w.image), k as u64]);
+                let seed = mix_seed(&[SEED, u64::from(w.image), parts[k].seed()]);
                 match trial(&ctx, state, w, s, seed) {
                     Ok(t) => passed.push((k, t)),
                     Err((count, why)) => {
@@ -290,23 +290,7 @@ pub fn attach(input: &mut SfmInput, params: &Params, parts: &mut [ReconRecord]) 
     if taken.is_empty() {
         return records;
     }
-    // Each attached sensor starts from the median focal length of its attached images.
-    let mut focals: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
-    for (_, _, s, t) in &taken {
-        focals.entry(*s).or_default().push(t.focal);
-    }
-    let start: BTreeMap<usize, FrameTerms> = focals
-        .into_iter()
-        .map(|(s, mut f)| {
-            f.sort_by(f64::total_cmp);
-            let median = f[f.len() / 2];
-            (s, FrameTerms { f: median, ..input.sensors[s].terms })
-        })
-        .collect();
-    for (s, terms) in &start {
-        input.sensors[*s].terms = *terms;
-        input.sensors[*s].start = SensorStart::Usable;
-    }
+    let start = start_sensors(input, &records);
     let track_at: BTreeMap<u32, usize> = input.tracks.iter().enumerate().map(|(k, t)| (t.id, k)).collect();
     for (n, k, s, t) in &taken {
         let w = &waiting[*n];
@@ -345,6 +329,27 @@ pub fn attach(input: &mut SfmInput, params: &Params, parts: &mut [ReconRecord]) 
         part.not_oriented.retain(|(i, _)| *i != w.image);
     }
     records
+}
+
+/// Gives each sensor of attached images its start: the median focal length of those images.
+/// Gives the starts.
+pub(crate) fn start_sensors(input: &mut SfmInput, records: &[AttachRecord]) -> BTreeMap<usize, FrameTerms> {
+    let sensor_of: BTreeMap<u32, usize> = input.images.iter().map(|i| (i.id, i.sensor)).collect();
+    let mut focals: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+    for r in records.iter().filter(|r| r.part.is_some()) {
+        if let (Some(s), Some(f)) = (sensor_of.get(&r.image), r.focal) {
+            focals.entry(*s).or_default().push(f);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (s, mut f) in focals {
+        f.sort_by(f64::total_cmp);
+        let sensor = &mut input.sensors[s];
+        sensor.terms.f = f[f.len() / 2];
+        sensor.start = SensorStart::Usable;
+        out.insert(s, sensor.terms);
+    }
+    out
 }
 
 pub(crate) fn insert_sorted(list: &mut Vec<u32>, v: u32) {

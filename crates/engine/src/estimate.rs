@@ -119,12 +119,13 @@ fn priced(
         let (ms, b) = history
             .per_item(&class, t.spec.kind_version)
             .ok_or_else(|| format!("no measured speed of {}", class_text(&class)))?;
-        let items = t.spec.items.len().max(1) as f64;
-        let need = t.spec.resources_on(state.current_variant(t).unwrap_or(0), full);
+        let variant = state.current_variant(t).unwrap_or(0);
+        let work = t.spec.work_size(variant) as f64;
+        let need = t.spec.resources_on(variant, full);
         let e = by_need.entry((need.gpu, need.cpu.max(1))).or_default();
-        e.0 += ms * items;
+        e.0 += ms * work;
         e.1 += 1;
-        bytes += b * items;
+        bytes += b * work;
     }
     let wall: f64 = by_need
         .iter()
@@ -140,9 +141,9 @@ fn priced(
     Ok((wall.round() as u64, bytes.round() as u64))
 }
 
-/// The speed rule's measured times from `history`: the per-item wall time of a task's class on a
-/// variant (`device` names the GPU of a GPU variant) times its items, and the same of its device
-/// use on a GPU variant (pxc-4d3d).
+/// The speed rule's measured times from `history`: the wall time of a task's class on a variant
+/// (`device` names the GPU of a GPU variant) per unit of work, times the task's work size
+/// (`TaskSpec::work_size`), and the same of its device use on a GPU variant (pxc-4d3d).
 pub fn speed_rule(history: SpeedHistory, device: Option<String>) -> parallaxcraft_coord::SpeedRule {
     let history = std::sync::Arc::new(history);
     let class = move |spec: &parallaxcraft_jobs::TaskSpec, variant: u32| {
@@ -155,15 +156,15 @@ pub fn speed_rule(history: SpeedHistory, device: Option<String>) -> parallaxcraf
     parallaxcraft_coord::SpeedRule {
         ms: Box::new(move |spec, variant| {
             let (ms, _) = h.per_item(&c(spec, variant), spec.kind_version)?;
-            Some(ms * spec.items.len().max(1) as f64)
+            Some(ms * spec.work_size(variant) as f64)
         }),
         device: Box::new(move |spec, variant| {
             if spec.profile_of(variant) == CPU_PROFILE {
                 return None;
             }
             let d = history.device_per_item(&class(spec, variant), spec.kind_version)?;
-            let items = spec.items.len().max(1) as f64;
-            Some(parallaxcraft_jobs::DeviceTime { wait_ms: d.wait_ms * items, held_ms: d.held_ms * items })
+            let work = spec.work_size(variant) as f64;
+            Some(parallaxcraft_jobs::DeviceTime { wait_ms: d.wait_ms * work, held_ms: d.held_ms * work })
         }),
     }
 }
@@ -697,6 +698,43 @@ mod tests {
             free_bytes: Some(free),
             note: None,
         }]
+    }
+
+    /// The speed rule's times of a kind with a work size follow the size of each task, on both
+    /// uses of the device too, not the mean of the class (pxc-j4u1): with the mean, the largest
+    /// solve block of gopro-415 (31 s on the GPU, the mean 7.8 s) went to the CPU for 93 s
+    /// (pxc-4d3d's replay). A kind with none scales by its items.
+    #[test]
+    fn the_speed_rule_scales_a_class_by_the_work_of_the_task() {
+        let task = |work: u64, items: &[&str]| -> parallaxcraft_jobs::TaskSpec {
+            let text = format!(
+                "id = \"s/a\"\nkind = \"k\"\nkind_version = 1\nrequired = true\nvariants = 2\n\
+                 profiles = [\"gpu:gpu\", \"cpu\"]\nitems = {items:?}\ngpu_work = {work}"
+            );
+            toml::from_str(&text).unwrap()
+        };
+        let (small, large) = (task(1_000, &[]), task(9_000, &[]));
+        let mut used = KindUse::default();
+        for (t, wall_ms) in [(&small, 2_000), (&large, 18_000)] {
+            let usage = parallaxcraft_jobs::Usage { wall_ms, device_ms: wall_ms / 2, ..Default::default() };
+            used.add(t.work_size(0), &usage);
+        }
+        let mut history = SpeedHistory::default();
+        let run = history::ClassRun { version: 1, used, ..Default::default() };
+        history.join(
+            &history::Measured {
+                classes: BTreeMap::from([(kind_class("k", "gpu:gpu", Some("d")), run)]),
+                ..Default::default()
+            },
+            1,
+        );
+        let rule = speed_rule(history, Some("d".into()));
+        for (t, ms) in [(&small, 2_000.0), (&large, 18_000.0)] {
+            assert!(((rule.ms)(t, 0).unwrap() - ms).abs() < 1e-6);
+            assert!(((rule.device)(t, 0).unwrap().held_ms - ms / 2.0).abs() < 1e-6);
+        }
+        assert_eq!(task(0, &["a", "b", "c"]).work_size(0), 3);
+        assert_eq!(large.work_size(1), 1, "the CPU variant has a unit of its own");
     }
 
     /// The preflight stops a start only on a known need (the depth layers of a planned step)

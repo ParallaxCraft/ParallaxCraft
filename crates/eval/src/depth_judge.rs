@@ -19,7 +19,11 @@
 //!    median, 90 % and 99 % values (nearest rank), the shares within 1 % and 5 %. The valid share
 //!    counts every pixel of a map, mean over maps; a truth camera with no map has a valid share
 //!    of 0.
-//! 5. **Losses**: the share of the maps' pixels each of our steps removed, from the run's counters
+//! 5. **Normals** (pxc-bg01): at the same samples, the angle between the map's normal and the
+//!    truth's (the face of the analytic scene that the pixel's ray meets, in the truth camera's
+//!    frame, facing it): the median and 90 % value in degrees and the share within 10°. A camera
+//!    frame turns with the orientation, so its normals need no scale or frame of the run.
+//! 6. **Losses**: the share of the maps' pixels each of our steps removed, from the run's counters
 //!    (`depth.pass_a.*`, `depth.filter.*`): outside the view, each check of pass A at the finest
 //!    level, the rest of pass A, the vote, small islands. Their sum with the valid share is 1
 //!    when every map was computed in the run (none reused).
@@ -46,6 +50,8 @@ pub struct Map<'a> {
     pub width: u32,
     pub height: u32,
     pub depth: &'a [f32],
+    /// The normal codes ([`parallaxcraft_artifact::depth::decode_normal`]) of the level.
+    pub normal: &'a [[i16; 2]],
     pub valid: &'a [bool],
 }
 
@@ -65,15 +71,19 @@ pub fn spread_scale(pairs: &[(Vector3<f64>, Vector3<f64>)]) -> Option<f64> {
     (truth > 0.0 && result.is_finite()).then_some(result / truth)
 }
 
-/// The view-frame z of the first scene point on the ray through pixel `(u, v)` of `view`.
-fn truth_depth(scene: &AnalyticScene, view: &View, u: f64, v: f64) -> Option<f64> {
+/// The view-frame z of the first scene point on the ray through pixel `(u, v)` of `view`, and
+/// the normal of the scene there in the view frame, facing the camera.
+fn truth_depth(scene: &AnalyticScene, view: &View, u: f64, v: f64) -> Option<(f64, Vector3<f64>)> {
     let o = view.pose.centre();
     // The view ray has z = 1, so the ray parameter is z in the view.
-    let d = view.pose.camera_to_scene(&view.ray(u, v)) - o;
-    scene.first_hit(&o, &d)
+    let ray = view.ray(u, v);
+    let d = view.pose.camera_to_scene(&ray) - o;
+    let (t, n) = scene.first_hit_face(&o, &d)?;
+    let n = view.pose.rotation * n;
+    Some((t, if n.dot(&ray) > 0.0 { -n } else { n }))
 }
 
-/// The values of the measure (module text, steps 1 to 4). `missing` truth cameras have no map.
+/// The values of the measure (module text, steps 1 to 5). `missing` truth cameras have no map.
 pub fn judge(
     maps: &[Map<'_>],
     missing: usize,
@@ -81,6 +91,7 @@ pub fn judge(
     scale: f64,
 ) -> Result<BTreeMap<String, f64>, String> {
     let mut errors = Vec::new();
+    let mut angles = Vec::new();
     let mut shares = 0.0;
     let mut no_truth = 0u64;
     for m in maps {
@@ -102,14 +113,20 @@ pub fn judge(
                     continue;
                 }
                 match truth_depth(scene, &view, x as f64, y as f64) {
-                    Some(t) => errors.push((f64::from(m.depth[k]) / scale - t).abs() / t),
+                    Some((t, n)) => {
+                        errors.push((f64::from(m.depth[k]) / scale - t).abs() / t);
+                        let ours = Vector3::from(parallaxcraft_artifact::depth::decode_normal(m.normal[k]));
+                        angles.push(ours.dot(&n).clamp(-1.0, 1.0).acos().to_degrees());
+                    }
                     None => no_truth += 1,
                 }
             }
         }
     }
     errors.sort_by(f64::total_cmp);
-    let rank = |q: f64| errors[((q * errors.len() as f64).ceil() as usize).clamp(1, errors.len()) - 1];
+    angles.sort_by(f64::total_cmp);
+    let rank_of = |v: &[f64], q: f64| v[((q * v.len() as f64).ceil() as usize).clamp(1, v.len()) - 1];
+    let rank = |q: f64| rank_of(&errors, q);
     let within =
         |limit: f64| errors.iter().filter(|e| **e <= limit).count() as f64 / errors.len().max(1) as f64;
     let mut v = BTreeMap::new();
@@ -126,11 +143,15 @@ pub fn judge(
         v.insert("error_p99".into(), rank(0.99));
         v.insert("within_1pct".into(), within(0.01));
         v.insert("within_5pct".into(), within(0.05));
+        v.insert("normal_deg_p50".into(), rank_of(&angles, 0.5));
+        v.insert("normal_deg_p90".into(), rank_of(&angles, 0.9));
+        let in10 = angles.iter().filter(|a| **a <= 10.0).count();
+        v.insert("normal_within_10deg".into(), in10 as f64 / angles.len() as f64);
     }
     Ok(v)
 }
 
-/// The losses of step 5 as shares of `pixels` (the pixels of the maps), from the stage's
+/// The losses of step 6 as shares of `pixels` (the pixels of the maps), from the stage's
 /// counters: `lost.<reason>` for each pass A check, `lost.out_of_view`, `lost.pass_a_other`
 /// (pass A's own rejections that no check names), `lost.vote`, `lost.islands`.
 pub fn losses(stats: &BTreeMap<String, u64>, pixels: u64) -> BTreeMap<String, f64> {
@@ -210,6 +231,7 @@ pub fn judge_run(fixture: &Fixture, run: &RunOutput) -> Measured {
             width: level.width,
             height: level.height,
             depth: &level.depth,
+            normal: &level.normal,
             valid: &level.valid,
         });
     }
@@ -257,7 +279,8 @@ mod tests {
     }
 
     /// Guards the direction of the scale (our depths are divided by it), the level convention
-    /// of the truth camera, the valid share over every pixel, and a missing map as a share of 0.
+    /// of the truth camera, the valid share over every pixel, a missing map as a share of 0, and
+    /// the normals' statistics.
     #[test]
     fn scaled_depths_judge_by_relative_error() {
         let scene = AnalyticScene { boxes: vec![], ground: Some(0.0) };
@@ -271,15 +294,25 @@ mod tests {
         let (exact, deep) = (vec![30.0f32; w * h], vec![30.15f32; w * h]);
         let all = vec![true; w * h];
         let half: Vec<bool> = (0..w * h).map(|i| i % w >= w / 2).collect();
-        let map = |truth, depth, valid| Map {
+        // The ground's normal in each camera's frame, facing it; map b's 20° off it.
+        let up =
+            |c: &TruthCamera| -(c.pose.rotation * Vector3::z()) * (c.pose.rotation * Vector3::z()).z.signum();
+        let code = |n: Vector3<f64>| vec![parallaxcraft_artifact::depth::encode_normal(n.into()); w * h];
+        let tilt = nalgebra::Rotation3::from_axis_angle(&Vector3::x_axis(), 20f64.to_radians());
+        let (flat, tilted) = (code(up(&cams[0])), code(tilt * up(&cams[1])));
+        let map = |truth, depth, normal, valid| Map {
             truth,
             size_level: 1,
             width: w as u32,
             height: h as u32,
             depth,
+            normal,
             valid,
         };
-        let maps = [map(&cams[0], &exact[..], &all[..]), map(&cams[1], &deep[..], &half[..])];
+        let maps = [
+            map(&cams[0], &exact[..], &flat[..], &all[..]),
+            map(&cams[1], &deep[..], &tilted[..], &half[..]),
+        ];
         let v = judge(&maps, 1, &scene, s).unwrap_or_default();
         // (1 + 0.5 + 0) / 3 maps.
         assert!((v["valid_share"] - 0.5).abs() < 1e-12, "{v:?}");
@@ -287,8 +320,44 @@ mod tests {
         assert_eq!(v["grid_samples"], (64 * 48 + 32 * 48) as f64);
         assert!(v["error_p50"] < 1e-6 && (v["error_p90"] - 0.005).abs() < 1e-6, "{v:?}");
         assert!(v["within_1pct"] == 1.0 && v["within_5pct"] == 1.0, "{v:?}");
+        assert!(v["normal_deg_p50"] < 0.01 && (v["normal_deg_p90"] - 20.0).abs() < 0.01, "{v:?}");
+        assert!((v["normal_within_10deg"] - 2.0 / 3.0).abs() < 1e-12, "{v:?}");
         // The wrong level is refused, not judged.
         let wrong = Map { size_level: 0, ..maps[0] };
         assert!(judge(&[wrong], 0, &scene, s).is_err());
+    }
+
+    /// The truth normal is in the camera's frame, facing it: a camera tilted 30° from looking
+    /// straight down, whose map holds the ground's normal in its frame, is judged 0° off (the
+    /// scene's normal not turned into the camera's frame would be 30° off, turned the other way
+    /// 60°).
+    #[test]
+    fn truth_normals_are_in_the_camera_frame() {
+        let scene = AnalyticScene { boxes: vec![], ground: Some(0.0) };
+        let to_camera = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), 210f64.to_radians());
+        let cam = TruthCamera {
+            pose: Pose::from_centre(to_camera, &Vector3::new(0.0, 0.0, 10.0)),
+            ..down("t", 0.0, 10.0)
+        };
+        let view = View::of_truth(&cam, 1);
+        let (w, h) = (view.width as usize, view.height as usize);
+        let truth: Vec<Option<(f64, Vector3<f64>)>> =
+            (0..w * h).map(|i| truth_depth(&scene, &view, (i % w) as f64, (i / w) as f64)).collect();
+        let depth: Vec<f32> = truth.iter().map(|t| t.map_or(0.0, |t| t.0 as f32)).collect();
+        let valid: Vec<bool> = truth.iter().map(Option::is_some).collect();
+        // The ground's +z in the camera frame: it faces this camera (negative z).
+        let n = to_camera * Vector3::z();
+        let normal = vec![parallaxcraft_artifact::depth::encode_normal(n.into()); w * h];
+        let map = Map {
+            truth: &cam,
+            size_level: 1,
+            width: w as u32,
+            height: h as u32,
+            depth: &depth,
+            normal: &normal,
+            valid: &valid,
+        };
+        let v = judge(&[map], 0, &scene, 1.0).unwrap_or_default();
+        assert!(v["grid_samples"] > 1000.0 && v["normal_deg_p90"] < 0.01, "{v:?}");
     }
 }

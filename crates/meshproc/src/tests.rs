@@ -352,25 +352,46 @@ fn detail_reduction_in_tiles_keeps_the_surface() {
     assert!(reduce(&src, &vec![0.0; size.len()], 0.1, None, &cancel).is_err());
 }
 
-/// A reduction that goes on from the state of an earlier one, taking its inputs
-/// (`reduce_carried_owned`, pxc-pi5n: the gather of a large surface): the same surface, state
-/// and report as the one that borrows them, the state left out when not kept.
+/// A reduction that goes on from the state of an earlier one without holding it (`reduce_in_parts`,
+/// pxc-vy2k: the gather of a large surface): in several groups of tiles and from several parts,
+/// each vertex's state in a place of its own, the surface and report of the one that holds it. A
+/// part that cannot be read ends it.
 #[test]
-fn the_owned_carried_reduction_is_the_borrowed_one() {
-    let n = 16;
+fn the_reduction_in_parts_is_the_one_that_holds_the_states() {
+    /// The states in parts of 60, the last vertex's first.
+    struct Parts(Carried, bool);
+    impl VertexStates for Parts {
+        fn lengths(&self) -> Vec<u32> {
+            self.0.weight.chunks(60).map(|c| c.len() as u32).collect()
+        }
+        fn read(&self, part: usize, at: &[u32]) -> Result<Vec<([f64; 10], f64)>, String> {
+            assert!(at.windows(2).all(|w| w[0] < w[1]));
+            if self.1 {
+                return Err("gone".into());
+            }
+            let n = self.0.len() - 1;
+            let v = |k: &u32| n - (60 * part + *k as usize);
+            Ok(at.iter().map(|k| (self.0.quadric[v(k)], self.0.weight[v(k)])).collect())
+        }
+    }
+    let n = 32;
     let h = 1.0 / f64::from(n);
     let src = join(&[sheet(n, n, 1.0, 1.0, 0, bump(0.2)), triangle(50_000, [2.0, 0.0, 0.0])]);
     let size = vec![h; src.vertex_count()];
     let cancel = || false;
-    let (first, carried, _) = reduce_carried(&src, &size, None, None, 0.02, None, &cancel).unwrap();
+    let (first, carried, _) = reduce_carried(&src, &size, None, None, 0.005, None, &cancel).unwrap();
     let less = vec![h; first.vertex_count()];
-    let borrowed = reduce_carried(&first, &less, Some(&carried), None, 0.1, None, &cancel).unwrap();
-    assert!(borrowed.0.face_count() < first.face_count(), "{:?}", borrowed.2);
-    let (m, kept, r) =
-        reduce_carried_owned(first.clone(), carried.clone(), None, 0.1, None, &cancel, true).unwrap();
-    assert_eq!((m, kept, r), (borrowed.0.clone(), Some(borrowed.1), borrowed.2.clone()));
-    let (m, kept, r) = reduce_carried_owned(first, carried, None, 0.1, None, &cancel, false).unwrap();
-    assert_eq!((m, kept, r), (borrowed.0, None, borrowed.2));
+    let (whole, _, report) =
+        detail::reduce_in(&first, &less, Some(&carried), None, 0.1, None, &cancel, 200).unwrap();
+    assert!(report.passes[0].0 >= 4 && report.passes.iter().all(|p| p.1 < report.source_faces), "{report:?}");
+    let places: Vec<u32> = (0..first.vertex_count() as u32).rev().collect();
+    let fan = carried.fan.clone();
+    let run = |states: &Parts| {
+        let cut = (200, 500);
+        detail::reduce_in_groups(first.clone(), fan.clone(), places.clone(), states, 0.1, None, &cancel, cut)
+    };
+    assert_eq!(run(&Parts(carried.clone(), false)).unwrap(), (whole, report));
+    assert_eq!(run(&Parts(carried, true)), Err(DecimateError::States("gone".into())));
 }
 
 /// A surface that is not valid is refused before any work, never repaired.

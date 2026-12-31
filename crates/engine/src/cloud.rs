@@ -7,23 +7,43 @@
 //! reads the cloud; a cloud with no histogram gives "not known", never 0. A page of points
 //! reads only the support column of the blocks to find the kept points, then the blocks that
 //! hold them. Nothing in a stored cloud is changed, copied, or deleted.
+//!
+//! `cloud.levels` gives the octree of the cloud (`parallaxcraft_pointcloud::levels`, M4-04) to the
+//! 3D view, for display only: its nodes, or the points of one node, a read of that node's block
+//! alone. It takes no threshold (the view does not filter).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use rayon::prelude::*;
 
 use parallaxcraft_artifact::product::ProductContent;
-use parallaxcraft_commands::{CloudPoint, Query, QueryResult, Status, SupportCounts, ThresholdChoice};
+use parallaxcraft_commands::{
+    CloudLevelNode, CloudLevels, CloudPoint, Query, QueryResult, Status, SupportCounts, ThresholdChoice,
+};
 use parallaxcraft_pointcloud::CloudError;
 use parallaxcraft_pointcloud::block::{self, Point, PointBlock, SUPPORT_CHUNK};
 use parallaxcraft_pointcloud::cloud::{CLOUD_PRODUCT, CloudRefs};
 use parallaxcraft_pointcloud::histogram::SupportHistogram;
+use parallaxcraft_pointcloud::levels::{self, Levels};
 use parallaxcraft_pointcloud::page::{self, KeyPage, MAX_PAGE, PointKey, Spread};
 use parallaxcraft_project::{OpenMode, Project, ProjectError, Revision};
 use parallaxcraft_store::{ArtifactStore, READ_BUDGET};
 use parallaxcraft_types::{ConfidenceFilter, ConfidenceThreshold, ContentHash};
 
+use crate::decoded::LastDecoded;
 use crate::{Engine, EngineError};
+
+/// The octree the view reads (one slot, as the decoded surface of `surface.mesh`): the view asks for
+/// it node after node.
+static OCTREE: LastDecoded<Octree> = LastDecoded::new();
+
+/// The octree of a cloud as `cloud.levels` gives it.
+#[derive(Debug)]
+struct Octree {
+    levels: CloudLevels,
+    /// The block of each node.
+    blocks: Vec<ContentHash>,
+}
 
 /// A page of the points that a threshold keeps.
 #[derive(Clone, Debug, PartialEq)]
@@ -112,15 +132,58 @@ fn resolve_threshold(
     }
 }
 
-/// The header of a published cloud and what it names. A product that this project did not
-/// publish, or that is not a dense cloud, is refused.
-fn cloud_refs(project: &Project, head: &Revision, cloud: &ContentHash) -> Result<CloudRefs, EngineError> {
+/// Refuses a product that this project did not publish, or that is not a dense cloud.
+fn check_published(head: &Revision, cloud: &ContentHash) -> Result<(), EngineError> {
     let published = head
         .block(Revision::SETTINGS_BLOCK)
         .is_some_and(|b| b.products.iter().any(|p| p.header == *cloud && p.kind == CLOUD_PRODUCT));
-    if !published {
-        return Err(EngineError::Refused(format!("{cloud} is not a published dense cloud of this project")));
+    if published {
+        Ok(())
+    } else {
+        Err(EngineError::Refused(format!("{cloud} is not a published dense cloud of this project")))
     }
+}
+
+/// The octree of a published cloud, checked against the cloud's points; refused for a cloud made
+/// without one.
+fn read_octree(project: &Project, head: &Revision, cloud: &ContentHash) -> Result<Octree, EngineError> {
+    let refs = cloud_refs(project, head, cloud)?;
+    let Some(name) = refs.levels else {
+        return Err(EngineError::Refused(format!("the dense cloud {cloud} has no levels of detail")));
+    };
+    let bytes = project.store().get(&name, &levels::READ_BUDGET).map_err(store_error)?;
+    let octree = Levels::decode(&name, &bytes)?;
+    octree.check(refs.points)?;
+    let mut nodes: Vec<CloudLevelNode> = octree
+        .nodes
+        .iter()
+        .map(|n| {
+            let cube = octree.cube.of(&n.key);
+            CloudLevelNode {
+                lo: cube.min,
+                hi: cube.min.map(|v| v + cube.side),
+                children: Vec::new(),
+                error: 0.0,
+                points: u64::from(n.points),
+            }
+        })
+        .collect();
+    // The nodes are in key order (`check`), so the children of a node come in one order.
+    for (i, n) in octree.nodes.iter().enumerate() {
+        let parent = n.key.parent().and_then(|p| octree.nodes.binary_search_by(|m| m.key.cmp(&p)).ok());
+        if let (Some(p), Ok(i)) = (parent.and_then(|p| nodes.get_mut(p)), u32::try_from(i)) {
+            p.children.push(i);
+            p.error = (p.hi[0] - p.lo[0]) / f64::from(1u32 << octree.grid_bits);
+        }
+    }
+    let blocks = octree.nodes.iter().map(|n| n.hash).collect();
+    Ok(Octree { levels: CloudLevels { stored_points: refs.points, nodes }, blocks })
+}
+
+/// The header of a published cloud and what it names. A product that this project did not
+/// publish, or that is not a dense cloud, is refused.
+fn cloud_refs(project: &Project, head: &Revision, cloud: &ContentHash) -> Result<CloudRefs, EngineError> {
+    check_published(head, cloud)?;
     let bytes = project.store().get(cloud, &READ_BUDGET).map_err(store_error)?;
     let content = ProductContent::decode(cloud, &bytes).map_err(|e| EngineError::Refused(e.to_string()))?;
     Ok(CloudRefs::from_content(&content)?)
@@ -203,12 +266,18 @@ fn parse_hash(text: &str, what: &str) -> Result<ContentHash, EngineError> {
     text.parse().map_err(|_| EngineError::Refused(format!("{what}: {text:?} is not an artifact name")))
 }
 
+/// A point of an answer, by its `key`.
+fn wire_point(key: String, p: &Point) -> CloudPoint {
+    CloudPoint { key, position: p.position, normal: p.normal, colour: p.colour, support: p.support }
+}
+
 /// Answers a query for the in-process client: it opens the project read-only, alone (no job
 /// state is loaded), and reads its heads once.
 pub(crate) fn answer(node: &str, query: Query) -> QueryResult {
     let name = match &query {
         Query::CloudHistogram { .. } => "cloud.histogram",
         Query::CloudPoints { .. } => "cloud.points",
+        Query::CloudLevels { .. } => "cloud.levels",
         _ => "cloud",
     };
     run(node, query).unwrap_or_else(|e| {
@@ -278,18 +347,31 @@ fn run(node: &str, query: Query) -> Result<QueryResult, EngineError> {
             r.revision = revision.map(|h| h.to_hex());
             r.threshold = Some(filter.min.get());
             r.threshold_max = filter.max.map(ConfidenceThreshold::get);
-            r.points = page
-                .points
-                .into_iter()
-                .map(|(key, p)| CloudPoint {
-                    key: key.to_string(),
-                    position: p.position,
-                    normal: p.normal,
-                    colour: p.colour,
-                    support: p.support,
-                })
-                .collect();
+            r.points = page.points.into_iter().map(|(key, p)| wire_point(key.to_string(), &p)).collect();
             r.next = page.next.map(|k| k.to_string());
+            Ok(r)
+        }
+        Query::CloudLevels { project, cloud, node: wanted } => {
+            let project = Project::open(&project, OpenMode::ReadOnly, node)?;
+            let (_, head) = project.current_head()?;
+            let cloud = parse_hash(&cloud, "cloud")?;
+            check_published(&head, &cloud)?;
+            let octree = OCTREE.get(&cloud, || read_octree(&project, &head, &cloud))?;
+            let mut r = QueryResult::new("cloud.levels", Status::Ok);
+            r.cloud = Some(cloud.to_hex());
+            let Some(wanted) = wanted else {
+                r.cloud_levels = Some(Box::new(octree.levels.clone()));
+                return Ok(r);
+            };
+            let name = octree.blocks.get(wanted as usize).ok_or_else(|| {
+                EngineError::Refused(format!("node {wanted}: the octree has {} nodes", octree.blocks.len()))
+            })?;
+            let bytes = project.store().get(name, &block::READ_BUDGET).map_err(store_error)?;
+            let block = PointBlock::decode(name, &bytes)?;
+            r.points = (0..block.len())
+                .filter_map(|i| block.point(i))
+                .map(|p| wire_point(format!("point:{:016x}", levels::priority(&p)), &p))
+                .collect();
             Ok(r)
         }
         _ => Err(EngineError::Refused("not a cloud query".into())),

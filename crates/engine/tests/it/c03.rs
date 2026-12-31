@@ -16,7 +16,7 @@ use parallaxcraft_client::{EngineClient, Query, Status};
 use parallaxcraft_engine::harness::{StageHarness, publish_product_snapshot};
 use parallaxcraft_engine::{Execution, InProcessClient};
 use parallaxcraft_jobs::JobState;
-use parallaxcraft_pipeline::stages::c02_match::read_matches;
+use parallaxcraft_pipeline::stages::c02_match::{read_matches, read_matches_table};
 use parallaxcraft_pipeline::stages::c03_orient::read_waiting;
 use parallaxcraft_types::ContentHash;
 
@@ -167,7 +167,8 @@ fn a_waiting_image_reads_its_candidate_matches_on_the_tracks() {
     let m = read_matches(store, &matches).unwrap();
     // The second image: the end b of its pair with the first, a of the others.
     let image = m.tracks.header.images[1].image;
-    let waiting = read_waiting(store, &matches, &BTreeSet::from([image])).unwrap();
+    let table = read_matches_table(store, &matches).unwrap();
+    let waiting = read_waiting(store, &table, &BTreeSet::from([image])).unwrap();
     let [w] = waiting.as_slice() else { panic!("{waiting:?}") };
     assert_eq!(w.image, image);
     assert!(w.matches.windows(2).all(|p| (p[0].0, p[0].3) < (p[1].0, p[1].3)), "ascending, each once");

@@ -371,6 +371,10 @@ pub struct PartitionReview {
     /// with their observations (the image kept in another part).
     pub copies_replaced: u32,
     pub copies_removed: u32,
+    /// The images that no sub-model posed, or that the end sequence removed, and that got their
+    /// pose from the merged model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub posed_after: Vec<ImageId>,
 }
 
 /// One sub-model: its own images and its copies of images of other sub-models.

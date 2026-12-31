@@ -3,6 +3,7 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
+use std::sync::Arc;
 
 use nalgebra::{Matrix2, Matrix3, Matrix3x2, Vector2, Vector3};
 use parallaxcraft_camera::{CameraModel, FrameCamera, Projection};
@@ -331,7 +332,7 @@ impl<'a> Scene<'a> {
         cams: &[usize],
         pixel: f64,
     ) -> Vec<usize> {
-        let mut ranked = self.ranked(top, tangents, normal, cams, pixel);
+        let mut ranked = self.ranked(top, tangents, normal, &cams.into(), pixel);
         std::iter::from_fn(|| ranked.next(self)).collect()
     }
 
@@ -342,28 +343,32 @@ impl<'a> Scene<'a> {
         top: &Top,
         tangents: &Matrix3x2<f64>,
         normal: &Vector3<f64>,
-        cams: &[usize],
+        cams: &Arc<[usize]>,
         pixel: f64,
     ) -> Ranked {
         let up = self.frame.up();
         let up = if top.normal.dot(&up) < 0.0 { -up } else { up };
         let normal = if normal.dot(&up) < 0.0 { -normal } else { *normal };
-        let mut by_bound: Vec<(f64, f64, u64, usize)> = cams
-            .iter()
-            .map(|&c| {
-                let v = self.cameras[c].centre() - top.point;
-                let height = up.dot(&v);
-                let across = normal.dot(&v);
-                let shift = if height > 0.0 && across > 0.0 {
-                    self.height_error * (v - up * height).norm() / across
-                } else {
-                    f64::INFINITY
-                };
-                (shift.hypot(1.0), shift, self.cameras[c].image, c)
-            })
-            .collect();
-        by_bound.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.2.cmp(&b.2)));
-        Ranked { top: *top, tangents: *tangents, pixel, by_bound, next: 0, keyed: BinaryHeap::new() }
+        let mut ranked = Ranked {
+            top: *top,
+            tangents: *tangents,
+            up,
+            normal,
+            pixel,
+            cams: Arc::clone(cams),
+            first: [Shifted(f64::INFINITY, u32::MAX); RANKED_FIRST],
+            rest: None,
+            next: 0,
+            keyed: BinaryHeap::new(),
+        };
+        let mut all: Vec<Shifted> = (0..cams.len()).map(|k| ranked.shifted(self, k)).collect();
+        if all.len() > RANKED_FIRST {
+            all.select_nth_unstable_by(RANKED_FIRST - 1, Shifted::cmp);
+            all.truncate(RANKED_FIRST);
+        }
+        all.sort_unstable_by(Shifted::cmp);
+        ranked.first[..all.len()].copy_from_slice(&all);
+        ranked
     }
 
     /// The internal unit normal, on the side of up, of a surface of plan gradient `g` (dz/dx,
@@ -417,21 +422,42 @@ impl<'a> Scene<'a> {
 }
 
 /// The candidates of a pixel in the order of [`Scene::by_score`], one at a time. The score of a
-/// camera is at least its bound `hypot(e · t, 1)`, so the cameras are kept by bound, and the
-/// exact score (with the resolution, [`Scene::plan_pixel`]) is worked out only for a camera
-/// whose bound is not above the best score worked out yet: the next camera is then the best of
-/// those worked out. Most pixels take their first or second camera, so most cameras are never
-/// worked out.
+/// camera is at least its bound `hypot(e · t, 1)`, so the cameras are kept by their shift `e · t`
+/// (the bound grows with it), and the exact score (with the resolution, [`Scene::plan_pixel`]) is
+/// worked out only for a camera whose bound is not above the best score worked out yet: the next
+/// camera is then the best of those worked out, whatever the order of equal bounds. Most pixels
+/// take their first or second camera, so most cameras are never worked out, and only the first
+/// [`RANKED_FIRST`] are kept until a pixel passes them: a round of the geometry pass holds the
+/// candidates of a tile's pixels, and a list of every camera for each took hundreds of megabytes
+/// in small blocks (pxc-i8ie).
 #[derive(Clone, Debug)]
 pub struct Ranked {
     top: Top,
     tangents: Matrix3x2<f64>,
+    /// Up and the slope's normal, on the side the top face is seen from.
+    up: Vector3<f64>,
+    normal: Vector3<f64>,
     pixel: f64,
-    /// (bound, `e · t`, image id, camera) by bound, then image id.
-    by_bound: Vec<(f64, f64, u64, usize)>,
+    cams: Arc<[usize]>,
+    /// The first cameras by shift (as many as there are), then those after them, once asked for.
+    first: [Shifted; RANKED_FIRST],
+    rest: Option<Vec<Shifted>>,
     next: usize,
     /// The cameras worked out and not yet given, least score (then image id) first.
     keyed: BinaryHeap<Reverse<Keyed>>,
+}
+
+/// The cameras of a [`Ranked`] kept from the start.
+const RANKED_FIRST: usize = 24;
+
+/// A camera by its shift: `e · t`, and its place in the candidates.
+#[derive(Clone, Copy, Debug)]
+struct Shifted(f64, u32);
+
+impl Shifted {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0).then(self.1.cmp(&other.1))
+    }
 }
 
 /// A score with its tie rule: the score, then the lower image id.
@@ -459,6 +485,37 @@ impl Ord for Keyed {
 }
 
 impl Ranked {
+    /// The candidate of place `k` by its shift.
+    fn shifted(&self, scene: &Scene<'_>, k: usize) -> Shifted {
+        let v = scene.cameras[self.cams[k]].centre() - self.top.point;
+        let height = self.up.dot(&v);
+        let across = self.normal.dot(&v);
+        let shift = if height > 0.0 && across > 0.0 {
+            scene.height_error * (v - self.up * height).norm() / across
+        } else {
+            f64::INFINITY
+        };
+        Shifted(shift, k as u32)
+    }
+
+    /// The candidate of place `at` by shift.
+    fn at(&mut self, scene: &Scene<'_>, at: usize) -> Option<Shifted> {
+        if at >= self.cams.len() {
+            return None;
+        }
+        if at < RANKED_FIRST {
+            return Some(self.first[at]);
+        }
+        if self.rest.is_none() {
+            let last = self.first[RANKED_FIRST - 1];
+            let all = (0..self.cams.len()).map(|k| self.shifted(scene, k));
+            let mut rest: Vec<Shifted> = all.filter(|s| s.cmp(&last).is_gt()).collect();
+            rest.sort_unstable_by(Shifted::cmp);
+            self.rest = Some(rest);
+        }
+        self.rest.as_ref()?.get(at - RANKED_FIRST).copied()
+    }
+
     /// The next camera in score order, or `None` when all were given.
     pub fn next(&mut self, scene: &Scene<'_>) -> Option<usize> {
         self.next_scored(scene).map(|(c, _)| c)
@@ -467,7 +524,8 @@ impl Ranked {
     /// [`Ranked::next`] with the camera's score (the plan error of its sample in output pixels;
     /// infinite for a camera level with the point, below it, or behind the face).
     pub fn next_scored(&mut self, scene: &Scene<'_>) -> Option<(usize, f64)> {
-        while let Some(&(bound, shift, image, c)) = self.by_bound.get(self.next) {
+        while let Some(Shifted(shift, k)) = self.at(scene, self.next) {
+            let (bound, c) = (shift.hypot(1.0), self.cams[k as usize]);
             if self.keyed.peek().is_some_and(|Reverse(k)| bound > k.0) {
                 break;
             }
@@ -482,7 +540,7 @@ impl Ranked {
             } else {
                 f64::INFINITY
             };
-            self.keyed.push(Reverse(Keyed(key, image, c)));
+            self.keyed.push(Reverse(Keyed(key, scene.cameras[c].image, c)));
         }
         self.keyed.pop().map(|Reverse(k)| (k.2, k.0))
     }
@@ -645,9 +703,10 @@ mod tests {
         let mut kit = Kit::default();
         kit.floor(0, 12, 0, 10, 0.0, |_, _| false);
         kit.dome([6.0, 5.0, 0.0], 2.5, 8, |_| 0.0);
-        for k in 0..12 {
+        // More cameras than a pixel's list keeps from the start.
+        for k in 0..30 {
             let a = std::f64::consts::TAU * k as f64 / 12.0;
-            let r = 1.0 + 0.6 * k as f64;
+            let r = 1.0 + 0.24 * k as f64;
             kit.camera([6.0 + r * a.cos(), 5.0 + r * a.sin(), 3.0 + 0.5 * (k % 5) as f64], [6.0, 5.0, 1.0]);
         }
         let q = rotation_q();

@@ -2,6 +2,7 @@
 //! with the topology check (dense §5.11 "Support of a candidate patch", "Topology").
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use nalgebra::Vector3;
@@ -201,20 +202,29 @@ pub(crate) fn area(p: &[[f64; 3]], f: &[u32; 3]) -> f64 {
 /// Every side of every triangle by its edge (sorted): the edge, then the triangle's corner that
 /// the side starts from (three to a triangle).
 pub(crate) fn sides_of<T: Sync>(faces: &[T], corners: impl Fn(&T) -> [u32; 3] + Sync) -> Vec<(u64, u32)> {
-    let corners = &corners;
-    let mut sides: Vec<(u64, u32)> = faces
-        .par_iter()
-        .enumerate()
-        .flat_map_iter(|(i, f)| {
-            let t = corners(f);
-            (0..3).map(move |j| {
-                let (a, b) = (t[j], t[(j + 1) % 3]);
-                (u64::from(a.min(b)) << 32 | u64::from(a.max(b)), (3 * i + j) as u32)
-            })
-        })
-        .collect();
-    sides.par_sort_unstable();
+    let mut sides = Vec::new();
+    sides_in(faces, corners, 0..=u32::MAX, &mut sides);
     sides
+}
+
+/// The [`sides_of`] whose edge has its lower vertex in `lower`, in place of what `sides` holds.
+fn sides_in<T: Sync>(
+    faces: &[T],
+    corners: impl Fn(&T) -> [u32; 3] + Sync,
+    lower: RangeInclusive<u32>,
+    sides: &mut Vec<(u64, u32)>,
+) {
+    let (corners, lower) = (&corners, &lower);
+    sides.clear();
+    sides.par_extend(faces.par_iter().enumerate().flat_map_iter(|(i, f)| {
+        let t = corners(f);
+        (0..3).filter_map(move |j| {
+            let (a, b) = (t[j], t[(j + 1) % 3]);
+            let side = (u64::from(a.min(b)) << 32 | u64::from(a.max(b)), (3 * i + j) as u32);
+            lower.contains(&a.min(b)).then_some(side)
+        })
+    }));
+    sides.par_sort_unstable();
 }
 
 /// Sets joined on many threads at once: each root is linked under the smaller of the two, so a
@@ -262,50 +272,95 @@ impl SharedSets {
 /// faces share: a vertex with more than one group of them is a fan. On the threads: the counts
 /// depend on the sets only (pxc-ay14: one thread took 5 s of the selection of 60 M faces).
 pub(crate) fn summary(faces: &[[u32; 3]], sides: &[(u64, u32)]) -> Result<Topology, SurfaceError> {
-    let next = |s: u32| s - s % 3 + (s + 1) % 3;
-    let parts = SharedSets::new(faces.len());
-    let fans = SharedSets::new(3 * faces.len());
-    let boundary_edges = sides
-        .par_chunk_by(|a, b| a.0 == b.0)
-        .map(|list| match list {
-            [_] => Ok(1),
-            // The two sides run in opposite directions: the start of one is the end of the other.
-            [(_, s), (_, t)] => {
-                parts.join(s / 3, t / 3);
-                fans.join(*s, next(*t));
-                fans.join(next(*s), *t);
-                Ok(0)
-            }
-            _ => Err(SurfaceError::Input("an edge has more than two faces after the check".into())),
-        })
-        .try_reduce(|| 0u64, |a, b| Ok(a + b))?;
-    // The runs of equal values of a sorted list, as lengths.
-    let runs = |mut v: Vec<u32>| -> Vec<u64> {
-        v.par_sort_unstable();
-        v.chunk_by(|a, b| a == b).map(|r| r.len() as u64).collect()
-    };
-    let part_faces = runs((0..faces.len() as u32).into_par_iter().map(|f| parts.find(f)).collect());
-    drop(parts);
-    let fan_corners = runs(
-        (0..3 * faces.len() as u32)
-            .into_par_iter()
-            .filter(|s| fans.find(*s) == *s)
-            .map(|s| faces[s as usize / 3][s as usize % 3])
-            .collect(),
-    );
-    Ok(Topology {
-        boundary_edges,
-        parts: part_faces.len() as u64,
-        largest_part_faces: part_faces.iter().copied().max().unwrap_or(0),
-        fan_vertices: fan_corners.iter().filter(|n| **n > 1).count() as u64,
-        ..Topology::default()
-    })
+    let mut joins = Joins::new(faces);
+    joins.add(sides)?;
+    Ok(joins.finish())
 }
 
+/// The sets of a [`summary`] while the sides of the faces come, every side of an edge at once.
+struct Joins<'a> {
+    faces: &'a [[u32; 3]],
+    boundary_edges: u64,
+    parts: SharedSets,
+    fans: SharedSets,
+}
+
+impl<'a> Joins<'a> {
+    fn new(faces: &'a [[u32; 3]]) -> Self {
+        let sets = |n| SharedSets::new(n * faces.len());
+        Self { faces, boundary_edges: 0, parts: sets(1), fans: sets(3) }
+    }
+
+    /// Joins the faces at the edges of sorted `sides`.
+    fn add(&mut self, sides: &[(u64, u32)]) -> Result<(), SurfaceError> {
+        let next = |s: u32| s - s % 3 + (s + 1) % 3;
+        let (parts, fans) = (&self.parts, &self.fans);
+        self.boundary_edges += sides
+            .par_chunk_by(|a, b| a.0 == b.0)
+            .map(|list| match list {
+                [_] => Ok(1),
+                // The two sides run in opposite directions: the start of one is the end of the other.
+                [(_, s), (_, t)] => {
+                    parts.join(s / 3, t / 3);
+                    fans.join(*s, next(*t));
+                    fans.join(next(*s), *t);
+                    Ok(0)
+                }
+                _ => Err(SurfaceError::Input("an edge has more than two faces after the check".into())),
+            })
+            .try_reduce(|| 0u64, |a, b| Ok(a + b))?;
+        Ok(())
+    }
+
+    fn finish(self) -> Topology {
+        let Self { faces, boundary_edges, parts, fans } = self;
+        // The runs of equal values of a sorted list, as lengths.
+        let runs = |mut v: Vec<u32>| -> Vec<u64> {
+            v.par_sort_unstable();
+            v.chunk_by(|a, b| a == b).map(|r| r.len() as u64).collect()
+        };
+        let part_faces = runs((0..faces.len() as u32).into_par_iter().map(|f| parts.find(f)).collect());
+        drop(parts);
+        let fan_corners = runs(
+            (0..3 * faces.len() as u32)
+                .into_par_iter()
+                .filter(|s| fans.find(*s) == *s)
+                .map(|s| faces[s as usize / 3][s as usize % 3])
+                .collect(),
+        );
+        Topology {
+            boundary_edges,
+            parts: part_faces.len() as u64,
+            largest_part_faces: part_faces.iter().copied().max().unwrap_or(0),
+            fan_vertices: fan_corners.iter().filter(|n| **n > 1).count() as u64,
+            ..Topology::default()
+        }
+    }
+}
+
+/// The faces of a surface per range of the vertices whose edges [`topology`] lists at once: 100 MB
+/// of sides, where those of a whole surface take twice its own bytes.
+const SIDE_FACES: usize = 1 << 21;
+
 /// The topology summary of a surface's faces (open borders, parts, fan vertices; nothing
-/// rejected): of a surface that no selection made (the height field).
+/// rejected): of a surface that no selection made (the height field), or a reduced one.
 pub fn topology(faces: &[[u32; 3]]) -> Result<Topology, SurfaceError> {
-    summary(faces, &sides_of(faces, |f| *f))
+    topology_in(faces, faces.len().div_ceil(SIDE_FACES))
+}
+
+/// [`topology`], from the edges whose lower vertex is in one of `ranges` equal ranges of the
+/// vertices at a time: the counts depend on the sets only, not on the order of the edges.
+fn topology_in(faces: &[[u32; 3]], ranges: usize) -> Result<Topology, SurfaceError> {
+    let last = faces.par_iter().map(|t| t[0].max(t[1]).max(t[2])).max().unwrap_or(0);
+    let step = (last / u32::try_from(ranges.max(1)).unwrap_or(u32::MAX)).saturating_add(1);
+    let mut joins = Joins::new(faces);
+    let mut sides = Vec::new();
+    for first in (0..=last).step_by(step as usize) {
+        sides_in(faces, |t| *t, first..=first.saturating_add(step - 1), &mut sides);
+        joins.add(&sides)?;
+    }
+    drop(sides);
+    Ok(joins.finish())
 }
 
 /// The area of the faces of a surface.
@@ -353,7 +408,7 @@ pub fn select_detail(
         DecimateError::Cancelled => SurfaceError::Cancelled,
         e => SurfaceError::Input(e.to_string()),
     })?;
-    let topology = summary(&out.triangles, &sides_of(&out.triangles, |t| *t))?;
+    let topology = topology(&out.triangles)?;
     let before = &mesh.header.topology;
     if topology.parts != before.parts {
         return Err(SurfaceError::Input(format!(
@@ -566,7 +621,8 @@ mod tests {
     }
 
     /// The summary joins on many threads: its counts are those of the sets, whatever the order
-    /// of the joins (two grids of 2 × 120 × 120 faces, a bowtie: two triangles at one vertex).
+    /// of the joins (two grids of 2 × 120 × 120 faces, a bowtie: two triangles at one vertex), and
+    /// with the edges taken in ranges of the vertices.
     #[test]
     fn summary_counts_parts_borders_and_fans() -> Result<(), SurfaceError> {
         let mut faces = Vec::new();
@@ -587,6 +643,7 @@ mod tests {
         assert_eq!(t.largest_part_faces, u64::from(2 * n * n));
         assert_eq!(t.boundary_edges, u64::from(2 * 4 * n + 6));
         assert_eq!(t.fan_vertices, 1);
+        assert_eq!(topology_in(&faces, 7)?, t);
         Ok(())
     }
 

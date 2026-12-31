@@ -23,6 +23,15 @@ pub const INVALID_RESULT: &str = "invalid_result";
 /// Error ends of one variant in one budget generation before the task ends by its rule
 /// (plans/plan.md §4.3: "a fixed number of tries"; Proposal).
 pub const RETRY_LIMIT: usize = 3;
+
+/// The most that a task may declare its CPU variant slower than its GPU variant
+/// ([`TaskSpec::cpu_per_gpu_milli`]) for the speed rule to run it on the CPU while the GPU is
+/// busy ([`JobState::cpu_instead`]; CR-025): 2.2 times, what the C5 filter declares. Measured
+/// (pxc-j4u1): the grants of gopro-415's 182 C8 solve blocks replayed on their recorded times,
+/// with no such limit the blocks of many leaves went to the CPU too and C8 ended 31 s later than
+/// with no CPU variant (452 against 421 s at a 16 GiB node); with it 30 s earlier (391 s), and
+/// 24 s at 32 GiB (240 against 264 s).
+pub const CPU_STANDS_IN_MILLI: u32 = 2_200;
 /// Node-side resource ends of one variant in one budget generation: the first run and 2 more
 /// (plans/fv/jobs.md §4.3, Proposal).
 pub const NODE_SIDE_LIMIT: usize = 3;
@@ -1564,11 +1573,17 @@ impl JobState {
                 // The id would be too long: the split cannot go on; pause, never skip.
                 return vec![self.pause_record(PauseReason::TaskFailed, &task.spec.id, code)];
             };
+            // Its share of the work, at least 1 of a task that has one.
+            let part = |work: u64| {
+                (work * range.len() as u64 / task.spec.items.len() as u64).max(u64::from(work > 0))
+            };
             tasks.push(TaskSpec {
                 id,
                 items: task.spec.items[range.clone()].to_vec(),
+                cpu_work: part(task.spec.cpu_work),
+                gpu_work: part(task.spec.gpu_work),
                 // The item specs follow their items; the item keys stay the same.
-                item_specs: task.spec.item_specs.get(range).map(<[_]>::to_vec).unwrap_or_default(),
+                item_specs: task.spec.item_specs.get(range.clone()).map(<[_]>::to_vec).unwrap_or_default(),
                 replaces: Some(task.spec.id.clone()),
                 ..task.spec.clone()
             });
@@ -2370,7 +2385,10 @@ impl JobState {
     /// by the ratio its kind declares ([`TaskSpec::cpu_per_gpu_milli`], [`own_ms`]): so a kind
     /// whose CPU variant never ran on a GPU node can still take it while the GPU is busy
     /// (pxc-nwvs). With no measurement on either side, or none on one and no ratio, there is no
-    /// comparison: the task keeps its GPU variant.
+    /// comparison: the task keeps its GPU variant. So does a task that declares more than
+    /// [`CPU_STANDS_IN_MILLI`], whatever is measured: the wait of the last of a long queue is
+    /// longer than any CPU variant, but the slots and the memory that a slow one holds are those
+    /// of the GPU tasks before it (pxc-j4u1).
     pub fn cpu_instead(
         &self,
         node: &str,
@@ -2417,6 +2435,9 @@ impl JobState {
         // The CPU variant of `t` that fits `room` and ends before the GPU would end it after a
         // wait of `ahead`.
         let cheaper = |t: &TaskState, v: u32, ahead: f64, room: &Resources| {
+            if t.spec.cpu_per_gpu_milli > CPU_STANDS_IN_MILLI {
+                return None;
+            }
             let gpu_ms = own_ms(&t.spec, v, times)?;
             let c = (v + 1..t.spec.variants).find(|c| !gpu(&t.spec, *c) && least(t, *c).0.fits(room))?;
             own_ms(&t.spec, c, times).is_some_and(|cpu_ms| cpu_ms < ahead + gpu_ms).then_some(c)

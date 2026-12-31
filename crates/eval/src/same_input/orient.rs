@@ -428,7 +428,7 @@ fn orient_links(
     labels: &BTreeMap<ImageId, String>,
 ) -> Result<(Oriented, f64), String> {
     let settings = c03_orient::Settings::read(&BTreeMap::new())?;
-    let plan = c03_orient::make_plan(inventory, links, &settings);
+    let plan = c03_orient::make_plan(inventory, links, &settings).map_err(|e| e.to_string())?;
     let started = Instant::now();
     let result = parallaxcraft_sfm::orient(&plan.input, &plan.params, c03_orient::SEED);
     let secs = started.elapsed().as_secs_f64();

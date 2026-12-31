@@ -171,6 +171,11 @@ fn c10_orthomosaic_of_a_known_floor() {
         }
     };
 
+    // The kit's photos have no lateral chromatic aberration, so none was taken out of them.
+    check(
+        reader.content.usable.get("fringe_sensors").map(String::as_str) == Some("0"),
+        format!("fringes: {:?}", reader.content.usable),
+    );
     // The frame: the product is in the component of its surface, and its plan frame is the Q of
     // the model frame (X_model = Qᵀ X_internal).
     check(

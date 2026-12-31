@@ -514,10 +514,24 @@ pub trait TaskKind: Send + Sync + std::fmt::Debug {
     /// neither this run nor the workstation's history has measured yet (plans/fv/jobs.md §4.7;
     /// `TaskSpec::cpu_per_gpu_milli`). On a GPU node the CPU variant of a kind runs only by the
     /// speed rule, so with no estimate it is never measured there and the rule never takes it.
-    /// Declare it only for a kind whose CPU variant is a fair stand-in for the GPU while the
-    /// GPU is busy with other work (the C5 filter, about twice the time), never for one many
-    /// times slower (CR-025). `None` (the default): no estimate.
-    fn cpu_per_gpu(&self) -> Option<f64> {
+    /// The rule takes only a CPU variant that is a fair stand-in for the GPU while the GPU is
+    /// busy with other work (the C5 filter, about twice the time): a task that declares more than
+    /// `CPU_STANDS_IN_MILLI` never runs there by it, also once its class is measured (CR-025).
+    /// The items and params give the task where the ratio differs from one task of the kind to
+    /// another (a C8 solve block). `None` (the default): no estimate.
+    fn cpu_per_gpu(&self, items: &[String], params: &BTreeMap<String, String>) -> Option<f64> {
+        let _ = (items, params);
+        None
+    }
+
+    /// The work of one task on the GPU variant (`on_gpu`) or a CPU variant, in a unit that its
+    /// time there is about in proportion to, when its items and params give it
+    /// (plans/fv/jobs.md §4.7; `TaskSpec::work_size`): the speed history measures the class of
+    /// each variant per unit of its work, and the speed rule scales its times by it. For a kind
+    /// whose tasks have no items and differ much in size: per task, the rule would give each the
+    /// mean of its class. `None` (the default): its items count.
+    fn work(&self, items: &[String], params: &BTreeMap<String, String>, on_gpu: bool) -> Option<u64> {
+        let _ = (items, params, on_gpu);
         None
     }
 

@@ -197,12 +197,28 @@ pub struct TaskSpec {
     /// The time of the task on a CPU variant over its time on the GPU variant, in thousandths,
     /// as its kind declares it (the pipeline's `TaskKind::cpu_per_gpu`; 0: none): the speed
     /// rule's first estimate of a variant that is not measured yet, from the measured one
-    /// ([`crate::JobState::cpu_instead`]).
+    /// ([`crate::JobState::cpu_instead`]), which never takes a CPU variant declared slower than
+    /// [`crate::CPU_STANDS_IN_MILLI`].
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cpu_per_gpu_milli: u32,
+    /// The work of the task on a CPU variant and on a GPU variant, each in a unit of its own (the
+    /// pipeline's `TaskKind::work`; 0: none, its items count): what the measured times of its
+    /// classes scale by ([`TaskSpec::work_size`]).
+    #[serde(default, skip_serializing_if = "is_no_work")]
+    pub cpu_work: u64,
+    #[serde(default, skip_serializing_if = "is_no_work")]
+    pub gpu_work: u64,
 }
 
 impl TaskSpec {
+    /// The work size of the task on `variant`: what the speed history measures the class of the
+    /// variant per, and scales its times by (plans/fv/jobs.md §4.7): the work its kind gives
+    /// ([`TaskSpec::cpu_work`], [`TaskSpec::gpu_work`]), else its items, at least 1.
+    pub fn work_size(&self, variant: u32) -> u64 {
+        let work = if self.profile_of(variant) == CPU_PROFILE { self.cpu_work } else { self.gpu_work };
+        if work > 0 { work } else { (self.items.len() as u64).max(1) }
+    }
+
     /// Whether `code` is a stable item error of this task (plans/fv/jobs.md §4.3 "Item keys
     /// inside batches"): an error its kind declares an outcome of the immutable inputs, of a
     /// kind whose tasks may be skipped. Such an item result is committed and reused; any other
@@ -300,6 +316,10 @@ fn is_false(value: &bool) -> bool {
 }
 
 fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+fn is_no_work(value: &u64) -> bool {
     *value == 0
 }
 

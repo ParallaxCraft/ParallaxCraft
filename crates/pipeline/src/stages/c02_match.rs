@@ -84,8 +84,8 @@ use parallaxcraft_artifact::matches::{
     CANDIDATES_SCHEMA, CandidateHeader, CandidateMatch, Candidates, Critical, DESCRIPTOR_LEN, FOCAL_KIND,
     FeatureSet, FocalCandidate, FocalStart, FocalState, GlobalHeader, GlobalSet, ImageDescriptor,
     ImageSelection, LinkState, MAX_KEYPOINTS, MatchesError, Observation, PairList, PairRecord, PairState,
-    RescueReport, Selection, SelectionHeader, StartCalibration, TrackImage, Tracks, TracksHeader, Verified,
-    VerifiedHeader, VerifyOutcome, WeakCut,
+    RescueReport, Selection, SelectionHeader, StartCalibration, TrackImage, Tracks, TracksHeader,
+    TracksTable, Verified, VerifiedHeader, VerifyOutcome, WeakCut,
 };
 use parallaxcraft_artifact::product::{ItemTally, Limit, ProductContent, RoleHash};
 use parallaxcraft_features::{DetectionSize, FeatureLimit};
@@ -4093,19 +4093,87 @@ pub struct Matches {
     pub selection: Selection,
 }
 
-fn check_product(m: &Matches) -> Result<(), String> {
-    let t = &m.tracks;
-    if m.selection.header.tracks != m.tracks_name || m.selection.selected.len() != t.spans.len() {
+/// A product `matches` without the observations of its tracks, which
+/// [`MatchesTable::each_track`] reads in order: for a reader that must not hold them all
+/// (C3's plan, pxc-jp5z).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchesTable {
+    pub pairs: PairList,
+    pub tracks_name: ContentHash,
+    pub tracks: TracksTable,
+    pub selection_name: ContentHash,
+    pub selection: Selection,
+}
+
+/// What takes the tracks one by one: the number of each and its observations.
+type EachTrack<'a> = dyn FnMut(u32, &[Observation]) -> Result<(), TaskFailure> + 'a;
+
+impl MatchesTable {
+    /// Reads the observations in bounded parts and gives every track in order: its number and
+    /// its observations, checked. The last part is checked at the end: what `each` made of the
+    /// tracks counts only when this gives `Ok`.
+    pub fn each_track(&self, store: &dyn ArtifactStore, each: &mut EachTrack<'_>) -> Result<(), TaskFailure> {
+        let name = &self.tracks_name;
+        let head = store.head(name, &BUDGET)?;
+        let mut stream = self.tracks.observations();
+        let mut failed: Option<TaskFailure> = None;
+        let read = store.chunk_parts(name, &head, TracksTable::OBSERVATIONS, &BUDGET, &mut |bytes| {
+            let fed = stream.feed(bytes, &mut |k, obs| {
+                if failed.is_none() {
+                    let checked = check_locations(&self.tracks.header, obs).map_err(wrong_input);
+                    failed = checked.and_then(|()| each(k, obs)).err();
+                }
+            });
+            if failed.is_none() {
+                failed = fed.err().map(|e| content_error(name, e));
+            }
+            if failed.is_some() { Err(std::io::Error::other("a track was refused")) } else { Ok(()) }
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        read?;
+        stream.finish().map_err(|e| content_error(name, e))
+    }
+}
+
+/// Every observation names a location of its image.
+fn check_locations(header: &TracksHeader, obs: &[Observation]) -> Result<(), String> {
+    for o in obs {
+        if header.images.get(o.image as usize).is_none_or(|i| o.location >= i.locations) {
+            return Err("an observation names a location that its image does not have".into());
+        }
+    }
+    Ok(())
+}
+
+impl Matches {
+    /// The parts of the product agree, its observations included.
+    fn check(&self) -> Result<(), String> {
+        let tracks = (&self.tracks_name, &self.tracks.header, self.tracks.spans.len());
+        check_product(&self.pairs, tracks, &self.selection)?;
+        check_locations(&self.tracks.header, &self.tracks.observations)
+    }
+}
+
+/// The parts of a product `matches` agree; its observations are checked where they are read
+/// ([`check_locations`]).
+fn check_product(
+    pairs: &PairList,
+    (tracks_name, header, tracks): (&ContentHash, &TracksHeader, usize),
+    selection: &Selection,
+) -> Result<(), String> {
+    if selection.header.tracks != *tracks_name || selection.selected.len() != tracks {
         return Err("the selection is not of these tracks".into());
     }
-    let listed: Vec<[ImageId; 2]> = t.header.pairs.iter().map(|p| [p.a, p.b]).collect();
-    if listed != m.pairs.pairs {
+    let listed: Vec<[ImageId; 2]> = header.pairs.iter().map(|p| [p.a, p.b]).collect();
+    if listed != pairs.pairs {
         return Err("the pair outcomes are not those of the pair list".into());
     }
-    if t.header.images.iter().map(|i| i.image).ne(m.pairs.images.iter().copied()) {
+    if header.images.iter().map(|i| i.image).ne(pairs.images.iter().copied()) {
         return Err("the image table is not that of the pair list".into());
     }
-    for p in &t.header.pairs {
+    for p in &header.pairs {
         let verified = p.state == PairState::Verified;
         if verified != p.link.is_some()
             || verified != p.support.is_some()
@@ -4120,11 +4188,6 @@ fn check_product(m: &Matches) -> Result<(), String> {
                 "pair ({}, {}): its link state and its critical evidence do not agree",
                 p.a, p.b
             ));
-        }
-    }
-    for o in &t.observations {
-        if t.header.images.get(o.image as usize).is_none_or(|i| o.location >= i.locations) {
-            return Err("an observation names a location that its image does not have".into());
         }
     }
     Ok(())
@@ -4146,16 +4209,12 @@ pub fn read_match_tracks(store: &dyn ArtifactStore, product: &ContentHash) -> Re
         .map(|p| p.hash)
         .ok_or_else(|| wrong_input(format!("{product} has no {TRACKS_ROLE}")))?;
     let t = read_tracks(store, &name)?;
-    for o in &t.observations {
-        if t.header.images.get(o.image as usize).is_none_or(|i| o.location >= i.locations) {
-            return Err(wrong_input("an observation names a location that its image does not have"));
-        }
-    }
+    check_locations(&t.header, &t.observations).map_err(wrong_input)?;
     Ok(t)
 }
 
-/// Reads and checks a product `matches` (what C3 binds).
-pub fn read_matches(store: &dyn ArtifactStore, product: &ContentHash) -> Result<Matches, TaskFailure> {
+/// The names of the pair list, the tracks and the selection of a product `matches`.
+fn product_parts(store: &dyn ArtifactStore, product: &ContentHash) -> Result<[ContentHash; 3], TaskFailure> {
     let bytes = store.get(product, &BUDGET)?;
     let content = ProductContent::decode(product, &bytes).map_err(|e| wrong_input(e.to_string()))?;
     if content.product != INFO.output {
@@ -4169,8 +4228,12 @@ pub fn read_matches(store: &dyn ArtifactStore, product: &ContentHash) -> Result<
             .map(|p| p.hash)
             .ok_or_else(|| wrong_input(format!("{product} has no {r}")))
     };
-    let (pairs_name, tracks_name, selection_name) =
-        (role(PAIRS_ROLE)?, role(TRACKS_ROLE)?, role(SELECTION_ROLE)?);
+    Ok([role(PAIRS_ROLE)?, role(TRACKS_ROLE)?, role(SELECTION_ROLE)?])
+}
+
+/// Reads and checks a product `matches`.
+pub fn read_matches(store: &dyn ArtifactStore, product: &ContentHash) -> Result<Matches, TaskFailure> {
+    let [pairs_name, tracks_name, selection_name] = product_parts(store, product)?;
     let m = Matches {
         pairs: read_pairs(store, &pairs_name)?,
         tracks_name,
@@ -4178,7 +4241,27 @@ pub fn read_matches(store: &dyn ArtifactStore, product: &ContentHash) -> Result<
         selection_name,
         selection: read_selection(store, &selection_name)?,
     };
-    check_product(&m).map_err(wrong_input)?;
+    m.check().map_err(wrong_input)?;
+    Ok(m)
+}
+
+/// Reads and checks a product `matches` without its observations (what C3 binds).
+pub fn read_matches_table(
+    store: &dyn ArtifactStore,
+    product: &ContentHash,
+) -> Result<MatchesTable, TaskFailure> {
+    let [pairs_name, tracks_name, selection_name] = product_parts(store, product)?;
+    let head = store.head(&tracks_name, &BUDGET)?;
+    let chunks = store.chunks(&tracks_name, &head, &TracksTable::chunks_of(&head), &BUDGET)?;
+    let m = MatchesTable {
+        pairs: read_pairs(store, &pairs_name)?,
+        tracks_name,
+        tracks: TracksTable::decode_chunks(&head, &chunks).map_err(|e| content_error(&tracks_name, e))?,
+        selection_name,
+        selection: read_selection(store, &selection_name)?,
+    };
+    let tracks = (&m.tracks_name, &m.tracks.header, m.tracks.spans.len());
+    check_product(&m.pairs, tracks, &m.selection).map_err(wrong_input)?;
     Ok(m)
 }
 
@@ -4275,7 +4358,7 @@ impl StagePackage for MatchPackage {
             selection_name,
             selection: read_selection(inputs.store, &selection_name)?,
         };
-        check_product(&m).map_err(|e| StageError::Invalid(format!("product check: {e}")))?;
+        m.check().map_err(|e| StageError::Invalid(format!("product check: {e}")))?;
         // The layout of this job: the published tracks must be the ones of its inputs.
         let expected = layout(inputs, &block, &m.pairs)?;
         if !same_tracks_inputs(&m.tracks.header, &expected) {

@@ -297,10 +297,12 @@ and 10.93 mm). A trial term in the content seams that charges an image for disag
 the others at a seam pixel gave −0.40 %, 5.0 %, 0.27 and 0.44 / 0.64 mm here (five corners from G0020179),
 but cost phone-42-checker its board and sharpness, so it was not taken (dense §5.14a, "Seams
 moved by image content"). The fringe is the photos' lateral chromatic aberration
-(a flat port: red inward, blue outward, up to 7 and 9 px at the frame's edge), which both
-orthomosaics keep (pxc-nwxq). The 1 mm jog of the bar at the seam of G0020026 and G0020178 is
-G0020026's registration there (8.6 px against the triangulated corner); at 2000–2400 px from the
-frame's centre the bar's corners reproject at 4.1 px rms in our model, 5.3 px in the reference's.
+(a flat port: red inward, blue outward, 5 and 13 px at 2,200 px from the frame's centre). The
+reference keeps it; ours takes it out since pxc-nwxq: red against blue fell from 1.47 to 0.32 mm and
+the coloured share of the bar from 38 to 31 %, with the edges as wide as before. The 1 mm jog of the
+bar at the seam of G0020026 and G0020178 is G0020026's registration there (8.6 px against the
+triangulated corner); at 2000–2400 px from the frame's centre the bar's corners reproject at 4.1 px
+rms in our model, 5.3 px in the reference's.
 
 ## How to make it again
 

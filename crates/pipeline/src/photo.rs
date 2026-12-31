@@ -11,7 +11,7 @@
 //!   under its own key. The linear colour of C6 and C8 is made the same way but never kept: their
 //!   tiles read every photo in a cycle larger than the cache, and a read of a kept level was
 //!   slower than a decode of the window ([`linear_colour_window`]; pxc-xycw, pxc-xj72).
-//! - [`index_tree`]: the surface index of the colour tasks of C8 and C10, built once per surface.
+//! - [`index_tree`]: the surface index of the colour tasks of C8, built once per surface.
 //!
 //! **Keys.** An entry's key is derived from every input of what made it, never from a path: the
 //! decoded pixels from the pinned content hash and [`parallaxcraft_image::DECODER_VERSION`]; a
@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use cap_std::fs::Dir;
+use nalgebra::Vector3;
 use parallaxcraft_artifact::depth::DepthView;
 use parallaxcraft_artifact::depth::PhysicalCamera;
 use parallaxcraft_artifact::{PlainHasher, derive_hash};
@@ -598,25 +599,25 @@ pub fn decoded_part(
 /// The linear colour of a photo at a level: width, height, pixels.
 pub type LinearColour = (u32, u32, Vec<[f32; 3]>);
 
-/// The surface index over these positions and faces: its tree from the cache when a task of
-/// the same surface built it, else built (and kept).
+/// The surface index over these positions and faces, which it takes over: its tree from the face
+/// order in the cache when a task of the same surface built it, else built (and the order kept).
 pub fn index_tree(
     env: &dyn TaskEnv,
-    positions: &[[f64; 3]],
-    triangles: &[[u32; 3]],
+    positions: Vec<Vector3<f64>>,
+    triangles: Vec<[u32; 3]>,
 ) -> Result<SurfaceIndex, IndexError> {
     let Some(cache) = env.scratch() else {
-        return SurfaceIndex::new(positions, triangles);
+        return SurfaceIndex::of(positions, triangles);
     };
     let mut h = PlainHasher::new();
-    for p in positions {
-        for v in p {
+    for p in &positions {
+        for v in p.iter() {
             h.update(&v.to_le_bytes());
         }
     }
     let geometry = h.finish();
     let mut h = PlainHasher::new();
-    for t in triangles {
+    for t in &triangles {
         for v in t {
             h.update(&v.to_le_bytes());
         }
@@ -624,16 +625,16 @@ pub fn index_tree(
     let faces = h.finish();
     let version = parallaxcraft_visibility::KERNEL_VERSION.to_le_bytes();
     let key = derive_hash(
-        "parallaxcraft scratch surface index 1",
+        "parallaxcraft scratch surface index 2",
         &[&version, geometry.as_bytes(), faces.as_bytes(), &(positions.len() as u64).to_le_bytes()],
     );
-    if let Some(tree) = cache.get(&key)
-        && let Some(index) = SurfaceIndex::with_tree(positions, triangles, &tree)?
-    {
-        return Ok(index);
+    let (index, kept) = match cache.get(&key) {
+        Some(order) => SurfaceIndex::with_order(positions, triangles, &order)?,
+        None => (SurfaceIndex::of(positions, triangles)?, false),
+    };
+    if !kept {
+        cache.put(&key, &index.order_bytes());
     }
-    let index = SurfaceIndex::new(positions, triangles)?;
-    cache.put(&key, &index.tree_bytes());
     Ok(index)
 }
 

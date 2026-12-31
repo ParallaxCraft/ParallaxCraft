@@ -536,6 +536,99 @@ fn unoccupied_tiles_have_no_top() {
     assert!(skipped * 2 > occupied.len(), "{skipped} of {} tiles skipped", occupied.len());
 }
 
+/// Guards a part of the surface that leaves out a face a tile's rays meet (one that hides its
+/// pixels from an oblique camera, far from the tile in plan, or a face under a lattice node): a
+/// task that holds only the part of its tile gives the pixels, second sources and samples, the
+/// sharpness patches and the ghosting cells of one that holds the whole surface. The scene is
+/// wider than the margins about a tile: a rough floor, narrow roofs of both facings near the
+/// oblique cameras, and a leaning wall in the tiles, whose sub-samples lie off it.
+#[test]
+fn part_of_a_tile_is_enough() {
+    use crate::colour::{ROUND_WALKS, Rays, tiles_geometry_with};
+    use crate::surface::Camera;
+    let mut kit = Kit::default();
+    kit.floor(0, 30, 0, 2, 0.0, |x, y| (x, y) == (14, 0));
+    for p in &mut kit.positions {
+        p[2] = 0.3 * (1.3 * p[0]).sin() * (1.1 * p[1]).cos();
+    }
+    // Four faces a roof: a chunk of its own.
+    for k in 0..28 {
+        let (x, y) = (0.6 + 2.0 * f64::from(k / 2), f64::from(k % 2));
+        let mut corners = [[x, y, 4.0], [x + 0.5, y, 4.1], [x + 0.5, y + 1.0, 4.1], [x, y + 1.0, 4.0]];
+        if k / 2 % 2 == 1 {
+            corners.reverse();
+        }
+        let [a, b, c, d] = corners;
+        kit.quad(a, b, c, d, Material::Roof);
+    }
+    kit.quad([15.4, 0.5, 0.0], [15.4, 1.5, 0.0], [15.5, 1.5, 2.0], [15.5, 0.5, 2.0], Material::Roof);
+    for x in [4.0, 25.0] {
+        kit.camera([x, 1.0, 6.0], [15.0, 1.0, 0.0]);
+    }
+    let q = rotation_q();
+    let index =
+        parallaxcraft_visibility::SurfaceIndex::new(&kit.internal_positions(&q), &kit.triangles).unwrap();
+    // Photos finer than the output, so that a pixel has sub-samples; none is drawn.
+    let model = parallaxcraft_camera::FrameCamera::new(
+        4000,
+        3000,
+        parallaxcraft_types::sensor::FrameTerms::pinhole(1800.0),
+    )
+    .unwrap();
+    let cameras: Vec<Camera> =
+        kit.cameras.iter().zip(1..).map(|(c, id)| Camera::new(id, kit.pose(c, &q), model, None)).collect();
+    let volume = Kit::volume(&q, [-1.0, -1.0, -1.0], [31.0, 3.0, 5.0]);
+    let whole = Scene::new(&index, Kit::frame(&q), volume, &cameras);
+    let grid = Grid::new(&plan_extent(index.vertices(), &whole.frame, &volume).unwrap(), 0.01).unwrap();
+    let chunks = index.chunks(4);
+    let tiles: Vec<Rect> = (46..60).map(|tx| grid.tile_rect(32, tx, 3)).collect();
+    let mut held = 0;
+    for (tile, set) in tiles.iter().zip(crate::parts::tile_chunks(&whole, &grid, &chunks, &tiles)) {
+        let pieces: Vec<_> = set.iter().map(|c| index.piece(&chunks, c)).collect();
+        let part = parallaxcraft_visibility::SurfaceIndex::of_pieces(pieces).unwrap();
+        held += part.faces();
+        let part = Scene::new(&part, whole.frame, volume, &cameras);
+        // The slopes and the views of the pixels furthest from the tile that its tasks sample.
+        let m = crate::parts::sample_margin();
+        for (x, y) in [tile.x0 - m, tile.x0 + tile.w - 1 + m].into_iter().flat_map(|x| [(x, 0), (x, 180)]) {
+            let sample = |scene: &Scene<'_>| {
+                let step = crate::NORMAL_STEP;
+                let slopes = crate::surface::Slopes::with_step(scene, &grid, &rect(x, y, 1, 1), step);
+                let seen = scene.top_at(grid.centre(x, y)).map(|top| {
+                    let sees = |c| crate::colour::sees_sample(scene, &grid, c, &top, (x, y), &mut 0);
+                    (top.point, sees(0), sees(1))
+                });
+                (slopes.gradient(x, y), seen)
+            };
+            assert_eq!(sample(&whole), sample(&part), "the sample at {x}, {y} for {tile:?}");
+        }
+        // The products of a tile on the floor and of the one with the wall.
+        if tile.x0 / 32 != 46 && tile.x0 / 32 != 48 {
+            continue;
+        }
+        let geometry = |scene: &Scene<'_>| {
+            let g = tiles_geometry_with(scene, &grid, &[*tile], Rays::Cpu, ROUND_WALKS, Sources::Two, None);
+            let g = g.unwrap().remove(0);
+            (g.layered, g.queries, g.into_requests())
+        };
+        assert!(geometry(&whole) == geometry(&part), "the pixels of {tile:?}");
+        for node in crate::sharp::nodes_in(tile) {
+            assert_eq!(
+                crate::sharp::node_patches(&whole, &grid, node),
+                crate::sharp::node_patches(&part, &grid, node),
+                "node {node:?}"
+            );
+        }
+        let cells = Rect { x0: tile.x0 / 4, y0: tile.y0 / 4, w: tile.w / 4, h: tile.h / 4 };
+        assert_eq!(
+            crate::ghost::cell_geometry(&whole, &grid, 2, cells).windows,
+            crate::ghost::cell_geometry(&part, &grid, 2, cells).windows,
+            "the cells of {tile:?}"
+        );
+    }
+    assert!(held < tiles.len() * index.faces() * 9 / 10, "{held} faces held of {}", index.faces());
+}
+
 /// Guards a missing tile read as empty space.
 fn tile_domain() {
     let entry = |tx, ty| TileEntry { tx, ty, outcome: TileOutcome::Empty { reason: Reason::SurfaceGap } };

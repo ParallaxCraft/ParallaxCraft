@@ -404,9 +404,59 @@ fn stop_name(s: StopReason) -> &'static str {
     }
 }
 
-/// Merges the reconstructions of the components of one group: one calibration per sensor,
-/// from the copy whose valid region covers the image, then the copy with the most image
-/// observations, then the lowest component (sparse §5.5 "Calibration of a merged model").
+/// The calibration of a sensor in one part, with what the choice of a copy counts
+/// ([`CalibrationChoice`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CalibrationCopy {
+    pub sensor: usize,
+    pub camera: Camera,
+    /// Its valid region covers the image.
+    pub covers: bool,
+    /// The active observations of the part's images of the sensor.
+    pub observations: usize,
+}
+
+impl CalibrationCopy {
+    /// The copies of a part.
+    pub(crate) fn of(ctx: &Ctx<'_>, part: &Recon) -> Vec<Self> {
+        let copy = |(&sensor, camera): (&usize, &Camera)| {
+            let of_sensor = part.poses.keys().filter(|i| ctx.image_sensor.get(i) == Some(&sensor));
+            let (w, h) = camera.size_wh();
+            let covers = Camera::new(parallaxcraft_camera::CameraModel::model(camera), w, h, *camera.terms())
+                .is_ok_and(|c| c.covers_image());
+            let observations = of_sensor.map(|i| part.active_count(ctx, *i)).sum();
+            Self { sensor, camera: *camera, covers, observations }
+        };
+        part.cameras.iter().map(copy).collect()
+    }
+}
+
+/// The one copy of each sensor over parts that come in their order: that whose valid region
+/// covers the image, then that with the most image observations, then that of the first part
+/// (sparse §5.5 "Calibration of a merged model").
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CalibrationChoice(BTreeMap<usize, CalibrationCopy>);
+
+impl CalibrationChoice {
+    /// The copies of the next part.
+    pub(crate) fn add(&mut self, copies: &[CalibrationCopy]) {
+        for c in copies {
+            let better = |b: &CalibrationCopy| {
+                c.observations > 0 && (c.covers, c.observations) > (b.covers, b.observations)
+            };
+            if self.0.get(&c.sensor).is_none_or(better) {
+                self.0.insert(c.sensor, *c);
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, sensor: &usize) -> Option<&Camera> {
+        self.0.get(sensor).map(|c| &c.camera)
+    }
+}
+
+/// Merges the reconstructions of the components of one group: one calibration per sensor
+/// ([`CalibrationChoice`]).
 pub fn merge(ctx: &Ctx<'_>, parts: &[Recon]) -> Recon {
     let mut out = Recon {
         cameras: BTreeMap::new(),
@@ -417,31 +467,12 @@ pub fn merge(ctx: &Ctx<'_>, parts: &[Recon]) -> Recon {
         principal: BTreeMap::new(),
         focal: BTreeMap::new(),
     };
-    let mut choice: BTreeMap<usize, (bool, usize, usize)> = BTreeMap::new();
-    for (k, part) in parts.iter().enumerate() {
-        for (&s, cam) in &part.cameras {
-            let obs: usize = part
-                .poses
-                .keys()
-                .filter(|i| ctx.image_sensor.get(i) == Some(&s))
-                .map(|i| part.active_count(ctx, *i))
-                .sum();
-            if obs == 0 && choice.contains_key(&s) {
-                continue;
-            }
-            let covers = Camera::new(
-                parallaxcraft_camera::CameraModel::model(cam),
-                cam.size_wh().0,
-                cam.size_wh().1,
-                *cam.terms(),
-            )
-            .is_ok_and(|c| c.covers_image());
-            let key = (covers, obs, usize::MAX - k);
-            if choice.get(&s).is_none_or(|c| (key.0, key.1, key.2) > (c.0, c.1, usize::MAX - c.2)) {
-                choice.insert(s, (covers, obs, k));
-                out.cameras.insert(s, *cam);
-            }
-        }
+    let mut choice = CalibrationChoice::default();
+    for part in parts {
+        choice.add(&CalibrationCopy::of(ctx, part));
+    }
+    out.cameras = choice.0.into_iter().map(|(s, c)| (s, c.camera)).collect();
+    for part in parts {
         let c = out.references.len();
         if let Some(r) = part.references.first() {
             out.references.push(*r);

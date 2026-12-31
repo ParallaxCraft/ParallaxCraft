@@ -2315,7 +2315,7 @@ impl TaskKind for FilterTask {
     /// `gopro-415` photos at 1/2, 3.2 against 2.1 s on `phone-28` at 1/2; the larger maps' ratio.
     /// So a filter that is ready while pass A holds the GPU places runs on free CPU slots, as it
     /// did before the vote ran on the GPU, where it waited for a place (pxc-nwvs).
-    fn cpu_per_gpu(&self) -> Option<f64> {
+    fn cpu_per_gpu(&self, _items: &[String], _params: &BTreeMap<String, String>) -> Option<f64> {
         Some(2.2)
     }
 

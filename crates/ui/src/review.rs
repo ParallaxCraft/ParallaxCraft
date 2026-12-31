@@ -23,6 +23,7 @@ use parallaxcraft_commands::review::{
     SensorReview,
 };
 
+use crate::icons::{self, Mark};
 use crate::panes::name_field;
 use crate::shell::Shell;
 use crate::tr::Tr;
@@ -347,7 +348,8 @@ fn calibration(shell: &mut Shell, ui: &mut Ui, view: &ReviewView) {
         t("start values:"),
     ));
     if let Some(warning) = &s.radial_warning {
-        ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {}", shell.tr.t(warning)));
+        let text = egui::RichText::new(shell.tr.t(warning)).color(ui.visuals().warn_fg_color);
+        Mark::Warning.line(ui, text);
     }
     ui.label(format!("{} {}", t("Precision:"), s.sigma_label));
     ui.label(t("Precision is not accuracy: it does not show the effect of the settings."));
@@ -426,12 +428,13 @@ fn correlations(tr: &Tr, ui: &mut Ui, s: &SensorReview) {
         ui.label(format!("{} {}", tr.t("Correlations:"), tr.t("not available")));
         return;
     }
-    ui.label(format!(
-        "{} (◆ |ρ| ≥ {STRONG_CORRELATION}; {} {})",
-        tr.t("Correlations of the estimated terms"),
-        s.strong.len(),
-        tr.t("strong pairs")
-    ));
+    ui.label(tr.t("Correlations of the estimated terms"));
+    // The legend of the mark in the cells.
+    let strong = tr.t("strong");
+    Mark::Strong.line(
+        ui,
+        format!("{strong}: |ρ| ≥ {STRONG_CORRELATION}; {} {}", s.strong.len(), tr.t("strong pairs")),
+    );
     egui::Grid::new(format!("pxc-review-correlation-{}", s.sensor)).striped(true).show(ui, |ui| {
         ui.label("");
         for name in &s.estimated {
@@ -442,8 +445,12 @@ fn correlations(tr: &Tr, ui: &mut Ui, s: &SensorReview) {
             ui.label(&s.estimated[a]);
             for b in 0..n {
                 let rho = s.correlation[a * n + b];
-                let mark = if a != b && rho.abs() >= STRONG_CORRELATION { "◆" } else { "" };
-                ui.label(format!("{mark}{rho:+.2}"));
+                ui.horizontal(|ui| {
+                    ui.label(format!("{rho:+.2}"));
+                    if a != b && rho.abs() >= STRONG_CORRELATION {
+                        Mark::Strong.show_named(ui, strong);
+                    }
+                });
             }
             ui.end_row();
         }
@@ -571,17 +578,18 @@ struct Column {
     width: f32,
 }
 
+/// Each width has room for the sort arrow after the title.
 const COLUMNS: [Column; 10] = [
-    Column { title: "Image", sort: CameraSort::Image, width: 60.0 },
-    Column { title: "Projections", sort: CameraSort::Projections, width: 84.0 },
-    Column { title: "RMS (px)", sort: CameraSort::RmsPx, width: 72.0 },
-    Column { title: "Mean (px)", sort: CameraSort::MeanPx, width: 72.0 },
-    Column { title: "p95 (px)", sort: CameraSort::P95Px, width: 72.0 },
-    Column { title: "Max (px)", sort: CameraSort::MaxPx, width: 72.0 },
-    Column { title: "RMS (normalised)", sort: CameraSort::RmsNormalised, width: 112.0 },
-    Column { title: "Max (normalised)", sort: CameraSort::MaxNormalised, width: 112.0 },
-    Column { title: "Position σ", sort: CameraSort::PositionSigma, width: 90.0 },
-    Column { title: "Rotation σ (°)", sort: CameraSort::RotationSigma, width: 96.0 },
+    Column { title: "Image", sort: CameraSort::Image, width: 68.0 },
+    Column { title: "Projections", sort: CameraSort::Projections, width: 98.0 },
+    Column { title: "RMS (px)", sort: CameraSort::RmsPx, width: 86.0 },
+    Column { title: "Mean (px)", sort: CameraSort::MeanPx, width: 92.0 },
+    Column { title: "p95 (px)", sort: CameraSort::P95Px, width: 86.0 },
+    Column { title: "Max (px)", sort: CameraSort::MaxPx, width: 86.0 },
+    Column { title: "RMS (normalised)", sort: CameraSort::RmsNormalised, width: 134.0 },
+    Column { title: "Max (normalised)", sort: CameraSort::MaxNormalised, width: 134.0 },
+    Column { title: "Position σ", sort: CameraSort::PositionSigma, width: 92.0 },
+    Column { title: "Rotation σ (°)", sort: CameraSort::RotationSigma, width: 112.0 },
 ];
 
 fn cell(tr: &Tr, sort: CameraSort, r: &CameraRow) -> String {
@@ -625,18 +633,11 @@ fn cameras(shell: &mut Shell, ui: &mut Ui, view: &ReviewView) {
     egui::ScrollArea::horizontal().id_salt("pxc-review-cameras").auto_shrink(false).show(ui, |ui| {
         ui.horizontal(|ui| {
             for c in COLUMNS {
-                let on = shell.review.sort == c.sort;
-                let arrow = if !on {
-                    ""
-                } else if shell.review.descending {
-                    " ▼"
-                } else {
-                    " ▲"
-                };
-                let text = format!("{}{arrow}", shell.tr.t(c.title));
-                let button = egui::Button::new(egui::RichText::new(text).strong()).frame(false).selected(on);
-                let hover = shell.tr.t("Sort by this column; click again to turn the order");
-                if ui.add_sized([c.width, height], button).on_hover_text(hover).clicked() {
+                let descending = shell.review.descending;
+                let words = if descending { "sorted, highest first" } else { "sorted, lowest first" };
+                let sorted = (shell.review.sort == c.sort).then(|| (descending, shell.tr.t(words)));
+                let tip = shell.tr.t("Sort by this column; click again to turn the order");
+                if icons::sort_caption(ui, [c.width, height], shell.tr.t(c.title), tip, sorted) {
                     shell.sort_review_cameras(c.sort);
                 }
             }

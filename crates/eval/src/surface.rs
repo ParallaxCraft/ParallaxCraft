@@ -182,17 +182,23 @@ impl AnalyticScene {
 
     /// The first place where the ray `o + t·d` (t > 0) meets the analytic surface: its `t`.
     pub(crate) fn first_hit(&self, o: &V, d: &V) -> Option<f64> {
-        let mut best = f64::INFINITY;
+        self.first_hit_face(o, d).map(|(t, _)| t)
+    }
+
+    /// [`Self::first_hit`] with the normal of the face it meets there (a unit axis, of either
+    /// sign: the ground's +z or the axis of the box face).
+    pub(crate) fn first_hit_face(&self, o: &V, d: &V) -> Option<(f64, V)> {
+        let mut best = (f64::INFINITY, V::z());
         if let Some(g) = self.ground
             && d.z != 0.0
         {
             let t = (g - o.z) / d.z;
             if t > 0.0 {
-                best = t;
+                best.0 = t;
             }
         }
         for b in &self.boxes {
-            let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+            let (mut lo, mut hi) = ((f64::NEG_INFINITY, 0), (f64::INFINITY, 0));
             let mut misses = false;
             for i in 0..3 {
                 if d[i] == 0.0 {
@@ -200,16 +206,20 @@ impl AnalyticScene {
                     continue;
                 }
                 let (t0, t1) = ((b[0][i] - o[i]) / d[i], (b[1][i] - o[i]) / d[i]);
-                lo = lo.max(t0.min(t1));
-                hi = hi.min(t0.max(t1));
+                if t0.min(t1) > lo.0 {
+                    lo = (t0.min(t1), i);
+                }
+                if t0.max(t1) < hi.0 {
+                    hi = (t0.max(t1), i);
+                }
             }
             // From outside, the entry; a ray that starts inside a box meets its exit.
-            let t = if lo > 0.0 { lo } else { hi };
-            if !misses && lo <= hi && t > 0.0 {
-                best = best.min(t);
+            let (t, axis) = if lo.0 > 0.0 { lo } else { hi };
+            if !misses && lo.0 <= hi.0 && t > 0.0 && t < best.0 {
+                best = (t, V::ith(axis, 1.0));
             }
         }
-        best.is_finite().then_some(best)
+        best.0.is_finite().then_some(best)
     }
 
     /// Whether truth geometry lies on the segment from `o` to `p`, short of `slack` before `p`.

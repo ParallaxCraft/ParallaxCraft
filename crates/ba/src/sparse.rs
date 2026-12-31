@@ -94,6 +94,97 @@ impl Bits {
         }
         out
     }
+
+    /// The minimum-degree elimination of the nodes on the exact elimination graph, those marked
+    /// `last` after all the others (ties by node index): the order, and per node its neighbours
+    /// when it is eliminated, fill included, ascending (its column of the factor). The bit rows
+    /// are used up.
+    fn eliminate(&mut self, last: &[bool]) -> (Vec<usize>, Vec<Vec<usize>>) {
+        let n = last.len();
+        let mut degree: Vec<u32> = (0..n).map(|v| self.count(v)).collect();
+        let mut alive = vec![true; n];
+        let mut order = Vec::with_capacity(n);
+        let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut scratch = vec![0u64; self.words];
+        for _ in 0..n {
+            let Some(v) = (0..n).filter(|&v| alive[v]).min_by_key(|&v| (last[v], degree[v], v)) else {
+                break;
+            };
+            let nb = self.members(v);
+            scratch.copy_from_slice(self.row(v));
+            for &u in &nb {
+                let w = self.words;
+                for (d, s) in self.rows[u * w..(u + 1) * w].iter_mut().zip(&scratch) {
+                    *d |= s;
+                }
+                self.clear(u, u);
+                self.clear(u, v);
+                degree[u] = self.count(u);
+            }
+            alive[v] = false;
+            order.push(v);
+            neighbours[v] = nb;
+        }
+        (order, neighbours)
+    }
+}
+
+/// The bytes that the pattern of a [`Structure`] takes per block of the factor: its place in the
+/// row, in the row's storage, and in its column.
+const PATTERN_BYTES_PER_BLOCK: u64 = 32;
+
+/// The coupling of the cameras and sensors of a problem that is not built yet, from the images
+/// that see each point: what sizes the factored method before any number (plans/fv/sparse.md
+/// §5.6 "The large problem": the choice of the method by memory; pxc-fmoc).
+pub struct CameraGraph {
+    cameras: usize,
+    sensors: usize,
+    graph: Bits,
+}
+
+impl std::fmt::Debug for CameraGraph {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CameraGraph")
+            .field("cameras", &self.cameras)
+            .field("sensors", &self.sensors)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CameraGraph {
+    /// Free cameras and sensors with free terms, none coupled yet.
+    pub fn new(cameras: usize, sensors: usize) -> Self {
+        Self { cameras, sensors, graph: Bits::new(cameras + sensors) }
+    }
+
+    /// Couples the images of a point: each its camera and its sensor.
+    pub fn point(&mut self, seen: &[(usize, usize)]) {
+        for &(a, s) in seen {
+            for &(b, t) in seen {
+                let (s, t) = (self.cameras + s, self.cameras + t);
+                for (i, j) in [(a, b), (a, t), (s, b), (s, t)] {
+                    if i != j {
+                        self.graph.set(i, j);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The bytes of one copy of the factor of the reduced system, its pattern counted with it:
+    /// the elimination of the solver ([`Structure::with_last`], the sensors last) on this graph,
+    /// `camera` and `sensor` unknowns a node. A problem of fewer points has at most the same
+    /// couplings.
+    pub fn factor_bytes(mut self, camera: usize, sensor: usize) -> u64 {
+        let width = |v: usize| if v < self.cameras { camera } else { sensor } as u64;
+        let last: Vec<bool> = (0..self.cameras + self.sensors).map(|v| v >= self.cameras).collect();
+        let (order, neighbours) = self.graph.eliminate(&last);
+        order
+            .iter()
+            .flat_map(|&v| std::iter::once(v).chain(neighbours[v].iter().copied()).map(move |u| (v, u)))
+            .map(|(v, u)| 8 * width(v) * width(u) + PATTERN_BYTES_PER_BLOCK)
+            .sum()
+    }
 }
 
 impl Structure {
@@ -128,31 +219,7 @@ impl Structure {
                 }
             }
         }
-        // Minimum degree on the exact elimination graph.
-        let mut degree: Vec<u32> = (0..n).map(|v| graph.count(v)).collect();
-        let mut alive = vec![true; n];
-        let mut order = Vec::with_capacity(n);
-        let mut neighbours: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut scratch = vec![0u64; graph.words];
-        for _ in 0..n {
-            let Some(v) = (0..n).filter(|&v| alive[v]).min_by_key(|&v| (last[v], degree[v], v)) else {
-                break;
-            };
-            let nb = graph.members(v);
-            scratch.copy_from_slice(graph.row(v));
-            for &u in &nb {
-                let w = graph.words;
-                for (d, s) in graph.rows[u * w..(u + 1) * w].iter_mut().zip(&scratch) {
-                    *d |= s;
-                }
-                graph.clear(u, u);
-                graph.clear(u, v);
-                degree[u] = graph.count(u);
-            }
-            alive[v] = false;
-            order.push(v);
-            neighbours[v] = nb;
-        }
+        let (order, neighbours) = graph.eliminate(last);
         let mut pos = vec![0usize; n];
         for (k, &v) in order.iter().enumerate() {
             pos[v] = k;
@@ -242,7 +309,7 @@ impl Structure {
     }
 
     /// The storage length of row `i`.
-    fn row_len(&self, i: usize) -> usize {
+    pub(crate) fn row_len(&self, i: usize) -> usize {
         self.start[i].last().copied().unwrap_or(0) + self.width[i] * self.width[i]
     }
 
@@ -264,14 +331,39 @@ pub(crate) struct Rows {
 /// The length of the chunks of points of one row that are formed apart.
 const POINT_CHUNK: usize = 2048;
 
+/// The bytes of the later chunks of long rows that may be held beside the rows, at the least.
+/// Not tunable: no value depends on it.
+const CHUNK_BYTES: usize = 64 << 20;
+
 /// Forms every row of the reduced system: `init` writes the normal-matrix blocks, the damping
-/// and the right side of a row; then the points of the row are eliminated in point order.
+/// and the right side of a row; then the points of the row are eliminated in point order. The
+/// later chunks of long rows take at most the memory of the rows once more ([`CHUNK_BYTES`] on
+/// a small system).
 pub(crate) fn form_rows<F>(
+    st: &Structure,
+    blocks: (&PointBlocks, &[f64]),
+    inverses: &[Option<Matrix3<f64>>],
+    gp: &[Vector3<f64>],
+    init: F,
+) -> Rows
+where
+    F: Fn(usize, &mut [f64], &mut [f64]) + Sync,
+{
+    let rows: usize = (0..st.len()).map(|i| 8 * st.row_len(i)).sum();
+    form_rows_within(st, blocks, inverses, gp, init, rows.max(CHUNK_BYTES))
+}
+
+/// [`form_rows`] with the bytes of the later chunks that may be held: the chunks are formed and
+/// added in batches, always in the same order (a sensor's row spans every camera and has a chunk
+/// for every [`POINT_CHUNK`] of its points, so all of its chunks together grow with the square
+/// of the images: 7 GB at 10,000 images of 240 points each, more than a banded factor).
+fn form_rows_within<F>(
     st: &Structure,
     (blocks, e): (&PointBlocks, &[f64]),
     inverses: &[Option<Matrix3<f64>>],
     gp: &[Vector3<f64>],
     init: F,
+    most: usize,
 ) -> Rows
 where
     F: Fn(usize, &mut [f64], &mut [f64]) + Sync,
@@ -282,78 +374,89 @@ where
     let items: Vec<(usize, usize)> = (0..st.len())
         .flat_map(|i| (0..st.points[i].len().div_ceil(POINT_CHUNK).max(1)).map(move |c| (i, c)))
         .collect();
-    let formed: Vec<(Vec<f64>, Vec<f64>)> = items
-        .par_iter()
-        .map(|&(i, chunk)| {
-            let wi = st.width[i];
-            let mut values = vec![0.0; st.row_len(i)];
-            let mut rhs = vec![0.0; wi];
-            if chunk == 0 {
-                init(i, &mut values, &mut rhs);
-            }
-            // Where each block of the row starts, by the node of its column.
-            let mut slot = vec![usize::MAX; st.len()];
-            for (t, &c) in st.row[i].iter().enumerate() {
-                slot[c] = st.start[i][t];
-            }
-            slot[i] = st.start[i][st.row[i].len()];
-            let list = &st.points[i];
-            let span =
-                &list[(chunk * POINT_CHUNK).min(list.len())..((chunk + 1) * POINT_CHUNK).min(list.len())];
-            for &(p, b) in span {
-                let (p, b) = (p as usize, b as usize);
-                let Some(vinv) = inverses[p] else { continue };
-                let Some(a) = blocks_of(blocks, e, p).nth(b) else { continue };
-                // f = E_a V⁻¹ over the rows of the block.
-                let (ae, ar) = (a.e, a.rows);
-                let mut f = [[0.0f64; 3]; 13];
-                for (r, fr) in f.iter_mut().enumerate().take(a.rows) {
-                    for (k, fk) in fr.iter_mut().enumerate() {
-                        *fk =
-                            ae[r] * vinv[(0, k)] + ae[ar + r] * vinv[(1, k)] + ae[2 * ar + r] * vinv[(2, k)];
-                    }
+    let form = |&(i, chunk): &(usize, usize)| {
+        let wi = st.width[i];
+        let mut values = vec![0.0; st.row_len(i)];
+        let mut rhs = vec![0.0; wi];
+        if chunk == 0 {
+            init(i, &mut values, &mut rhs);
+        }
+        // Where each block of the row starts, by the node of its column.
+        let mut slot = vec![usize::MAX; st.len()];
+        for (t, &c) in st.row[i].iter().enumerate() {
+            slot[c] = st.start[i][t];
+        }
+        slot[i] = st.start[i][st.row[i].len()];
+        let list = &st.points[i];
+        let span = &list[(chunk * POINT_CHUNK).min(list.len())..((chunk + 1) * POINT_CHUNK).min(list.len())];
+        for &(p, b) in span {
+            let (p, b) = (p as usize, b as usize);
+            let Some(vinv) = inverses[p] else { continue };
+            let Some(a) = blocks_of(blocks, e, p).nth(b) else { continue };
+            // f = E_a V⁻¹ over the rows of the block.
+            let (ae, ar) = (a.e, a.rows);
+            let mut f = [[0.0f64; 3]; 13];
+            for (r, fr) in f.iter_mut().enumerate().take(a.rows) {
+                for (k, fk) in fr.iter_mut().enumerate() {
+                    *fk = ae[r] * vinv[(0, k)] + ae[ar + r] * vinv[(1, k)] + ae[2 * ar + r] * vinv[(2, k)];
                 }
-                let g = &gp[p];
+            }
+            let g = &gp[p];
+            for (r, fr) in f.iter().enumerate().take(a.rows) {
+                rhs[r] += fr[0] * g.x + fr[1] * g.y + fr[2] * g.z;
+            }
+            for c in blocks_of(blocks, e, p) {
+                let cp = st.pos_of_offset[c.offset];
+                if cp > i {
+                    continue;
+                }
+                let at = slot[cp];
+                if at == usize::MAX {
+                    continue;
+                }
+                let wc = st.width[cp];
+                let ce = c.e;
+                let (c0, c1, c2) = (&ce[..c.rows], &ce[c.rows..2 * c.rows], &ce[2 * c.rows..3 * c.rows]);
                 for (r, fr) in f.iter().enumerate().take(a.rows) {
-                    rhs[r] += fr[0] * g.x + fr[1] * g.y + fr[2] * g.z;
-                }
-                for c in blocks_of(blocks, e, p) {
-                    let cp = st.pos_of_offset[c.offset];
-                    if cp > i {
-                        continue;
-                    }
-                    let at = slot[cp];
-                    if at == usize::MAX {
-                        continue;
-                    }
-                    let wc = st.width[cp];
-                    let ce = c.e;
-                    let (c0, c1, c2) = (&ce[..c.rows], &ce[c.rows..2 * c.rows], &ce[2 * c.rows..3 * c.rows]);
-                    for (r, fr) in f.iter().enumerate().take(a.rows) {
-                        let dst = &mut values[at + r * wc..at + r * wc + c.rows];
-                        for (((d, x), y), z) in dst.iter_mut().zip(c0).zip(c1).zip(c2) {
-                            *d -= fr[0] * x + fr[1] * y + fr[2] * z;
-                        }
+                    let dst = &mut values[at + r * wc..at + r * wc + c.rows];
+                    for (((d, x), y), z) in dst.iter_mut().zip(c0).zip(c1).zip(c2) {
+                        *d -= fr[0] * x + fr[1] * y + fr[2] * z;
                     }
                 }
             }
-            (values, rhs)
-        })
-        .collect();
+        }
+        (values, rhs)
+    };
     let mut values: Vec<Vec<f64>> = Vec::with_capacity(st.len());
     let mut rhs: Vec<Vec<f64>> = Vec::with_capacity(st.len());
-    for (&(_, chunk), (v, r)) in items.iter().zip(formed) {
-        match (chunk, values.last_mut(), rhs.last_mut()) {
-            (0, _, _) | (_, None, _) | (_, _, None) => {
-                values.push(v);
-                rhs.push(r);
+    let mut rest = items.as_slice();
+    while !rest.is_empty() {
+        // The next items whose later chunks fit, at least one.
+        let mut held = 0;
+        let mut count = 0;
+        for &(i, chunk) in rest {
+            held += if chunk == 0 { 0 } else { 8 * st.row_len(i) };
+            if count > 0 && held > most {
+                break;
             }
-            (_, Some(lv), Some(lr)) => {
-                for (a, b) in lv.iter_mut().zip(v) {
-                    *a += b;
+            count += 1;
+        }
+        let (batch, later) = rest.split_at(count);
+        rest = later;
+        let formed: Vec<(Vec<f64>, Vec<f64>)> = batch.par_iter().map(form).collect();
+        for (&(_, chunk), (v, r)) in batch.iter().zip(formed) {
+            match (chunk, values.last_mut(), rhs.last_mut()) {
+                (0, _, _) | (_, None, _) | (_, _, None) => {
+                    values.push(v);
+                    rhs.push(r);
                 }
-                for (a, b) in lr.iter_mut().zip(r) {
-                    *a += b;
+                (_, Some(lv), Some(lr)) => {
+                    for (a, b) in lv.iter_mut().zip(v) {
+                        *a += b;
+                    }
+                    for (a, b) in lr.iter_mut().zip(r) {
+                        *a += b;
+                    }
                 }
             }
         }
@@ -752,6 +855,11 @@ mod tests {
             (0..8).map(|k| vec![nodes[k].0, nodes[(k + 1) % 8].0, nodes[8].0]).collect();
         let st = Structure::with_last(&nodes, reduced, &PointBlocks::of_offsets(&points), &[false; 9]);
         assert!(st.row.iter().map(Vec::len).sum::<usize>() > 16, "the ring makes fill: {:?}", st.row);
+        // The size that the choice of the method counts with is the storage of this factor.
+        let mut graph = CameraGraph::new(8, 1);
+        (0..8).for_each(|k| graph.point(&[(k, 0), ((k + 1) % 8, 0)]));
+        let stored: usize = (0..st.len()).map(|i| 8 * st.row_len(i) + 32 * (st.row[i].len() + 1)).sum();
+        assert_eq!(graph.factor_bytes(6, 3), stored as u64);
         // A symmetric positive definite matrix with that pattern.
         let mut seed = 7u64;
         let mut next = || {
@@ -804,6 +912,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The rows are the same bits whatever the memory of their later chunks (pxc-fmoc): a sensor
+    /// of three chunks of points, formed at once and one chunk at a time.
+    #[test]
+    fn rows_do_not_depend_on_the_memory_of_their_chunks() {
+        let nodes = [(0, 1), (1, 1), (2, 1)];
+        let count = 2 * POINT_CHUNK + 100;
+        let points: Vec<Vec<usize>> = (0..count).map(|p| vec![p % 2, 2]).collect();
+        let blocks = PointBlocks::of_offsets(&points);
+        let st = Structure::with_last(&nodes, 3, &blocks, &[false, false, true]);
+        let e: Vec<f64> = (0..blocks.values).map(|k| 1.0 / (3 + k % 97) as f64).collect();
+        let inverses: Vec<_> =
+            (0..count).map(|p| Some(Matrix3::identity() * (1.0 / (1 + p % 7) as f64))).collect();
+        let gp = vec![Vector3::new(0.3, -0.7, 0.1); count];
+        let form = |most| {
+            let rows = form_rows_within(&st, (&blocks, &e), &inverses, &gp, |_, v, _| v.fill(0.1), most);
+            rows.values.into_iter().chain(rows.rhs).flatten().map(f64::to_bits).collect::<Vec<u64>>()
+        };
+        assert_eq!(form(0), form(usize::MAX));
     }
 
     /// The operations of the checks (pxc-o80) on a ring of cameras with two sensor nodes put

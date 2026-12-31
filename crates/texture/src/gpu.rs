@@ -15,7 +15,7 @@ use nalgebra::{UnitQuaternion, Vector2, Vector3};
 use parallaxcraft_camera::{Camera, CameraModel, FisheyeCamera, FrameCamera};
 use parallaxcraft_fusion::colour::{ColourImage, WindowBounds};
 use parallaxcraft_gpu::check::{KernelCheck, Output, Run, Tolerance, Values};
-use parallaxcraft_gpu::runner::{Buffer, PassStats, Runner};
+use parallaxcraft_gpu::runner::{Buffer, Chained, PassChain, Runner};
 use parallaxcraft_gpu::{
     ExecutionProfile, GpuError, KernelEntry, KernelId, KernelVariant, NumericClass, RegistryError,
     ResourceRequest,
@@ -455,11 +455,12 @@ impl<'a> GpuTaps<'a> {
         })
     }
 
-    /// One pass of `entry` over the `count` vertices of a batch, with the uniform `params` written
-    /// first (and the list's count cleared, for `decide`).
+    /// One pass of `entry` on `chain` over the `count` vertices of a batch, with the uniform
+    /// `params` written first (and the list's count cleared, for `decide`).
     #[allow(clippy::too_many_arguments)]
     fn pass(
         &self,
+        chain: &mut PassChain<'_>,
         entry: &str,
         bind: &wgpu::BindGroup,
         pipeline: &wgpu::ComputePipeline,
@@ -467,33 +468,27 @@ impl<'a> GpuTaps<'a> {
         words: &[u32],
         clear: Option<&Buffer>,
         count: usize,
-    ) -> Result<PassStats, GpuError> {
+    ) -> Result<(), GpuError> {
         let runner = self.rays.runner();
         let max_pass = u64::from(runner.limits().max_compute_workgroups_per_dimension) * TAPS_GROUP;
-        runner.run_passes(
-            count as u64,
-            max_pass,
-            self.rays.cancel(),
-            |encoder, range| {
-                if let (Some(c), 0) = (clear, range.start) {
-                    encoder.clear_buffer(c.wgpu(), 0, None);
-                }
-                let mut w = words.to_vec();
-                w[3] = (range.end - range.start) as u32;
-                w[19] = range.start as u32;
-                let bytes: Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
-                runner.queue().write_buffer(params.wgpu(), 0, &bytes);
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some(entry),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, bind, &[]);
-                pass.dispatch_workgroups((range.end - range.start).div_ceil(TAPS_GROUP) as u32, 1, 1);
-                Ok(())
-            },
-            |_, _| {},
-        )
+        chain.run_passes(count as u64, max_pass, self.rays.cancel(), |encoder, range| {
+            if let (Some(c), 0) = (clear, range.start) {
+                encoder.clear_buffer(c.wgpu(), 0, None);
+            }
+            let mut w = words.to_vec();
+            w[3] = (range.end - range.start) as u32;
+            w[19] = range.start as u32;
+            let bytes: Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
+            runner.queue().write_buffer(params.wgpu(), 0, &bytes);
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(entry),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.dispatch_workgroups((range.end - range.start).div_ceil(TAPS_GROUP) as u32, 1, 1);
+            Ok(())
+        })
     }
 }
 
@@ -505,13 +500,6 @@ fn fill(words: impl Fn(usize) -> [u32; 8]) -> impl FnMut(usize, &mut [u8]) {
                 *b = w.to_le_bytes();
             }
         }
-    }
-}
-
-/// Adds the pass loop `s` to `sum`.
-fn add_stats(sum: &mut Option<PassStats>, s: Option<PassStats>) {
-    if let Some(s) = s.filter(|s| s.passes > 0) {
-        *sum = Some(sum.map_or(s, |t| t + s));
     }
 }
 
@@ -574,18 +562,62 @@ impl Taps for GpuTaps<'_> {
         words: &mut Vec<u32>,
         listed: &mut Vec<(u32, [u32; FIRST_WORDS])>,
     ) -> Result<(), GpuError> {
-        let n = vertices.len();
-        if n == 0 {
+        if vertices.is_empty() {
             return Ok(());
         }
-        if n > self.most_vertices() || segments.len() != n {
+        let staged = self.stage(image, segments, vertices)?;
+        let answered = self.run(&staged)?;
+        self.read(answered, words, listed)
+    }
+
+    fn decided_on_cpu(&self, n: u64) {
+        self.rays.add_counts(0, n, None);
+    }
+}
+
+/// A batch of taps whose words are written to the staging of its buffers ([`GpuTaps::stage`]).
+#[derive(Debug)]
+pub struct StagedTaps {
+    n: usize,
+    table: Arc<DeviceTable>,
+    queries: Buffer,
+    inputs: Buffer,
+    /// The origin words, and the uniform of the tap kernels.
+    origin: [f32; 3],
+    uniform: Vec<u32>,
+    /// The texels that the list holds.
+    capacity: usize,
+}
+
+/// A batch of taps that the device answered, not read yet ([`GpuTaps::run`]).
+#[derive(Debug)]
+#[must_use]
+pub struct AnsweredTaps {
+    n: usize,
+    capacity: usize,
+    chained: Chained,
+}
+
+/// The parts of a batch ([`Taps::batch`]): only [`GpuTaps::run`] needs the device, so a task that
+/// holds it a batch at a time encodes and reads without it (plans/speed.md §S3 "Who holds the GPU
+/// when").
+impl GpuTaps<'_> {
+    /// The words of a batch, at least one vertex, written to the staging of its buffers: runs no
+    /// pass.
+    pub fn stage(
+        &self,
+        image: &TapImage,
+        segments: &[Segment],
+        vertices: &[TapVertex],
+    ) -> Result<StagedTaps, GpuError> {
+        let n = vertices.len();
+        if n == 0 || n > self.most_vertices() || segments.len() != n {
             return Err(GpuError::Kernel(format!("{KERNEL_ID}: a tap batch of {n} vertices")));
         }
         let table =
             self.table(image.table).ok_or_else(|| GpuError::Kernel(format!("{KERNEL_ID}: no ray table")))?;
         let (rays, runner) = (self.rays, self.rays.runner());
         let storage = wgpu::BufferUsages::STORAGE;
-        let read = storage | wgpu::BufferUsages::COPY_SRC;
         let queries = runner.upload_with(
             "texture.taps.segments",
             (n * 32) as u64,
@@ -597,15 +629,6 @@ impl Taps for GpuTaps<'_> {
             (n * 32) as u64,
             storage,
             fill(|i| vertex_input(rays.origin_words(&vertices[i].p), &vertices[i])),
-        )?;
-        let mut stats = None;
-        let (seg, s) = rays.segments_on_device(n, &queries)?;
-        add_stats(&mut stats, s);
-        let beams = runner.buffer("texture.taps.beams", (4 * n * 16) as u64, storage)?;
-        let params = runner.buffer(
-            "texture.taps.params",
-            TAPS_PARAMS,
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         )?;
         let o = rays.origin_words(&image.origin);
         let rows = rotation_rows(&image.to_scene);
@@ -624,6 +647,24 @@ impl Taps for GpuTaps<'_> {
             0,
             0,
         ]);
+        Ok(StagedTaps { n, table, queries, inputs, origin: o, uniform, capacity })
+    }
+
+    /// The device part of a batch: its passes, and its answers copied for their download.
+    pub fn run(&self, staged: &StagedTaps) -> Result<AnsweredTaps, GpuError> {
+        let StagedTaps { n, table, queries, inputs, origin, uniform, capacity } = staged;
+        let (n, capacity) = (*n, *capacity);
+        let (rays, runner) = (self.rays, self.rays.runner());
+        let storage = wgpu::BufferUsages::STORAGE;
+        let read = storage | wgpu::BufferUsages::COPY_SRC;
+        let mut chain = runner.chain();
+        let seg = rays.segments_on_device(&mut chain, n, queries)?;
+        let beams = runner.buffer("texture.taps.beams", (4 * n * 16) as u64, storage)?;
+        let params = runner.buffer(
+            "texture.taps.params",
+            TAPS_PARAMS,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        )?;
         let make = runner.pipeline(&format!("{KERNEL_ID}/texel_rays"), TAPS_WGSL, "texel_rays")?;
         let bind = self.bind(
             &make,
@@ -635,9 +676,8 @@ impl Taps for GpuTaps<'_> {
                 (4, params.binding()),
             ],
         )?;
-        add_stats(&mut stats, Some(self.pass("texel_rays", &bind, &make, &params, &uniform, None, n)?));
-        let (firsts, s) = rays.first_hits_on_device(4 * n, o, &beams, table.dir_err)?;
-        add_stats(&mut stats, s);
+        self.pass(&mut chain, "texel_rays", &bind, &make, &params, uniform, None, n)?;
+        let firsts = rays.first_hits_on_device(&mut chain, 4 * n, *origin, &beams, table.dir_err)?;
         let out = runner.buffer("texture.taps.words", (4 * n) as u64, read)?;
         let count = runner.buffer("texture.taps.listed_count", 4, read | wgpu::BufferUsages::COPY_DST)?;
         let list = runner.buffer("texture.taps.listed", (capacity * 28) as u64, read)?;
@@ -655,31 +695,43 @@ impl Taps for GpuTaps<'_> {
                 (9, list.binding()),
             ],
         )?;
-        add_stats(&mut stats, Some(self.pass("decide", &bind, &decide, &params, &uniform, Some(&count), n)?));
-        let got = runner.download_all(&[&out, &count, &list])?;
+        self.pass(&mut chain, "decide", &bind, &decide, &params, uniform, Some(&count), n)?;
+        let chained = chain.finish(&[&out, &count, &list])?;
+        Ok(AnsweredTaps { n, capacity, chained })
+    }
+
+    /// The words and the undecided texels of an answered batch ([`Taps::batch`]), on the host.
+    pub fn read(
+        &self,
+        answered: AnsweredTaps,
+        words: &mut Vec<u32>,
+        listed: &mut Vec<(u32, [u32; FIRST_WORDS])>,
+    ) -> Result<(), GpuError> {
+        let AnsweredTaps { n, capacity, chained } = answered;
         let word = |b: &[u8], k: usize| -> u32 {
             b.get(4 * k..4 * k + 4).map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
         };
-        let (w, c, l) = (&got[0], &got[1], &got[2]);
-        let mut texels = 0u64;
-        for k in 0..n {
-            let v = word(w, k);
-            texels += (0..4).filter(|c| texel_bits(v, *c) & PRESENT != 0).count() as u64;
-            words.push(v);
-        }
-        let in_list = (word(c, 0) as usize).min(capacity);
-        for e in 0..in_list {
-            let mut a = [0u32; FIRST_WORDS];
-            for (j, x) in a.iter_mut().enumerate() {
-                *x = word(l, 7 * e + 1 + j);
+        let (texels, stats) = self.rays.runner().read_chained_with(chained, |parts| {
+            let &[w, c, l] = parts else {
+                return Err(GpuError::Kernel(format!("{KERNEL_ID}: a short download")));
+            };
+            let mut texels = 0u64;
+            for k in 0..n {
+                let v = word(w, k);
+                texels += (0..4).filter(|c| texel_bits(v, *c) & PRESENT != 0).count() as u64;
+                words.push(v);
             }
-            listed.push((word(l, 7 * e), a));
-        }
-        rays.add_counts((n as u64) + texels, 0, stats);
+            let in_list = (word(c, 0) as usize).min(capacity);
+            for e in 0..in_list {
+                let mut a = [0u32; FIRST_WORDS];
+                for (j, x) in a.iter_mut().enumerate() {
+                    *x = word(l, 7 * e + 1 + j);
+                }
+                listed.push((word(l, 7 * e), a));
+            }
+            Ok(texels)
+        })?;
+        self.rays.add_counts((n as u64) + texels, 0, Some(stats));
         Ok(())
-    }
-
-    fn decided_on_cpu(&self, n: u64) {
-        self.rays.add_counts(0, n, None);
     }
 }

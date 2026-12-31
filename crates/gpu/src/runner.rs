@@ -163,6 +163,7 @@ impl Stamps {
 }
 
 /// The queries of one pass loop: its [`IN_FLIGHT`] pairs, free again when it drops.
+#[derive(Debug)]
 struct StampGroup<'a> {
     stamps: &'a Stamps,
     group: u32,
@@ -190,6 +191,8 @@ struct Pool {
     free: Vec<(u64, wgpu::BufferUsages, wgpu::Buffer)>,
     bytes: u64,
     limit: u64,
+    /// The tasks that keep the idle buffers ([`Runner::keep_idle`]).
+    kept: u32,
     /// The bytes of the buffers out of the pool.
     in_use: u64,
     /// The textures made and the staging of their layers since the last reset.
@@ -354,6 +357,7 @@ impl Runner {
                 free: Vec::new(),
                 bytes: 0,
                 limit: POOL_LIMIT,
+                kept: 0,
                 in_use: 0,
                 textures: 0,
                 peak: 0,
@@ -607,7 +611,10 @@ impl Runner {
     /// copies each layer into staging now, beside another task's kernels, and the copies to the
     /// device run with the next submission of the runner, the first pass of the task once it
     /// holds the device. The staging of every layer stays until then (a layer's source is
-    /// dropped as it is staged, so the host holds no more than its packed layers did).
+    /// dropped as it is staged, so the host holds no more than its packed layers did): on a GPU
+    /// of shared memory, and on a discrete one whose memory the host maps whole (resizable BAR:
+    /// wgpu puts every `MAP_WRITE` buffer in host-visible device memory first), the texels are on
+    /// the device twice, and the task's declared GPU memory must count both (pxc-dmci).
     pub fn stage_texture_array<B: AsRef<[u8]>>(
         &self,
         label: &str,
@@ -1103,9 +1110,21 @@ impl Runner {
     /// its passes can read its downloads after it drops its hold (plans/speed.md §S3 "Who holds
     /// the GPU when"). The buffers need `COPY_SRC`; they can go back to the pool once this returns.
     pub fn copy_for_download(&self, buffers: &[&Buffer]) -> Result<Downloads, GpuError> {
+        self.copy_out(buffers, None)
+    }
+
+    /// [`Runner::copy_for_download`], and with `stamps` (the queries of a [`PassChain`] and their
+    /// resolve buffer) the chain's last stamp and both stamps in [`CHAIN_STAMPS`] bytes at the
+    /// end of the staging buffer.
+    fn copy_out(
+        &self,
+        buffers: &[&Buffer],
+        stamps: Option<&(StampGroup<'_>, Buffer)>,
+    ) -> Result<Downloads, GpuError> {
         let parts: Vec<(u64, u64)> =
             buffers.iter().map(|b| (b.len, b.len.max(4).next_multiple_of(4))).collect();
-        let total = parts.iter().map(|(_, size)| size).sum::<u64>().max(4);
+        let copied = parts.iter().map(|(_, size)| size).sum::<u64>().max(4);
+        let total = copied + stamps.map_or(0, |_| CHAIN_STAMPS);
         let staging =
             self.buffer("download", total, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST)?;
         let index = self.scoped(|| {
@@ -1116,6 +1135,12 @@ impl Runner {
             for (b, (_, size)) in buffers.iter().zip(&parts) {
                 encoder.copy_buffer_to_buffer(&b.inner, 0, &staging.inner, at, *size);
                 at += size;
+            }
+            if let Some((group, resolve)) = stamps {
+                let (set, first) = (&group.stamps.set, group.first(0));
+                encoder.write_timestamp(set, first + 1);
+                encoder.resolve_query_set(set, first..first + 2, &resolve.inner, 0);
+                encoder.copy_buffer_to_buffer(&resolve.inner, 0, &staging.inner, copied, CHAIN_STAMPS);
             }
             self.queue.submit([encoder.finish()])
         })?;
@@ -1131,17 +1156,51 @@ impl Runner {
         read: impl FnOnce(&[&[u8]]) -> Result<T, GpuError>,
     ) -> Result<T, GpuError> {
         let Downloads { staging, total, parts } = copied;
-        self.read_back_with(&staging, total, |mapped| {
-            let mut at = 0usize;
-            let mut views = Vec::with_capacity(parts.len());
-            for (len, size) in &parts {
-                let len = usize::try_from(*len).unwrap_or(usize::MAX);
-                let part = mapped.get(at..at.saturating_add(len));
-                views.push(part.ok_or_else(|| GpuError::Kernel("download: a short mapping".into()))?);
-                at += usize::try_from(*size).unwrap_or(usize::MAX);
-            }
-            read(&views)
-        })
+        self.read_back_with(&staging, total, |mapped| read(&views(&parts, mapped)?))
+    }
+
+    /// Loops of short passes submitted one after the other with one wait, at their end
+    /// ([`PassChain`]).
+    pub fn chain(&self) -> PassChain<'_> {
+        let stamped = self.stamps.as_ref().and_then(Stamps::take).and_then(|group| {
+            let usage = wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC;
+            Some((group, self.buffer("stamp resolve", SLOT_BYTES * IN_FLIGHT as u64, usage).ok()?))
+        });
+        PassChain {
+            runner: self,
+            in_flight: VecDeque::new(),
+            stamped,
+            stats: PassStats::default(),
+            start: Instant::now(),
+        }
+    }
+
+    /// [`Runner::read_downloads_with`] of the answers of a finished chain, with what its passes
+    /// did.
+    pub fn read_chained_with<T>(
+        &self,
+        chained: Chained,
+        read: impl FnOnce(&[&[u8]]) -> Result<T, GpuError>,
+    ) -> Result<(T, PassStats), GpuError> {
+        let Chained { copied: Downloads { staging, total, parts }, mut stats, period } = chained;
+        let mut device = None;
+        let out = self.read_back_with(&staging, total, |mapped| {
+            let stamps = mapped.len().checked_sub(CHAIN_STAMPS as usize).and_then(|at| mapped.get(at..));
+            device = stamps.zip(period).and_then(|(s, period)| device_time(s, period));
+            read(&views(&parts, mapped)?)
+        });
+        stats.device = device;
+        self.add_time(&stats);
+        Ok((out?, stats))
+    }
+
+    /// Adds a loop to the runner's GPU time ([`Runner::gpu_time`]).
+    fn add_time(&self, stats: &PassStats) {
+        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        self.gpu_ns.fetch_add(ns(stats.gpu_time()), Ordering::Relaxed);
+        if stats.device.is_none() {
+            self.pass_ns.fetch_add(ns(stats.time), Ordering::Relaxed);
+        }
     }
 
     /// The first `len` bytes of the `MAP_READ` buffer `staging` (`size` bytes mapped), once no
@@ -1387,11 +1446,7 @@ impl Runner {
             let period = group.stamps.period;
             stats.device = self.read_back(log, log.len, bytes).ok().and_then(|b| device_time(&b, period));
         }
-        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-        self.gpu_ns.fetch_add(ns(stats.gpu_time()), Ordering::Relaxed);
-        if stats.device.is_none() {
-            self.pass_ns.fetch_add(ns(stats.time), Ordering::Relaxed);
-        }
+        self.add_time(&stats);
         outcome.map(|()| stats)
     }
 
@@ -1418,11 +1473,149 @@ impl Runner {
         Some((group, resolve, log))
     }
 
-    /// Frees the idle buffers (the worker asks when a task or the user needs the memory).
+    /// Frees the idle buffers (the worker asks when a task or the user needs the memory), but not
+    /// while a task keeps them ([`Runner::keep_idle`]).
     pub fn trim(&self) {
         let mut pool = lock(&self.pool);
-        pool.free.clear();
-        pool.bytes = 0;
+        if pool.kept == 0 {
+            pool.free.clear();
+            pool.bytes = 0;
+        }
+    }
+
+    /// Keeps the idle buffers through [`Runner::trim`] until the result drops, which frees them:
+    /// for a task with many short device parts, whose GPU memory is its own while it is in flight
+    /// (not under the lease), so each part takes the buffers of the part before. Without it each
+    /// end of a lease frees them, and each part makes its buffers again (plans/speed.md §S3 "Who
+    /// holds the GPU when").
+    pub fn keep_idle(&self) -> KeptIdle<'_> {
+        lock(&self.pool).kept += 1;
+        KeptIdle(self)
+    }
+}
+
+/// The bytes of the two stamps of a [`PassChain`].
+const CHAIN_STAMPS: u64 = 16;
+
+/// The passes of a [`PassChain`] that may be unfinished at once: a bound on what a cancel waits
+/// for. Passes of one chain are far shorter than a pass may be.
+const CHAINED: usize = 16;
+
+/// Loops of short passes that depend on each other, submitted one after the other
+/// ([`Runner::chain`]): the queue runs them in their order, so the host waits once, for the copy
+/// of the answers ([`PassChain::finish`]), and not after each loop as [`Runner::run_passes`] does.
+/// For batches of a few milliseconds of device time, where those waits are most of a hold of the
+/// device (plans/speed.md §S3 "Who holds the GPU when"). A buffer of a loop may go back to the
+/// pool once the loop is submitted: whoever takes it writes it later on the same queue. A chain
+/// dropped before its end waits for what it submitted.
+#[derive(Debug)]
+pub struct PassChain<'a> {
+    runner: &'a Runner,
+    in_flight: VecDeque<wgpu::SubmissionIndex>,
+    /// The queries of the first and the last stamp, and their resolve buffer.
+    stamped: Option<(StampGroup<'a>, Buffer)>,
+    stats: PassStats,
+    start: Instant,
+}
+
+/// The answers of a finished chain, copied for their download and not read yet
+/// ([`Runner::read_chained_with`]), which needs no device time.
+#[derive(Debug)]
+#[must_use]
+pub struct Chained {
+    copied: Downloads,
+    /// Its device time, from its first pass to its copies, comes with the read.
+    stats: PassStats,
+    /// Nanoseconds per tick of its stamps; `None` with no stamps.
+    period: Option<f64>,
+}
+
+impl PassChain<'_> {
+    /// Submits a loop of `total` items in passes of `pass_items`, recorded as
+    /// [`Runner::run_passes`] records them, after everything the chain submitted before.
+    pub fn run_passes(
+        &mut self,
+        total: u64,
+        pass_items: u64,
+        cancel: &AtomicBool,
+        mut record: impl FnMut(&mut wgpu::CommandEncoder, Range<u64>) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        let mut next = 0;
+        while next < total {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(GpuError::Cancelled);
+            }
+            let range = next..total.min(next.saturating_add(pass_items.max(1)));
+            let begin = self.stamped.as_ref().filter(|_| self.stats.passes == 0);
+            let index = self.runner.scoped(|| -> Result<wgpu::SubmissionIndex, GpuError> {
+                let mut encoder = self
+                    .runner
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("chained pass") });
+                if let Some((group, _)) = begin {
+                    encoder.write_timestamp(&group.stamps.set, group.first(0));
+                }
+                record(&mut encoder, range.clone())?;
+                Ok(self.runner.queue.submit([encoder.finish()]))
+            })??;
+            self.in_flight.push_back(index);
+            self.stats.passes += 1;
+            self.stats.items += range.end - range.start;
+            next = range.end;
+            if self.in_flight.len() > CHAINED
+                && let Some(first) = self.in_flight.pop_front()
+                && !self.runner.wait(first, Some(cancel))?
+            {
+                return Err(GpuError::Cancelled);
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies `buffers` for their download ([`Runner::copy_for_download`]) after the last pass,
+    /// and waits for all of the chain.
+    pub fn finish(mut self, buffers: &[&Buffer]) -> Result<Chained, GpuError> {
+        let stamps = self.stamped.as_ref().filter(|_| self.stats.passes > 0);
+        let period = stamps.map(|(group, _)| group.stamps.period);
+        let copied = self.runner.copy_out(buffers, stamps)?;
+        // The copy came last, so everything before it has finished.
+        self.in_flight.clear();
+        self.stats.time = self.start.elapsed();
+        Ok(Chained { copied, stats: self.stats, period })
+    }
+}
+
+impl Drop for PassChain<'_> {
+    fn drop(&mut self) {
+        if let Some(last) = self.in_flight.pop_back() {
+            // A lost device is told by the error that ended the chain, or by the next call.
+            let _ = self.runner.wait(last, None);
+        }
+    }
+}
+
+/// The bytes of each part (asked length, copied size) of a mapped staging buffer.
+fn views<'m>(parts: &[(u64, u64)], mapped: &'m [u8]) -> Result<Vec<&'m [u8]>, GpuError> {
+    let mut at = 0usize;
+    let mut views = Vec::with_capacity(parts.len());
+    for (len, size) in parts {
+        let len = usize::try_from(*len).unwrap_or(usize::MAX);
+        let part = mapped.get(at..at.saturating_add(len));
+        views.push(part.ok_or_else(|| GpuError::Kernel("download: a short mapping".into()))?);
+        at += usize::try_from(*size).unwrap_or(usize::MAX);
+    }
+    Ok(views)
+}
+
+/// The idle buffers of a runner, kept ([`Runner::keep_idle`]).
+#[derive(Debug)]
+#[must_use]
+pub struct KeptIdle<'a>(&'a Runner);
+
+impl Drop for KeptIdle<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.pool).kept -= 1;
+        self.0.trim();
     }
 }
 
@@ -1485,6 +1678,23 @@ mod tests {
         assert_eq!(paced(1000, 1000, ms(1), u64::MAX), 4000);
         assert_eq!(paced(1000, 1000, ms(1), 2500), 2500);
         assert_eq!(paced(1, 1, Duration::from_secs(10), u64::MAX), 1);
+    }
+
+    /// A task that keeps the idle buffers finds them after each end of a lease (its trim), and the
+    /// last such task frees them (pxc-b8p8: a colour task that made its buffers again for every
+    /// batch held the device twice as long).
+    #[test]
+    fn kept_idle_buffers_outlive_a_trim_until_the_last_task_ends() {
+        let Some(runner) = noop() else { panic!("wgpu's noop device opens") };
+        let idle = |runner: &Runner| lock(&runner.pool).bytes;
+        let (first, second) = (runner.keep_idle(), runner.keep_idle());
+        drop(runner.buffer("t", 1 << 16, wgpu::BufferUsages::STORAGE));
+        assert_eq!(idle(&runner), 1 << 16);
+        runner.trim();
+        drop(first);
+        assert_eq!(idle(&runner), 1 << 16, "the second task still keeps them");
+        drop(second);
+        assert_eq!(idle(&runner), 0);
     }
 
     /// Downloads from several threads on one runner all map (pxc-s4eg): another thread's poll

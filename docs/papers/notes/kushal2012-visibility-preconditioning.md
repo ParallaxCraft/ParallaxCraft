@@ -17,7 +17,7 @@ Preconditioners for the reduced camera system of bundle adjustment, built from w
 
 ## What we take
 
-The plan's R1 baseline for large problems is block-Jacobi PCG with bounded inner iterations (Agarwal et al. 2010; Wu et al. 2011). The visibility-based preconditioners come in only if the M2-09 measurement shows block Jacobi does not converge within the declared budget, behind the same interface, adopted when a measurement shows fewer inner iterations at equal result (D7).
+The clusters of cameras by shared points, as the local part of the two-level preconditioner of the large problem (`crates/ba/src/precond.rs`, pxc-78m3), after block-Jacobi PCG (Agarwal et al. 2010; Wu et al. 2011) missed its budget in the M2-09 measurement. Two changes. The clusters overlap: each camera brings its four strongest neighbours, and the inverted blocks are added (additive Schwarz), so the cut between two clusters is inside a third. And no cluster-tridiagonal form: it drops blocks of `S`, so it needs a test and a repair to stay positive definite, while a sum of inverted principal blocks is positive definite as it is; what links distant clusters is the coarse space (`byrod2009-multiscale-preconditioning`).
 
 ## Pitfalls
 

@@ -30,17 +30,16 @@
 //! the most tracks of an image, with the points and observations each keeps; the stage planning
 //! takes the highest that fits the node ([`super::adjustment_for`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use parallaxcraft_sfm::SfmInput;
-use parallaxcraft_sfm::model::cell_bit;
+use parallaxcraft_sfm::{ImageIn, TrackImages};
 use serde::{Deserialize, Serialize};
 
 /// The fewest tie points per image that a reduction keeps (plans/fv/sparse.md §5.6: the stated
 /// minimum per image, 1,000): a group that does not fit with it is refused at planning.
 pub const FLOOR: u32 = 1000;
 
-/// The cells of the grid of an image (4 × 4, [`cell_bit`]).
+/// The cells of the grid of an image (4 × 4, [`parallaxcraft_sfm::model::cell_bit`]).
 const CELLS: u32 = 16;
 
 /// The place of a track in the order of the rule: a fixed mix of its id (the finaliser of
@@ -64,57 +63,58 @@ pub struct Rung {
 
 /// The tracks of one group in the order of the rule.
 #[derive(Debug)]
-pub struct GroupTracks {
-    /// Track indices of the input, in the order of the rule: the kept-always tracks first.
-    order: Vec<usize>,
-    /// The slots of the group's images of each track, by its place in `order`.
-    slots: Vec<Vec<u32>>,
-    /// The cell of the grid of its image ([`cell_bit`]) of each observation of `slots`.
-    cells: Vec<Vec<u8>>,
+pub struct GroupTracks<'a> {
+    tracks: &'a TrackImages,
+    /// Track indices, in the order of the rule: the kept-always tracks first.
+    order: Vec<u32>,
     /// How many of `order` are kept always.
     forced: usize,
+    /// The place of each image among those of the group, by its index.
+    slot: Vec<Option<u32>>,
     /// The images of the group.
     images: usize,
 }
 
-impl GroupTracks {
-    /// The tracks of the group of `images`; `submodel_of` gives the sub-model that holds each
-    /// image as its own (empty: no partition).
-    pub fn new(input: &SfmInput, images: &BTreeSet<u32>, submodel_of: &BTreeMap<u32, u32>) -> Self {
-        let slot: BTreeMap<u32, u32> = images.iter().enumerate().map(|(k, &i)| (i, k as u32)).collect();
-        let sensor: BTreeMap<u32, usize> = input.images.iter().map(|i| (i.id, i.sensor)).collect();
-        let size = |i: u32| {
-            sensor.get(&i).and_then(|&s| input.sensors.get(s)).map_or((1, 1), |s| (s.width, s.height))
-        };
-        // (forced, order key, index) for the order, and the slots and cells.
-        let mut rows: Vec<(bool, u32, usize)> = Vec::new();
-        let mut slots_of: BTreeMap<usize, (Vec<u32>, Vec<u8>)> = BTreeMap::new();
-        for (ti, t) in input.tracks.iter().enumerate() {
-            if !t.selected || t.stationary {
-                continue;
-            }
-            let obs: Vec<_> = t.obs.iter().filter(|o| slot.contains_key(&o.image)).collect();
-            if obs.len() < 2 {
-                continue;
-            }
-            let sensors: BTreeSet<usize> = obs.iter().filter_map(|o| sensor.get(&o.image).copied()).collect();
-            let parts: BTreeSet<u32> =
-                obs.iter().filter_map(|o| submodel_of.get(&o.image).copied()).collect();
-            let cells = obs
-                .iter()
-                .map(|o| {
-                    let (w, h) = size(o.image);
-                    cell_bit(&nalgebra::Vector2::new(o.pixel[0], o.pixel[1]), w, h).trailing_zeros() as u8
-                })
-                .collect();
-            rows.push((sensors.len() > 1 || parts.len() > 1, order_key(t.id), ti));
-            slots_of.insert(ti, (obs.iter().map(|o| slot[&o.image]).collect(), cells));
+impl<'a> GroupTracks<'a> {
+    /// The tracks of the group of `images`, of an input with the images `inputs`; `submodel_of`
+    /// gives the sub-model that holds each image as its own (empty: no partition).
+    pub fn new(
+        inputs: &[ImageIn],
+        tracks: &'a TrackImages,
+        images: &BTreeSet<u32>,
+        submodel_of: &BTreeMap<u32, u32>,
+    ) -> Self {
+        let mut slot = vec![None; images.last().map_or(0, |&i| i as usize + 1)];
+        for (k, &i) in images.iter().enumerate() {
+            slot[i as usize] = Some(k as u32);
         }
-        rows.sort_by(|p, q| q.0.cmp(&p.0).then(p.1.cmp(&q.1)).then(p.2.cmp(&q.2)));
+        let sensor: HashMap<u32, usize> = inputs.iter().map(|i| (i.id, i.sensor)).collect();
+        // (forced, order key, index).
+        let mut rows: Vec<(bool, u32, u32)> = Vec::new();
+        for (ti, t) in tracks.iter().enumerate().filter(|(_, t)| t.selected) {
+            let seen = || t.images.iter().filter(|i| slot.get(**i as usize).is_some_and(Option::is_some));
+            if seen().nth(1).is_none() {
+                continue;
+            }
+            // Observations that lie in two sensors, or in the own images of two sub-models.
+            let sensors = differ(seen().filter_map(|i| sensor.get(i).copied()));
+            let parts = differ(seen().filter_map(|i| submodel_of.get(i).copied()));
+            rows.push((sensors || parts, order_key(t.id), ti as u32));
+        }
+        rows.sort_unstable_by(|p, q| q.0.cmp(&p.0).then(p.1.cmp(&q.1)).then(p.2.cmp(&q.2)));
         let forced = rows.iter().take_while(|r| r.0).count();
-        let order: Vec<usize> = rows.iter().map(|r| r.2).collect();
-        let (slots, cells) = order.iter().map(|ti| slots_of.remove(ti).unwrap_or_default()).unzip();
-        Self { order, slots, cells, forced, images: images.len() }
+        let order = rows.iter().map(|r| r.2).collect();
+        Self { tracks, order, forced, slot, images: images.len() }
+    }
+
+    /// The observations in the group's images of the `k`-th track of the order: the place of
+    /// the image, and the cell of its grid.
+    fn seen(&self, k: usize) -> impl Iterator<Item = (u32, u8)> {
+        let t = self.tracks.track(self.order[k] as usize);
+        t.images
+            .iter()
+            .zip(t.cells)
+            .filter_map(|(i, c)| Some((self.slot.get(*i as usize).copied().flatten()?, *c)))
     }
 
     /// Whether each track of the order is kept at `limit`: the kept-always tracks, then the
@@ -125,23 +125,22 @@ impl GroupTracks {
         let mut counts = vec![0u32; self.images];
         let mut cell_counts = vec![0u32; self.images * CELLS as usize];
         let mut kept = vec![false; self.order.len()];
-        for k in 0..self.order.len() {
-            let obs = || self.slots[k].iter().zip(&self.cells[k]);
-            if k >= self.forced && !obs().any(|(&s, &c)| cell_counts[cell(s, c)] < per_cell) {
+        for (k, kept) in kept.iter_mut().enumerate() {
+            if k >= self.forced && !self.seen(k).any(|(s, c)| cell_counts[cell(s, c)] < per_cell) {
                 continue;
             }
-            kept[k] = true;
-            for (&s, &c) in obs() {
+            *kept = true;
+            for (s, c) in self.seen(k) {
                 counts[s as usize] += 1;
                 cell_counts[cell(s, c)] += 1;
             }
         }
-        for k in self.forced..self.order.len() {
-            if kept[k] || !self.slots[k].iter().any(|&s| counts[s as usize] < limit) {
+        for (k, kept) in kept.iter_mut().enumerate().skip(self.forced) {
+            if *kept || !self.seen(k).any(|(s, _)| counts[s as usize] < limit) {
                 continue;
             }
-            kept[k] = true;
-            for &s in &self.slots[k] {
+            *kept = true;
+            for (s, _) in self.seen(k) {
                 counts[s as usize] += 1;
             }
         }
@@ -152,9 +151,9 @@ impl GroupTracks {
     pub fn rung(&self, limit: u32) -> Rung {
         let kept = self.kept(limit);
         let (mut points, mut observations) = (0, 0);
-        for (s, _) in self.slots.iter().zip(&kept).filter(|(_, k)| **k) {
+        for (k, _) in kept.iter().enumerate().filter(|(_, kept)| **kept) {
             points += 1;
-            observations += s.len() as u64;
+            observations += self.seen(k).count() as u64;
         }
         Rung { limit, points, observations }
     }
@@ -163,26 +162,31 @@ impl GroupTracks {
     pub fn deferred(&self, limit: u32) -> Vec<usize> {
         let kept = self.kept(limit);
         let mut out: Vec<usize> =
-            self.order.iter().zip(&kept).filter(|(_, k)| !**k).map(|(t, _)| *t).collect();
+            self.order.iter().zip(&kept).filter(|(_, k)| !**k).map(|(t, _)| *t as usize).collect();
         out.sort_unstable();
         out
     }
 
-    /// The most tracks of one image.
-    fn most_per_image(&self) -> u32 {
+    /// The observations of the whole set, and the most tracks of one image.
+    fn whole(&self) -> (u64, u32) {
         let mut counts = vec![0u32; self.images];
-        for s in self.slots.iter().flatten() {
-            counts[*s as usize] += 1;
+        for (s, _) in (0..self.order.len()).flat_map(|k| self.seen(k)) {
+            counts[s as usize] += 1;
         }
-        counts.into_iter().max().unwrap_or(0)
+        (counts.iter().map(|n| u64::from(*n)).sum(), counts.into_iter().max().unwrap_or(0))
     }
+}
+
+/// Whether two of `values` differ.
+fn differ<T: PartialEq>(mut values: impl Iterator<Item = T>) -> bool {
+    values.next().is_some_and(|first| values.any(|v| v != first))
 }
 
 /// The ladder of a group, highest limit first: from [`FLOOR`] up by √2 while below the most
 /// tracks of an image, each rung only where it keeps fewer observations than the one above it
 /// (and than the whole set).
-pub fn ladder(tracks: &GroupTracks) -> Vec<Rung> {
-    let most = tracks.most_per_image();
+pub fn ladder(tracks: &GroupTracks<'_>) -> Vec<Rung> {
+    let (whole, most) = tracks.whole();
     let mut limits = Vec::new();
     let mut k = 0i32;
     loop {
@@ -193,7 +197,6 @@ pub fn ladder(tracks: &GroupTracks) -> Vec<Rung> {
         limits.push(l);
         k += 1;
     }
-    let whole: u64 = tracks.slots.iter().map(|s| s.len() as u64).sum();
     let mut out: Vec<Rung> = Vec::new();
     for l in limits.into_iter().rev() {
         let r = tracks.rung(l);
@@ -208,7 +211,8 @@ pub fn ladder(tracks: &GroupTracks) -> Vec<Rung> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parallaxcraft_sfm::{ImageIn, ObsIn, SensorIn, SensorStart, TrackIn};
+    use parallaxcraft_sfm::model::cell_bit;
+    use parallaxcraft_sfm::{ObsIn, SensorIn, SensorStart, SfmInput, TrackIn};
 
     fn track(id: u32, images: &[u32]) -> TrackIn {
         TrackIn {
@@ -268,7 +272,8 @@ mod tests {
         let input = input(tracks, &[0; 6]);
         let images: BTreeSet<u32> = (0..6).collect();
         let parts: BTreeMap<u32, u32> = (0..6).map(|i| (i, u32::from(i >= 3))).collect();
-        let g = GroupTracks::new(&input, &images, &parts);
+        let tracks = TrackImages::of(&input);
+        let g = GroupTracks::new(&input.images, &tracks, &images, &parts);
         for limit in [1, 3, 10, 30] {
             let deferred: BTreeSet<usize> = g.deferred(limit).into_iter().collect();
             let mut per_image = [0u32; 6];
@@ -291,7 +296,7 @@ mod tests {
             assert_eq!(r.points as usize + deferred.len(), input.tracks.len());
         }
         // No partition: the border tracks compete like the others.
-        let open = GroupTracks::new(&input, &images, &BTreeMap::new());
+        let open = GroupTracks::new(&input.images, &tracks, &images, &BTreeMap::new());
         assert!(open.deferred(1).iter().any(|&t| t >= 240));
     }
 
@@ -319,7 +324,8 @@ mod tests {
             tracks.push(at(400 + k, &[0, 1], x, y));
         }
         let input = input(tracks, &[0; 4]);
-        let g = GroupTracks::new(&input, &(0..4).collect(), &BTreeMap::new());
+        let tracks = TrackImages::of(&input);
+        let g = GroupTracks::new(&input.images, &tracks, &(0..4).collect(), &BTreeMap::new());
         let limit = 160;
         let deferred: BTreeSet<usize> = g.deferred(limit).into_iter().collect();
         let mut per_cell = [0u32; 16];
@@ -341,7 +347,8 @@ mod tests {
         let mut tracks: Vec<TrackIn> = (0..5000).map(|k| track(k, &[0, 1])).collect();
         tracks.extend((5000..5600).map(|k| track(k, &[0, 2])));
         let input = input(tracks, &[0, 0, 0]);
-        let g = GroupTracks::new(&input, &(0..3).collect(), &BTreeMap::new());
+        let tracks = TrackImages::of(&input);
+        let g = GroupTracks::new(&input.images, &tracks, &(0..3).collect(), &BTreeMap::new());
         let rungs = ladder(&g);
         let limits: Vec<u32> = rungs.iter().map(|r| r.limit).collect();
         assert_eq!(limits.last(), Some(&FLOOR));
@@ -350,7 +357,8 @@ mod tests {
         // At the floor image 1 keeps 1,000 of its tracks and image 2 all 600 of its own.
         assert_eq!(rungs.last().map(|r| r.points), Some(1600));
         // An image set with no image above the floor has no ladder.
-        let small = GroupTracks::new(&input, &[0, 2].into_iter().collect(), &BTreeMap::new());
+        let two = [0, 2].into_iter().collect();
+        let small = GroupTracks::new(&input.images, &tracks, &two, &BTreeMap::new());
         assert!(ladder(&small).is_empty());
     }
 }

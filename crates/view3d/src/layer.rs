@@ -122,6 +122,10 @@ pub struct Legend {
 pub enum ItemKind {
     /// Points of a dense cloud: the id is `block << 32 | index`, the key `block:index`.
     CloudPoint,
+    /// Points of a dense cloud drawn by its levels of detail (`cloud.levels`): the id is the hash
+    /// of the point's stored bytes, the key `point:` and its 16 hexadecimal digits, so a point is
+    /// the same item in every node that holds it.
+    LevelPoint,
     /// Tie points of an orientation: the id is the index in the component's track order, the
     /// key `tie:<index>`.
     TiePoint,
@@ -134,6 +138,7 @@ impl ItemKind {
     pub fn key(self, id: u64) -> String {
         match self {
             ItemKind::CloudPoint => format!("{}:{}", id >> 32, id & u64::from(u32::MAX)),
+            ItemKind::LevelPoint => format!("point:{id:016x}"),
             ItemKind::TiePoint => format!("tie:{id}"),
             ItemKind::Image => id.to_string(),
         }
@@ -147,6 +152,10 @@ impl ItemKind {
                 let (block, index) = key.split_once(':')?;
                 let (block, index) = (number(block)?, number(index)?);
                 (block <= u64::from(u32::MAX) && index <= u64::from(u32::MAX)).then_some(block << 32 | index)
+            }
+            ItemKind::LevelPoint => {
+                let digits = key.strip_prefix("point:").filter(|d| d.len() == 16)?;
+                u64::from_str_radix(digits, 16).ok()
             }
             ItemKind::TiePoint => number(key.strip_prefix("tie:")?),
             ItemKind::Image => number(key),
@@ -220,6 +229,18 @@ pub trait Layer: Send {
     /// Its geometry, in the product's frame.
     fn geometry(&self) -> &[Geometry];
 
+    /// Points whose box is the box of the product, which a view frames ("show all"): the
+    /// vertices held, unless the layer draws only the part that the camera sees.
+    fn outline(&self) -> Box<dyn Iterator<Item = [f64; 3]> + '_> {
+        Box::new(self.geometry().iter().flat_map(|g| &g.vertices).map(|v| v.position))
+    }
+
+    /// A point near its vertices that stays while it draws: the renderer holds them as offsets
+    /// from the anchor of the view. None with nothing drawn.
+    fn anchor(&self) -> Option<[f64; 3]> {
+        self.geometry().iter().find_map(|g| g.vertices.first()).map(|v| v.position)
+    }
+
     /// Whether it shows less than the product holds (a read budget or a bounded part), and
     /// why. The view says so.
     fn shows_less(&self) -> Option<String> {
@@ -253,19 +274,19 @@ pub trait Layer: Send {
     }
 
     /// The key of its batch `i` when the batch stands for one part of the product whatever its
-    /// place in the list (a tile of a surface drawn by levels of detail): the renderer then holds
+    /// place in the list (a tile of a product drawn by levels of detail): the renderer then holds
     /// each batch in a buffer of its own and frees it when the batch leaves the list. None: the
     /// batches are pages that only grow, held by their place.
     fn batch_key(&self, _i: usize) -> Option<u64> {
         None
     }
 
-    /// The layer as a surface drawn by its display tree ([`crate::lod`]), when it is one.
-    fn tiles(&mut self) -> Option<&mut crate::lod::TiledSurface> {
+    /// The layer as a product drawn by its levels of detail ([`crate::lod`]), when it is one.
+    fn tiles(&mut self) -> Option<&mut crate::lod::Tiled> {
         None
     }
 
-    fn tiles_ref(&self) -> Option<&crate::lod::TiledSurface> {
+    fn tiles_ref(&self) -> Option<&crate::lod::Tiled> {
         None
     }
 }

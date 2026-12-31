@@ -4,9 +4,10 @@
 //! decision and the end sequence after it are the same code.
 //!
 //! **Global** ([`reconstruct`]), for one component of the view graph:
-//! 1. The rotations of its images by [`crate::rotavg`] over its verified pairs; each component of
-//!    the averaged rotations is a part of its own (largest first), as the starts of the
-//!    incremental engine are.
+//! 1. The start calibration and the rotation of each verified pair that the pairs' own points and
+//!    their triangles give ([`crate::evidence`]), then the rotations of the images by
+//!    [`crate::rotavg`]; each component of the averaged rotations is a part of its own (largest
+//!    first), as the starts of the incremental engine are.
 //! 2. The positions of the cameras and the points of a part together (Pan et al. 2024, §3.2):
 //!    unknowns the camera centres `c_i`, the points `X_k` of the tracks that two or more of its
 //!    images see, and a free depth `d_ik ≥ 0` per observation, from a seeded random start in
@@ -49,7 +50,7 @@ use parallaxcraft_types::Pose;
 use crate::grow::{self, Prior, Reconstruction, global_adjust, revive_points, staged_terms};
 use crate::input::SensorStart;
 use crate::model::{Ctx, Recon, camera_ray};
-use crate::rotavg;
+use crate::{evidence, rotavg};
 
 /// The averaged rotations of the images of `images` with a usable start, by their component of
 /// the averaging (the hybrid's start of each new pose; an image with no consistent rotation has
@@ -57,9 +58,12 @@ use crate::rotavg;
 pub fn hybrid_rotations(
     ctx: &Ctx<'_>,
     images: &BTreeSet<u32>,
+    seed: u64,
 ) -> BTreeMap<u32, (usize, UnitQuaternion<f64>)> {
     let params = &ctx.params.global.rotation;
-    let edges = rotavg::pair_rotations(ctx, images, params);
+    let ep = &ctx.params.global.evidence;
+    let cameras = evidence::calibrate(ctx, images, ep, seed);
+    let edges = evidence::choose(&evidence::pairs(ctx, &cameras, images, ep), ep, params.outlier_deg);
     let averaged = rotavg::average(images, &edges, params);
     averaged.rotations.iter().filter_map(|(i, r)| Some((*i, (*averaged.component.get(i)?, *r)))).collect()
 }
@@ -85,7 +89,9 @@ pub fn reconstruct(ctx: &Ctx<'_>, images: &BTreeSet<u32>, seed: u64) -> Reconstr
         }
         usable.insert(i);
     }
-    let edges = rotavg::pair_rotations(ctx, &usable, &gp.rotation);
+    let cameras = evidence::calibrate(ctx, &usable, &gp.evidence, seed);
+    let found = evidence::pairs(ctx, &cameras, &usable, &gp.evidence);
+    let edges = evidence::choose(&found, &gp.evidence, gp.rotation.outlier_deg);
     let averaged = rotavg::average(&usable, &edges, &gp.rotation);
     let in_edge: BTreeSet<u32> = edges.iter().flat_map(|e| [e.a, e.b]).collect();
     for &i in &usable {
@@ -109,7 +115,7 @@ pub fn reconstruct(ctx: &Ctx<'_>, images: &BTreeSet<u32>, seed: u64) -> Reconstr
             }),
         );
         let part_seed = mix_seed(&[seed, 0x676c_6f62_616c, c as u64]);
-        match part(ctx, &comp, &averaged.rotations, &prior, part_seed) {
+        match part(ctx, &comp, &averaged.rotations, &cameras, &prior, part_seed) {
             Ok(r) => parts.push(r),
             Err(why) => {
                 for &i in &comp {
@@ -162,6 +168,7 @@ fn part(
     ctx: &Ctx<'_>,
     comp: &BTreeSet<u32>,
     rotations: &BTreeMap<u32, UnitQuaternion<f64>>,
+    starts: &BTreeMap<usize, Camera>,
     prior: &Prior,
     seed: u64,
 ) -> Result<Reconstruction, String> {
@@ -174,14 +181,8 @@ fn part(
         if cameras.contains_key(&s) {
             continue;
         }
-        let camera = match prior.camera(s) {
-            Some(c) => c,
-            None => {
-                let sensor = &ctx.input.sensors[s];
-                Camera::new(sensor.model, sensor.width, sensor.height, sensor.terms)
-                    .map_err(|e| e.to_string())?
-            }
-        };
+        // The calibration of an earlier part, else the one that the rotations were read with.
+        let Some(camera) = prior.camera(s).or_else(|| starts.get(&s).copied()) else { continue };
         cameras.insert(s, camera);
     }
     // The rays of the selected tracks in the part's images, by track.

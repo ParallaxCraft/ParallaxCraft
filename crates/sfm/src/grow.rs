@@ -1628,7 +1628,7 @@ pub fn reconstruct(ctx: &Ctx<'_>, images: &BTreeSet<u32>, seed: u64) -> Reconstr
 /// the component as the start of each new pose ([`Ctx::rotations`]); a continued run, or a
 /// component with no averaged rotation, grows as the incremental engine does.
 pub fn reconstruct_hybrid(ctx: &Ctx<'_>, images: &BTreeSet<u32>, seed: u64) -> Reconstruction {
-    match hybrid_ctx(ctx, images) {
+    match hybrid_ctx(ctx, images, seed) {
         Some(h) => reconstruct_incremental(&h, images, seed),
         None => reconstruct_incremental(ctx, images, seed),
     }
@@ -1636,11 +1636,11 @@ pub fn reconstruct_hybrid(ctx: &Ctx<'_>, images: &BTreeSet<u32>, seed: u64) -> R
 
 /// The context of the hybrid engine for a component: `None` when the context already has its
 /// rotations, the run is a continued one, or the averaging gives none.
-fn hybrid_ctx<'a>(ctx: &Ctx<'a>, images: &BTreeSet<u32>) -> Option<Ctx<'a>> {
+fn hybrid_ctx<'a>(ctx: &Ctx<'a>, images: &BTreeSet<u32>, seed: u64) -> Option<Ctx<'a>> {
     if !ctx.rotations.is_empty() || ctx.input.base.is_some() {
         return None;
     }
-    let rotations = crate::global::hybrid_rotations(ctx, images);
+    let rotations = crate::global::hybrid_rotations(ctx, images, seed);
     (!rotations.is_empty()).then(|| ctx.with_rotations(rotations))
 }
 
@@ -1783,7 +1783,7 @@ pub fn reconstruct_segment(
             });
         }
         crate::Engine::Hybrid => {
-            if let Some(h) = hybrid_ctx(ctx, images) {
+            if let Some(h) = hybrid_ctx(ctx, images, seed) {
                 return reconstruct_segment(&h, images, seed, previous, last);
             }
         }
@@ -2002,6 +2002,9 @@ struct Growth {
     released: bool,
     pair_undone: BTreeSet<u32>,
     revival: Revival,
+    /// Growth of a merged model ([`grow_left`]): only the new images and their neighbours are
+    /// adjusted, and there is no calibration release (its last resort comes at once).
+    local: bool,
 }
 
 impl Growth {
@@ -2019,6 +2022,7 @@ impl Growth {
             released: false,
             pair_undone: BTreeSet::new(),
             revival: Revival::default(),
+            local: false,
         }
     }
 
@@ -2066,6 +2070,7 @@ impl Growth {
             released: state.released,
             pair_undone: state.pair_undone.iter().copied().collect(),
             revival: Revival { seen, refused },
+            local: false,
         })
     }
 }
@@ -2192,6 +2197,9 @@ fn grow_step(
         }
         // The last calibration release: all saved-free terms, then a retry pass.
         g.released = true;
+        if g.local {
+            return false;
+        }
         let terms = staged_terms(ctx, recon, true, prior);
         growth_adjust(ctx, recon, &terms);
         g.last_global = grown(ctx, recon);
@@ -2232,13 +2240,29 @@ fn grow_step(
             }
         }
     }
-    if grown(ctx, recon) as f64 >= (1.0 + p.global_growth_share) * g.last_global as f64 {
+    if !g.local && grown(ctx, recon) as f64 >= (1.0 + p.global_growth_share) * g.last_global as f64 {
         let terms = staged_terms(ctx, recon, g.released, prior);
         growth_adjust(ctx, recon, &terms);
         g.last_global = grown(ctx, recon);
     }
     g.released = false;
     false
+}
+
+/// The growth of a merged model on `left`, the images that no sub-model posed (plans/fv/sparse.md
+/// §5.5 "Images that no sub-model posed"): the growth steps of the incremental engine, each new image
+/// adjusted with its neighbours only (the end sequence that follows adjusts the whole model).
+/// Gives the reason of each image that stays without a pose.
+pub(crate) fn grow_left(
+    ctx: &Ctx<'_>,
+    recon: &mut Recon,
+    left: &BTreeSet<u32>,
+    seed: u64,
+) -> BTreeMap<u32, String> {
+    let mut reasons = BTreeMap::new();
+    let mut growth = Growth { local: true, ..Growth::begin(ctx, left, recon, &reasons) };
+    while !grow_step(ctx, recon, &mut reasons, &mut growth, &Prior::default(), seed) {}
+    reasons
 }
 
 /// A point of the state, for records.

@@ -42,35 +42,42 @@
 //!
 //! | Kind | Split | Failure | Output |
 //! | --- | --- | --- | --- |
-//! | `c10.plan` | one CPU task | required | [`PlanOutcome`]: the plan frame, the pixel size (automatic, given, or from a largest side), the grid and its tiles; or a typed end with no grid |
+//! | `c10.plan` | one CPU task | required | [`PlanOutcome`]: the plan frame, the pixel size (automatic, given, or from a largest side), the grid and its tiles, the part of the surface that the tasks of each tile hold ([`parts`]), and the orientation without its tie points, which those tasks read; or a typed end with no grid |
 //! | `c10.blur` | one CPU task per [`WINDOW_PHOTOS`] photos of the component, in camera order, beside the plan: each photo decoded whole, one at a time ([`focus`]) | required | the blur width of each 64-pixel cell of its photos |
 //! | `c10.focus` | one CPU task after the plan, over the blur tasks' cells: the depth of each cell by a ray, a model of blur against depth per photo | required | the photos' models and the blur that counts as sharp (`parallaxcraft_raster::focus::Focus`), which the colour and ghosting cells tasks read after the plan |
+//! | `c10.fringe` | one CPU task per [`WINDOW_PHOTOS`] photos of an even sample of each sensor's, beside the plan: each photo decoded whole, one at a time ([`fringe`]) | required | what its photos say about the shifts of red and blue, per sensor |
+//! | `c10.fringe_fit` | one CPU task after them | required | per sensor the shifts of red and blue against the luma, or none, which the windows take out of its photos |
 //! | `c10.sharp_nodes` | one CPU task per four colour tasks, their tiles, after the plan: the nodes centred in its tiles ([`sharp`]) | required | each camera's patch of each node, per window task |
 //! | `c10.sharp_window` | one CPU task per [`WINDOW_PHOTOS`] photos, after every nodes task: each photo decoded once (the part under its patches) | required | per nodes task, the edge energy and grey pixels of its patches in these photos |
 //! | `c10.sharp_shift` | one CPU task per nodes task, after every sharpness window | required | per patch of its nodes, its energy and its plan error against the point where the nodes' rays meet |
 //! | `c10.sharp` | one CPU task after the shift tasks | required | the photos' fields of measured sharpness and plan error (`parallaxcraft_raster::sharp::SharpField`), which the colour and ghosting cells tasks read after the focus |
 //! | `c10.colour` | one task per square block of [`BLOCK_SIDE`] × [`BLOCK_SIDE`] occupied tiles, blocks in row order, the occupied tiles of partly empty blocks joined in that order up to a block's count; a GPU variant (`raster.colour`: the ray queries on the device, the same tiles) | required | the geometry pass of its tiles ([`Geometry`]): each tile with its states, reasons and sources (with the blend, each pixel's second valid source too: an unblended tile) but no colours, and per window the samples its pixels ask of the window's photos ([`encode_requests`]) |
-//! | `c10.window` | one CPU task per [`WINDOW_PHOTOS`] photos of the component, in camera order, after every colour task: each photo decoded once (the part under all its requests) and sampled for every colour task | required | per colour task, the colours of its pixels that chose these photos ([`Window`], [`encode_colours`]) |
+//! | `c10.window` | one CPU task per [`WINDOW_PHOTOS`] photos of the component, in camera order, after every colour task: each photo decoded once (the part under all its requests), the colour fringes of its sensor taken out ([`fringe`]), and sampled for every colour task | required | per colour task, the colours of its pixels that chose these photos ([`Window`], [`encode_colours`]) |
 //! | `c10.merge` | one CPU task per colour task, after it and every window: its tiles with their colours | required | the outcome of each owned tile ([`Tiles`]): a payload (with the blend an unblended tile, with both sources' colours), or valid empty |
 //! | `c10.blend` | with `blend` = `pyramid` (the default): one CPU task per merge task, after it and the merges whose tiles meet its windows ([`blend`]) | required | the merge's tiles blended, which the enhancement or the fill reads in place of the merges' |
 //! | `c10.enhance_*` | with `colour_enhancement` = `on` only: statistics per merge, the levels, reductions and applications per block of tiles, one coarse task ([`enhance`]) | required | the applications' tiles with their new colours, which the fill reads in place of the merges' or blends' |
 //! | `c10.fill` | one CPU task over the whole raster, read a row of tiles at a time with the gaps joined across the rows (`parallaxcraft_raster::fill::GapFill`), on every CPU slot it gets (the tile reads, the gaps' decisions, the changed tiles) | required | the level-0 tiles after the gap fill, and the fill report |
 //! | `c10.index` | one CPU task, the level-0 tiles read a row of tiles at a time into the reduced levels (`parallaxcraft_raster::levels::Pyramid`), on every CPU slot it gets | required | the manifest (the raster schema of `parallaxcraft-raster::product`) with the reduced levels and the counts |
 //!
-//! No task holds the whole raster, so no size of the grid is refused for itself. Each task
+//! No task holds the whole raster, so no size of the grid is refused for itself. The tasks of tiles
+//! that cast rays (colour, sharpness nodes, ghosting cells) hold the part of the surface that
+//! their rays can meet, which the plan task cut ([`parts`]), so their memory follows their tiles
+//! and not the surface; the plan, the focus and the fill ask rays all over it and hold it whole.
+//! Each task
 //! declares its peak memory (plans/fv/jobs.md §4.3 "Memory bound"; the parameter `memory`, set by
-//! the stage): the plan task the scene (the surface and its index, from the surface payload's
-//! size), a colour task the scene, the geometry pass of its tiles and its requests, a window one
+//! the stage): the plan task the surface with its index and the parts it writes, a colour task its
+//! part, the geometry pass of its tiles and its requests (and on the GPU its part's index and a
+//! round of queries, the parameter `gpu_memory`), a window one
 //! photo at a time at its size and the requests of its photos, a blur task one photo at a time with
-//! its luma, the focus task the scene, a merge its tiles, a blend the
-//! pyramids of a block's window, the fill the scene and the rows it holds (a row of tiles and the halo of the width
+//! its luma, a fringe task one photo at a time with its reduced planes, the focus task the surface, a merge its tiles, a blend the
+//! pyramids of a block's window, the fill the surface and the rows it holds (a row of tiles and the halo of the width
 //! check), the index the rows of the reduced levels (two rows of tiles of each level above). A
 //! task whose memory no budget of the workstation holds pauses the job before it starts, with the
 //! task and the memory it asks for (the shortfall of the job system), never a smaller raster. The
 //! stage declares the bytes of the level tiles it writes once its plan exists
 //! ([`StagePackage::storage`]).
 //!
-//! The plan runs first (a planning round, with the blur tasks): the focus, colour, window, merge, fill, and index tasks are planned from
+//! The plan runs first (a planning round, with the blur and the fringe tasks): the focus, colour, window, merge, fill, and index tasks are planned from
 //! its grid and its occupied tiles ([`RasterPlan::occupied`]): only those get a colour task. A
 //! tile that no face of the surface meets in plan has no top point, so the fill gives it the
 //! valid empty outcome of a surface gap with no ray asked (the outcome its colour task would
@@ -131,14 +138,13 @@
 //! MVP-C8 and MVP-C9 land.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
 
-use nalgebra::{Matrix3, Quaternion, UnitQuaternion, Vector2};
+use nalgebra::{Matrix3, Quaternion, UnitQuaternion, Vector2, Vector3};
 use parallaxcraft_artifact::NameRule;
 use parallaxcraft_artifact::container::ContainerWriter;
 use parallaxcraft_artifact::pack::add_items;
 use parallaxcraft_artifact::product::{ItemTally, Limit, ProductContent, RoleHash};
-use parallaxcraft_gpu::GpuError;
+use parallaxcraft_artifact::surface::{FACES_CHUNK, POSITIONS_CHUNK, faces_of, positions_of};
 use parallaxcraft_raster::blend::Second;
 use parallaxcraft_raster::colour::{Image, ROUND_WALKS, Rays, Request, Sources, tiles_geometry_with};
 use parallaxcraft_raster::fill::{FillMode, FillReport};
@@ -160,10 +166,7 @@ use parallaxcraft_types::{
     SolutionStatus,
 };
 use parallaxcraft_visibility::SurfaceIndex;
-use parallaxcraft_visibility::gpu::{DeviceIndex, GpuRays, PASS_QUERIES};
-use parallaxcraft_visibility::rays::{
-    Facing, FirstAnswer, FrontAnswer, OrientedBox, Ray, RayService, Segment, SegmentAnswer,
-};
+use parallaxcraft_visibility::gpu::{GpuRays, PASS_QUERIES};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -178,8 +181,11 @@ mod blend;
 mod content_seams;
 mod enhance;
 mod focus;
+mod fringe;
 mod ghost;
+mod parts;
 mod sharp;
+use crate::held_rays::HeldRays;
 use crate::info::C10 as INFO;
 use crate::info::{
     BLEND, BLEND_OFF, CONTENT, FILL, FRONT_FACING, GHOSTING_FILTER, LONG_SIDE, PROJECTION, REGION, SEAMS,
@@ -191,11 +197,12 @@ use crate::stage::{
     get_json, put_json,
 };
 use crate::task::{
-    GpuLease, KindInfo, STAT_RAY_CPU_DECIDED, STAT_RAY_QUERIES, STAT_WORK_RASTER_PIXELS, TaskEnv,
-    TaskFailure, TaskInput, TaskKind,
+    KindInfo, STAT_RAY_CPU_DECIDED, STAT_RAY_QUERIES, STAT_WORK_RASTER_PIXELS, TaskEnv, TaskFailure,
+    TaskInput, TaskKind,
 };
 use crate::workflow::PIXEL_SIZE;
 use parallaxcraft_frame::ModelFrame;
+use parts::{Parts, SurfaceSize};
 
 /// The role of the mesh payload in a surface product (module document).
 pub const SURFACE_ROLE: &str = "surface";
@@ -212,7 +219,10 @@ pub const BLOCK_SIDE: u32 = 4;
 pub const WINDOW_PHOTOS: u32 = 4;
 
 const PLAN_KIND: &str = "c10.plan";
+const ORIENTATION_KIND: &str = "c10.orientation";
 const TILES_KIND: &str = "c10.tiles";
+/// A pack of tiles that the fill changed; its JSON chunk is their number.
+const FILL_PACK_KIND: &str = "c10.fill_pack";
 const GEOMETRY_KIND: &str = "c10.geometry";
 const WINDOW_KIND: &str = "c10.window";
 const REQUESTS_KIND: &str = "c10.requests";
@@ -439,6 +449,8 @@ fn scene_inputs(b: &Bound) -> Vec<ContentHash> {
 /// The scene of a task, from its first four inputs.
 struct Loaded {
     index: SurfaceIndex,
+    /// The orientation without its tie points.
+    orientation: OrientedComponent,
     cameras: Vec<Camera>,
     photos: Vec<Photo>,
     /// The plan frame: the model frame turned by the projection.
@@ -447,8 +459,6 @@ struct Loaded {
     /// The plan axes in the model frame (columns).
     projection_axes: Matrix3<f64>,
     volume: Volume,
-    positions: Vec<[f64; 3]>,
-    faces: Vec<[u32; 3]>,
 }
 
 /// The plan frame: the model frame turned by the plan axes `axes` (columns, in the model frame)
@@ -475,7 +485,62 @@ fn projection_of(params: &BTreeMap<String, String>) -> Result<(Projection, Matri
     Ok((projection, turn.to_rotation_matrix().into_inner()))
 }
 
-fn load(env: &dyn TaskEnv, input: &TaskInput) -> Result<Loaded, TaskFailure> {
+/// The scene of a task that asks rays all over the surface: the whole surface. `plan` is that of
+/// a task after the plan task.
+fn load(env: &dyn TaskEnv, input: &TaskInput, plan: Option<&RasterPlan>) -> Result<Loaded, TaskFailure> {
+    let store = env.store();
+    // The orientation without its tie points: no C10 task reads them.
+    let orientation = |component: &ContentHash| {
+        if let Some(plan) = plan {
+            return get_json(store, &plan.orientation, ORIENTATION_KIND);
+        }
+        let c = read_component(store, component)?;
+        Ok(OrientedComponent { points: Vec::new(), observers: Vec::new(), ..c })
+    };
+    load_with(env, input, orientation, |mesh| {
+        // The two layers it reads, one at a time, each taken over by the index.
+        let head = store.head(mesh, &READ_BUDGET)?;
+        let layer = |id: u32, bytes: usize| -> Result<Vec<u8>, TaskFailure> {
+            let b = store.chunk(mesh, &head, id, &READ_BUDGET)?;
+            let whole = b.len().is_multiple_of(bytes);
+            whole.then_some(b).ok_or_else(|| wrong_input(format!("the surface payload {mesh}: chunk {id}")))
+        };
+        let vertices: Vec<Vector3<f64>> = {
+            let positions = positions_of(&layer(POSITIONS_CHUNK, 24)?);
+            positions.into_iter().map(Vector3::from).collect()
+        };
+        let faces = faces_of(&layer(FACES_CHUNK, 12)?);
+        env.check_cancel()?;
+        SurfaceIndex::of(vertices, faces).map_err(|e| wrong_input(e.to_string()))
+    })
+}
+
+/// The scene of a task over `tiles` of `plan`: the part of the surface that their rays can meet
+/// ([`parts`]), which gives the answers of the whole surface.
+fn load_part(
+    env: &dyn TaskEnv,
+    input: &TaskInput,
+    plan: &RasterPlan,
+    tiles: &[(u32, u32)],
+) -> Result<Loaded, TaskFailure> {
+    let ny = plan.grid.tiles(plan.tile_size).1;
+    let store = env.store();
+    load_with(
+        env,
+        input,
+        |_| get_json(store, &plan.orientation, ORIENTATION_KIND),
+        |_| parts::load_part(store, &plan.parts, ny, tiles),
+    )
+}
+
+/// The scene from the orientation and the index that `orientation` and `index` make of the names of
+/// the component and the mesh.
+fn load_with(
+    env: &dyn TaskEnv,
+    input: &TaskInput,
+    orientation: impl FnOnce(&ContentHash) -> Result<OrientedComponent, TaskFailure>,
+    index: impl FnOnce(&ContentHash) -> Result<SurfaceIndex, TaskFailure>,
+) -> Result<Loaded, TaskFailure> {
     let excluded = ExcludedImages::of_settings(&input.params).map_err(wrong_input)?;
     let [inventory, state, mesh, component, ..] = input.inputs.as_slice() else {
         return Err(wrong_input(
@@ -485,35 +550,16 @@ fn load(env: &dyn TaskEnv, input: &TaskInput) -> Result<Loaded, TaskFailure> {
     let store = env.store();
     let inventory = read_inventory(store, inventory)?;
     let state = read_state(store, state)?;
-    let mesh = {
-        let _mesh = tracing::info_span!("load.mesh").entered();
-        let bytes = store.get(mesh, &READ_BUDGET)?;
-        let mesh = parallaxcraft_artifact::surface::SurfaceMesh::decode(mesh, &bytes)
-            .map_err(|e| wrong_input(format!("the surface payload {mesh}: {e}")))?;
-        SurfaceMesh { positions: mesh.positions, triangles: mesh.faces }
-    };
-    let component = read_component(store, component)?;
-    let (cameras, photos) = read_cameras(&inventory, &excluded, &component).map_err(wrong_input)?;
+    let orientation = orientation(component)?;
+    let (cameras, photos) = read_cameras(&inventory, &excluded, &orientation).map_err(wrong_input)?;
     env.check_cancel()?;
-    let index = tracing::info_span!("load.index")
-        .in_scope(|| crate::photo::index_tree(env, &mesh.positions, &mesh.triangles))
-        .map_err(|e| wrong_input(e.to_string()))?;
+    let index = tracing::info_span!("load.surface").in_scope(|| index(mesh))?;
     let (projection, projection_axes) = projection_of(&input.params)?;
     // The frame the user set by hand, when the plan gave it (pxc-gx1b), else the state's.
     let frame = plan_frame(&task_frame(&state, &input.params)?, &projection_axes)?;
     let v = &state.volume;
     let volume = Volume::new(v.centre, v.axes, v.half_extents).map_err(|e| wrong_input(e.to_string()))?;
-    Ok(Loaded {
-        index,
-        cameras,
-        photos,
-        frame,
-        projection,
-        projection_axes,
-        volume,
-        positions: mesh.positions,
-        faces: mesh.triangles,
-    })
+    Ok(Loaded { index, orientation, cameras, photos, frame, projection, projection_axes, volume })
 }
 
 impl Loaded {
@@ -550,56 +596,10 @@ impl Loaded {
     }
 }
 
-/// The scene and the device index that this runner process kept from its last colour attempt
-/// on the GPU (plans/fv/platform.md §3.6 "Warm runners"; pxc-lvzp): the colour tasks of one
-/// step read the same scene, and on `gopro-415` each of the 141 loaded the 0.41 GB surface, its
-/// 463 MB index tree and its device index again (927 s of 4,770 task-s). A scene is named by
-/// the task's scene inputs (content names, so an entry is never out of date) and its parameters
-/// but the declared memory, and is the same bytes as one loaded anew: a checked immutable input
-/// of the next attempt, which only reads it. The device index is kept with the runner it was
-/// made on and used only on that one. Any other attempt of the process drops it first
-/// ([`before_attempt`]); the worker counts what the process keeps beyond a fresh runner, on the
-/// host and on the device, and retires the runner when a task needs that memory.
-struct KeptScene {
-    key: SceneKey,
-    loaded: Arc<Loaded>,
-    device: Option<(Arc<parallaxcraft_gpu::runner::Runner>, Arc<DeviceIndex>)>,
-}
-
-/// What names a kept scene: the task's scene inputs and its parameters but the declared memory.
-type SceneKey = (Vec<ContentHash>, BTreeMap<String, String>);
-
-static KEPT: Mutex<Option<KeptScene>> = Mutex::new(None);
-
-fn scene_key(input: &TaskInput) -> SceneKey {
-    let inputs = input.inputs.iter().take(4).copied().collect();
-    let mut params = input.params.clone();
-    params.remove(PARAM_MEMORY);
-    (inputs, params)
-}
-
-fn kept_lock() -> std::sync::MutexGuard<'static, Option<KeptScene>> {
-    KEPT.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Called by a runner before each attempt with its task kind: the scene kept for the next colour
-/// task ([`KeptScene`]) goes unless this attempt is one.
-pub fn before_attempt(kind: &str) {
-    if kind != COLOUR_KIND {
-        forget_kept();
-    }
-}
-
-/// Drops the kept scene and device index (a lost or replaced device, a panicked attempt).
-pub fn forget_kept() {
-    let old = kept_lock().take();
-    drop(old);
-}
-
 /// The task kind of the colour tasks.
 const COLOUR_KIND: &str = "c10.colour";
 /// The statistic of the colour rounds answered on the CPU because another task held the device
-/// longer than [`DEVICE_PATIENCE`].
+/// longer than a round waits for it ([`HeldRays`]).
 const STAT_DEVICE_HELD_ROUNDS: &str = "c10.rounds_on_cpu";
 
 /// The output of `c10.plan`.
@@ -640,6 +640,13 @@ pub struct RasterPlan {
     /// The occupied tiles ([`parallaxcraft_raster::grid::occupied_tiles`]) as runs of tile
     /// indices in row order, `[first, count]`.
     pub occupied: Vec<[u32; 2]>,
+    /// The parts of the surface that the tasks of the occupied tiles hold (a `c10.parts`
+    /// container).
+    pub parts: ContentHash,
+    /// The orientation without its tie points (a [`OrientedComponent`]), for the tasks of tiles: a
+    /// component with its points is 80 MB of text on gopro-415, of which a task reads the 415
+    /// cameras.
+    pub orientation: ContentHash,
 }
 
 impl RasterPlan {
@@ -763,7 +770,7 @@ static INDEX: IndexTask = IndexTask;
 static STUB_KIND: StubKind = StubKind { id: "stub.c10", per_image: false, export: false };
 static STUB_KINDS: [&dyn TaskKind; 1] = [&STUB_KIND];
 static STUB: StubStage = StubStage { info: &INFO, kinds: &STUB_KINDS, kind: &STUB_KIND };
-static KINDS: [&dyn TaskKind; 25] = [
+static KINDS: [&dyn TaskKind; 27] = [
     &PLAN,
     &COLOUR,
     &WINDOW,
@@ -785,6 +792,8 @@ static KINDS: [&dyn TaskKind; 25] = [
     &content_seams::APPLY,
     &focus::BLUR,
     &focus::FOCUS,
+    &fringe::MEASURE,
+    &fringe::FIT,
     &sharp::NODES,
     &sharp::SHARP_WINDOW,
     &sharp::SHIFT,
@@ -797,8 +806,9 @@ static KINDS: [&dyn TaskKind; 25] = [
 /// its tile payloads (pxc-tqf8). 4: the colour tasks give geometry and requests, the windows
 /// sample each photo once, the merges give the tiles (pxc-rlzv). 5: with the blend the colour
 /// tasks' tiles and the merges' are unblended tiles with the second sources, and blend tasks give
-/// the tiles (pxc-erho).
-const FORMAT_VERSION: u32 = 5;
+/// the tiles (pxc-erho). 6: the plan has the parts of the surface that the tasks of its tiles hold
+/// (pxc-i8ie). 7: the windows read the fringes of the sensors after the plan (pxc-nwxq).
+const FORMAT_VERSION: u32 = 7;
 
 fn kind_info(id: &'static str) -> KindInfo {
     KindInfo {
@@ -815,31 +825,35 @@ fn kind_info(id: &'static str) -> KindInfo {
 /// The parameter of each task with its declared peak memory in bytes (module document; set by
 /// the stage, read by [`TaskKind::memory`]).
 const PARAM_MEMORY: &str = "memory";
+/// The parameter of a colour task with the device memory of its GPU variant.
+const PARAM_GPU_MEMORY: &str = "gpu_memory";
 /// Memory beside the declared parts: the task's own small buffers and the stores' reads (ours).
 const MEMORY_BASE: u64 = 64 << 20;
-/// The scene of a task per byte of the surface payload's decoded chunks: the read bytes, the
-/// decoded mesh, and the surface index with its tree (ours: about 3.5 from their layouts).
-const SCENE_PER_SURFACE_BYTE: u64 = 4;
+/// The device memory of a colour task beside its index: the queries of a round and their answers
+/// (the kernel's registry entry).
+const DEVICE_QUERIES: u64 = 200 << 20;
 /// Per pixel of the geometry pass of a colour task: its colours, states, reasons and sources,
-/// the top of each pixel, its assignment, and up to `MAX_SUBSAMPLES²` sub-sample positions; and
-/// while the pass runs over all the task's tiles at once (pxc-9y7v), its plan position (24), its
-/// top point (64), its place in the order of the walks (8) and its choice (32, and 16 of its
-/// samples' allocation).
-const GEOMETRY_PER_PIXEL: u64 = 64 + 144 + 16 * (MAX_SUBSAMPLES as u64) * (MAX_SUBSAMPLES as u64);
-/// Per pixel of a colour task's tiles: the encoded requests of its pixels to the windows, at most
-/// `MAX_SUBSAMPLES²` samples of 16 bytes and a count each (the requests themselves take the
-/// samples of the geometry pass, tile by tile).
-const REQUEST_PER_PIXEL: u64 = 1 + 16 * (MAX_SUBSAMPLES as u64) * (MAX_SUBSAMPLES as u64);
+/// the top of each pixel and its assignment (64); and while the pass runs over all the task's
+/// tiles at once (pxc-9y7v), its plan position (24), its top point (64), its place in the order of
+/// the walks (8) and its choice (48). A choice holds which sub-samples are visible, not where they
+/// are (pxc-i8ie): the positions are worked out when the tile is finished.
+const GEOMETRY_PER_PIXEL: u64 = 64 + 144;
+/// The positions of a source's samples in its photo, of a pixel of the finished tiles (at most
+/// `MAX_SUBSAMPLES²` of 16 bytes), and their encoded copy in the requests to the windows.
+const SAMPLES_PER_SOURCE: u64 = 2 * 16 * (MAX_SUBSAMPLES as u64) * (MAX_SUBSAMPLES as u64);
+/// Per pixel of a colour task's tiles: its requests to the windows, a count and the samples.
+const REQUEST_PER_PIXEL: u64 = 1 + SAMPLES_PER_SOURCE;
 /// Per pixel of a colour task's tiles with the blend: the second source's layers (7), its target
-/// (8), its choice (48), its sub-sample positions and its requests.
-const SECOND_PER_PIXEL: u64 = 7 + 8 + 48 + 2 * 16 * (MAX_SUBSAMPLES as u64) * (MAX_SUBSAMPLES as u64);
+/// (8), its choice and assignment (48), and its samples.
+const SECOND_PER_PIXEL: u64 = 7 + 8 + 48 + SAMPLES_PER_SOURCE;
 /// Per lattice point of the ring of a colour task's tiles with the blend
-/// ([`parallaxcraft_raster::seams::ring`]): its plan position (24), top point (64), choice (48)
-/// and sub-sample positions while the ring is selected, and its label (40).
-const RING_PER_POINT: u64 = 24 + 64 + 48 + 16 * (MAX_SUBSAMPLES as u64) * (MAX_SUBSAMPLES as u64) + 40;
-/// Per photo pixel while a window task reads a photo: its file, its decoded samples (at most 4
-/// bands of 16 bits) and their 8-bit copy.
-const PHOTO_PER_PIXEL: u64 = 16;
+/// ([`parallaxcraft_raster::seams::ring`]): its plan position (24), top point (64) and choice (48)
+/// while the ring is selected, and its label (40).
+const RING_PER_POINT: u64 = 24 + 64 + 48 + 40;
+/// Per photo pixel while a window task reads a photo: its decoded samples (at most 4 bands of 16
+/// bits, 8 bytes), and beside them its file and their 8-bit copy, or the planes that take its
+/// colour fringes out (at most 10 bytes, `parallaxcraft_image::fringe::correct`).
+const PHOTO_PER_PIXEL: u64 = 18;
 /// Per photo pixel of a window's photos: their requests and colours (ours: up to an eighth of a
 /// photo's pixels chosen, at two samples each; on `gopro-415` a photo's pixels choose it 1 % of
 /// the photo's size on average, pxc-rlzv). With seams by content every valid source of a pixel
@@ -854,45 +868,46 @@ const READ_PER_BAND_PIXEL: u64 = 18;
 /// Per tile of the grid: its outcome in the tile lists of the fill and the index (both levels'
 /// lists in the index).
 const PER_TILE: u64 = 512;
+/// The changed tiles that the fill publishes in one pack (pxc-i8ie): in one pack for all of them
+/// gopro-415's (994 MB) were held twice, as tiles and as the pack.
+const FILL_PACK_TILES: usize = 128;
+/// Per pixel of the fill's pack while it is published: the encoded tile (at most its colours,
+/// state, reason and source) and its copy in the pack.
+const FILL_PACK_PER_PIXEL: u64 = 2 * 9;
 
 /// The declared memory of a task ([`PARAM_MEMORY`]).
 fn declared_memory(params: &BTreeMap<String, String>) -> Option<u64> {
     params.get(PARAM_MEMORY)?.parse().ok()
 }
 
-/// The memory of a scene ([`load`]) from the surface payload's decoded size.
-fn scene_memory(store: &dyn ArtifactStore, mesh: &ContentHash) -> Result<u64, StageError> {
-    let head = store.head(mesh, &READ_BUDGET).map_err(|e| StageError::Unavailable(e.to_string()))?;
-    let bytes: u64 = head.entries().iter().map(|e| e.unpacked_len).sum();
-    Ok(bytes.saturating_mul(SCENE_PER_SURFACE_BYTE))
-}
-
 /// The memory of the tasks after the plan, from the grid (module document).
 struct GridMemory {
-    /// One colour task, before its tiles.
-    colour_base: u64,
     window: u64,
     fill: u64,
     index: u64,
 }
 
 impl GridMemory {
-    fn of(plan: &RasterPlan, scene: u64, photo_pixels: u64, sources: Sources) -> Self {
+    fn of(plan: &RasterPlan, surface: SurfaceSize, photo_pixels: u64, sources: Sources) -> Self {
         let g = &plan.grid;
         let t = plan.tile_size;
         let band = u64::from(g.width) * u64::from(t) * READ_PER_BAND_PIXEL;
         let (nx, ny) = g.tiles(t);
         let tiles = u64::from(nx) * u64::from(ny) * PER_TILE;
         Self {
-            // The GPU variant builds its device index from the scene's (once more on the host).
-            colour_base: MEMORY_BASE + 2 * scene,
             // One photo decoded at a time, the requests of all the window's photos.
             window: MEMORY_BASE
                 + photo_pixels.saturating_mul(PHOTO_PER_PIXEL)
                 + photo_pixels.saturating_mul(
                     u64::from(WINDOW_PHOTOS) * WINDOW_PER_PHOTO_PIXEL * sources.count().max(2) as u64 / 2,
                 ),
-            fill: MEMORY_BASE + scene + band + tiles + parallaxcraft_raster::fill::memory(g.width, t),
+            // The rows while the gaps are found, then the packs of the changed tiles.
+            fill: MEMORY_BASE
+                + tiles
+                + surface.with(
+                    (band + parallaxcraft_raster::fill::memory(g.width, t))
+                        .max(FILL_PACK_TILES as u64 * u64::from(t) * u64::from(t) * FILL_PACK_PER_PIXEL),
+                ),
             index: MEMORY_BASE
                 + band
                 + 2 * tiles
@@ -900,8 +915,9 @@ impl GridMemory {
         }
     }
 
-    /// A colour task of `tiles` tiles, with the `ring` lattice points of its seams' ring.
-    fn colour(&self, tiles: usize, tile: u32, sources: Sources, ring: u64, halo: u64) -> u64 {
+    /// A colour task of `tiles` tiles over the part `part` of the surface, with the `ring` lattice
+    /// points of its seams' ring.
+    fn colour(part: SurfaceSize, tiles: usize, tile: u32, sources: Sources, ring: u64, halo: u64) -> u64 {
         let (second, ring) = match sources {
             Sources::Two => (SECOND_PER_PIXEL, ring * RING_PER_POINT),
             Sources::One => (0, 0),
@@ -909,13 +925,14 @@ impl GridMemory {
                 (u64::from(parallaxcraft_raster::content_seams::SEAM_SOURCES) * SECOND_PER_PIXEL, 0)
             }
         };
-        self.colour_base
-            + ring
+        let pass = ring
             + halo * GEOMETRY_PER_PIXEL
             + tiles as u64
                 * u64::from(tile)
                 * u64::from(tile)
-                * (GEOMETRY_PER_PIXEL + REQUEST_PER_PIXEL + second)
+                * (GEOMETRY_PER_PIXEL + REQUEST_PER_PIXEL + second);
+        // The GPU variant lays the device's index out on the host before the pass.
+        MEMORY_BASE + part.with(pass.max(2 * part.on_device()))
     }
 
     fn merge(tiles: usize, tile: u32) -> u64 {
@@ -971,7 +988,7 @@ impl TaskKind for PlanTask {
     }
 
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
-        let l = load(env, input)?;
+        let l = load(env, input, None)?;
         let scene = l.scene(input)?;
         let text = input.params.get(PIXEL_SIZE).map_or("auto", String::as_str);
         let region = match input.params.get(REGION) {
@@ -984,7 +1001,7 @@ impl TaskKind for PlanTask {
         };
         let q = l.frame.q();
         let plan_frame = [0, 1, 2].map(|k| [q[(0, k)], q[(1, k)], q[(2, k)]]);
-        let extent = plan_extent(&l.positions, &l.frame, &l.volume).and_then(|e| match region {
+        let extent = plan_extent(l.index.vertices(), &l.frame, &l.volume).and_then(|e| match region {
             None => Some(e),
             Some(r) => e.clip(&PlanRect { min: [r[0], r[1]], max: [r[2], r[3]] }),
         });
@@ -1023,48 +1040,79 @@ impl TaskKind for PlanTask {
                     (v, PixelSource::Given, None)
                 };
                 match Grid::new(&extent, pixel) {
-                    Ok(grid) => PlanOutcome::Planned(Box::new(RasterPlan {
-                        grid,
-                        pixel_source: source,
-                        automatic: auto,
-                        plan_frame,
-                        projection: l.projection,
-                        projection_axes: [0, 1, 2].map(|k| {
-                            let a = &l.projection_axes;
-                            [a[(0, k)], a[(1, k)], a[(2, k)]]
-                        }),
-                        tile_size: TILE_SIZE,
-                        kernel_version: KERNEL_VERSION,
-                        occupied: runs(&occupied_tiles(&grid, TILE_SIZE, &l.frame, &l.positions, &l.faces)),
-                    })),
+                    Ok(grid) => {
+                        let (vertices, faces) = (l.index.vertices(), l.index.triangles());
+                        let occupied = occupied_tiles(&grid, TILE_SIZE, &l.frame, vertices, faces);
+                        let nx = grid.tiles(TILE_SIZE).0.max(1) as usize;
+                        let tiles: Vec<(u32, u32)> = (0..occupied.len())
+                            .filter(|&k| occupied[k])
+                            .map(|k| ((k % nx) as u32, (k / nx) as u32))
+                            .collect();
+                        env.check_cancel()?;
+                        PlanOutcome::Planned(Box::new(RasterPlan {
+                            grid,
+                            pixel_source: source,
+                            automatic: auto,
+                            plan_frame,
+                            projection: l.projection,
+                            projection_axes: [0, 1, 2].map(|k| {
+                                let a = &l.projection_axes;
+                                [a[(0, k)], a[(1, k)], a[(2, k)]]
+                            }),
+                            tile_size: TILE_SIZE,
+                            kernel_version: KERNEL_VERSION,
+                            occupied: runs(&occupied),
+                            parts: parts::put_parts(env, &scene, &grid, TILE_SIZE, &tiles)?,
+                            orientation: put_json(
+                                env.store(),
+                                env.scope(),
+                                ORIENTATION_KIND,
+                                &l.orientation,
+                                &Names::NONE,
+                            )?,
+                        }))
+                    }
                     Err(e) => PlanOutcome::OutOfRange { detail: e.to_string() },
                 }
             }
         };
-        if let PlanOutcome::Planned(plan) = &outcome {
-            env.count(STAT_WORK_RASTER_PIXELS, u64::from(plan.grid.width) * u64::from(plan.grid.height));
-        }
-        put_json(env.store(), env.scope(), PLAN_KIND, &outcome, &Names::NONE)
+        let names = match &outcome {
+            PlanOutcome::Planned(plan) => {
+                env.count(STAT_WORK_RASTER_PIXELS, u64::from(plan.grid.width) * u64::from(plan.grid.height));
+                Names::needs([plan.parts, plan.orientation])
+            }
+            _ => Names::NONE,
+        };
+        put_json(env.store(), env.scope(), PLAN_KIND, &outcome, &names)
     }
 }
 
-/// Reads and decodes `part` of the pinned photo of a camera of `size` into 8-bit samples.
+/// Reads and decodes `part` of the pinned photo of a camera of `size` into 8-bit samples, with the
+/// colour fringes `fringe` of its sensor taken out ([`fringe`]; none: the photo's own samples).
 fn read_photo(
     env: &dyn TaskEnv,
     input: &TaskInput,
     photo: &Photo,
     size: (u32, u32),
     [x0, y0, x1, y1]: [u32; 4],
+    fringe: Option<&parallaxcraft_image::fringe::Fringe>,
 ) -> Result<(u32, u32, u8, Vec<u8>), TaskFailure> {
+    use parallaxcraft_image::fringe::{correct, cut, widen};
     let at = crate::photo::locate(env, input, photo.hash)?;
     let pinned = at.pinned(photo.hash, MAX_PHOTO_BYTES);
     let part = parallaxcraft_image::Part { x0, y0, x1, y1 };
-    let d = crate::photo::decoded_part(env, &pinned, &DECODE_LIMITS, size, part)
+    let held = fringe.map_or(part, |f| widen(part, size, f));
+    let mut d = crate::photo::decoded_part(env, &pinned, &DECODE_LIMITS, size, held)
         .map_err(|e| match e {
             PhotoError::Failure(f) => f,
             PhotoError::Decode(e) => wrong_input(format!("{}/{}: {e}", at.root, at.path)),
         })?
         .map_err(wrong_input)?;
+    if let Some(f) = fringe {
+        let _fringe = tracing::info_span!("fringe").entered();
+        correct(&mut d, (held.x0, held.y0), size, f);
+        d = cut(&d, held, part);
+    }
     let data = match d.samples {
         parallaxcraft_image::Samples::U8(v) => v,
         parallaxcraft_image::Samples::U16(v) => v.into_iter().map(|s| (s >> 8) as u8).collect(),
@@ -1148,108 +1196,6 @@ fn put_packed<T: Serialize>(
 /// less; with 4 in flight the stage was bound by their CPU work, not the device (pxc-bu25).
 const GPU_PLACES: u32 = 1;
 
-/// How long a colour round waits for the device before its CPU answers it ([`HeldRays`]): longer
-/// than the other colour tasks' holds (99 % under 50 ms, all under 0.52 s on `gopro-415`), far
-/// shorter than a hold of another stage (a C6 fuse tile held it 88 to 121 s, pxc-2qe1).
-const DEVICE_PATIENCE: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// How long a round waits after one whose wait ran out, until a round has the device again: the
-/// device is most likely still held for long, so the round takes it only when it is free now.
-const BUSY_PATIENCE: std::time::Duration = std::time::Duration::from_millis(2);
-
-/// The device's ray answers with the device held for each call only: a colour task's CPU rounds
-/// between its calls do not keep the other GPU tasks off the device. A call that waited
-/// [`DEVICE_PATIENCE`] for the device (another task holds it for long) is answered on the CPU
-/// instead: every answer [`SegmentAnswer::Close`] (and its kin), so the raster decides each query
-/// as the CPU variant does, with the same bytes (plans/fv/dense.md §5.14a; the raster's module
-/// document, "The ray tests on the device"), on the task's own threads. A lease that cannot be had
-/// (a cancel, a lost device) is kept as the task's failure.
-struct HeldRays<'a> {
-    rays: &'a GpuRays<'a>,
-    env: &'a dyn TaskEnv,
-    failure: Mutex<Option<TaskFailure>>,
-    /// The last round's wait for the device ran out.
-    busy: std::sync::atomic::AtomicBool,
-    /// The rounds and queries answered on the CPU because the device was held.
-    on_cpu: Mutex<(u64, u64)>,
-}
-
-impl<'a> HeldRays<'a> {
-    fn new(rays: &'a GpuRays<'a>, env: &'a dyn TaskEnv) -> Self {
-        Self {
-            rays,
-            env,
-            failure: Mutex::new(None),
-            busy: std::sync::atomic::AtomicBool::new(false),
-            on_cpu: Mutex::new((0, 0)),
-        }
-    }
-
-    /// The device for one round, or `None` when it stayed held by another task.
-    fn hold(&self) -> Result<Option<GpuLease>, GpuError> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let patience = if self.busy.load(Relaxed) { BUSY_PATIENCE } else { DEVICE_PATIENCE };
-        let lease = self.env.gpu_within(patience).map_err(|f| {
-            let e = match &f {
-                TaskFailure::Cancelled => GpuError::Cancelled,
-                other => GpuError::DeviceLost(other.to_string()),
-            };
-            *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(f);
-            e
-        })?;
-        self.busy.store(lease.is_none(), Relaxed);
-        Ok(lease)
-    }
-
-    /// `answer` of the device, or `n` answers `close` (the CPU decides) when the device stayed
-    /// held.
-    fn answer<T: Clone>(
-        &self,
-        n: usize,
-        close: T,
-        answer: impl FnOnce() -> Result<Vec<T>, GpuError>,
-    ) -> Result<Vec<T>, GpuError> {
-        let Some(lease) = self.hold()? else {
-            let mut c = self.on_cpu.lock().unwrap_or_else(PoisonError::into_inner);
-            *c = (c.0 + 1, c.1 + n as u64);
-            return Ok(vec![close; n]);
-        };
-        let answers = answer();
-        drop(lease);
-        answers
-    }
-
-    /// The failure of a lease that could not be had, if one could not.
-    fn failure(&self) -> Option<TaskFailure> {
-        self.failure.lock().unwrap_or_else(PoisonError::into_inner).take()
-    }
-
-    /// The rounds and queries answered on the CPU because the device was held.
-    fn on_cpu(&self) -> (u64, u64) {
-        *self.on_cpu.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl RayService for HeldRays<'_> {
-    fn segments(&self, queries: &[Segment]) -> Result<Vec<SegmentAnswer>, GpuError> {
-        self.answer(queries.len(), SegmentAnswer::Close, || self.rays.segments(queries))
-    }
-
-    fn first_hits(&self, rays: &[Ray]) -> Result<Vec<FirstAnswer>, GpuError> {
-        self.answer(rays.len(), FirstAnswer::Close, || self.rays.first_hits(rays))
-    }
-
-    fn front_hits(
-        &self,
-        rays: &[Ray],
-        volume: &OrientedBox,
-        merge: f64,
-        facing: Facing,
-    ) -> Result<Vec<FrontAnswer>, GpuError> {
-        self.answer(rays.len(), FrontAnswer::Close, || self.rays.front_hits(rays, volume, merge, facing))
-    }
-}
-
 /// The occupied tiles in the order the colour tasks take them: blocks of `side` × `side` tiles in
 /// row order, each block's tiles in row order. A task takes the next `side²` of them, so it holds
 /// one whole block, or the occupied parts of neighbouring blocks at the surface's edges.
@@ -1305,6 +1251,14 @@ impl TaskKind for ColourTask {
         declared_memory(params)
     }
 
+    fn gpu_memory(&self, _items: &[String], params: &BTreeMap<String, String>) -> Option<u64> {
+        params.get(PARAM_GPU_MEMORY)?.parse().ok()
+    }
+
+    fn gpu_host_memory(&self, _items: &[String], params: &BTreeMap<String, String>) -> Option<u64> {
+        declared_memory(params)
+    }
+
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
         let _colour = tracing::info_span!("colour", tiles = input.items.len()).entered();
         let plan_name = input.inputs.get(4).ok_or_else(|| wrong_input("no plan input"))?;
@@ -1318,44 +1272,24 @@ impl TaskKind for ColourTask {
             }
             tiles.push((tx, ty));
         }
-        // A GPU attempt takes the scene (and its device index) that this runner kept from its last
-        // colour task of the same scene, else loads it and keeps it for the next ([`KeptScene`]).
-        let key = input.on_gpu().then(|| scene_key(input));
-        let kept = key.as_ref().and_then(|key| {
-            kept_lock().as_ref().filter(|k| k.key == *key).map(|k| (Arc::clone(&k.loaded), k.device.clone()))
-        });
-        let (l, kept_device) = match kept {
-            Some((l, device)) => (l, device),
-            None => (Arc::new(tracing::info_span!("load").in_scope(|| load(env, input))?), None),
-        };
+        let l = tracing::info_span!("load").in_scope(|| load_part(env, input, &plan, &tiles))?;
         let focus = focus::focus_of(env.store(), input)?;
         let focus = focus.for_cameras(&l.cameras);
         let sharpness = sharp::sharp_of(env.store(), input, &l.cameras)?;
         let scene = l.scene(input)?.with_focus(focus.as_ref()).with_sharp(Some(&sharpness));
-        // The GPU variant: the index of the scene on the device (once per scene in a runner; the
-        // scratch cache keeps its tree), the ray queries of the geometry pass there, the close
-        // ones and the rest on the CPU. The tiles, and so the bytes, are those of the CPU
-        // variant; the share of the queries that the CPU decided goes to the task's statistics.
-        // The device is held for each ray-service call only ([`HeldRays`]): the CPU rounds
-        // between (the candidates, the confirmations) run beside the other GPU tasks' device work
-        // (plans/speed.md §S3 "Who holds the GPU when").
+        // The GPU variant: the index of the task's part on the device, the ray queries of the
+        // geometry pass there, the close ones and the rest on the CPU. The tiles, and so the bytes,
+        // are those of the CPU variant; the share of the queries that the CPU decided goes to the
+        // task's statistics. The device is held for each ray-service call only ([`HeldRays`]): the
+        // CPU rounds between (the candidates, the confirmations) run beside the other GPU tasks'
+        // device work (plans/speed.md §S3 "Who holds the GPU when").
         let runner = if input.on_gpu() { Some(env.gpu_runner()?) } else { None };
-        let device = match (&runner, key) {
-            (Some(r), Some(key)) => {
-                let index = match kept_device.filter(|(on, _)| Arc::ptr_eq(on, r)) {
-                    Some((_, index)) => index,
-                    None => {
-                        Arc::new(tracing::info_span!("gpu.index").in_scope(|| DeviceIndex::new(r, &l.index))?)
-                    }
-                };
-                *kept_lock() = Some(KeptScene {
-                    key,
-                    loaded: Arc::clone(&l),
-                    device: Some((Arc::clone(r), Arc::clone(&index))),
-                });
-                Some(GpuRays::on(r, index, PASS_QUERIES, env.cancel()))
-            }
-            _ => None,
+        let device = match &runner {
+            Some(r) => Some(
+                tracing::info_span!("gpu.index")
+                    .in_scope(|| GpuRays::new(r, &l.index, PASS_QUERIES, env.cancel()))?,
+            ),
+            None => None,
         };
         let held = device.as_ref().map(|rays| HeldRays::new(rays, env));
         let rays = held.as_ref().map_or(Rays::Cpu, |d| Rays::Device(d));
@@ -1506,18 +1440,23 @@ impl TaskKind for WindowTask {
         kind_info("c10.window")
     }
 
+    fn method(&self, _settings: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        fringe::values()
+    }
+
     fn memory(&self, _items: &[String], params: &BTreeMap<String, String>) -> Option<u64> {
         declared_memory(params)
     }
 
-    /// Reads only the requests: each names its photo and the photo's size, so a window reads no
-    /// image list and no orientation.
+    /// Reads only the fringes and the requests: each names its photo and the photo's size, so a
+    /// window reads no image list and no orientation.
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
         let window = index_param(&input.params, PARAM_WINDOW)?;
-        let [_, geometry @ ..] = input.inputs.as_slice() else {
-            return Err(wrong_input("a window task reads the plan and the geometry"));
+        let [_, fringes, geometry @ ..] = input.inputs.as_slice() else {
+            return Err(wrong_input("a window task reads the plan, the fringes and the geometry"));
         };
         let store = env.store();
+        let fringes = fringe::Fringes::read(store, fringes)?;
         // The requests of every colour task for the photos of this window, per photo in task order.
         let mut photos: BTreeMap<u64, Wanted> = BTreeMap::new();
         {
@@ -1553,7 +1492,7 @@ impl TaskKind for WindowTask {
             let part = all.part(size).ok_or_else(wrong_size)?;
             let (w, h, bands, data) = {
                 let _photo = tracing::info_span!("photo").entered();
-                read_photo(env, input, &photo, size, part)?
+                read_photo(env, input, &photo, size, part, fringes.of(image))?
             };
             let _sample = tracing::info_span!("sample").entered();
             let image_part = Image { width: w, height: h, bands, data: &data };
@@ -1916,7 +1855,7 @@ impl TaskKind for FillTask {
                 }
                 Ok((checked_entries(&plan, entries)?, layered, enhanced))
             },
-            || load(env, input),
+            || load(env, input, Some(&plan)),
         );
         let (mut entries, layered, enhancement) = entries?;
         let l = l?;
@@ -1945,24 +1884,31 @@ impl TaskKind for FillTask {
                 + x % t;
             by_tile.entry(k).or_default().push((local, rgb));
         }
-        let changed: Vec<Result<(usize, Encoded), TaskFailure>> = by_tile
-            .into_par_iter()
-            .map(|(k, values)| {
-                let e = entries.get(k).ok_or_else(|| wrong_input("a filled pixel outside the grid"))?;
-                let mut px = read_tile(env.store(), &plan, e)?;
-                parallaxcraft_raster::fill::apply(&mut px, &values);
-                let header = TileHeader { level: 0, tx: e.tx, ty: e.ty, width: px.w, height: px.h };
-                Ok((k, encoded_tile(header, &px)?))
-            })
-            .collect();
-        let mut packed = Vec::new();
-        for c in changed {
-            let (k, (e, payload)) = c?;
-            entries[k] = e;
-            packed.extend(payload);
+        // Published in packs of [`FILL_PACK_TILES`], so that the encoded tiles of a large raster are
+        // never held together.
+        let by_tile: Vec<_> = by_tile.into_iter().collect();
+        for batch in by_tile.chunks(FILL_PACK_TILES) {
+            env.check_cancel()?;
+            let changed: Vec<Result<(usize, Encoded), TaskFailure>> = batch
+                .par_iter()
+                .map(|(k, values)| {
+                    let e = entries.get(*k).ok_or_else(|| wrong_input("a filled pixel outside the grid"))?;
+                    let mut px = read_tile(env.store(), &plan, e)?;
+                    parallaxcraft_raster::fill::apply(&mut px, values);
+                    let header = TileHeader { level: 0, tx: e.tx, ty: e.ty, width: px.w, height: px.h };
+                    Ok((*k, encoded_tile(header, &px)?))
+                })
+                .collect();
+            let mut packed = Vec::new();
+            for c in changed {
+                let (k, (e, payload)) = c?;
+                entries[k] = e;
+                packed.extend(payload);
+            }
+            put_packed(env, FILL_PACK_KIND, &packed.len(), &Names::NONE, packed)?;
         }
         let out = Tiles { tiles: entries, layered, fill: Some(report), enhancement, seam_changed: None };
-        put_tiles(env, &out, packed)
+        put_tiles(env, &out, Vec::new())
     }
 
     /// The tile reads, the gaps' decisions and the changed tiles' encodes run on every CPU slot it
@@ -2117,12 +2063,12 @@ impl StagePackage for OrthomosaicPackage {
         if let Some(rotation) = hand_param(inputs.store, &b.state, hands).map_err(invalid)? {
             shared.insert(HAND_FRAME_PARAM.to_string(), rotation);
         }
-        let scene = scene_memory(inputs.store, &b.mesh)?;
+        let surface = SurfaceSize::of(inputs.store, &b.mesh)?;
         // The photos of the component, and the largest, which a window task reads one at a time.
+        let excluded = ExcludedImages::of_settings(inputs.settings).map_err(invalid)?;
+        let inventory = read_inventory(inputs.store, &b.inventory)?;
+        let component = read_component(inputs.store, &b.component)?;
         let (photos, photo_pixels) = {
-            let inventory = read_inventory(inputs.store, &b.inventory)?;
-            let component = read_component(inputs.store, &b.component)?;
-            let excluded = ExcludedImages::of_settings(inputs.settings).map_err(invalid)?;
             let (cameras, _) = read_cameras(&inventory, &excluded, &component).map_err(invalid)?;
             let largest = cameras
                 .iter()
@@ -2136,7 +2082,9 @@ impl StagePackage for OrthomosaicPackage {
         };
         let Some(planned) = inputs.tasks.iter().find(|t| t.name == "plan") else {
             let mut params = shared.clone();
-            params.insert(PARAM_MEMORY.to_string(), (MEMORY_BASE + scene).to_string());
+            // The pieces of the parts, and their coded bytes.
+            let memory = MEMORY_BASE + surface.with(2 * surface.encoded());
+            params.insert(PARAM_MEMORY.to_string(), memory.to_string());
             params.insert(
                 PIXEL_SIZE.to_string(),
                 inputs.settings.get(PIXEL_SIZE).cloned().unwrap_or_else(|| "auto".into()),
@@ -2164,6 +2112,14 @@ impl StagePackage for OrthomosaicPackage {
                 &excluded_params(inputs)?,
                 (photos, photo_pixels),
             ));
+            // And the colour fringes of their sensors, for the windows.
+            tasks.extend(fringe::plan_tasks(
+                (&inventory, &component),
+                &excluded,
+                [b.inventory, b.component],
+                &excluded_params(inputs)?,
+                photo_pixels,
+            ));
             return Ok(Planned { tasks, complete: false });
         };
         let output = planned.output.ok_or_else(|| invalid("the plan task has no output"))?;
@@ -2174,7 +2130,8 @@ impl StagePackage for OrthomosaicPackage {
         let (nx, ny) = plan.grid.tiles(plan.tile_size);
         let seam = content_seams::settings_of(inputs.settings).map_err(invalid)?;
         let sources = if seam.is_some() { Sources::Seams } else { Sources::Two };
-        let memory = GridMemory::of(&plan, scene, photo_pixels, sources);
+        let memory = GridMemory::of(&plan, surface, photo_pixels, sources);
+        let parts = Parts::read(inputs.store, &plan.parts, ny, None).map_err(|e| invalid(e.to_string()))?;
         let mut geometry = scene_inputs(&b);
         geometry.push(output);
         let occupied = plan.occupied_tiles();
@@ -2198,7 +2155,13 @@ impl StagePackage for OrthomosaicPackage {
                     .ok_or_else(|| invalid(format!("the blur task {name} has no output")))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut tasks = vec![focus::focus_task(scene_inputs(&b), blurs, &shared, scene)];
+        let fringes = inputs
+            .tasks
+            .iter()
+            .find(|t| t.name == fringe::FIT_TASK)
+            .and_then(|t| t.output)
+            .ok_or_else(|| invalid("the fringe task has no output"))?;
+        let mut tasks = vec![focus::focus_task(scene_inputs(&b), blurs, &shared, surface)];
         // The measured sharpness of the photos, which every scoring task reads after the focus
         // ([`sharp`]).
         tasks.extend(sharp::plan_tasks(
@@ -2208,7 +2171,7 @@ impl StagePackage for OrthomosaicPackage {
             &order,
             &shared,
             (photos, photo_pixels),
-            scene,
+            &parts,
         ));
         // The blend off goes to the colour and merge tasks only when set (pyramid is the default).
         let blend_off = inputs.settings.get(BLEND).is_some_and(|v| v == BLEND_OFF);
@@ -2234,7 +2197,7 @@ impl StagePackage for OrthomosaicPackage {
                     &judge_params,
                     filter,
                     (photos, photo_pixels),
-                    scene,
+                    &parts,
                 );
                 tasks.extend(more);
                 judges
@@ -2267,10 +2230,12 @@ impl StagePackage for OrthomosaicPackage {
             let rects: Vec<_> =
                 at.iter().map(|&(tx, ty)| plan.grid.tile_rect(plan.tile_size, tx, ty)).collect();
             let halo = parallaxcraft_raster::colour::halo_len(&plan.grid, &rects);
+            let part = parts.size(at);
             params.insert(
                 PARAM_MEMORY.to_string(),
-                memory.colour(group.len(), plan.tile_size, sources, ring, halo).to_string(),
+                GridMemory::colour(part, group.len(), plan.tile_size, sources, ring, halo).to_string(),
             );
+            params.insert(PARAM_GPU_MEMORY.to_string(), (DEVICE_QUERIES + part.on_device()).to_string());
             params.insert(PARAM_WINDOW_PHOTOS.to_string(), window_photos.clone());
             tasks.push(PlannedTask {
                 name: format!("colour-{k}"),
@@ -2301,7 +2266,7 @@ impl StagePackage for OrthomosaicPackage {
                 kind: &WINDOW,
                 items: vec![],
                 item_specs: vec![],
-                inputs: vec![output],
+                inputs: vec![output, fringes],
                 after: colour.clone(),
                 after_items: vec![],
                 params,
@@ -2478,6 +2443,10 @@ impl StagePackage for OrthomosaicPackage {
         usable.insert("width".to_string(), manifest.grid.width.to_string());
         usable.insert("height".to_string(), manifest.grid.height.to_string());
         usable.insert("pixel_size".to_string(), manifest.grid.pixel.to_string());
+        let fringes = fringe::Fringes::read(inputs.store, &output(fringe::FIT_TASK)?)
+            .map_err(|e| invalid(format!("{e:?}")))?
+            .corrected();
+        usable.insert("fringe_sensors".to_string(), fringes.len().to_string());
         if let Some(g) = &manifest.ghosting {
             usable.insert("ghosting_changed_pixels".to_string(), g.pixels.changed.to_string());
             usable.insert("ghosting_uncertain_pixels".to_string(), g.pixels.uncertain.to_string());
@@ -2514,6 +2483,15 @@ impl StagePackage for OrthomosaicPackage {
             code: "scale_not_known".into(),
             detail: "the grid is in model units, not metres".into(),
         });
+        if !fringes.is_empty() {
+            limits.push(Limit {
+                code: "colour_fringes_corrected".into(),
+                detail: format!(
+                    "the colour fringes of the lens were taken out of the photos of {}",
+                    fringes.join("; ")
+                ),
+            });
+        }
         if manifest.enhancement.is_some() {
             limits.push(Limit {
                 code: "colour_enhanced".into(),

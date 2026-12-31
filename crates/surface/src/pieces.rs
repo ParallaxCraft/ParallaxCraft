@@ -33,7 +33,8 @@ use parallaxcraft_artifact::surface::{
     CUT_ID_FLAG, Candidates, CandidatesHeader, MODEL_UNITS, PatchRecord, SurfaceHeader, SurfaceMesh, Topology,
 };
 use parallaxcraft_meshproc::{
-    Carried, ConvexVolume, DecimateError, DetailReport, Mesh, Region, reduce_carried, reduce_carried_owned,
+    Carried, ConvexVolume, DecimateError, DetailReport, Mesh, Region, VertexStates, reduce_carried,
+    reduce_in_parts,
 };
 use parallaxcraft_types::canonical::format_es_number;
 use rayon::prelude::*;
@@ -41,7 +42,7 @@ use rayon::prelude::*;
 use crate::SurfaceError;
 use crate::extract::is_lattice;
 use crate::select::{
-    CONTAINMENT_TOLERANCE, DETAIL_KERNEL, DETAIL_KEY, area, sides_of, summary, vertex_size, work_volume,
+    CONTAINMENT_TOLERANCE, DETAIL_KERNEL, DETAIL_KEY, area, sides_of, topology, vertex_size, work_volume,
     wrong_edge,
 };
 
@@ -523,13 +524,15 @@ impl Selector {
 /// The gather (step 4 of the module): give it every reduced piece in the order of the cut
 /// ([`Self::add`]), then [`Self::finish`]. Each piece goes into the joined layers as it comes
 /// (pxc-hxps: every piece was held beside the joined surface); a vertex that two pieces hold
-/// is there twice until the finish keeps the first piece's.
+/// is there twice until the finish keeps the first piece's. The quadrics and weights of the
+/// vertices, two thirds of a piece, stay in the pieces: the finish reads them there as its
+/// reduction needs them (pxc-vy2k).
 #[derive(Debug, Default)]
 pub struct Gatherer {
     identities: Vec<u128>,
     positions: Vec<[f64; 3]>,
     support: Vec<u32>,
-    carried: Carried,
+    fan: Vec<bool>,
     /// The faces, by the vertices' places in the layers above.
     faces: Vec<[u32; 3]>,
     source_faces: u64,
@@ -539,6 +542,8 @@ pub struct Gatherer {
 }
 
 impl Gatherer {
+    /// Adds the next piece; the quadrics and weights in its [`Reduced::carried`] are not used, so
+    /// a reader may leave them out.
     pub fn add(&mut self, piece: Reduced) -> Result<(), SurfaceError> {
         let base = u32::try_from(self.identities.len())
             .ok()
@@ -550,9 +555,7 @@ impl Gatherer {
         self.identities.extend(piece.identities);
         self.positions.extend(piece.positions);
         self.support.extend(piece.support);
-        self.carried.quadric.extend(piece.carried.quadric);
-        self.carried.weight.extend(piece.carried.weight);
-        self.carried.fan.extend(piece.carried.fan);
+        self.fan.extend(piece.carried.fan);
         self.source_faces += piece.source_faces;
         self.collapses += piece.collapses;
         self.refused_patches += piece.refused_patches;
@@ -561,12 +564,15 @@ impl Gatherer {
     }
 
     /// The surface of the candidates with `header` at `threshold`, reduced to `tolerance` (see
-    /// [`crate::select::select_detail`]), and what the reductions did.
+    /// [`crate::select::select_detail`]), and what the reductions did. `states` are those of the
+    /// pieces' vertices, in parts whose places count through the pieces in the order they were
+    /// added.
     pub fn finish(
         self,
         header: &CandidatesHeader,
         threshold: u8,
         tolerance: f64,
+        states: &dyn VertexStates,
         cancel: &(dyn Fn() -> bool + Sync),
     ) -> Result<(SurfaceMesh, DetailReport), SurfaceError> {
         check_threshold(threshold)?;
@@ -576,7 +582,7 @@ impl Gatherer {
             identities: arrived,
             positions,
             support,
-            carried,
+            fan,
             mut faces,
             source_faces,
             collapses,
@@ -634,27 +640,21 @@ impl Gatherer {
             ids,
             support: first(support, &firsts),
         };
-        let carried = Carried {
-            quadric: first(carried.quadric, &firsts),
-            weight: first(carried.weight, &firsts),
-            fan: first(carried.fan, &firsts),
-        };
-        drop((firsts, identities));
+        let fan = first(fan, &firsts);
+        drop(identities);
         let volume =
             work_volume(&h.work_volume, CONTAINMENT_TOLERANCE * h.resolution).map_err(SurfaceError::Input)?;
-        // The reduction takes the joined surface and its state (its vertices' sizes are in the
-        // carried quadrics): it holds them once, not beside copies (pxc-pi5n).
+        // The reduction takes the joined surface: it holds it once, not beside a copy (pxc-pi5n);
+        // its vertices' states (their sizes are in the quadrics) are those at their first places.
         let (out, last) = if mesh.triangles.is_empty() {
             (mesh, DetailReport::default())
         } else {
-            let (out, _, last) =
-                reduce_carried_owned(mesh, carried, None, tolerance, Some(&volume), cancel, false).map_err(
-                    |e| match e {
-                        DecimateError::Cancelled => SurfaceError::Cancelled,
-                        e => SurfaceError::Input(e.to_string()),
-                    },
-                )?;
-            (out, last)
+            reduce_in_parts(mesh, fan, firsts, states, tolerance, Some(&volume), cancel).map_err(
+                |e| match e {
+                    DecimateError::Cancelled => SurfaceError::Cancelled,
+                    e => SurfaceError::Input(e.to_string()),
+                },
+            )?
         };
         let report = DetailReport {
             source_faces,
@@ -663,7 +663,7 @@ impl Gatherer {
             passes: last.passes,
             refused: last.refused,
         };
-        let topology = summary(&out.triangles, &sides_of(&out.triangles, |t| *t))?;
+        let topology = topology(&out.triangles)?;
         let vertex_support: Vec<u8> = out.support.iter().map(|v| (*v).min(255) as u8).collect();
         let face_support = out
             .triangles
@@ -713,8 +713,25 @@ mod tests {
     use crate::select::{select, select_detail};
     use crate::tests::{candidates_with, maps, plane};
     use nalgebra::Vector3;
+    use parallaxcraft_artifact::container::{Container, ReadBudget};
+    use parallaxcraft_artifact::surface::SurfaceError as StoredError;
     use parallaxcraft_fusion::volume::VolumeParams;
     use parallaxcraft_mvs::DepthParams;
+    use parallaxcraft_types::ContentHash;
+
+    /// The states of the reduced pieces, held here.
+    struct States(Vec<Carried>);
+
+    impl VertexStates for States {
+        fn lengths(&self) -> Vec<u32> {
+            self.0.iter().map(|c| c.len() as u32).collect()
+        }
+
+        fn read(&self, part: usize, at: &[u32]) -> Result<Vec<([f64; 10], f64)>, String> {
+            let c = &self.0[part];
+            Ok(at.iter().map(|k| (c.quadric[*k as usize], c.weight[*k as usize])).collect())
+        }
+    }
 
     /// The whole path of the stage on the candidates `c` cut at `most` faces a piece.
     fn in_pieces(
@@ -742,14 +759,17 @@ mod tests {
         let volume =
             work_volume(&h.work_volume, CONTAINMENT_TOLERANCE * h.resolution).map_err(SurfaceError::Input)?;
         let mut gather = Gatherer::default();
+        let mut states = States(Vec::new());
         for (i, own) in pieces.iter().enumerate() {
             let mut select = Selector::new(own, refused[i].clone(), threshold, cuts[i].cell, margin)?;
             for j in &near[i] {
                 select.add(&pieces[*j as usize], &refused[*j as usize]);
             }
-            gather.add(select.finish(tolerance, Some(&volume), h.resolution, root, &|| false)?)?;
+            let reduced = select.finish(tolerance, Some(&volume), h.resolution, root, &|| false)?;
+            states.0.push(reduced.carried.clone());
+            gather.add(reduced)?;
         }
-        let (mesh, report) = gather.finish(h, threshold, tolerance, &|| false)?;
+        let (mesh, report) = gather.finish(h, threshold, tolerance, &states, &|| false)?;
         Ok((mesh, report, pieces.len()))
     }
 
@@ -809,7 +829,8 @@ mod tests {
         let off =
             split.positions.iter().map(|p| n.dot(&(Vector3::from(*p) - q.origin)).abs()).fold(0.0, f64::max);
         assert!(off < 0.5 * voxel, "a vertex {off} off the plane");
-        // The encode that takes the surface gives the bytes of the one that borrows it.
+        // The chunks of the surface taken a layer at a time give the bytes of the encode that
+        // borrows it, and are read back the same a layer at a time.
         let mut coloured = split;
         coloured.colours = Some(coloured.positions.iter().map(|p| [p[0] as u8, 7, 200]).collect());
         coloured.observed = Some((0..coloured.positions.len()).map(|v| v % 3 != 0).collect());
@@ -824,8 +845,23 @@ mod tests {
             images: 3,
             undecodable: 0,
         });
-        let borrowed = coloured.encode().map_err(|e| e.to_string())?;
-        assert!(coloured.into_encoded().map_err(|e| e.to_string())? == borrowed, "another encode");
+        coloured.needs = vec![ContentHash::from_bytes([7; 32]), ContentHash::from_bytes([2; 32])];
+        let bad = |e: &dyn std::fmt::Display| e.to_string();
+        let (name, bytes) = coloured.encode().map_err(|e| bad(&e))?;
+        let (outline, chunks) = coloured.into_chunks().map_err(|e| bad(&e))?;
+        let (references, coder, mut head) = outline.start().map_err(|e| bad(&e))?;
+        head.place(&references).map_err(|e| bad(&e))?;
+        for c in chunks {
+            let c = coder.code(c);
+            let at = head.place(&c).map_err(|e| bad(&e))? as usize;
+            assert!(bytes[at..].starts_with(c.bytes()), "another chunk {}", c.id());
+        }
+        assert_eq!(head.finish().map_err(|e| bad(&e))?.0, name, "another container");
+        let all = ReadBudget::unlimited();
+        let c = Container::parse(&bytes, Some(&name), &all).map_err(|e| bad(&e))?;
+        let layer = |id| Ok::<_, StoredError>(c.chunk(id, &all)?.into_owned());
+        let read = SurfaceMesh::read(c.head(), layer).map_err(|e| bad(&e))?;
+        assert_eq!(read.encode().map_err(|e| bad(&e))?.0, name, "another surface read");
         Ok(())
     }
 }

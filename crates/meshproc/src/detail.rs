@@ -2,7 +2,7 @@
 //! and ordered passes"): the quadric collapse of [`crate::decimate()`] to a tolerance relative to
 //! the local sample size, with no face target. The rules are in the crate document.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rayon::prelude::*;
 
@@ -85,16 +85,17 @@ impl Surface {
         }
     }
 
-    /// [`Self::carried`] made of the mesh and state themselves, not copies beside them.
-    fn carried_owned(mesh: Mesh, carried: Carried) -> Self {
+    /// A surface made of the mesh itself, whose vertices' quadrics and weights stay where they
+    /// are ([`Away`]).
+    fn without_states(mesh: Mesh, fan: Vec<bool>) -> Self {
         let n = mesh.vertex_count() as u32;
         Self {
             pos: mesh.positions,
             ids: mesh.ids,
             support: mesh.support,
-            quadric: carried.quadric.into_iter().map(Quadric::from_terms).collect(),
-            weight: carried.weight,
-            fan: carried.fan,
+            quadric: Vec::new(),
+            weight: Vec::new(),
+            fan,
             faces: mesh.triangles,
             merged: (0..n).collect(),
         }
@@ -169,6 +170,137 @@ impl Carried {
 
     pub fn is_empty(&self) -> bool {
         self.quadric.is_empty()
+    }
+}
+
+/// The quadrics and area weights of the vertices of a surface ([`Carried`]) that its reduction
+/// does not hold but reads as it needs them ([`reduce_in_parts`]): in parts (the reduced pieces of
+/// a large surface), each vertex's at a place counted through the parts in their order.
+pub trait VertexStates: Sync {
+    /// The states in each part.
+    fn lengths(&self) -> Vec<u32>;
+
+    /// The quadric's terms and the area weight at each of the places `at` of the part (ascending,
+    /// counted from its own start), in their order; else why the part cannot be read.
+    fn read(&self, part: usize, at: &[u32]) -> Result<Vec<([f64; 10], f64)>, String>;
+}
+
+/// The faces of the tiles whose vertices' states a reduction in parts holds at once: about a
+/// million vertices (90 MB), and tiles enough ([`TILE_FACES`]) for every core.
+const GROUP_FACES: usize = 1 << 21;
+
+/// The states that a surface leaves in their parts ([`VertexStates`]), and those that the passes
+/// changed.
+pub(crate) struct Away<'a> {
+    source: &'a dyn VertexStates,
+    /// The first place of each part, then the end of the last.
+    starts: Vec<u32>,
+    /// The place of each vertex's state.
+    places: Vec<u32>,
+    changed: HashMap<u32, (Quadric, f64)>,
+    group_faces: usize,
+}
+
+/// The states of the vertices of a group of tiles, by vertex.
+struct GroupStates {
+    vertices: Vec<u32>,
+    states: Vec<(Quadric, f64)>,
+}
+
+impl GroupStates {
+    fn of(&self, v: u32) -> (Quadric, f64) {
+        self.states[self.vertices.partition_point(|g| *g < v)]
+    }
+}
+
+impl<'a> Away<'a> {
+    fn new(
+        source: &'a dyn VertexStates,
+        places: Vec<u32>,
+        group_faces: usize,
+    ) -> Result<Self, DecimateError> {
+        let mut end = 0u32;
+        let mut starts = vec![end];
+        for n in source.lengths() {
+            end = end.checked_add(n).ok_or(MeshError::LengthMismatch)?;
+            starts.push(end);
+        }
+        if places.iter().any(|p| *p >= end) {
+            return Err(MeshError::LengthMismatch.into());
+        }
+        Ok(Self { source, starts, places, changed: HashMap::new(), group_faces })
+    }
+
+    /// The tiles in groups of at most [`Self::group_faces`] faces (one tile at least).
+    fn groups<'t, 'f>(&self, tiles: &'t [&'f [(u32, u32)]]) -> Vec<&'t [&'f [(u32, u32)]]> {
+        let mut out = Vec::new();
+        let (mut first, mut held) = (0, 0);
+        for (i, t) in tiles.iter().enumerate() {
+            if i > first && held + t.len() > self.group_faces {
+                out.push(&tiles[first..i]);
+                (first, held) = (i, 0);
+            }
+            held += t.len();
+        }
+        if first < tiles.len() {
+            out.push(&tiles[first..]);
+        }
+        out
+    }
+
+    /// The states of every vertex of the tiles of a group. The parts are read a few at a time:
+    /// those read at once have at most a quarter as many vertices as a group has faces (one part
+    /// at least), since a read may hold its part several times over (stored, unpacked, filtered).
+    fn read(&self, s: &Surface, tiles: &[&[(u32, u32)]]) -> Result<GroupStates, DecimateError> {
+        let mut vertices: Vec<u32> =
+            tiles.par_iter().flat_map_iter(|t| t.iter().flat_map(|(_, f)| s.faces[*f as usize])).collect();
+        vertices.par_sort_unstable();
+        vertices.dedup();
+        let mut states = vec![(Quadric::default(), 0.0); vertices.len()];
+        // Each state still in its part: its place, and its vertex's in the group.
+        let mut wanted: Vec<(u32, u32)> = Vec::with_capacity(vertices.len());
+        for (k, v) in vertices.iter().enumerate() {
+            match self.changed.get(v) {
+                Some(state) => states[k] = *state,
+                None => wanted.push((self.places[*v as usize], k as u32)),
+            }
+        }
+        wanted.par_sort_unstable();
+        let part_of = |place: u32| self.starts.partition_point(|s| *s <= place) - 1;
+        let parts: Vec<(usize, &[(u32, u32)])> = wanted
+            .chunk_by(|a, b| part_of(a.0) == part_of(b.0))
+            .map(|list| (part_of(list[0].0), list))
+            .collect();
+        let mut rest = parts.as_slice();
+        while !rest.is_empty() {
+            let mut held = 0;
+            let within = |(p, _): &&(usize, &[(u32, u32)])| {
+                held += (self.starts[p + 1] - self.starts[*p]) as usize;
+                held <= self.group_faces / 4
+            };
+            let n = rest.iter().take_while(within).count().max(1);
+            let (now, later) = rest.split_at(n);
+            rest = later;
+            let read: Vec<Vec<([f64; 10], f64)>> = now
+                .par_iter()
+                .map(|(p, list)| {
+                    let at: Vec<u32> = list.iter().map(|(place, _)| place - self.starts[*p]).collect();
+                    let read = self.source.read(*p, &at).map_err(DecimateError::States)?;
+                    if read.len() != at.len() {
+                        return Err(DecimateError::States(format!(
+                            "part {p} gives another number of states"
+                        )));
+                    }
+                    Ok(read)
+                })
+                .collect::<Result<_, _>>()?;
+            for ((_, list), read) in now.iter().zip(read) {
+                for ((_, k), (terms, weight)) in list.iter().zip(read) {
+                    states[*k as usize] = (Quadric::from_terms(terms), weight);
+                }
+            }
+        }
+        Ok(GroupStates { vertices, states })
     }
 }
 
@@ -349,7 +481,7 @@ impl Cut {
 /// What a tile changed.
 #[derive(Default)]
 struct TileResult {
-    /// The new form of each face that the tile holds whole ([`GONE`]: removed).
+    /// The new form of each face that the tile changed ([`GONE`]: removed).
     faces: Vec<(u32, [u32; 3])>,
     /// The vertices that took others in: position, id, support, quadric, area weight.
     vertices: Vec<(u32, [f64; 3], u64, u32, Quadric, f64)>,
@@ -387,6 +519,7 @@ fn run_tile(
     goal: Goal,
     volume: Option<&ConvexVolume>,
     frozen: Option<&[bool]>,
+    away: Option<&GroupStates>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<TileResult, DecimateError> {
     let (lo, hi) = (lo.map(|v| v + margin), hi.map(|v| v - margin));
@@ -446,10 +579,11 @@ fn run_tile(
         support: global.iter().map(|v| s.support[pick(v)]).collect(),
         triangles,
     };
-    let planes = (
-        global.iter().map(|v| s.quadric[pick(v)]).collect(),
-        global.iter().map(|v| s.weight[pick(v)]).collect(),
-    );
+    let own = |v: u32| match away {
+        Some(a) => a.of(v),
+        None => (s.quadric[v as usize], s.weight[v as usize]),
+    };
+    let planes: (Vec<Quadric>, Vec<f64>) = global.iter().map(|v| own(*v)).unzip();
     let parts = part.len() as u32;
     let mut state = State::with(&mesh, (part, parts), planes, locked, volume, true);
     state.detail = Some(Detail { limit, normalised, lo, hi });
@@ -457,15 +591,16 @@ fn run_tile(
     ordered_scans(&mut state, &mut report, keep, 1, cancelled)?;
     for (i, (_, f)) in faces.iter().enumerate().filter(|(i, _)| whole[*i]) {
         let t = if state.face_alive[i] { state.faces[i].map(|v| global[v as usize]) } else { GONE };
-        result.faces.push((*f, t));
+        if t != s.faces[*f as usize] {
+            result.faces.push((*f, t));
+        }
     }
     for (v, g) in global.iter().enumerate() {
         let i = *g as usize;
         let same = state.pos[v] == s.pos[i]
             && state.ids[v] == s.ids[i]
             && state.support[v] == s.support[i]
-            && state.quadric[v] == s.quadric[i]
-            && state.weight[v] == s.weight[i];
+            && (state.quadric[v], state.weight[v]) == own(*g);
         if !state.alive[v] {
             result.merged.push((*g, global[state.merged[v] as usize]));
         }
@@ -518,29 +653,51 @@ pub fn reduce_carried(
     reduce_in(mesh, size, carried, region, tolerance, volume, cancelled, TILE_FACES)
 }
 
-/// [`reduce_carried`] of a mesh whose vertices carry their state, taking both: the reduction's
-/// surface is made of them, not of copies held beside them, and gives the result's fields as
-/// they are made. The state of the result's vertices only when `keep` (pxc-pi5n: the gather of
-/// a large surface held its source, the reduction and the result at once). The same result.
-pub fn reduce_carried_owned(
+/// [`reduce_carried`] of a mesh it takes, whose vertices' quadrics and weights (most of a
+/// reduction's bytes a vertex) stay in their parts: `places` says where each vertex's are in
+/// `states`, `fan` whether separate fans meet at it. Each pass reads the states of one group of
+/// its tiles at a time and holds only those that the passes changed (pxc-vy2k: the gather of a
+/// large surface in pieces). The same surface and report; its vertices' states are not given.
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_in_parts(
     mesh: Mesh,
-    carried: Carried,
-    region: Option<&Region<'_>>,
+    fan: Vec<bool>,
+    places: Vec<u32>,
+    states: &dyn VertexStates,
     tolerance: f64,
     volume: Option<&ConvexVolume>,
     cancelled: &(dyn Fn() -> bool + Sync),
-    keep: bool,
-) -> Result<(Mesh, Option<Carried>, DetailReport), DecimateError> {
-    check_inputs(&mesh, Some(&carried), region, tolerance)?;
+) -> Result<(Mesh, DetailReport), DecimateError> {
+    let cut = (TILE_FACES, GROUP_FACES);
+    reduce_in_groups(mesh, fan, places, states, tolerance, volume, cancelled, cut)
+}
+
+/// [`reduce_in_parts`] with its tiles and the groups of them of at most so many faces.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reduce_in_groups(
+    mesh: Mesh,
+    fan: Vec<bool>,
+    places: Vec<u32>,
+    states: &dyn VertexStates,
+    tolerance: f64,
+    volume: Option<&ConvexVolume>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    (tile_faces, group_faces): (usize, usize),
+) -> Result<(Mesh, DetailReport), DecimateError> {
+    check_inputs(&mesh, None, None, tolerance)?;
+    if fan.len() != mesh.vertex_count() || places.len() != mesh.vertex_count() {
+        return Err(MeshError::LengthMismatch.into());
+    }
     let mut report = DetailReport {
         source_faces: mesh.face_count() as u64,
         faces: mesh.face_count() as u64,
         ..DetailReport::default()
     };
-    let mut s = Surface::carried_owned(mesh, carried);
-    passes(&mut s, region, tolerance, volume, cancelled, TILE_FACES, &mut report)?;
-    let (mesh, carried) = compact_owned(s, keep);
-    Ok((mesh, carried, report))
+    let mut away = Away::new(states, places, group_faces)?;
+    let mut s = Surface::without_states(mesh, fan);
+    passes(&mut s, None, Some(&mut away), tolerance, volume, cancelled, tile_faces, &mut report)?;
+    drop(away);
+    Ok((compact_owned(s), report))
 }
 
 /// The checks of a reduction's inputs but the sizes: lengths, indices and the tolerance.
@@ -571,10 +728,13 @@ fn check_inputs(
     Ok(())
 }
 
-/// The passes of a reduction over `s` ([`PASS_SPLITS`]), in `report`.
+/// The passes of a reduction over `s` ([`PASS_SPLITS`]), in `report`; the states of its vertices
+/// are its own, or `away`.
+#[allow(clippy::too_many_arguments)]
 fn passes(
     s: &mut Surface,
     region: Option<&Region<'_>>,
+    mut away: Option<&mut Away<'_>>,
     tolerance: f64,
     volume: Option<&ConvexVolume>,
     cancelled: &(dyn Fn() -> bool + Sync),
@@ -597,6 +757,7 @@ fn passes(
             tile_faces,
             margin,
             region,
+            away.as_deref_mut(),
             Goal::Tolerance(tolerance * tolerance),
             volume,
             cancelled,
@@ -621,7 +782,7 @@ pub(crate) fn reduce_with(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reduce_in(
+pub(crate) fn reduce_in(
     mesh: &Mesh,
     size: &[f64],
     carried: Option<&Carried>,
@@ -648,7 +809,7 @@ fn reduce_in(
         Some(c) => Surface::carried(mesh, c),
         None => Surface::new(mesh, size),
     };
-    passes(&mut s, region, tolerance, volume, cancelled, tile_faces, &mut report)?;
+    passes(&mut s, region, None, tolerance, volume, cancelled, tile_faces, &mut report)?;
     let (mesh, carried) = compact(&s);
     Ok((mesh, carried, report))
 }
@@ -660,26 +821,27 @@ pub(crate) struct PassDone {
     pub(crate) removed: u64,
     pub(crate) collapses: u64,
     pub(crate) refused: BTreeMap<Refusal, u64>,
-    /// The faces that a tile held whole, ascending.
-    pub(crate) whole: Vec<u32>,
 }
 
 impl PassDone {
     fn new(tiles: u64) -> Self {
-        Self { tiles, removed: 0, collapses: 0, refused: BTreeMap::new(), whole: Vec::new() }
+        Self { tiles, removed: 0, collapses: 0, refused: BTreeMap::new() }
     }
 
-    /// Writes what a tile changed into the surface.
-    fn write_back(&mut self, s: &mut Surface, t: TileResult) {
+    /// Writes what a tile changed into the surface, or its states where they are `away`.
+    fn write_back(&mut self, s: &mut Surface, mut away: Option<&mut Away<'_>>, t: TileResult) {
         for (f, new) in t.faces {
             self.removed += u64::from(new == GONE);
-            self.whole.push(f);
             s.faces[f as usize] = new;
         }
         for (v, pos, id, support, quadric, weight) in t.vertices {
-            let v = v as usize;
-            (s.pos[v], s.ids[v], s.support[v], s.quadric[v], s.weight[v]) =
-                (pos, id, support, quadric, weight);
+            let i = v as usize;
+            (s.pos[i], s.ids[i], s.support[i]) = (pos, id, support);
+            if let Some(a) = away.as_deref_mut() {
+                a.changed.insert(v, (quadric, weight));
+            } else {
+                (s.quadric[i], s.weight[i]) = (quadric, weight);
+            }
         }
         for (b, a) in t.merged {
             s.merged[b as usize] = a;
@@ -693,7 +855,8 @@ impl PassDone {
 
 /// One pass of tiles over the surface: space cut at `share` of the faces below each split into
 /// tiles of at most `tile_faces`, each reduced to `goal` in parallel, and their changes written
-/// back. Only the part of a tile inside `region` changes.
+/// back. Only the part of a tile inside `region` changes. States that are `away` are read for one
+/// group of tiles at a time; every tile sees the surface as it was before the pass either way.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tile_pass(
     s: &mut Surface,
@@ -701,6 +864,7 @@ pub(crate) fn tile_pass(
     tile_faces: usize,
     margin: f64,
     region: Option<&Region<'_>>,
+    mut away: Option<&mut Away<'_>>,
     goal: Goal,
     volume: Option<&ConvexVolume>,
     cancelled: &(dyn Fn() -> bool + Sync),
@@ -711,28 +875,37 @@ pub(crate) fn tile_pass(
     let frozen = region.map(|r| r.frozen);
     let pass = Pass::new(s, share, tile_faces, margin);
     let surface = &*s;
-    let results: Vec<TileResult> = pass
-        .tiles()
-        .par_iter()
-        .map(|faces| {
-            let (mut lo, mut hi) = pass.boxes[faces[0].0 as usize];
-            // A piece changes only its region: the tile's box within it.
-            if let Some(r) = region {
-                lo = [0, 1, 2].map(|k| lo[k].max(r.lo[k]));
-                hi = [0, 1, 2].map(|k| hi[k].min(r.hi[k]));
-                if (0..3).any(|k| lo[k] >= hi[k]) {
-                    return Ok(TileResult::default());
-                }
+    let run = |faces: &[(u32, u32)], states: Option<&GroupStates>| {
+        let (mut lo, mut hi) = pass.boxes[faces[0].0 as usize];
+        // A piece changes only its region: the tile's box within it.
+        if let Some(r) = region {
+            lo = [0, 1, 2].map(|k| lo[k].max(r.lo[k]));
+            hi = [0, 1, 2].map(|k| hi[k].min(r.hi[k]));
+            if (0..3).any(|k| lo[k] >= hi[k]) {
+                return Ok(TileResult::default());
             }
-            run_tile(surface, faces, (lo, hi), margin, goal, volume, frozen, &|| cancelled())
-        })
-        .collect::<Result<_, _>>()?;
+        }
+        run_tile(surface, faces, (lo, hi), margin, goal, volume, frozen, states, &|| cancelled())
+    };
+    let tiles = pass.tiles();
+    let reduced = |group: &[&[(u32, u32)]], states: Option<&GroupStates>| {
+        group.par_iter().map(|t| run(t, states)).collect::<Result<Vec<_>, DecimateError>>()
+    };
+    let mut results = Vec::new();
+    if let Some(away) = away.as_deref() {
+        for group in away.groups(&tiles) {
+            let states = away.read(surface, group)?;
+            results.extend(reduced(group, Some(&states))?);
+        }
+    } else {
+        results = reduced(&tiles, None)?;
+    }
+    drop(tiles);
     let mut done = PassDone::new(pass.count());
     drop(pass);
     for t in results {
-        done.write_back(s, t);
+        done.write_back(s, away.as_deref_mut(), t);
     }
-    done.whole.par_sort_unstable();
     Ok(done)
 }
 
@@ -803,9 +976,10 @@ pub(crate) fn quota_pass(
                     Goal::Quota { faces: goal, limit },
                     volume,
                     None,
+                    None,
                     &|| cancelled(),
                 )?;
-                done.write_back(s, r);
+                done.write_back(s, None, r);
             }
             carry = aim - (done.removed - before) as i64;
         }
@@ -820,15 +994,14 @@ pub(crate) fn quota_pass(
             .map(|faces| {
                 let t = faces[0].0 as usize;
                 let goal = Goal::Quota { faces: quotas[t], limit };
-                run_tile(surface, faces, pass.boxes[t], margin, goal, volume, None, &|| cancelled())
+                run_tile(surface, faces, pass.boxes[t], margin, goal, volume, None, None, &|| cancelled())
             })
             .collect::<Result<_, _>>()?;
         drop(pass);
         for t in results {
-            done.write_back(s, t);
+            done.write_back(s, None, t);
         }
     }
-    done.whole.par_sort_unstable();
     Ok((done, limit == f64::INFINITY))
 }
 
@@ -984,17 +1157,11 @@ fn compact(s: &Surface) -> (Mesh, Carried) {
     (mesh, carried)
 }
 
-/// [`compact`] of a surface it takes: each field of the result made as the surface's field goes;
-/// the state of the vertices only when `keep`, else let go first.
-fn compact_owned(s: Surface, keep: bool) -> (Mesh, Option<Carried>) {
+/// The mesh of [`compact`] from a surface it takes: each field of the result made as the surface's
+/// field goes, the state of the vertices let go first.
+fn compact_owned(s: Surface) -> Mesh {
     let Surface { pos, ids, support, quadric, weight, fan, faces, merged } = s;
-    drop(merged);
-    let state = if keep {
-        Some((quadric, weight, fan))
-    } else {
-        drop((quadric, weight, fan));
-        None
-    };
+    drop((merged, quadric, weight, fan));
     let mut used = vec![false; pos.len()];
     for v in faces.iter().filter(|t| **t != GONE).flatten() {
         used[*v as usize] = true;
@@ -1011,16 +1178,5 @@ fn compact_owned(s: Surface, keep: bool) -> (Mesh, Option<Carried>) {
     }
     let triangles = faces.iter().filter(|t| **t != GONE).map(|t| t.map(|v| place[v as usize])).collect();
     drop((faces, place));
-    let mesh = Mesh {
-        positions: pick(pos, &order),
-        triangles,
-        ids: pick(ids, &order),
-        support: pick(support, &order),
-    };
-    let carried = state.map(|(quadric, weight, fan)| Carried {
-        quadric: order.iter().map(|v| quadric[*v as usize].terms()).collect(),
-        weight: pick(weight, &order),
-        fan: pick(fan, &order),
-    });
-    (mesh, carried)
+    Mesh { positions: pick(pos, &order), triangles, ids: pick(ids, &order), support: pick(support, &order) }
 }

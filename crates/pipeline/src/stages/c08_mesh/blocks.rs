@@ -180,6 +180,23 @@ const SOLVE_GPU_BASE: u64 = 1 << 30;
 /// A leaf of the solve block's tree on the GPU variant: the tree, its cuts packed in chunks, and
 /// the solved field read back from the device.
 const SOLVE_GPU_BYTES_PER_LEAF: u64 = 160;
+/// The version of `c08.solve`: 13 since its speed is measured per unit of its work
+/// ([`solve_ms`]), not per task: the times of the versions before it are in another unit.
+const SOLVE_KIND_VERSION: u32 = 13;
+/// The time of a solve block in ms ([`solve_ms`]): for a GiB of its maps' memory on each variant
+/// (the reads and their packing or pyramid), and for a million leaves of the estimate: on the GPU
+/// variant whole (the tree, the packing, the device and the field), on the CPU variant as CPU
+/// time that its slots share (the votes and the solve).
+/// Measured (pxc-j4u1, RTX 4090 and 32 threads, gopro-415 at a 16 GiB node, 12 blocks replayed in
+/// pairs): 12.2 GiB of maps and 0.2 M leaves 22.0 s on the GPU and 23.4 s on the CPU; 3.3 GiB and
+/// no leaf 6.0 and 3.8 s; 8.3 GiB and 10 M leaves 29.1 s and 1,490 CPU s; 1.9 GiB and 2.6 M leaves
+/// 10.8 s and 250 CPU s. The host was full (the CPU variant got 2-8 of its 5-23 slots), so its CPU
+/// time of a leaf counts here, not its wall: 84-140 s a million beside the GPU variant's, rounded
+/// up for the slots that wait.
+const SOLVE_GPU_MS_PER_MAPS_GIB: f64 = 1800.0;
+const SOLVE_CPU_MS_PER_MAPS_GIB: f64 = 1600.0;
+const SOLVE_GPU_MS_PER_MLEAF: f64 = 1800.0;
+const SOLVE_CPU_MS_PER_MLEAF: f64 = 150_000.0;
 /// A mesh task's own base: small blocks of the checker board (a few leaves) peaked 0.14 GiB
 /// task-own, which the per-leaf term does not reach (pxc-wnda).
 const MESH_BASE: u64 = 160 << 20;
@@ -617,9 +634,25 @@ fn frame_depth(op: &OctreeParams) -> u32 {
     op.max_depth.min(tree::COORD_BITS)
 }
 
+/// About the time in ms of a solve block on the GPU variant or on the CPU variant with its slots,
+/// on a development node with nothing else to do: from the memory of its maps (what its
+/// declaration holds beside its leaves) and the leaves of its estimate. The two are not in
+/// proportion: gopro-415's 11 GiB blocks have 0.01 to 2.4 M leaves.
+fn solve_ms(params: &BTreeMap<String, String>, on_gpu: bool) -> Option<f64> {
+    let leaves = declared(params, PARAM_ESTIMATE)?;
+    let maps = declared(params, PARAM_MEMORY)?.saturating_sub(SOLVE_BYTES_PER_LEAF * leaves);
+    let (maps, leaves) = (maps as f64 / f64::from(1u32 << 30), leaves as f64 / 1e6);
+    Some(if on_gpu {
+        SOLVE_GPU_MS_PER_MAPS_GIB * maps + SOLVE_GPU_MS_PER_MLEAF * leaves
+    } else {
+        let slots = f64::from(slots_param(params)?);
+        SOLVE_CPU_MS_PER_MAPS_GIB * maps + SOLVE_CPU_MS_PER_MLEAF * leaves / slots
+    })
+}
+
 impl TaskKind for SolveTask {
     fn info(&self) -> KindInfo {
-        kind_info("c08.solve")
+        KindInfo { version: SOLVE_KIND_VERSION, ..kind_info("c08.solve") }
     }
 
     fn method(&self, settings: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -667,6 +700,25 @@ impl TaskKind for SolveTask {
 
     fn gpu_slots(&self, _items: &[String], params: &BTreeMap<String, String>) -> Option<u32> {
         params.get(PARAM_GPU_SLOTS)?.parse().ok().filter(|n| *n > 0)
+    }
+
+    /// The time of its model ([`solve_ms`]), one unit for each variant.
+    fn work(&self, _items: &[String], params: &BTreeMap<String, String>, on_gpu: bool) -> Option<u64> {
+        solve_ms(params, on_gpu).map(|ms| (ms.round() as u64).max(1))
+    }
+
+    /// By block ([`solve_ms`]): one of many maps and few leaves reads and packs them for most of
+    /// its time, on the CPU as fast as on the GPU (measured 0.6-1.1 times its time), so it need
+    /// not wait for a busy device; a leaf's votes and solve take the CPU about 100 CPU s a
+    /// million (measured on a full host 2.7 times the GPU's time for 0.9 M leaves on 11 slots,
+    /// which declares 1.9, and 6-31 times for the blocks of more leaves a slot, which declare
+    /// more than the speed rule takes, `parallaxcraft_jobs::CPU_STANDS_IN_MILLI`). Of gopro-415's
+    /// 182 blocks at a 16 GiB node, the 81 that it takes hold 40 % of the solves' time on the
+    /// device; over all of them the GPU model explains 82 % of the variance of the recorded times
+    /// (pxc-j4u1). `phone-28` fits the node whole: its one `c08.octree` task, 16.4 s on the GPU and
+    /// 257 s on the CPU (226 s of them the solve of the leaves), declares none.
+    fn cpu_per_gpu(&self, _items: &[String], params: &BTreeMap<String, String>) -> Option<f64> {
+        Some(solve_ms(params, false)? / solve_ms(params, true)?)
     }
 
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
@@ -1369,6 +1421,30 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    /// A solve block offers its CPU variant for a busy GPU only where the maps are its work
+    /// (pxc-j4u1): with one ratio for the kind, the block of 10 M leaves of gopro-415 would run
+    /// 186 s on the CPU, not 29 s on the GPU, or the block of 396 maps would wait for the device
+    /// that it hardly needs. The blocks as measured.
+    #[test]
+    fn a_solve_block_stands_in_on_the_cpu_only_where_its_maps_are_the_work() {
+        let block = |maps_gib: f64, leaves: u64, slots: u32| -> BTreeMap<String, String> {
+            let memory = (maps_gib * GIB as f64) as u64 + SOLVE_BYTES_PER_LEAF * leaves;
+            [(PARAM_MEMORY, memory), (PARAM_ESTIMATE, leaves), (PARAM_SLOTS, u64::from(slots))]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into()
+        };
+        let ratio = |p: &BTreeMap<String, String>| SOLVE.cpu_per_gpu(&[], p);
+        let maps = block(12.2, 208_193, 24);
+        assert!((0.6..1.3).contains(&ratio(&maps).unwrap()), "{:?}", ratio(&maps));
+        let leafy = [(8.3, 9_990_000, 23), (5.3, 5_490_000, 14), (1.9, 2_590_000, 5), (0.8, 410_000, 1)];
+        for (gib, leaves, slots) in leafy {
+            let r = ratio(&block(gib, leaves, slots)).unwrap();
+            assert!(r > 2.2, "{leaves} leaves: {r}, past what the speed rule takes");
+        }
+        // With no estimate (not from the plan) it is measured per task, with no ratio.
+        assert_eq!((SOLVE.work(&[], &BTreeMap::new(), true), ratio(&BTreeMap::new())), (None, None));
+    }
 
     /// The slots of a round's tasks follow their share of the node (pxc-4v44): tasks that the
     /// memory holds side by side never ask more slots together than the node has (with every

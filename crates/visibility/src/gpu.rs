@@ -4,21 +4,23 @@
 //! [`SurfaceIndex::confirm_segment`], [`SurfaceIndex::confirm_first`] and
 //! [`SurfaceIndex::confirm_front`].
 
+use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use nalgebra::{Matrix3, Rotation3, Vector3};
 use parallaxcraft_gpu::check::{KernelCheck, Output, Run, Tolerance, Values};
-use parallaxcraft_gpu::runner::{Buffer, PassStats, Runner};
+use parallaxcraft_gpu::runner::{Buffer, PassChain, PassStats, Runner};
 use parallaxcraft_gpu::{
     ExecutionProfile, GpuError, KernelEntry, KernelId, KernelVariant, NumericClass, RegistryError,
     ResourceRequest,
 };
 
 use crate::rays::{
-    Beam, Extra, FIRST_LIST, FIRST_WORDS, FRONT_LIST, Facing, FirstAnswer, FrontAnswer, KERNEL_ID,
-    KERNEL_VERSION, Layout, OrientedBox, Ray, RayService, Segment, SegmentAnswer, Target, encode_beam,
-    encode_ray, encode_segment, first_answer, front_answer, origin_words, segment_answer, shared_origin,
+    Beam, CORNER_BYTES, Extra, FIRST_LIST, FIRST_WORDS, FRONT_LIST, Facing, FirstAnswer, FrontAnswer,
+    KERNEL_ID, KERNEL_VERSION, Layout, NODE_BYTES, OrientedBox, Ray, RayService, SLOT_BYTES, Segment,
+    SegmentAnswer, Target, encode_beam, encode_ray, encode_segment, first_answer, front_answer, origin_words,
+    segment_answer, shared_origin,
 };
 use crate::{Seen, SurfaceIndex};
 
@@ -78,9 +80,7 @@ fn add_loop(sum: &mut Option<PassStats>, s: PassStats) {
 }
 
 /// The index of the ray queries on the device of one runner: its layout and the buffers of its
-/// parts. It holds no runner, so a runner process can keep it between the attempts that read the
-/// same index (plans/fv/platform.md §3.6 "Warm runners"; C10's colour tasks, pxc-lvzp): its
-/// buffers are read only, and the runner it was made on is the one to query it with.
+/// parts. Its buffers are read only, and the runner it was made on is the one to query it with.
 #[derive(Debug)]
 pub struct DeviceIndex {
     layout: Layout,
@@ -116,6 +116,13 @@ impl DeviceIndex {
             })
             .collect::<Result<Vec<_>, GpuError>>()?;
         Ok(Self { layout, parts })
+    }
+
+    /// The device bytes of an index of so many vertices and faces, at least (a vertex at the
+    /// border of two parts is in both); its layout takes as many on the host while it is made,
+    /// and its largest array once more.
+    pub fn memory(vertices: u64, faces: u64) -> u64 {
+        SurfaceIndex::node_count(faces) * NODE_BYTES + faces * SLOT_BYTES + vertices * CORNER_BYTES
     }
 
     /// The device bytes of its parts.
@@ -269,7 +276,7 @@ impl<'a> GpuRays<'a> {
                 },
             )?;
             let out = self.answer_buffer(entry, chunk.len())?;
-            if let Some(s) = self.walk(entry, chunk.len(), &q, &out, origin, extra, 0.0)? {
+            if let Some(s) = self.walk(None, entry, chunk.len(), &q, &out, origin, extra, 0.0)? {
                 add_loop(&mut stats, s);
             }
             runner.download_with(&out, |bytes| {
@@ -302,10 +309,11 @@ impl<'a> GpuRays<'a> {
     /// `q` (eight words each, or four from the origin words `origin`), their answers into `out`
     /// ([`answer_words`] each), the directions in error by `dir_err` beyond the host's rounding
     /// (rays.rs "A direction made on the device"). At most [`GpuRays::chunk_len`] queries. The
-    /// pass loops' sum, `None` when no pass ran.
+    /// pass loops' sum, `None` when no pass ran or they are `chain`'s, submitted and not waited for.
     #[allow(clippy::too_many_arguments)]
     fn walk(
         &self,
+        mut chain: Option<&mut PassChain<'_>>,
         entry: &str,
         count: usize,
         q: &Buffer,
@@ -348,42 +356,42 @@ impl<'a> GpuRays<'a> {
                 })
             })?;
             let flags = if k == 0 { FIRST } else { 0 } | if k == last { LAST } else { 0 };
-            let s = runner.run_passes(
-                count as u64,
-                pass_queries,
-                self.cancel,
-                |encoder, range| {
-                    if k == 0 && range.start == 0 {
-                        // A pooled buffer holds old answers: an answer never written reads 0.
-                        encoder.clear_buffer(out.wgpu(), 0, None);
-                    }
-                    let count = (range.end - range.start) as u32;
-                    let mut words = vec![
-                        count,
-                        range.start as u32,
-                        self.index.layout.radius.to_bits(),
-                        extra.abs_term.to_bits(),
-                    ];
-                    words.extend(extra.vol.iter().flatten().map(|v| v.to_bits()));
-                    words.extend([extra.merge.to_bits(), u32::from(extra.any_facing), flags, stride as u32]);
-                    words.extend(origin.unwrap_or_default());
-                    words.push(u32::from(origin.is_some()));
-                    words.extend([dir_err.to_bits(), 0, 0, 0]);
-                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-                    // Written on the queue before this pass's commands, after the earlier passes.
-                    runner.queue().write_buffer(params.wgpu(), 0, &bytes);
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some(KERNEL_ID),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&pipeline);
-                    pass.set_bind_group(0, &bind, &[]);
-                    pass.dispatch_workgroups(u64::from(count).div_ceil(GROUP) as u32, 1, 1);
-                    Ok(())
-                },
-                |_, _| {},
-            )?;
-            add_loop(&mut stats, s);
+            let record = |encoder: &mut wgpu::CommandEncoder, range: Range<u64>| {
+                if k == 0 && range.start == 0 {
+                    // A pooled buffer holds old answers: an answer never written reads 0.
+                    encoder.clear_buffer(out.wgpu(), 0, None);
+                }
+                let count = (range.end - range.start) as u32;
+                let mut words = vec![
+                    count,
+                    range.start as u32,
+                    self.index.layout.radius.to_bits(),
+                    extra.abs_term.to_bits(),
+                ];
+                words.extend(extra.vol.iter().flatten().map(|v| v.to_bits()));
+                words.extend([extra.merge.to_bits(), u32::from(extra.any_facing), flags, stride as u32]);
+                words.extend(origin.unwrap_or_default());
+                words.push(u32::from(origin.is_some()));
+                words.extend([dir_err.to_bits(), 0, 0, 0]);
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                // Written on the queue before this pass's commands, after the earlier passes.
+                runner.queue().write_buffer(params.wgpu(), 0, &bytes);
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(KERNEL_ID),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.dispatch_workgroups(u64::from(count).div_ceil(GROUP) as u32, 1, 1);
+                Ok(())
+            };
+            match chain.as_deref_mut() {
+                Some(chain) => chain.run_passes(count as u64, pass_queries, self.cancel, record)?,
+                None => {
+                    let s = runner.run_passes(count as u64, pass_queries, self.cancel, record, |_, _| {})?;
+                    add_loop(&mut stats, s);
+                }
+            }
         }
         Ok(stats)
     }
@@ -460,33 +468,37 @@ impl GpuRays<'_> {
     }
 
     /// The answers of `count` segment queries whose words ([`GpuRays::segment_words`]) are in
-    /// `queries`: a buffer of two words a query, on the device.
+    /// `queries`: a buffer of two words a query, on the device once the passes submitted on `chain`
+    /// have run.
     pub fn segments_on_device(
         &self,
+        chain: &mut PassChain<'_>,
         count: usize,
         queries: &Buffer,
-    ) -> Result<(Buffer, Option<PassStats>), GpuError> {
+    ) -> Result<Buffer, GpuError> {
         let out = self.answer_buffer("segment", count)?;
-        let stats = self.walk("segment", count, queries, &out, None, &Extra::default(), 0.0)?;
-        Ok((out, stats))
+        self.walk(Some(chain), "segment", count, queries, &out, None, &Extra::default(), 0.0)?;
+        Ok(out)
     }
 
     /// The answers of `count` first-hit queries from the origin words `origin` whose directions
     /// and range ends are in `beams` (four words a query: the direction, then the end of the
     /// range; a range end not above zero makes the query close), each direction within
     /// `dir_err` per component of the CPU's beyond the host's rounding (rays.rs "A direction
-    /// made on the device"): a buffer of [`FIRST_WORDS`] words a query, on the device.
+    /// made on the device"): a buffer of [`FIRST_WORDS`] words a query, on the device once the
+    /// passes submitted on `chain` have run.
     pub fn first_hits_on_device(
         &self,
+        chain: &mut PassChain<'_>,
         count: usize,
         origin: [f32; 3],
         beams: &Buffer,
         dir_err: f32,
-    ) -> Result<(Buffer, Option<PassStats>), GpuError> {
+    ) -> Result<Buffer, GpuError> {
         let out = self.answer_buffer("first_hit", count)?;
         let o = Some(origin.map(f32::to_bits));
-        let stats = self.walk("first_hit", count, beams, &out, o, &Extra::default(), dir_err)?;
-        Ok((out, stats))
+        self.walk(Some(chain), "first_hit", count, beams, &out, o, &Extra::default(), dir_err)?;
+        Ok(out)
     }
 
     /// Adds `queries` asked, `close` of them decided on the CPU, and the pass loops `stats` to the
@@ -729,7 +741,14 @@ impl Mesh {
 }
 
 fn empty() -> SurfaceIndex {
-    SurfaceIndex { vertices: Vec::new(), triangles: Vec::new(), nodes: Vec::new(), order: Vec::new() }
+    SurfaceIndex {
+        vertices: Vec::new(),
+        triangles: Vec::new(),
+        nodes: Vec::new(),
+        order: Vec::new(),
+        centre: Vector3::zeros(),
+        scale: 0.0,
+    }
 }
 
 fn rays_to(centres: &[Vector3<f64>], points: &[Vector3<f64>], t_max: f64) -> Vec<Ray> {

@@ -19,6 +19,7 @@ use parallaxcraft_types::ContentHash;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use super::parts::SurfaceSize;
 use super::{
     DECODE_LIMITS, MAX_PHOTO_BYTES, MEMORY_BASE, PARAM_MEMORY, PARAM_WINDOW, PARAM_WINDOW_PHOTOS,
     PHOTO_PER_PIXEL, WINDOW_PHOTOS, declared_memory, index_param, kind_info, load, read_cameras,
@@ -91,10 +92,11 @@ pub(super) fn focus_task(
     scene_inputs: Vec<ContentHash>,
     blurs: Vec<ContentHash>,
     shared: &BTreeMap<String, String>,
-    scene: u64,
+    surface: SurfaceSize,
 ) -> PlannedTask {
     let mut params = shared.clone();
-    let memory = MEMORY_BASE + scene + blurs.len() as u64 * u64::from(WINDOW_PHOTOS) * FOCUS_PER_PHOTO;
+    let photos = blurs.len() as u64 * u64::from(WINDOW_PHOTOS);
+    let memory = MEMORY_BASE + surface.with(photos * FOCUS_PER_PHOTO);
     params.insert(PARAM_MEMORY.to_string(), memory.to_string());
     let mut inputs = scene_inputs;
     inputs.extend(blurs);
@@ -177,7 +179,7 @@ impl TaskKind for FocusTask {
             let b: Blurs = get_json(store, name, BLUR_KIND)?;
             cells.extend(b.photos);
         }
-        let l = tracing::info_span!("load").in_scope(|| load(env, input))?;
+        let l = tracing::info_span!("load").in_scope(|| load(env, input, None))?;
         let scene = l.scene(input)?;
         env.check_cancel()?;
         let per_photo: Vec<(u64, Vec<(f64, f64)>)> = tracing::info_span!("depths").in_scope(|| {

@@ -7,8 +7,8 @@ use parallaxcraft_ba::analysis::{
 };
 use parallaxcraft_ba::lm::{Unknown, jacobian, jacobian_with, residuals, solve, solve_segment};
 use parallaxcraft_ba::{
-    CameraBlock, ComponentGauge, Forcing, InnerReport, Loss, LossKind, Observation, PcgOptions, Problem,
-    Progress, ReducedMethod, SensorBlock, SolveOptions, StopReason,
+    CameraBlock, CameraGraph, ComponentGauge, Forcing, InnerReport, Loss, LossKind, Observation, PcgOptions,
+    Problem, Progress, ReducedMethod, SensorBlock, SolveOptions, StopReason,
 };
 use parallaxcraft_camera::{Camera, CameraModel, Projection};
 use parallaxcraft_geometry::sample::Sampler;
@@ -597,7 +597,11 @@ fn inexact_equals_direct_on_small_problems() {
             let r = solve(&mut ours, &options).unwrap_or_else(|e| unreachable_report(&e.to_string()));
             assert_eq!(r.stop, StopReason::Converged, "{name} {forcing:?}: {r:?}");
             assert_eq!(r.reduced, ReducedMethod::MatrixFree);
-            assert!(r.inner.solves >= r.accepted && r.inner.iterations > 0, "{name}: {:?}", r.inner);
+            assert!(
+                r.inner.solves >= r.accepted && r.inner.iterations > 0 && r.inner.limited == 0,
+                "{name}: {:?}",
+                r.inner
+            );
             let rel = (r.final_cost - rd.final_cost).abs() / rd.final_cost;
             assert!(
                 rel < 1e-6,
@@ -1056,8 +1060,8 @@ fn uncertainty_ratio_follows_the_ray_geometry() {
 }
 
 /// pxc-773z (plans/fv/sparse.md §5.6 "The large problem"; M2-09): the matrix-free rank check
-/// establishes what the factorisation test establishes on small full-rank problems, with a
-/// ratio that bounds the dense one from below, and never establishes a system with a null
+/// establishes what the factorisation test establishes on small full-rank problems, with an
+/// estimate of the dense ratio from above, and never establishes a system with a null
 /// direction: two blocks with nothing between them (seven degrees), and free principal-point
 /// offsets of every camera with the sensor's cx and cy free (two degrees among cameras and
 /// sensor). The null direction orthogonal to a fixed start vector is the spectrum module's test.
@@ -1087,10 +1091,7 @@ fn rank_estimate_finds_hidden_null_direction() {
             "{b:?}"
         );
         let dense = dense_ratio(&problem);
-        assert!(
-            b.system_ratio <= dense * (1.0 + 1e-9) && b.system_ratio >= free.system_rank,
-            "{b:?} {dense:e}"
-        );
+        assert!(b.system_ratio >= dense * (1.0 - 1e-9) && b.system_ratio <= 1.5 * dense, "{b:?} {dense:e}");
     }
     let (b, _) = scene(&spec(6));
     let split = merged(&p, &b);
@@ -1344,11 +1345,12 @@ fn nadir_block(path: &[Vector3<f64>], per_camera: usize, free: Vec<FrameTerm>, s
 /// loop and a block of strips (`PXC_BA_BLOCK`, strips x images, default 6x100). It prints, for
 /// each, the solve's end, its steps, its inner solves and their iterations (Schur products),
 /// its time and the peak memory of the solve; it checks, at the end, that a matrix-free solve
-/// that shows convergence is at the factored minimum and one at its step limit near it, that the
-/// observability test by solves holds what the factored one holds, and that a matrix-free solve
-/// of the loop cut after an inner solve resumes to the same bits, and prints both rank checks of
-/// the corridor and the loop. `PXC_BA_CASES`, `PXC_BA_METHODS`, `PXC_BA_STEPS` and
-/// `PXC_BA_STAGNATION` narrow or vary a run.
+/// converges where the factored one does, to its cost and geometry and with no inner solve
+/// short of its target, that the observability test by solves holds what the factored one
+/// holds, and that a matrix-free solve of the loop cut after an inner solve resumes to the same
+/// bits, and prints both rank checks of each. `PXC_BA_CASES`, `PXC_BA_METHODS`, `PXC_BA_IMAGES`
+/// (of the corridor and the loop, default 300,400), `PXC_BA_STEPS` and `PXC_BA_STAGNATION` narrow
+/// or vary a run.
 #[test]
 #[ignore = "tier 1: generated large problems, minutes (pxc-773z)"]
 fn large_problems_matrix_free_against_factored() {
@@ -1359,15 +1361,22 @@ fn large_problems_matrix_free_against_factored() {
         .filter_map(|v| v.parse().ok())
         .collect();
     let (strips, per_strip) = (block[0], block[1]);
-    // Narrower runs: PXC_BA_CASES and PXC_BA_METHODS (comma lists of the names below),
-    // PXC_BA_STEPS (the limit of steps, 200 by default).
+    // Narrower runs: PXC_BA_CASES and PXC_BA_METHODS (comma lists of the names below, and
+    // `observability` for that test by solves), PXC_BA_STEPS (the limit of steps, 200 by default).
     let wanted = |var: &str, name: &str| std::env::var(var).map_or(true, |v| v.split(',').any(|w| w == name));
     let steps = std::env::var("PXC_BA_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
-    let corridor: Vec<Vector3<f64>> = (0..300).map(|j| Vector3::new(0.27 * j as f64, 0.0, 0.0)).collect();
-    let loop_radius = 400.0 * 0.27 / std::f64::consts::TAU;
-    let looped: Vec<Vector3<f64>> = (0..400)
+    // PXC_BA_IMAGES: the images of the corridor and of the loop.
+    let images: Vec<usize> = std::env::var("PXC_BA_IMAGES")
+        .unwrap_or_else(|_| "300,400".into())
+        .split(',')
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    let corridor: Vec<Vector3<f64>> =
+        (0..images[0]).map(|j| Vector3::new(0.27 * j as f64, 0.0, 0.0)).collect();
+    let loop_radius = images[1] as f64 * 0.27 / std::f64::consts::TAU;
+    let looped: Vec<Vector3<f64>> = (0..images[1])
         .map(|j| {
-            let a = std::f64::consts::TAU * j as f64 / 400.0;
+            let a = std::f64::consts::TAU * j as f64 / images[1] as f64;
             Vector3::new(loop_radius * a.cos(), loop_radius * a.sin(), 0.0)
         })
         .collect();
@@ -1402,11 +1411,28 @@ fn large_problems_matrix_free_against_factored() {
             start.points.len(),
             start.observations.len()
         );
-        // The observability test by factorisation and by solves: the test by solves never
-        // releases a term the factored test holds, and it holds more only as not shown (a
-        // marginal solve that misses its target: on the block with block Jacobi, pxc-78m3).
+        // One copy of the factor as C3 counts it before the problem is built.
+        let mut graph = CameraGraph::new(start.cameras.len(), start.sensors.len());
+        let mut seen: Vec<Vec<(usize, usize)>> = vec![Vec::new(); start.points.len()];
+        for o in &start.observations {
+            seen[o.point].push((o.camera, start.cameras[o.camera].sensor));
+        }
+        seen.iter().for_each(|s| graph.point(s));
+        let t = Instant::now();
+        eprintln!(
+            "BENCH {name}: a copy of the factor {:.1} MB, dense {:.0} MB; {:.2} s",
+            graph.factor_bytes(6, start.sensors[0].free.len().max(1)) as f64 / 1e6,
+            (6.0 * start.cameras.len() as f64).powi(2) * 4.0 / 1e6,
+            t.elapsed().as_secs_f64()
+        );
+        // The observability test by factorisation and by solves holds the same terms for the
+        // same reasons.
         let mut helds: Vec<Vec<(FrameTerm, HoldReason)>> = Vec::new();
         for reduced in [ReducedMethod::Factored, ReducedMethod::MatrixFree] {
+            if reduced == ReducedMethod::MatrixFree && !wanted("PXC_BA_METHODS", "observability") {
+                helds.push(helds[0].clone());
+                continue;
+            }
             let t = Instant::now();
             let o = observability(&start, &CheckLimits { reduced, ..CheckLimits::default() })
                 .unwrap_or_else(|e| panic!("{e}"));
@@ -1423,10 +1449,7 @@ fn large_problems_matrix_free_against_factored() {
             );
             helds.push(held);
         }
-        let by_solves = |t: FrameTerm| helds[1].iter().find(|h| h.0 == t).map(|h| h.1);
-        let released = helds[0].iter().any(|h| by_solves(h.0).is_none());
-        let other = helds[1].iter().any(|h| h.1 != HoldReason::NotShown && !helds[0].contains(h));
-        if released || other {
+        if helds[0] != helds[1] {
             failures.push(format!(
                 "{name}: observability held {:?} by solves, {:?} factored",
                 helds[1], helds[0]
@@ -1469,28 +1492,17 @@ fn large_problems_matrix_free_against_factored() {
         let Some((_, direct, solved)) = ends.first() else { continue };
         for (method, r, p) in ends.iter().skip(1).filter(|_| ends[0].0 == "factored") {
             let rel = (r.final_cost - direct.final_cost).abs() / direct.final_cost;
-            eprintln!(
-                "BENCH {name} {method}: cost {rel:.2e} from factored, geometry {:.2e}",
-                same_geometry(p, solved)
-            );
-            // A matrix-free solve that shows convergence is at the factored minimum. One that
-            // ends at its step limit (its inner solves short of their targets: block Jacobi on
-            // these blocks, plans/speed.md §S4 decision 4, pxc-78m3) is still within 1e-4 of it
-            // (measured: 1.1e-6 to 8.1e-6).
-            let wrong = match r.stop {
-                StopReason::Converged => direct.stop != StopReason::Converged || rel >= 1e-6,
-                StopReason::MaxIterations => rel >= 1e-4,
-                _ => true,
-            };
-            if wrong {
+            let geometry = same_geometry(p, solved);
+            eprintln!("BENCH {name} {method}: cost {rel:.2e} from factored, geometry {geometry:.2e}");
+            // The matrix-free solve converges where the factored one does, every inner solve at
+            // its target, to its cost and geometry (measured: 1.6e-14 and 1.5e-4 at most; with
+            // block Jacobi alone it crept to its step limit 0.3 away in geometry, pxc-78m3).
+            if r.stop != direct.stop || r.inner.limited > 0 || rel >= 1e-6 || geometry >= 1e-3 {
                 failures.push(format!(
-                    "{name} {method}: {:?} against {:?}, cost {rel:e} from factored",
-                    r.stop, direct.stop
+                    "{name} {method}: {:?} against {:?}, {} inner solves limited, cost {rel:e} and geometry {geometry:e} from factored",
+                    r.stop, direct.stop, r.inner.limited
                 ));
             }
-        }
-        if name == "block" {
-            continue;
         }
         if let Some((_, whole_report, whole)) = ends.iter().find(|e| e.0 == "matrix_free" && name == "loop") {
             // A matrix-free solve cut after an inner solve (its middle step) resumes to the same
@@ -1515,15 +1527,18 @@ fn large_problems_matrix_free_against_factored() {
             if !wanted("PXC_BA_METHODS", "rank") {
                 break;
             }
+            reset_peak();
+            let before = peak_bytes();
             let t = Instant::now();
             let c = rank_check(solved, &limits).unwrap_or_else(|e| panic!("{e}"));
             eprintln!(
-                "BENCH {name} rank {method}: established {} ratio {:.3e} ({}) {:?}; {:.1} s",
+                "BENCH {name} rank {method}: established {} ratio {:.3e} ({}) {:?}; {:.1} s; peak +{:.0} MB",
                 c.established,
                 c.system_ratio,
                 c.method,
                 c.reason,
-                t.elapsed().as_secs_f64()
+                t.elapsed().as_secs_f64(),
+                peak_bytes().saturating_sub(before) as f64 / 1e6
             );
         }
     }

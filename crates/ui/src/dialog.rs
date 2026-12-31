@@ -13,7 +13,7 @@
 //! The form follows the reference's step dialogs (UI-015, UI-016; `pxc-hw4`): a "General" group
 //! and a collapsed "Advanced" group; a control with no effect stays in its place, disabled; the
 //! dialog opens with the values last run in this project, marks each value that is not the
-//! default (◆) and gives it a reset; OK starts the job and the progress window opens.
+//! default and gives it a reset; OK starts the job and the progress window opens.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -64,10 +64,10 @@ impl Preflight {
             Self::NotKnown(why) => return vec![(LineKind::Warning, format!("Estimate not known: {why}"))],
         };
         let count = |a: &Option<Amount>| a.as_ref().map_or("not known".into(), |a| a.text(|v| v.to_string()));
-        let mut lines = vec![(
-            LineKind::Plain,
-            format!("Tasks: {} to run of {}, {} reused", count(&e.runs), count(&e.tasks), e.hits),
-        )];
+        // Every task runs (the same amount, or not known for the same reason): say it once.
+        let (runs, tasks) = (count(&e.runs), count(&e.tasks));
+        let runs = if runs == tasks { runs } else { format!("{runs} of {tasks}") };
+        let mut lines = vec![(LineKind::Plain, format!("Tasks: {runs} to run, {} reused", e.hits))];
         let time = e.time.as_ref().map_or_else(
             || "not known".to_string(),
             |t| [t.left_text()].into_iter().chain(t.notes()).collect::<Vec<_>>().join("; "),
@@ -461,7 +461,8 @@ impl Dialog {
                 }
                 if changed {
                     // The mark has a shape and a text; the reset names its setting.
-                    ui.label(format!("◆ {}", tr.t("changed")));
+                    crate::icons::Mark::Changed.show(ui);
+                    ui.label(tr.t("changed"));
                     let reset_name = format!("{} {name}", tr.t("Reset to the default:"));
                     reset = ui.button(tr.t("Default")).accessible_name(reset_name).clicked();
                 }

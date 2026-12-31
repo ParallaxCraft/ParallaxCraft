@@ -13,13 +13,18 @@
 //!
 //! Each icon is named once, here, by what it stands for: a command ([`of_command`]: its menu
 //! item, its toolbar button and its context-menu row show it), a product kind ([`of_kind`]: its
-//! node in the project tree), a pane ([`of_pane`]) and a product state ([`State`]). A new step
-//! adds its command and its kind to these tables; the tests refuse a stage entry with no icon and
-//! a name that neither the set nor the catalogue has.
+//! node in the project tree), a pane ([`of_pane`]), a product state ([`State`]) and a mark inside
+//! a pane ([`Mark`]). A new step adds its command and its kind to these tables; the tests refuse a
+//! stage entry with no icon and a name that neither the set nor the catalogue has.
 
 use craft_behavior::IconId;
 use craft_theme::variant::Tone;
+use craft_ui::buttons::IconButton;
+use craft_ui::contract::{Props as _, Show as _, TooltipSpec};
+use craft_ui::display::Icon;
 use craft_ui::primitives::{AppIcons, IconSpec, register_app_icons};
+use craft_ui::style::GlyphRole;
+use egui::Ui;
 
 use crate::panes::Pane;
 
@@ -115,6 +120,15 @@ pub const PROJECT: &str = "pxc_project";
 pub const BLOCK: &str = "pxc_block";
 /// A component of the orientation in the tree.
 pub const COMPONENT: &str = "layers";
+/// The buttons of the Raster view: the whole raster in the pane (the drawing of "Show all" in the
+/// 3D view), nearer, farther.
+pub const RASTER_FIT: &str = "pxc_view_fit";
+pub const ZOOM_IN: &str = "zoom_in";
+pub const ZOOM_OUT: &str = "zoom_out";
+/// Takes a product out of the 3D view.
+pub const HIDE: &str = "eye_off";
+/// The sort arrow of a column caption: lowest first, highest first.
+const SORTED: [&str; 2] = ["arrow_up", "arrow_down"];
 
 /// The icon of each command, by its id: a step has the icon of its product, an export the
 /// product with the arrow out, a view the box with the face it looks at. A command that is not
@@ -157,6 +171,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("products.pin", "pin"),
     ("products.make_current", "pxc_current"),
     ("project.clean", "brush_cleaning"),
+    ("job.pause", "pause"),
+    ("job.resume", "play"),
+    ("job.cancel", "square"),
     ("view.work_volume_box", "pxc_volume"),
     ("view.edit_work_volume", "pxc_volume_edit"),
     ("view.turn_model_frame", "pxc_volume_rotate"),
@@ -268,6 +285,128 @@ impl State {
     }
 }
 
+/// A mark inside a pane: what the icon before a line, a cell or a value says about it. The words
+/// stand beside the icon, which is then decoration for a screen reader; [`Mark::show_named`] is
+/// for a place with no words. No text of a pane has a character that stands for a picture: the
+/// app's font has no geometric shapes, so such a character draws as an empty box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// An image that takes part in the steps; a file that became an image.
+    Used,
+    /// An image the user excluded; a file that became no image.
+    SetAside,
+    /// An image or a file that ingest could not use.
+    NotUsable,
+    /// A photo that is not at its path: it asks to be located.
+    SourceMissing,
+    /// An image with no thumbnail.
+    NoThumbnail,
+    /// A project that takes no change.
+    ReadOnly,
+    /// Why a value is not there.
+    Info,
+    /// A warning about a result.
+    Warning,
+    /// A strong correlation of two terms.
+    Strong,
+    /// A value that is not the default.
+    Changed,
+}
+
+impl Mark {
+    /// The rule of [`State::icon`]: a shape of its own for each, the usual one the quietest.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Mark::Used => "pxc_current",
+            Mark::SetAside => "pxc_not_current",
+            Mark::NotUsable => "ban",
+            Mark::SourceMissing => "warning_diamond",
+            Mark::NoThumbnail => "image",
+            Mark::ReadOnly => "lock",
+            Mark::Info => "info",
+            Mark::Warning => "warning",
+            Mark::Strong => "diamond",
+            Mark::Changed => "pencil",
+        }
+    }
+
+    /// Only a mark that asks for an action or for care has a tone.
+    pub fn tone(self) -> Tone {
+        match self {
+            Mark::SourceMissing | Mark::Warning => Tone::Warn,
+            _ => Tone::Neutral,
+        }
+    }
+
+    fn face(self) -> Icon<'static> {
+        Icon::new(spec(self.icon())).tone(self.tone())
+    }
+
+    /// The icon in the flow of `ui`; the caller writes the words beside it.
+    pub fn show(self, ui: &mut Ui) {
+        self.face().show(ui);
+    }
+
+    /// The icon with `name` as its name and its tooltip, for a mark with no words beside it.
+    pub fn show_named(self, ui: &mut Ui, name: &str) {
+        self.face().label(name.to_owned()).show(ui);
+    }
+
+    /// A line of text after the icon; a long text wraps beside it.
+    pub fn line(self, ui: &mut Ui, text: impl Into<egui::WidgetText>) {
+        ui.horizontal_top(|ui| {
+            self.show(ui);
+            ui.add(egui::Label::new(text).wrap());
+        });
+    }
+}
+
+/// An icon button inside a pane. `label` is its name and its tooltip; a button that cannot run
+/// says why in its tooltip, as a menu item does. `salt` tells apart the buttons of one icon.
+pub fn button(ui: &mut Ui, icon: &'static str, salt: &str, label: &str, rule: Result<(), &str>) -> bool {
+    let mut tip = TooltipSpec::new(label.to_owned());
+    if let Err(reason) = rule {
+        tip = tip.disabled_text(format!("{label}: {reason}"));
+    }
+    IconButton::new(spec(icon))
+        .id_salt((icon, salt))
+        .label(label.to_owned())
+        .tooltip(tip)
+        .enabled(rule.is_ok())
+        .glyphs(GlyphRole::Tool)
+        .show(ui)
+        .clicked()
+}
+
+/// The caption of a column the list can be sorted by: a button of `size` with `tip`. While the
+/// list is in its order, `sorted` is whether it is descending and the order in words: the arrow
+/// that craft-ui's tables show then stands after the caption, with the words as its name. The
+/// text is egui's, as that of the captions beside it that do not sort.
+pub fn sort_caption(
+    ui: &mut Ui,
+    size: [f32; 2],
+    title: &str,
+    tip: &str,
+    sorted: Option<(bool, &str)>,
+) -> bool {
+    let text = egui::RichText::new(title).strong();
+    let button = egui::Button::new(text).frame(false).selected(sorted.is_some());
+    let caption = ui.add_sized(size, button).on_hover_text(tip);
+    if let Some((descending, words)) = sorted {
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let side = font.size;
+        let width = ui.painter().layout_no_wrap(title.to_owned(), font, egui::Color32::WHITE).size().x;
+        let rect = caption.rect;
+        let left = (rect.center().x + width / 2.0 + 2.0).min(rect.right() - side);
+        let place = egui::Rect::from_min_size(
+            egui::pos2(left, rect.center().y - side / 2.0),
+            egui::Vec2::splat(side),
+        );
+        Icon::new(spec(SORTED[usize::from(descending)])).label(words.to_owned()).show_at(ui, place);
+    }
+    caption.clicked()
+}
+
 #[cfg(test)]
 mod tests {
     use craft_ui::primitives::has_icon;
@@ -289,11 +428,26 @@ mod tests {
             .map(|(_, icon)| *icon)
             .chain(Pane::ALL.into_iter().map(of_pane))
             .chain([State::Current, State::NotCurrent, State::OutOfDate].map(State::icon))
-            .chain([PROJECT, BLOCK, COMPONENT]);
+            .chain(MARKS.map(Mark::icon))
+            .chain([PROJECT, BLOCK, COMPONENT, RASTER_FIT, ZOOM_IN, ZOOM_OUT, HIDE])
+            .chain(SORTED);
         for name in named {
             assert!(has_icon(&IconId::new(name)), "no icon is named {name}");
         }
     }
+
+    const MARKS: [Mark; 10] = [
+        Mark::Used,
+        Mark::SetAside,
+        Mark::NotUsable,
+        Mark::SourceMissing,
+        Mark::NoThumbnail,
+        Mark::ReadOnly,
+        Mark::Info,
+        Mark::Warning,
+        Mark::Strong,
+        Mark::Changed,
+    ];
 
     /// Every stage entry of the build has an icon for its command and for the product it makes,
     /// and each of the two tables gives one drawing to one thing: two steps or two products with

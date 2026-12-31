@@ -298,6 +298,7 @@ pub mod ghost;
 pub mod gpu;
 pub mod grid;
 pub mod levels;
+pub mod parts;
 pub mod pixel_size;
 pub mod product;
 pub mod pyramid;

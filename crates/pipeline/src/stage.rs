@@ -159,18 +159,9 @@ pub fn put_packed_items(
     items: Vec<ItemResult>,
     packed: Vec<(ContentHash, Vec<u8>)>,
 ) -> Result<ContentHash, TaskFailure> {
-    let encode = |e: String| TaskFailure::Error { code: "encode".into(), detail: e };
     let manifest = ItemManifest { items };
-    let json =
-        parallaxcraft_types::canonical::to_canonical_json(&manifest).map_err(|e| encode(e.to_string()))?;
-    let mut writer = ContainerWriter::new(ITEMS_KIND, 1).map_err(|e| encode(e.to_string()))?;
-    Names::needs(manifest.items.iter().filter_map(|r| r.output)).write(&mut writer);
-    writer.chunk(1, 1, json).map_err(|e| encode(e.to_string()))?;
-    if !packed.is_empty() {
-        parallaxcraft_artifact::pack::add_items(&mut writer, packed).map_err(|e| encode(e.to_string()))?;
-    }
-    let (_, bytes) = writer.finish().map_err(|e| encode(e.to_string()))?;
-    Ok(store.put(scope, &bytes, NameRule::Container)?.name)
+    let names = Names::needs(manifest.items.iter().filter_map(|r| r.output));
+    put_json_packed(store, scope, ITEMS_KIND, &manifest, &names, packed)
 }
 
 /// Reads an item manifest, checked.
@@ -496,6 +487,20 @@ pub fn put_json<T: Serialize>(
     value: &T,
     names: &Names,
 ) -> Result<ContentHash, TaskFailure> {
+    put_json_packed(store, scope, kind, value, names, Vec::new())
+}
+
+/// [`put_json`] with the bytes of small artifacts carried in the container, `packed` (each name
+/// with its bytes): one publication for all of them (plans/fv/platform.md §3.4 "Pack files").
+/// Each keeps its own name; the store reads it from its range in the container.
+pub fn put_json_packed<T: Serialize>(
+    store: &dyn ArtifactStore,
+    scope: &TempScope,
+    kind: &str,
+    value: &T,
+    names: &Names,
+    packed: Vec<(ContentHash, Vec<u8>)>,
+) -> Result<ContentHash, TaskFailure> {
     let encode = |e: String| TaskFailure::Error { code: "encode".into(), detail: e };
     let json = parallaxcraft_types::canonical::to_canonical_json(value).map_err(|e| encode(e.to_string()))?;
     #[cfg(debug_assertions)]
@@ -503,6 +508,9 @@ pub fn put_json<T: Serialize>(
     let mut writer = ContainerWriter::new(kind, 1).map_err(|e| encode(e.to_string()))?;
     names.write(&mut writer);
     writer.chunk(1, 1, json).map_err(|e| encode(e.to_string()))?;
+    if !packed.is_empty() {
+        parallaxcraft_artifact::pack::add_items(&mut writer, packed).map_err(|e| encode(e.to_string()))?;
+    }
     let (_, bytes) = writer.finish().map_err(|e| encode(e.to_string()))?;
     Ok(store.put(scope, &bytes, NameRule::Container)?.name)
 }

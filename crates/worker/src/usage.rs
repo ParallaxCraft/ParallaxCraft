@@ -4,8 +4,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parallaxcraft_artifact::NameRule;
-use parallaxcraft_artifact::container::{Head, ReadBudget};
-use parallaxcraft_store::{ArtifactStore, ContainerRead, Existence, PlainWriter, Put, StoreError, TempScope};
+use parallaxcraft_artifact::container::{ChunkCoder, Head, Outline, ReadBudget, StoredChunk};
+use parallaxcraft_store::{
+    ArtifactStore, ContainerRead, ContainerWrite, Existence, PlainWriter, Put, StoreError, TempScope,
+};
 use parallaxcraft_types::ContentHash;
 
 /// The store of a task, counting the bytes that pass: whole reads and chunks read, bytes
@@ -50,6 +52,15 @@ impl<S: ArtifactStore> ArtifactStore for Counted<S> {
         Ok(Box::new(CountedWriter { inner: self.inner.writer(scope)?, written: &self.written }))
     }
 
+    fn create_container<'a>(
+        &'a self,
+        scope: &TempScope,
+        outline: Outline,
+    ) -> Result<Box<dyn ContainerWrite + 'a>, StoreError> {
+        let inner = self.inner.create_container(scope, outline)?;
+        Ok(Box::new(CountedChunks { inner, len: 0, written: &self.written }))
+    }
+
     fn get(&self, name: &ContentHash, budget: &ReadBudget) -> Result<Vec<u8>, StoreError> {
         let bytes = self.inner.get(name, budget)?;
         self.read.fetch_add(len(&bytes), Ordering::Relaxed);
@@ -80,6 +91,19 @@ impl<S: ArtifactStore> ArtifactStore for Counted<S> {
         let bytes = self.inner.chunk(name, head, id, budget)?;
         self.read.fetch_add(len(&bytes), Ordering::Relaxed);
         Ok(bytes)
+    }
+
+    fn chunk_parts(
+        &self,
+        name: &ContentHash,
+        head: &Head,
+        id: u32,
+        budget: &ReadBudget,
+        part: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> Result<u64, StoreError> {
+        let read = self.inner.chunk_parts(name, head, id, budget, part)?;
+        self.read.fetch_add(read, Ordering::Relaxed);
+        Ok(read)
     }
 
     fn chunks(
@@ -126,6 +150,39 @@ impl ContainerRead for CountedContainer<'_> {
         let chunks = self.inner.chunks(ids, budget)?;
         self.read.fetch_add(chunks.iter().map(|c| len(c)).sum(), Ordering::Relaxed);
         Ok(chunks)
+    }
+
+    fn stored(&mut self, id: u32, budget: &ReadBudget) -> Result<StoredChunk, StoreError> {
+        let chunk = self.inner.stored(id, budget)?;
+        self.read.fetch_add(len(chunk.bytes()), Ordering::Relaxed);
+        Ok(chunk)
+    }
+}
+
+/// A container written through a [`Counted`] store: its stored chunks count as written when they
+/// publish a new name.
+struct CountedChunks<'a> {
+    inner: Box<dyn ContainerWrite + 'a>,
+    len: u64,
+    written: &'a AtomicU64,
+}
+
+impl ContainerWrite for CountedChunks<'_> {
+    fn coder(&self) -> ChunkCoder {
+        self.inner.coder()
+    }
+
+    fn stored(&mut self, chunk: StoredChunk) -> Result<(), StoreError> {
+        self.len += len(chunk.bytes());
+        self.inner.stored(chunk)
+    }
+
+    fn finish(self: Box<Self>) -> Result<Put, StoreError> {
+        let put = self.inner.finish()?;
+        if !put.existed {
+            self.written.fetch_add(self.len, Ordering::Relaxed);
+        }
+        Ok(put)
     }
 }
 
@@ -255,6 +312,13 @@ mod tests {
             fn writer<'a>(&'a self, scope: &TempScope) -> Result<Box<dyn PlainWriter + 'a>, StoreError> {
                 self.inner.as_ref().unwrap().writer(scope)
             }
+            fn create_container<'a>(
+                &'a self,
+                scope: &TempScope,
+                outline: Outline,
+            ) -> Result<Box<dyn ContainerWrite + 'a>, StoreError> {
+                self.inner.as_ref().unwrap().create_container(scope, outline)
+            }
             fn get(&self, name: &ContentHash, budget: &ReadBudget) -> Result<Vec<u8>, StoreError> {
                 self.inner.as_ref().unwrap().get(name, budget)
             }
@@ -277,6 +341,16 @@ mod tests {
             ) -> Result<Vec<u8>, StoreError> {
                 self.single.fetch_add(1, Ordering::Relaxed);
                 self.inner.as_ref().unwrap().chunk(name, head, id, budget)
+            }
+            fn chunk_parts(
+                &self,
+                name: &ContentHash,
+                head: &Head,
+                id: u32,
+                budget: &ReadBudget,
+                part: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+            ) -> Result<u64, StoreError> {
+                self.inner.as_ref().unwrap().chunk_parts(name, head, id, budget, part)
             }
             fn chunks(
                 &self,

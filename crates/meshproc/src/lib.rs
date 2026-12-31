@@ -167,7 +167,8 @@ pub use decimate::{
     decimate, decimate_locked,
 };
 pub use detail::{
-    Carried, DetailReport, PASS_SPLITS, Region, TILE_FACES, reduce, reduce_carried, reduce_carried_owned,
+    Carried, DetailReport, PASS_SPLITS, Region, TILE_FACES, VertexStates, reduce, reduce_carried,
+    reduce_in_parts,
 };
 pub use mesh::{Mesh, MeshError, Topology};
 pub use parallel::{ROUND_SHARE, decimate_parallel};

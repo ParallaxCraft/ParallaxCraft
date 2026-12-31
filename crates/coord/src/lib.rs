@@ -1474,13 +1474,13 @@ impl Coordinator {
             let device = (profile != parallaxcraft_jobs::CPU_PROFILE).then_some(device).flatten();
             live.get(&speed::kind_class(&spec.kind, profile, device))
         };
-        let items = |spec: &TaskSpec| spec.items.len().max(1) as f64;
+        let work = |spec: &TaskSpec, v: u32| spec.work_size(v) as f64;
         let pass = match &self.speed_rule {
             Some(rule) => {
                 let ms = |spec: &TaskSpec, v: u32| {
                     (rule.ms)(spec, v).or_else(|| {
                         let used = class(spec, v).filter(|u| u.items > 0)?;
-                        Some(used.wall_ms as f64 / used.items as f64 * items(spec))
+                        Some(used.wall_ms as f64 / used.items as f64 * work(spec, v))
                     })
                 };
                 // The device use of a GPU attempt: of the history, else of this run.
@@ -1488,8 +1488,8 @@ impl Coordinator {
                     (rule.device)(spec, v).or_else(|| {
                         let d = class(spec, v)?.device_per_item()?;
                         Some(parallaxcraft_jobs::DeviceTime {
-                            wait_ms: d.wait_ms * items(spec),
-                            held_ms: d.held_ms * items(spec),
+                            wait_ms: d.wait_ms * work(spec, v),
+                            held_ms: d.held_ms * work(spec, v),
                         })
                     })
                 };
@@ -1693,12 +1693,12 @@ impl Coordinator {
                 let class = attempt.zip(task).map(|(a, t)| {
                     speed::kind_class(&t.spec.kind, t.spec.profile_of(a.variant), a.device.as_deref())
                 });
-                let items = task.map_or(0, |t| t.spec.items.len() as u64);
+                let work = attempt.zip(task).map_or(0, |(a, t)| t.spec.work_size(a.variant));
                 let stage = task.map(|t| t.stage.clone());
                 match (&finished.end, class) {
                     // A committed end with its use gives the speed of its class.
                     (AttemptEnd::Committed { .. }, Some(class)) => {
-                        self.timings.used_by_class(job, class, items, &usage);
+                        self.timings.used_by_class(job, class, work, &usage);
                         self.measured_since = true;
                     }
                     // An end for memory gives only the memory its class needs: the floor of the

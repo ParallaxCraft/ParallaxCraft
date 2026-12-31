@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 mod c02;
+mod c03;
 mod c04;
 mod c05;
 mod c10;
@@ -1791,13 +1792,14 @@ fn orient_partitioned_on_phone_28() {
 /// The partition of a continued orientation on `phone-28` (pxc-5l02; sparse §5.5 "Scale and
 /// partition", M2-09), through the CLI as a user runs it: the first 19 photos ingested, matched at
 /// 1/4 and oriented by a pipeline file; the other 9 added, matched and continued under `keep` by a
-/// second file (one model); then `images orient --start continue --partition on --submodel-size 5`
+/// second file (one model); then `images orient --start continue --partition on --submodel-size 3`
 /// on the same project. Both continue from the same base (by hash). The partitioned run cuts the 9
-/// targets only (two sub-models, each grown from kept images), keeps every base camera bit for bit
-/// and the base's f, and passes the C3 condition of the phone-28 manifest with its RMS and its
-/// differences to the reference run near the one-model continuation's. Prints the sub-models,
-/// their borders, the merge decisions and the times. (Below 5 a target with no pair to the base
-/// lands in a part whose borders are all weak and is not oriented, as in a new run cut as small.)
+/// targets only, keeps every base camera bit for bit and the base's f, and passes the C3 condition
+/// of the phone-28 manifest with its RMS and its differences to the reference run near the
+/// one-model continuation's. At this size targets with no pair to the base are alone in sub-models
+/// whose borders are all weak, which cannot start: they get their poses from the merged model
+/// (pxc-ckfr), and every photo is oriented. Prints the sub-models, their borders, the merge
+/// decisions and the times.
 #[test]
 #[ignore = "tier 1: phone-28 end to end"]
 fn orient_continued_partitioned_on_phone_28() {
@@ -1869,7 +1871,7 @@ fn orient_continued_partitioned_on_phone_28() {
         "--partition",
         "on",
         "--submodel-size",
-        "5",
+        "3",
     ];
     let (code, cut) = cli(&args);
     let t_cut = started.elapsed().as_secs_f64();
@@ -1902,16 +1904,21 @@ fn orient_continued_partitioned_on_phone_28() {
     eprintln!(
         "c03 continued partition on phone-28: kept {} targets {}; sub-models (own, copies) {copies:?}; borders \
          (pair, base, pairs, cameras, tracks, weak) {borders:?}; decisions (sub-models, cameras, points, outcome, \
-         reason) {decisions:?}; parts after the merge {}",
+         reason) {decisions:?}; parts after the merge {}; posed from the merged model {:?}",
         b.kept.len(),
         b.targets.len(),
-        part.parts_out
+        part.parts_out,
+        part.posed_after
     );
     eprintln!("c03 base of 19 ({t_base:.1} s with C1 and C2)");
     eprintln!("c03 continued, one model ({t_one:.1} s with C1 and C2 of the 9): {one:?}");
     eprintln!("c03 continued, partitioned ({t_cut:.1} s): {merged:?}");
-    assert!(part.submodels.len() >= 2 && copies.iter().all(|(own, _)| *own <= 5), "{copies:?}");
+    assert!(part.submodels.len() >= 2 && copies.iter().all(|(own, _)| *own <= 3), "{copies:?}");
     assert!(part.borders.iter().any(|b| b.base), "a sub-model borders the base: {borders:?}");
+    assert!(copies.iter().any(|(own, copies)| *own < 3 && *copies == 0), "none stands alone: {copies:?}");
+    assert!(!part.posed_after.is_empty());
+    let oriented: usize = components.iter().map(|c| c.cameras.len()).sum();
+    assert_eq!((components.len(), oriented), (1, 28), "every photo in one component");
 
     // Every base camera bit for bit, in both continuations.
     for c in &base_components {

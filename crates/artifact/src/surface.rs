@@ -50,7 +50,10 @@ use rayon::prelude::*;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::container::{Container, ContainerWriter, ReadBudget, ReadError, ReferenceKind, WriteError};
+use crate::container::{
+    Chunk, Container, ContainerWriter, Head, Outline, REFERENCES_CHUNK, ReadBudget, ReadError, Reference,
+    ReferenceKind, WriteError, decode_references,
+};
 use crate::depth::VolumeBox;
 use crate::schema::{ChunkSpec, Schema};
 
@@ -115,13 +118,20 @@ const fn bit_set(id: u32, name: &'static str, required: bool) -> ChunkSpec {
 }
 
 /// The chunks of the layers of a stored surface ([`SURFACE_SCHEMA`]), for a reader that takes
-/// them one at a time (the surface export, pxc-3e1l): decode them with [`positions_of`],
-/// [`faces_of`] and [`observed_of`].
+/// them one at a time (the surface export, pxc-3e1l; the colour tasks of C8): decode them with
+/// [`header_of`], [`positions_of`], [`faces_of`] and [`observed_of`].
+pub const HEADER_CHUNK: u32 = HEADER;
 pub const POSITIONS_CHUNK: u32 = 10;
+pub const IDS_CHUNK: u32 = 11;
 pub const FACES_CHUNK: u32 = 12;
 pub const VERTEX_SUPPORT_CHUNK: u32 = 13;
+pub const FACE_SUPPORT_CHUNK: u32 = 14;
 pub const COLOURS_CHUNK: u32 = 15;
 pub const OBSERVED_CHUNK: u32 = 16;
+/// The chunks of the layers that a surface has before it is coloured, in the order of the file:
+/// the same bytes with the colours.
+pub const GEOMETRY_CHUNKS: [u32; 5] =
+    [POSITIONS_CHUNK, IDS_CHUNK, FACES_CHUNK, VERTEX_SUPPORT_CHUNK, FACE_SUPPORT_CHUNK];
 
 /// The schema of `pxc.surface`.
 pub const SURFACE_SCHEMA: Schema = Schema {
@@ -130,10 +140,10 @@ pub const SURFACE_SCHEMA: Schema = Schema {
     chunks: &[
         HEADER_SPEC,
         array(POSITIONS_CHUNK, "positions", true, 24),
-        array(11, "ids", true, 8),
+        array(IDS_CHUNK, "ids", true, 8),
         array(FACES_CHUNK, "faces", true, 12),
         array(VERTEX_SUPPORT_CHUNK, "vertex_support", true, 1),
-        array(14, "face_support", true, 1),
+        array(FACE_SUPPORT_CHUNK, "face_support", true, 1),
         array(COLOURS_CHUNK, "colours", false, 3),
         bit_set(OBSERVED_CHUNK, "observed", false),
     ],
@@ -419,100 +429,129 @@ impl SurfaceMesh {
     pub fn encode(&self) -> Result<(ContentHash, Vec<u8>), SurfaceError> {
         self.check()?;
         let mut w = ContainerWriter::new(SURFACE_KIND, SURFACE_SCHEMA.version)?;
-        let mut needs = self.needs.clone();
-        needs.sort();
-        needs.dedup();
-        for r in needs {
-            w.reference(r, ReferenceKind::NeedsBytes);
+        for r in &self.needs {
+            w.reference(*r, ReferenceKind::NeedsBytes);
         }
-        let n = self.positions.len() as u64;
-        w.chunk(HEADER, 1, json(&self.header)?)?;
-        w.records(10, n, f64x3_bytes(&self.positions), 8, 3)?;
-        w.records(11, n, bytes_of(&self.ids, |v| v.to_le_bytes()), 8, 1)?;
-        w.records(12, self.faces.len() as u64, faces_bytes(&self.faces), 4, 3)?;
-        w.records(13, n, self.vertex_support.clone(), 1, 1)?;
-        w.records(14, self.faces.len() as u64, self.face_support.clone(), 1, 1)?;
+        w.add(header_chunk(&self.header)?)?;
+        w.add(positions_chunk(&self.positions))?;
+        w.add(ids_chunk(&self.ids))?;
+        w.add(faces_chunk(&self.faces))?;
+        w.add(support_chunk(VERTEX_SUPPORT_CHUNK, self.vertex_support.clone()))?;
+        w.add(support_chunk(FACE_SUPPORT_CHUNK, self.face_support.clone()))?;
         if let (Some(c), Some(o)) = (&self.colours, &self.observed) {
-            // Colours as bytes: their planes code larger than the bytes (pxc-0j5a).
-            w.chunk(15, n, c.iter().flatten().copied().collect())?;
-            w.chunk(16, n, bits(o))?;
+            w.add(colours_chunk(c))?;
+            w.add(observed_chunk(o))?;
         }
         Ok(w.finish()?)
     }
 
-    /// [`Self::encode`] of a surface it takes: each layer let go once its chunk is made, so the
-    /// chunks are held instead of beside the layers (pxc-pi5n: the gather and the finish of a
-    /// large surface peaked in their encode). The same bytes.
-    pub fn into_encoded(self) -> Result<(ContentHash, Vec<u8>), SurfaceError> {
+    /// The container of [`Self::encode`] a chunk at a time, for a writer that stores each before
+    /// the next is made: its outline and its chunks in order. A layer is let go once its chunk is
+    /// made, so the surface is never held beside its chunks (pxc-29kb: the gather of a large
+    /// surface peaked in its encode).
+    pub fn into_chunks(self) -> Result<(Outline, impl Iterator<Item = Chunk>), SurfaceError> {
         self.check()?;
-        let Self {
-            header,
-            positions,
-            ids,
-            faces,
-            vertex_support,
-            face_support,
-            colours,
-            observed,
-            mut needs,
-        } = self;
-        let mut w = ContainerWriter::new(SURFACE_KIND, SURFACE_SCHEMA.version)?;
-        needs.sort();
-        needs.dedup();
-        for r in needs {
-            w.reference(r, ReferenceKind::NeedsBytes);
-        }
-        let n = positions.len() as u64;
-        let face_count = faces.len() as u64;
-        w.chunk(HEADER, 1, json(&header)?)?;
-        w.records(10, n, f64x3_bytes(&positions), 8, 3)?;
-        drop(positions);
-        w.records(11, n, bytes_of(&ids, |v| v.to_le_bytes()), 8, 1)?;
-        drop(ids);
-        w.records(12, face_count, faces_bytes(&faces), 4, 3)?;
-        drop(faces);
-        w.records(13, n, vertex_support, 1, 1)?;
-        w.records(14, face_count, face_support, 1, 1)?;
-        if let (Some(c), Some(o)) = (colours, observed) {
-            w.chunk(15, n, c.into_iter().flatten().collect())?;
-            w.chunk(16, n, bits(&o))?;
-        }
-        Ok(w.finish()?)
+        let Self { header, positions, ids, faces, vertex_support, face_support, colours, observed, needs } =
+            self;
+        let header = header_chunk(&header)?;
+        let mut chunks: Vec<Box<dyn FnOnce() -> Chunk>> = vec![
+            Box::new(move || header),
+            Box::new(move || positions_chunk(&positions)),
+            Box::new(move || ids_chunk(&ids)),
+            Box::new(move || faces_chunk(&faces)),
+            Box::new(move || support_chunk(VERTEX_SUPPORT_CHUNK, vertex_support)),
+            Box::new(move || support_chunk(FACE_SUPPORT_CHUNK, face_support)),
+        ];
+        let coloured = if let (Some(c), Some(o)) = (colours, observed) {
+            chunks.push(Box::new(move || colours_chunk(&c)));
+            chunks.push(Box::new(move || observed_chunk(&o)));
+            true
+        } else {
+            false
+        };
+        Ok((outline(&needs, coloured)?, chunks.into_iter().map(|make| make())))
     }
 
-    /// Reads a surface, checked against its name.
-    pub fn decode(name: &ContentHash, bytes: &[u8]) -> Result<Self, SurfaceError> {
-        let budget = ReadBudget::unlimited();
-        let c = SURFACE_SCHEMA.open(bytes, name, &budget)?;
-        let header: SurfaceHeader = read_json(&c)?;
+    /// Reads a surface a layer at a time: `head` is the checked head of its container, and `chunk`
+    /// gives the checked bytes of a chunk, let go once its values are made.
+    pub fn read<E: From<SurfaceError>>(
+        head: &Head,
+        mut chunk: impl FnMut(u32) -> Result<Vec<u8>, E>,
+    ) -> Result<Self, E> {
+        SURFACE_SCHEMA.check_head(head).map_err(SurfaceError::from)?;
+        let header = header_of(&chunk(HEADER)?)?;
         let n = header.vertices as usize;
-        let colours = match c.entry(15) {
-            None => None,
-            Some(_) => Some(c.chunk(15, &budget)?.as_chunks::<3>().0.to_vec()),
-        };
-        let observed = match c.entry(16) {
-            None => None,
-            Some(_) => Some(unbits(&c.chunk(16, &budget)?, n)?),
-        };
         let surface = Self {
-            positions: f64x3(&c.chunk(10, &budget)?),
-            ids: c.chunk(11, &budget)?.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect(),
-            faces: faces_of(&c.chunk(12, &budget)?),
-            vertex_support: c.chunk(13, &budget)?.to_vec(),
-            face_support: c.chunk(14, &budget)?.to_vec(),
-            colours,
-            observed,
-            needs: c
-                .references(&budget)?
-                .into_iter()
-                .filter(|r| r.kind == ReferenceKind::NeedsBytes)
-                .map(|r| r.target)
-                .collect(),
+            positions: positions_of(&chunk(POSITIONS_CHUNK)?),
+            ids: chunk(IDS_CHUNK)?.as_chunks::<8>().0.iter().map(|b| u64::from_le_bytes(*b)).collect(),
+            faces: faces_of(&chunk(FACES_CHUNK)?),
+            vertex_support: chunk(VERTEX_SUPPORT_CHUNK)?,
+            face_support: chunk(FACE_SUPPORT_CHUNK)?,
+            colours: match head.entry(COLOURS_CHUNK) {
+                None => None,
+                Some(_) => Some(chunk(COLOURS_CHUNK)?.as_chunks::<3>().0.to_vec()),
+            },
+            observed: match head.entry(OBSERVED_CHUNK) {
+                None => None,
+                Some(_) => Some(unbits(&chunk(OBSERVED_CHUNK)?, n)?),
+            },
+            needs: needs_of(head, &chunk(REFERENCES_CHUNK)?)?,
             header,
         };
         surface.check()?;
         Ok(surface)
     }
+}
+
+/// The outline of the container of a surface that needs the bytes of `needs`: its header and
+/// [`GEOMETRY_CHUNKS`], and when it is `coloured` its colours and marks.
+pub fn outline(needs: &[ContentHash], coloured: bool) -> Result<Outline, SurfaceError> {
+    let needs = needs.iter().map(|r| Reference { target: *r, kind: ReferenceKind::NeedsBytes }).collect();
+    let chunks = 1 + GEOMETRY_CHUNKS.len() as u32 + if coloured { 2 } else { 0 };
+    Ok(Outline::new(SURFACE_KIND, SURFACE_SCHEMA.version, needs, chunks)?)
+}
+
+/// The artifacts whose bytes a surface needs, from its head and the bytes of its reference list.
+pub fn needs_of(head: &Head, references: &[u8]) -> Result<Vec<ContentHash>, SurfaceError> {
+    let count = head.entry(REFERENCES_CHUNK).map_or(0, |e| e.element_count);
+    let needs = decode_references(references, count)?.into_iter();
+    Ok(needs.filter(|r| r.kind == ReferenceKind::NeedsBytes).map(|r| r.target).collect())
+}
+
+/// The header of a stored surface, from the bytes of its chunk ([`HEADER_CHUNK`]).
+pub fn header_of(bytes: &[u8]) -> Result<SurfaceHeader, SurfaceError> {
+    json_of(bytes)
+}
+
+/// The chunk of the header of a surface.
+pub fn header_chunk(header: &SurfaceHeader) -> Result<Chunk, SurfaceError> {
+    Ok(Chunk::bytes(HEADER, 1, json(header)?))
+}
+
+fn positions_chunk(v: &[[f64; 3]]) -> Chunk {
+    Chunk::records(POSITIONS_CHUNK, v.len() as u64, f64x3_bytes(v), 8, 3)
+}
+
+fn ids_chunk(v: &[u64]) -> Chunk {
+    Chunk::records(IDS_CHUNK, v.len() as u64, bytes_of(v, |v| v.to_le_bytes()), 8, 1)
+}
+
+fn faces_chunk(v: &[[u32; 3]]) -> Chunk {
+    Chunk::records(FACES_CHUNK, v.len() as u64, faces_bytes(v), 4, 3)
+}
+
+fn support_chunk(id: u32, v: Vec<u8>) -> Chunk {
+    Chunk::records(id, v.len() as u64, v, 1, 1)
+}
+
+/// The chunk of the colours of a surface: as bytes, as their planes code larger (pxc-0j5a).
+pub fn colours_chunk(v: &[[u8; 3]]) -> Chunk {
+    Chunk::bytes(COLOURS_CHUNK, v.len() as u64, v.as_flattened().to_vec())
+}
+
+/// The chunk of the "observed" marks of the vertices of a surface.
+pub fn observed_chunk(v: &[bool]) -> Chunk {
+    Chunk::bytes(OBSERVED_CHUNK, v.len() as u64, bits(v))
 }
 
 /// The header of the candidate patches.

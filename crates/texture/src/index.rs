@@ -23,46 +23,61 @@ use rayon::prelude::*;
 #[derive(Clone, Debug)]
 pub struct HidingIndex {
     index: SurfaceIndex,
+    /// The surface's own vertices; the corners of the fins come after them.
+    vertices: usize,
     /// The surface's own faces; face numbers from here on are fins.
     faces: usize,
 }
 
+/// The faces of a surface per range of the vertices whose edges [`fins`] lists at once: 75 MB of
+/// edges, where those of a whole surface took more than the surface.
+const EDGE_FACES: usize = 1 << 21;
+
 /// The fins of the open edges (module text): the outer corners, numbered from
-/// `positions.len()`, and the triangles.
-fn fins(positions: &[[f64; 3]], faces: &[[u32; 3]], border: f64) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+/// `positions.len()`, and the triangles. The edges are taken in order, those whose lower vertex
+/// is in one of `ranges` equal ranges of the vertices at a time.
+pub(crate) fn fins(
+    positions: &[Vector3<f64>],
+    faces: &[[u32; 3]],
+    border: f64,
+    ranges: usize,
+) -> (Vec<Vector3<f64>>, Vec<[u32; 3]>) {
     let (mut corners, mut triangles) = (Vec::new(), Vec::new());
     if border <= 0.0 {
         return (corners, triangles);
     }
-    let mut edges: Vec<((u32, u32), usize)> = faces
-        .par_iter()
-        .enumerate()
-        .flat_map_iter(|(f, t)| {
-            (0..3).map(move |j| {
+    let at = |i: u32| positions.get(i as usize).copied();
+    let step = positions.len().div_ceil(ranges.max(1)).max(1);
+    // An edge: its lower and its higher vertex, and the face.
+    let mut edges: Vec<(u32, u32, u32)> = Vec::new();
+    for first in (0..positions.len()).step_by(step) {
+        let lower = first..first + step;
+        edges.clear();
+        edges.par_extend(faces.par_iter().enumerate().flat_map_iter(|(f, t)| {
+            let lower = lower.clone();
+            (0..3).filter_map(move |j| {
                 let (a, b) = (t[j], t[(j + 1) % 3]);
-                ((a.min(b), a.max(b)), f)
+                lower.contains(&(a.min(b) as usize)).then_some((a.min(b), a.max(b), f as u32))
             })
-        })
-        .collect();
-    edges.par_sort_unstable();
-    let at = |i: u32| positions.get(i as usize).map(|p| Vector3::from(*p));
-    for run in edges.chunk_by(|x, y| x.0 == y.0) {
-        // An edge of one face.
-        let [((a, b), f)] = *run else { continue };
-        let Some(&c) = faces[f].iter().find(|v| **v != a && **v != b) else { continue };
-        let (Some(pa), Some(pb), Some(pc)) = (at(a), at(b), at(c)) else { continue };
-        let e = pb - pa;
-        let len2 = e.norm_squared();
-        let towards = (pc - pa) - e * ((pc - pa).dot(&e) / len2);
-        let n = towards.norm();
-        if !(len2 > 0.0 && n > 0.0) {
-            continue;
+        }));
+        edges.par_sort_unstable();
+        for run in edges.chunk_by(|x, y| (x.0, x.1) == (y.0, y.1)) {
+            // An edge of one face.
+            let [(a, b, f)] = *run else { continue };
+            let Some(&c) = faces[f as usize].iter().find(|v| **v != a && **v != b) else { continue };
+            let (Some(pa), Some(pb), Some(pc)) = (at(a), at(b), at(c)) else { continue };
+            let e = pb - pa;
+            let len2 = e.norm_squared();
+            let towards = (pc - pa) - e * ((pc - pa).dot(&e) / len2);
+            let n = towards.norm();
+            if !(len2 > 0.0 && n > 0.0) {
+                continue;
+            }
+            let w = -towards * (border / n);
+            let k = (positions.len() + corners.len()) as u32;
+            corners.extend([pa + w, pb + w]);
+            triangles.extend([[a, b, k + 1], [a, k + 1, k]]);
         }
-        let w = -towards * (border / n);
-        let k = (positions.len() + corners.len()) as u32;
-        let (qa, qb) = (pa + w, pb + w);
-        corners.extend([[qa.x, qa.y, qa.z], [qb.x, qb.y, qb.z]]);
-        triangles.extend([[a, b, k + 1], [a, k + 1, k]]);
     }
     (corners, triangles)
 }
@@ -70,27 +85,37 @@ fn fins(positions: &[[f64; 3]], faces: &[[u32; 3]], border: f64) -> (Vec<[f64; 3
 impl HidingIndex {
     /// The index of a surface with fins of width `border` (none at 0) at its open edges.
     pub fn new(positions: &[[f64; 3]], faces: &[[u32; 3]], border: f64) -> Result<Self, IndexError> {
-        Self::new_with(positions, faces, border, SurfaceIndex::new)
+        let positions = positions.iter().map(|p| Vector3::from(*p)).collect();
+        Self::of(positions, faces.to_vec(), border, SurfaceIndex::of)
     }
 
-    /// As [`HidingIndex::new`], with the index over the faces and fins made by `index` (from
-    /// the positions and triangles of the faces and the fins): a reader that keeps the tree of
-    /// the index in its scratch cache gives it back here.
-    pub fn new_with(
-        positions: &[[f64; 3]],
-        faces: &[[u32; 3]],
+    /// As [`HidingIndex::new`], of a surface it takes over, so the index holds the only copy of it
+    /// ([`HidingIndex::surface`]). `index` makes the index over the vertices and triangles of the
+    /// faces and the fins: a reader that keeps the tree of the index in its scratch cache gives it
+    /// back here.
+    pub fn of(
+        mut positions: Vec<Vector3<f64>>,
+        mut faces: Vec<[u32; 3]>,
         border: f64,
-        index: impl FnOnce(&[[f64; 3]], &[[u32; 3]]) -> Result<SurfaceIndex, IndexError>,
+        index: impl FnOnce(Vec<Vector3<f64>>, Vec<[u32; 3]>) -> Result<SurfaceIndex, IndexError>,
     ) -> Result<Self, IndexError> {
-        let (corners, triangles) = fins(positions, faces, border);
-        let all: Vec<[f64; 3]> = positions.iter().copied().chain(corners).collect();
-        let tris: Vec<[u32; 3]> = faces.iter().copied().chain(triangles).collect();
-        Ok(Self { index: index(&all, &tris)?, faces: faces.len() })
+        let own = (positions.len(), faces.len());
+        let (corners, triangles) = fins(&positions, &faces, border, faces.len().div_ceil(EDGE_FACES));
+        positions.reserve_exact(corners.len());
+        positions.extend(corners);
+        faces.reserve_exact(triangles.len());
+        faces.extend(triangles);
+        Ok(Self { index: index(positions, faces)?, vertices: own.0, faces: own.1 })
     }
 
     /// The index of the shared visibility operation over the faces and the fins.
     pub fn index(&self) -> &SurfaceIndex {
         &self.index
+    }
+
+    /// The vertices and the faces of the surface itself, without the fins.
+    pub fn surface(&self) -> (&[Vector3<f64>], &[[u32; 3]]) {
+        (&self.index.vertices()[..self.vertices], &self.index.triangles()[..self.faces])
     }
 
     /// Whether a face number of the index is a fin.

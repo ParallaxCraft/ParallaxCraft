@@ -379,6 +379,11 @@ pub fn render(run: Option<&C5Run>) -> String {
             let (rc, oc) = if label == "maps" { (num(r, d), num(o, d)) } else { (pct(r, d), pct(o, d)) };
             let _ = writeln!(s, "| {size_cell} | {label} | {rc} | {oc} |");
         }
+        // A run file from before the normals were judged (pxc-fptu) has none.
+        if let (Some(p50), Some(p90)) = (g("normal_deg_p50"), g("normal_deg_p90")) {
+            let _ =
+                writeln!(s, "| | normal to the truth's, median / 90 % (degrees) | | {p50:.1} / {p90:.1} |");
+        }
         let _ = writeln!(s, "| | C5 time (s) | | {} |", num(g("c05_seconds"), 1));
         let _ = writeln!(s, "| | **verdict** | | **{}** |", words(ring_passes(v, size), "passes", "fails"));
     }

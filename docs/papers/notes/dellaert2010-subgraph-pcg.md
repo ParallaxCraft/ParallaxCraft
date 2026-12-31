@@ -1,7 +1,7 @@
 # Dellaert, Carlson, Ila, Ni, Thorpe, Subgraph-preconditioned conjugate gradients for large scale SLAM (IROS 2010)
 
 - **DOI:** 10.1109/IROS.2010.5650422 · **Link:** https://doi.org/10.1109/IROS.2010.5650422 · **Open copy:** none
-- **Areas:** sparse · **Used by:** none yet (watch list `docs/papers/newer.md`); would apply to `plans/fv/sparse.md` §5.6 "The large problem" (the stronger preconditioner), bead pxc-773z · **Reference facts:** none
+- **Areas:** sparse · **Used by:** none yet (watch list `docs/papers/newer.md`); would apply to `plans/fv/sparse.md` §5.6 "The large problem" (the preconditioner) · **Reference facts:** none
 - **Reference code:** the method is part of GTSAM (BSD); nobody works from its source (D7)
 
 ## What it does
@@ -17,7 +17,7 @@ Splits the measurements of a large least-squares problem into a subgraph that a 
 
 ## What we take
 
-Nothing adopted. It is a fourth candidate for the stronger-preconditioner slot of pxc-773z, and the only one that is exact on chain-like blocks: for the ill-conditioned corridor (a chain of cameras with weak cross links), a spanning-tree preconditioner of the reduced camera system captures the chain exactly, where block Jacobi needs a number of iterations that grows with the chain length. What we would change: choose the tree as the maximum-weight spanning forest of the view graph (weights = shared track counts), which `crates/match/src/graph.rs` already computes for the weak-cut analysis, so the preconditioner follows the same graph the partition engine uses.
+Nothing adopted: the two-level preconditioner of pxc-78m3 (clusters and a coarse space, `byrod2009-multiscale-preconditioning`) reaches every target on the corridor, the loop and the block, and does not depend on the block being chain-like. This one stays the alternative that is exact on chain-like blocks: for the ill-conditioned corridor (a chain of cameras with weak cross links), a spanning-tree preconditioner of the reduced camera system captures the chain exactly, where block Jacobi needs a number of iterations that grows with the chain length. What we would change: choose the tree as the maximum-weight spanning forest of the view graph (weights = shared track counts), which `crates/match/src/graph.rs` already computes for the weak-cut analysis, so the preconditioner follows the same graph the partition engine uses.
 
 ## Pitfalls
 

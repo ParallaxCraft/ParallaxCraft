@@ -1,17 +1,20 @@
-//! The largest eigenvalue of a symmetric operator by the Lanczos iteration: the estimate that
-//! the rank and observability checks report (plans/fv/sparse.md §5.6 "The large problem").
+//! The extreme eigenvalues of a symmetric operator by the Lanczos iteration (plans/fv/sparse.md
+//! §5.6 "The large problem"): the estimate that the rank and observability checks report
+//! ([`largest`]), and the bounds of a random-start run with a stated probability that the
+//! matrix-free rank check stands on ([`random_bounds`]).
 //!
 //! A Ritz value is never evidence of rank (sparse §5.6): the largest Ritz value is a lower
 //! bound of the largest eigenvalue, so an estimate of the smallest eigenvalue of a matrix from
 //! the largest Ritz value of its inverse is an upper bound of it. The checks use these
 //! estimates for the ratio they report and to refuse; they establish the rank only by a
-//! factorisation of a shifted matrix (`crate::analysis`).
+//! factorisation of a shifted matrix, or by the bounds of a random-start run (`crate::analysis`).
 //!
-//! The iteration is deterministic: a fixed start vector, sums in a fixed order on one thread,
-//! full reorthogonalisation (twice, classical Gram–Schmidt) against every earlier vector, and
-//! the Ritz values from the tridiagonal matrix at stated steps.
+//! Both are deterministic: a fixed start vector or one of a stated seed, sums in a fixed order,
+//! reorthogonalisation (twice, classical Gram–Schmidt), and the Ritz values from the tridiagonal
+//! matrix at stated steps.
 
 use nalgebra::{DMatrix, SymmetricEigen};
+use rayon::prelude::*;
 
 /// The most Lanczos steps of one estimate.
 const STEPS: usize = 300;
@@ -126,53 +129,53 @@ pub(crate) fn largest(n: usize, mut apply: impl FnMut(&[f64], &mut [f64])) -> Op
     None
 }
 
-/// The constant of the failure probability of the Lanczos estimate with a random start
-/// (Kuczyński and Woźniakowski 1992, the Lanczos bound: `P(e > ε) ≤ 1.648 √n e^(−√ε (2k − 1))`
-/// for the relative error `e` of the largest Ritz value after `k` steps of a symmetric positive
-/// semidefinite matrix of order `n`, the start uniform on the unit sphere), rounded up to 2: the
-/// form and the constant were checked against the paper's abstract and a citing paper, not
-/// against its full text (pxc-773z), so the stated bound is the larger one.
-const KW_CONSTANT: f64 = 2.0;
-/// The first checkpoint of a random-start run, in steps; the later ones double it.
-const FIRST_CHECKPOINT: usize = 16;
+/// The steps between two looks at the bounds of a random-start run.
+const LOOK_EVERY: usize = 8;
 /// The rounding allowance of the Ritz values after each step, relative to the largest: the
 /// bisection to the last bit and the recurrence's own rounding, taken to grow linearly with the
-/// steps (a stated assumption: 16 units of rounding a step, so 6·10⁻¹² after 1,800 steps and
-/// 6·10⁻¹¹ after 16,384; a fixed 10⁻¹⁰ took a third off the ratio 2.9·10⁻¹⁰ of a generated
-/// corridor of 300 images at closure, and kept every ratio below 10⁻¹⁰ that the factorisation
-/// establishes from being established, pxc-773z).
+/// steps (a stated assumption: 16 units of rounding a step, so 6·10⁻¹² after 1,800 steps).
 const ROUNDING_PER_STEP: f64 = 16.0 * f64::EPSILON;
+/// The unknowns of one task of a reorthogonalisation. No result depends on it.
+const REORTHOGONALISE_CHUNK: usize = 4096;
 
-/// What a random-start Lanczos run shows about the extreme eigenvalues of a symmetric positive
-/// semidefinite operator ([`random_bounds`]).
+/// What a random-start Lanczos run shows about the extreme eigenvalues of a symmetric operator
+/// ([`random_bounds`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RandomBounds {
     /// The extreme Ritz values: `λ_min ≤ smallest` and `largest ≤ λ_max`, whatever the start.
     pub smallest: f64,
     pub largest: f64,
-    /// With probability at least `1 − probability` over the start vector (a missed direction
-    /// otherwise): `λ_max ≤ upper` and `λ_min ≥ lower`. `None` before a checkpoint gave one.
+    /// With the stated probability over the start vector: `λ_max ≤ upper` and `λ_min ≥ lower`.
+    /// `None` while the run is too short to give one.
     pub bounds: Option<(f64, f64)>,
-    /// The bound of the failure probability of `bounds` (the stated limit, spent at the
-    /// checkpoints: [`random_bounds`]).
-    pub probability: f64,
     pub steps: usize,
-    /// Full reorthogonalisation ran (the basis fitted the stated memory).
+    /// Every step was reorthogonalised against all the ones before it (the basis fitted the
+    /// stated memory).
     pub reorthogonalised: bool,
 }
 
-/// What a checkpoint decides.
+/// What a look at the bounds decides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
     /// Enough: stop.
     Stop,
-    /// Go on to the next checkpoint.
+    /// Go on.
     More,
 }
 
-/// A start vector uniform on the unit sphere: normal entries (Box–Muller) from SplitMix64 on
-/// `seed`, normalised. The same seed gives the same vector on every machine.
-pub(crate) fn random_start(n: usize, seed: u64) -> Vec<f64> {
+/// The start of a random-start run ([`random_bounds`]): `vector = D^½ g`, `g` standard normal
+/// ([`gaussian`]) and `D` diagonal and positive, on `order` unknowns (the other entries are
+/// zero and stay zero), with `D⁻¹ ⪯ spread · P` for the preconditioner `P` of the run.
+#[derive(Clone, Debug)]
+pub(crate) struct Start {
+    pub vector: Vec<f64>,
+    pub order: usize,
+    pub spread: f64,
+}
+
+/// Standard normal entries (Box–Muller) from SplitMix64 on `seed`. The same seed gives the same
+/// vector on every machine.
+pub(crate) fn gaussian(n: usize, seed: u64) -> Vec<f64> {
     let mut state = seed;
     let mut next = || {
         state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -192,10 +195,6 @@ pub(crate) fn random_start(n: usize, seed: u64) -> Vec<f64> {
         if v.len() < n {
             v.push(r * a.sin());
         }
-    }
-    let norm = dot(&v, &v).sqrt();
-    for x in &mut v {
-        *x /= norm;
     }
     v
 }
@@ -243,129 +242,155 @@ fn tridiagonal_extremes(alpha: &[f64], beta: &[f64]) -> (f64, f64) {
     (bisect(0), bisect(k - 1))
 }
 
-/// A random-start Lanczos run on the symmetric positive semidefinite operator `apply` of order
-/// `n` (plans/fv/sparse.md §5.6 "The large problem": the matrix-free rank check with a stated
-/// probabilistic bound). At checkpoints of 16, 32, 64, … steps (and at `max_steps`) it takes the
-/// extreme Ritz values `θ` (largest) and `ρ` (smallest) and the Kuczyński–Woźniakowski bound
-/// at `k` steps: with probability at least `1 − δ_k` the relative error of the largest Ritz
-/// value of a fixed positive semidefinite matrix is below `ε_k = (ln(2√n/δ_k)/(2k − 1))²`.
-/// Applied to the operator itself it gives `λ_max ≤ Θ = θ/(1 − ε_k)`; applied to
-/// `λ_max I − A`, whose largest Ritz value from the same Krylov space is `λ_max − ρ`, it gives
-/// `λ_min ≥ (ρ − ε_k Θ)/(1 − ε_k)` (our derivation, pxc-773z). The failure probability
-/// `probability` is spent in equal parts on the two bounds of every checkpoint (a union bound:
-/// the run may stop at any of them). `verdict` decides at each checkpoint whether to go on.
-///
-/// Assumptions, recorded with the result: the theorem is for exact arithmetic; with full
-/// reorthogonalisation (when `min(max_steps, n)` vectors fit `reorthogonalise_bytes`) the computed
-/// Krylov basis is orthogonal to working precision; without it the recurrence loses
-/// orthogonality, and the extreme Ritz values are taken to keep the exact-arithmetic
-/// convergence up to rounding (Paige 1980; Druskin and Knizhnerman 1991): stated, not proven.
-/// A run whose Krylov space closes (an invariant subspace) has the extreme eigenvalues of the
-/// operator on that subspace as Ritz values; the start vector has a component along every
-/// eigenvector with probability one, and the bounds are then the Ritz values (the stated
-/// probability is still the one recorded).
-pub(crate) fn random_bounds(
-    n: usize,
-    apply: impl FnMut(&[f64], &mut [f64]),
-    (seed, probability, max_steps, reorthogonalise_bytes): (u64, f64, usize, usize),
-    verdict: impl FnMut(&RandomBounds) -> Verdict,
-) -> Option<RandomBounds> {
-    if n == 0 || max_steps == 0 {
+/// The `ε` of [`random_bounds`] after `k` steps: the root of `ε T(1 + 2ε)² = e^ln_odds`, `T` the
+/// Chebyshev polynomial of degree `k − 1`; `None` when it is not below one.
+fn miss(k: usize, ln_odds: f64) -> Option<f64> {
+    // T_m(1 + 2ε) = cosh(2 m asinh √ε).
+    let ln_left = |e: f64| {
+        let y = 2.0 * (k - 1) as f64 * e.sqrt().asinh();
+        e.ln() + 2.0 * (y + (0.5 * (1.0 + (-2.0 * y).exp())).ln())
+    };
+    if ln_left(1.0) <= ln_odds {
         return None;
     }
-    bounds_from(random_start(n, seed), apply, (probability, max_steps, reorthogonalise_bytes), verdict)
+    let (mut a, mut b) = (0.0f64, 1.0f64);
+    for _ in 0..200 {
+        let m = 0.5 * (a + b);
+        if m <= a || m >= b {
+            break;
+        }
+        if ln_left(m) > ln_odds { b = m } else { a = m }
+    }
+    Some(b)
 }
 
-/// [`random_bounds`] from a given unit start vector (the bounds hold only for a random one).
-fn bounds_from(
-    start: Vec<f64>,
-    mut apply: impl FnMut(&[f64], &mut [f64]),
-    (probability, max_steps, reorthogonalise_bytes): (f64, usize, usize),
+/// A random-start Lanczos run on the eigenvalues of `P A` (plans/fv/sparse.md §5.6 "The large
+/// problem": the matrix-free rank check with a stated probabilistic bound): `apply(x, y)` is
+/// `y = A x`, `A` symmetric; `precondition(r, z)` is `z = P r`, `P` symmetric positive definite.
+/// Every [`LOOK_EVERY`] steps it takes the extreme Ritz values and their bounds, which hold with
+/// probability at least `1 − probability` over the start, all of them together, and `verdict`
+/// decides whether to go on.
+///
+/// *The run.* With `P = C Cᵀ` the eigenvalues of `P A` are those of the symmetric `B = Cᵀ A C` (on
+/// the range of `Cᵀ`). The Lanczos vectors of `B` are `v = Cᵀ w`; the run holds `w` and
+/// `z = C v = P w`, never `C`: `vᵀ B v = zᵀ A z`, and the inner product of two of them is `wᵀ z`.
+/// The start is `v = Cᵀ D^½ g`.
+///
+/// *The bounds* (the Chebyshev argument of Kaniel, Paige and Saad on a start of which only the
+/// chance of a small component is known; van Dorsselaer, Hochstenbach and van der Vorst 2001,
+/// doi 10.1137/S0895479800366859, compute bounds of this kind too, by their abstract; the
+/// derivation here is ours, pxc-fmoc). Let `u` be a unit
+/// eigenvector of `λ_min` and `c = vᵀ u`. As `u = Cᵀ y` with `yᵀ P y = 1`, `c = gᵀ D^½ P y` is
+/// normal with variance `yᵀ P D P y ≥ 1/spread`; so `c² ≥ t = π (probability/2)² / (2 spread)`
+/// but for a chance of `probability/2`, and the same for `λ_max`. These are two events of the
+/// start alone: no later look at the run spends more. Let `θ` be the smallest Ritz value after
+/// `k` steps, `a = θ − λ_min`, and `U ≥ λ_max`. No polynomial `q` of degree `k − 1` gives a
+/// Rayleigh quotient of `q(B) v` below `θ`; the Chebyshev polynomial of the interval `[θ, U]` is at
+/// most one on it, so `a T_{k−1}(1 + 2a/(U − θ))² c² ≤ (U − θ) |v|²`. Hence `a ≤ ε (U − θ)` with
+/// `ε T_{k−1}(1 + 2ε)² = |v|²/t` ([`miss`]). The same holds at the other end, and the two together,
+/// each with the other's bound for its far end, give both misses at most `ε R/(1 − ε)`, `R` the
+/// distance of the extreme Ritz values. No sign of `B` is assumed: `A` may have negative
+/// eigenvalues. To place `λ_min` above zero takes about `¼ √κ ln(4 κ |v|²/t)` steps, `κ` the
+/// ratio of the extreme eigenvalues of `P A`.
+///
+/// *Assumptions,* recorded with the result: the argument is for exact arithmetic. While the
+/// basis fits `basis_bytes` every step is orthogonalised against all the ones before it and
+/// the computed basis is orthogonal to working precision; past it only against the ones that
+/// are held, and the extreme Ritz values are taken to keep the exact-arithmetic convergence up
+/// to rounding (Paige 1980; Druskin and Knizhnerman 1991): stated, not proven. A run whose Krylov
+/// space closes has the extreme eigenvalues as Ritz values (the start has a component along
+/// every eigenvector with probability one), and the bounds are then the Ritz values.
+///
+/// `None` when the start is empty or a value is not finite before the first look.
+pub(crate) fn random_bounds(
+    (mut apply, mut precondition): (impl FnMut(&[f64], &mut [f64]), impl FnMut(&[f64], &mut [f64])),
+    start: &Start,
+    (probability, max_steps, basis_bytes): (f64, usize, usize),
     mut verdict: impl FnMut(&RandomBounds) -> Verdict,
 ) -> Option<RandomBounds> {
-    let n = start.len();
-    let steps_max = max_steps.max(2);
-    // A reorthogonalised run closes by step n at the latest: it never holds more vectors.
-    let reorth = steps_max.min(n).saturating_mul(n).saturating_mul(8) <= reorthogonalise_bytes;
-    let mut checkpoints = Vec::new();
-    let mut c = FIRST_CHECKPOINT.min(steps_max);
-    while c < steps_max {
-        checkpoints.push(c);
-        c *= 2;
+    let len = start.vector.len();
+    let mut w = start.vector.clone();
+    let mut z = vec![0.0; len];
+    precondition(&w, &mut z);
+    let square = dot(&w, &z);
+    if !(square > 0.0 && square.is_finite()) || max_steps == 0 {
+        return None;
     }
-    checkpoints.push(steps_max);
-    // Two bounds at each checkpoint.
-    let share = probability / (2 * checkpoints.len()) as f64;
-    let log_term = (KW_CONSTANT * (n as f64).sqrt() / share).ln();
-    let mut basis: Vec<Vec<f64>> = Vec::new();
-    let mut v = start;
-    let mut v_prev = vec![0.0; n];
-    let mut beta_prev = 0.0;
+    let chance = 0.5 * probability;
+    let ln_odds = square.ln() + start.spread.ln() - (std::f64::consts::FRAC_PI_2 * chance * chance).ln();
+    let scale = 1.0 / square.sqrt();
+    for v in w.iter_mut().chain(z.iter_mut()) {
+        *v *= scale;
+    }
+    let held = basis_bytes / (16 * len);
+    let mut basis: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
+    let mut before = vec![0.0; len];
+    let mut beta_before = 0.0;
     let (mut alpha, mut beta): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
-    let mut w = vec![0.0; n];
+    let (mut r, mut pr) = (vec![0.0; len], vec![0.0; len]);
     let mut last = None;
-    let mut at = 0;
-    for k in 1..=steps_max {
-        if reorth {
-            basis.push(v.clone());
-        }
-        apply(&v, &mut w);
-        let a = dot(&v, &w);
+    for k in 1..=max_steps {
+        apply(&z, &mut r);
+        let a = dot(&z, &r);
         if !a.is_finite() {
             return last;
         }
-        for i in 0..n {
-            w[i] -= a * v[i] + beta_prev * v_prev[i];
+        for i in 0..len {
+            r[i] -= a * w[i] + beta_before * before[i];
         }
-        if reorth {
-            for _ in 0..2 {
-                for q in &basis {
-                    let c = dot(q, &w);
-                    for (x, y) in w.iter_mut().zip(q) {
-                        *x -= c * y;
-                    }
-                }
-            }
+        if basis.len() < held {
+            basis.push((w.clone(), z.clone()));
         }
-        let b = dot(&w, &w).sqrt();
-        if !b.is_finite() {
+        let whole = basis.len() == k;
+        for _ in 0..2 {
+            orthogonalise(&basis, &mut r);
+        }
+        precondition(&r, &mut pr);
+        let b2 = dot(&r, &pr);
+        if !b2.is_finite() {
             return last;
         }
+        let b = b2.max(0.0).sqrt();
         alpha.push(a);
-        let scale = alpha.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-        // An invariant subspace: the recurrence ends (with reorthogonalisation also at order n).
-        let closed = b <= f64::EPSILON * scale * (k as f64) || (reorth && k == n);
-        if closed || at < checkpoints.len() && k == checkpoints[at] {
-            let (rho, theta) = tridiagonal_extremes(&alpha, &beta);
-            let slack = ROUNDING_PER_STEP * k as f64 * theta.abs();
-            let bounds = if closed {
-                Some((theta + slack, rho - slack))
-            } else {
-                let eps = (log_term / (2 * k - 1) as f64).powi(2);
-                (eps < 1.0).then(|| {
-                    let upper = (theta + slack) / (1.0 - eps);
-                    (upper, (rho - slack - eps * upper) / (1.0 - eps))
-                })
-            };
-            let found = RandomBounds {
-                smallest: rho,
-                largest: theta,
-                bounds,
-                probability,
-                steps: k,
-                reorthogonalised: reorth,
-            };
+        let top = alpha.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        // An invariant subspace: the recurrence ends (with a whole basis also at the order).
+        let closed = b <= f64::EPSILON * top * (k as f64) || (whole && k == start.order);
+        if closed || k % LOOK_EVERY == 0 || k == max_steps {
+            let (smallest, largest) = tridiagonal_extremes(&alpha, &beta);
+            let slack = ROUNDING_PER_STEP * k as f64 * largest.abs().max(smallest.abs());
+            let e = if closed { Some(0.0) } else { miss(k, ln_odds) };
+            let bounds = e.filter(|e| *e < 1.0).map(|e| {
+                let missed = e * (largest - smallest) / (1.0 - e) + slack;
+                (largest + missed, smallest - missed)
+            });
+            let found = RandomBounds { smallest, largest, bounds, steps: k, reorthogonalised: whole };
             last = Some(found);
-            at += 1;
-            if closed || verdict(&found) == Verdict::Stop || at == checkpoints.len() {
+            if closed || verdict(&found) == Verdict::Stop {
                 return last;
             }
         }
         beta.push(b);
-        v_prev = std::mem::replace(&mut v, w.iter().map(|x| x / b).collect());
-        beta_prev = b;
+        before = std::mem::replace(&mut w, r.iter().map(|x| x / b).collect());
+        for (d, s) in z.iter_mut().zip(&pr) {
+            *d = s / b;
+        }
+        beta_before = b;
     }
     last
+}
+
+/// Takes the parts along the held basis (`w`, `z = P w`) out of `r`: `r − Σ w (zᵀ r)`, the
+/// products all of the given `r` (classical Gram–Schmidt), the parts taken out in basis order.
+fn orthogonalise(basis: &[(Vec<f64>, Vec<f64>)], r: &mut [f64]) {
+    let along: Vec<f64> = basis.par_iter().map(|(_, z)| dot(z, r)).collect();
+    r.par_chunks_mut(REORTHOGONALISE_CHUNK).enumerate().for_each(|(c, part)| {
+        let at = c * REORTHOGONALISE_CHUNK;
+        for ((w, _), a) in basis.iter().zip(&along) {
+            for (x, y) in part.iter_mut().zip(&w[at..]) {
+                *x -= a * y;
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -414,20 +439,87 @@ mod tests {
         // Few steps: the rounding error along the hidden direction (1e-16) grows like e^(0.6 k)
         // on this spectrum, and from about 60 steps it brings the direction in even from the
         // fixed start.
-        let limits = (1e-6, 30, 64 << 20);
-        let run_from = |a: &DMatrix<f64>, s: Vec<f64>| bounds_from(s, mul(a), limits, |_| Verdict::More);
+        let plain = |x: &[f64], y: &mut [f64]| y.copy_from_slice(x);
+        let run_from = |a: &DMatrix<f64>, vector: Vec<f64>, steps: usize| {
+            let start = Start { vector, order: n, spread: 1.0 };
+            random_bounds((mul(a), plain), &start, (1e-6, steps, 64 << 20), |_| Verdict::More)
+                .unwrap_or_else(|| panic!("no run"))
+        };
         let singular = matrix(true);
-        let trap = run_from(&singular, fixed.clone()).unwrap_or_else(|| panic!("no run"));
+        let trap = run_from(&singular, fixed.clone(), 30);
         assert!(trap.smallest > 0.9, "the fixed start sees the null direction: {trap:?}");
-        let found = random_bounds(n, mul(&singular), (42, 1e-6, 30, 64 << 20), |_| Verdict::More);
-        let found = found.unwrap_or_else(|| panic!("no run"));
+        let found = run_from(&singular, gaussian(n, 42), 30);
         assert!(found.smallest < 1e-8, "{found:?}");
         assert!(found.bounds.is_some_and(|(_, lo)| lo <= 1e-8), "{found:?}");
         let regular = matrix(false);
-        let ok = random_bounds(n, mul(&regular), (42, 1e-6, 400, 64 << 20), |_| Verdict::More);
-        let (up, lo) = ok.and_then(|b| b.bounds).unwrap_or_else(|| panic!("no bounds"));
+        let ok = run_from(&regular, gaussian(n, 42), 400);
+        let (up, lo) = ok.bounds.unwrap_or_else(|| panic!("no bounds"));
         let (top, bottom) = (1.0 + (n - 1) as f64 / 12.0, 1.0 + 1.0 / 12.0);
         assert!(up >= top * (1.0 - 1e-12) && lo <= bottom * (1.0 + 1e-12) && lo > 0.5, "{up} {lo}");
+    }
+
+    /// The proof of the matrix-free rank check (pxc-fmoc), on diagonal matrices of known
+    /// spectrum: `S` has one eigenvalue far below the others and `P` is near its inverse, so
+    /// `P S` is well conditioned. The run on `P (S − σ)` proves an eigenvalue ratio of 1e-10 in
+    /// steps that do not grow with it, and never one below the shift.
+    #[test]
+    fn a_preconditioned_run_proves_a_small_eigenvalue_above_the_shift() {
+        let n = 400;
+        let shift = 1e-12;
+        let run = |low: f64| {
+            let s: Vec<f64> = (0..n).map(|i| if i == 7 { low } else { 0.5 + i as f64 / 800.0 }).collect();
+            // Between 0.2 and 1 times the inverse.
+            let p: Vec<f64> = (0..n).map(|i| (0.2 + 0.8 * ((i * 37) % 101) as f64 / 100.0) / s[i]).collect();
+            let start = Start { vector: gaussian(n, 5), order: n, spread: 5.0 };
+            let times = |d: Vec<f64>| {
+                move |x: &[f64], y: &mut [f64]| {
+                    for ((y, x), d) in y.iter_mut().zip(x).zip(&d) {
+                        *y = x * d;
+                    }
+                }
+            };
+            let shifted = times(s.iter().map(|v| v - shift).collect());
+            random_bounds((shifted, times(p)), &start, (1e-6, 200, 64 << 20), |b| {
+                if b.smallest <= 0.0 || b.bounds.is_some_and(|(_, lo)| lo > 0.0) {
+                    Verdict::Stop
+                } else {
+                    Verdict::More
+                }
+            })
+            .unwrap_or_else(|| panic!("no run"))
+        };
+        let proven = run(1e-10);
+        assert!(proven.bounds.is_some_and(|(_, lo)| lo > 0.0) && proven.steps < 100, "{proven:?}");
+        let refuted = run(1e-13);
+        assert!(refuted.bounds.is_none_or(|(_, lo)| lo <= 0.0), "{refuted:?}");
+    }
+
+    /// The bounds count how weak the start may be along an eigenvector ([`Start::spread`]): `P`
+    /// takes the start down by 1e-6 along the smallest eigenvector of `P A`, so that the first
+    /// Ritz values stay at the other eigenvalues. No bound of any look excludes the truth.
+    #[test]
+    fn a_direction_that_the_preconditioner_hides_is_not_excluded() {
+        let n = 300;
+        let hidden = 1e-12;
+        let start = Start { vector: gaussian(n, 11), order: n, spread: 1.0 / hidden };
+        let value = |i: usize| if i == 4 { 0.01 } else { 1.0 + i as f64 / 300.0 };
+        let p = |i: usize| if i == 4 { hidden } else { 1.0 };
+        let mut fooled = false;
+        let run = random_bounds(
+            (
+                |x: &[f64], y: &mut [f64]| (0..n).for_each(|i| y[i] = x[i] * value(i) / p(i)),
+                |x: &[f64], y: &mut [f64]| (0..n).for_each(|i| y[i] = x[i] * p(i)),
+            ),
+            &start,
+            (1e-6, 280, 64 << 20),
+            |b| {
+                fooled |= b.steps >= 8 && b.smallest > 0.5;
+                assert!(b.bounds.is_none_or(|(up, lo)| lo <= 0.01 && up >= value(n - 1)), "{b:?}");
+                Verdict::More
+            },
+        );
+        assert!(fooled, "the case must hide the direction at first");
+        assert!(run.is_some_and(|b| b.bounds.is_some_and(|(_, lo)| lo > 0.0)), "{run:?}");
     }
 
     /// The estimate converges to the largest eigenvalue of a matrix with a known spectrum,

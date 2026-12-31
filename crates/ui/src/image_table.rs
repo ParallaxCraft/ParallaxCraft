@@ -10,6 +10,7 @@ use parallaxcraft_commands::{ImageQuality, ImageSort};
 
 use parallaxcraft_pipeline::info::C01Q;
 
+use crate::icons::{self, Mark};
 use crate::jobs::count_text;
 use crate::panes::name_field;
 use crate::shell::Shell;
@@ -65,12 +66,15 @@ impl Column {
         match self {
             Self::Id | Self::Use => 48.0,
             Self::Thumbnail => THUMB_SIDE + 8.0,
-            Self::Label => 160.0,
+            Self::Label => 140.0,
             Self::Size => 90.0,
             Self::Sensor => 150.0,
-            Self::Sharpness | Self::Blur => 80.0,
-            Self::State => 110.0,
-            Self::Outcome => 150.0,
+            // Room for the sort arrow after the caption.
+            Self::Sharpness => 96.0,
+            Self::Blur => 80.0,
+            // Room for the state mark before "source not found".
+            Self::State => 126.0,
+            Self::Outcome => 140.0,
         }
     }
 
@@ -92,8 +96,17 @@ fn score_text(score: f64) -> String {
     format!("{score:.digits$}")
 }
 
+/// The mark before the words of the State column.
+fn state_mark(r: &ImageRow) -> Mark {
+    match (r.source_missing, r.eligible, r.excluded) {
+        (true, ..) => Mark::SourceMissing,
+        (_, true, false) => Mark::Used,
+        (_, true, true) => Mark::SetAside,
+        (_, false, _) => Mark::NotUsable,
+    }
+}
+
 /// The text of a cell (none for the cells that are widgets: the thumbnail and the check box).
-/// A mark has a shape and a word.
 pub(crate) fn cell_text(shell: &Shell, column: Column, r: &ImageRow) -> Option<String> {
     let t = |s| shell.tr.t(s).to_string();
     Some(match column {
@@ -105,11 +118,11 @@ pub(crate) fn cell_text(shell: &Shell, column: Column, r: &ImageRow) -> Option<S
         Column::Sharpness | Column::Blur if r.quality == ImageQuality::NotMeasured => t("not measured"),
         Column::Sharpness => r.sharpness.map_or_else(|| t("not known"), score_text),
         Column::Blur => r.blur_px.map_or_else(|| t("not known"), |b| format!("{b:.2} px")),
-        Column::State if r.source_missing => format!("⚠ {}", t("source not found")),
+        Column::State if r.source_missing => t("source not found"),
         Column::State => match (r.eligible, r.excluded) {
-            (true, false) => format!("● {}", t("eligible")),
-            (true, true) => format!("◌ {}", t("excluded")),
-            (false, _) => format!("○ {}", t("not eligible")),
+            (true, false) => t("eligible"),
+            (true, true) => t("excluded"),
+            (false, _) => t("not eligible"),
         },
         Column::Outcome => r.outcome.clone(),
         Column::Thumbnail | Column::Use => return None,
@@ -191,8 +204,8 @@ fn exclusion_bar(shell: &mut Shell, ui: &mut Ui) {
     });
 }
 
-/// The captions. A column the engine sorts by is a button, marked ▲ while the list is in its
-/// order (lowest first); the others are plain captions.
+/// The captions. A column the engine sorts by is a button, with the sort arrow while the list is
+/// in its order (lowest first); the others are plain captions.
 fn header(shell: &mut Shell, ui: &mut Ui, columns: &[Column], height: f32) {
     ui.horizontal(|ui| {
         for &column in columns {
@@ -200,12 +213,10 @@ fn header(shell: &mut Shell, ui: &mut Ui, columns: &[Column], height: f32) {
             let size = [column.width(), height];
             match column.sort() {
                 Some(sort) => {
-                    let on = shell.image_sort == sort;
-                    let text = if on { format!("{title} ▲") } else { title.to_string() };
-                    let button =
-                        egui::Button::new(egui::RichText::new(text).strong()).frame(false).selected(on);
-                    let hover = shell.tr.t("Sort by this column, lowest first");
-                    if ui.add_sized(size, button).on_hover_text(hover).clicked() {
+                    let sorted =
+                        (shell.image_sort == sort).then(|| (false, shell.tr.t("sorted, lowest first")));
+                    let tip = shell.tr.t("Sort by this column, lowest first");
+                    if icons::sort_caption(ui, size, title, tip, sorted) {
                         shell.sort_images(sort);
                     }
                 }
@@ -225,12 +236,25 @@ fn row(shell: &mut Shell, ui: &mut Ui, columns: &[Column], height: f32, r: &Imag
             match column {
                 Column::Thumbnail => {
                     shell.want_thumbnail(r);
-                    ui.allocate_ui(egui::vec2(column.width(), height), |ui| {
+                    ui.allocate_ui(size.into(), |ui| {
+                        ui.set_min_width(column.width());
                         thumbnail(shell, ui, &r.thumbnail, &r.label);
                     });
                 }
                 Column::Use => {
-                    ui.allocate_ui(egui::vec2(column.width(), height), |ui| use_box(shell, ui, r));
+                    ui.allocate_ui(size.into(), |ui| {
+                        ui.set_min_width(column.width());
+                        use_box(shell, ui, r);
+                    });
+                }
+                Column::State => {
+                    let text = cell_text(shell, column, r).unwrap_or_default();
+                    let cell = egui::Layout::left_to_right(egui::Align::Center);
+                    ui.allocate_ui_with_layout(size.into(), cell, |ui| {
+                        ui.set_min_size(size.into());
+                        state_mark(r).show(ui);
+                        ui.add(egui::Label::new(text).truncate());
+                    });
                 }
                 _ => {
                     let text = cell_text(shell, column, r).unwrap_or_default();
@@ -300,8 +324,13 @@ fn thumbnail(shell: &mut Shell, ui: &mut Ui, hash: &str, label: &str) {
             ui.add_sized(size, egui::Label::new(shell.tr.t("…")));
         }
         Err(why) => {
-            ui.add_sized(size, egui::Label::new(format!("◇ {}", shell.tr.t("no thumbnail"))))
-                .on_hover_text(why);
+            let column = egui::Layout::top_down(egui::Align::Center);
+            ui.allocate_ui_with_layout(size, column, |ui| {
+                Mark::NoThumbnail.show(ui);
+                ui.label(shell.tr.t("no thumbnail"));
+            })
+            .response
+            .on_hover_text(why);
         }
     }
 }

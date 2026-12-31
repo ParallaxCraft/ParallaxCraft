@@ -55,7 +55,7 @@ pub mod scratch;
 pub mod source;
 
 use parallaxcraft_artifact::NameRule;
-use parallaxcraft_artifact::container::{Head, ReadBudget};
+use parallaxcraft_artifact::container::{Chunk, ChunkCoder, Head, Outline, ReadBudget, StoredChunk};
 use parallaxcraft_types::ContentHash;
 
 #[cfg(feature = "native")]
@@ -214,6 +214,28 @@ pub trait PlainWriter: std::io::Write + Send {
     fn finish(self: Box<Self>) -> Result<Put, StoreError>;
 }
 
+/// A writer of one container whose chunks come one at a time, in ascending id order
+/// ([`ArtifactStore::create_container`]): each is coded, checked and written to a temporary file
+/// before the next is asked for, so a container is never held whole (pxc-29kb). `finish` publishes
+/// it by rule 2 and gives the name when it is durable; the bytes and the name are those of
+/// [`ArtifactStore::put`] of the same content. A writer dropped without `finish`, or one that
+/// refused or failed to write a chunk, removes its temporary file: nothing is published.
+pub trait ContainerWrite: Send {
+    /// The coder of the container's kind.
+    fn coder(&self) -> ChunkCoder;
+
+    /// Writes the next chunk as it is stored already.
+    fn stored(&mut self, chunk: StoredChunk) -> Result<(), StoreError>;
+
+    /// Codes and writes the next chunk; its unpacked bytes are let go before the write.
+    fn chunk(&mut self, chunk: Chunk) -> Result<(), StoreError> {
+        self.stored(self.coder().code(chunk))
+    }
+
+    /// Publishes the container; every chunk that its outline states must be written.
+    fn finish(self: Box<Self>) -> Result<Put, StoreError>;
+}
+
 /// A container open for ranged reads ([`ArtifactStore::open_container`]): its checked head and
 /// its chunks, each read checked.
 pub trait ContainerRead: Send {
@@ -230,24 +252,10 @@ pub trait ContainerRead: Send {
             source: std::io::Error::other("the read gave no chunk"),
         })
     }
-}
 
-/// The reader of a store that opens nothing ahead: each read goes through the store's own
-/// calls.
-struct ByCalls<'a, S: ?Sized> {
-    store: &'a S,
-    name: ContentHash,
-    head: Head,
-}
-
-impl<S: ArtifactStore + ?Sized> ContainerRead for ByCalls<'_, S> {
-    fn head(&self) -> &Head {
-        &self.head
-    }
-
-    fn chunks(&mut self, ids: &[u32], budget: &ReadBudget) -> Result<Vec<Vec<u8>>, StoreError> {
-        self.store.chunks(&self.name, &self.head, ids, budget)
-    }
+    /// Reads one chunk as it is stored, checked against its hash and not decoded: for a writer
+    /// that puts it in another container as it is ([`ContainerWrite::stored`]).
+    fn stored(&mut self, id: u32, budget: &ReadBudget) -> Result<StoredChunk, StoreError>;
 }
 
 /// The artifact store.
@@ -261,6 +269,15 @@ pub trait ArtifactStore: std::fmt::Debug + Send + Sync {
     /// file): the same publication as [`ArtifactStore::put`] with [`NameRule::Plain`], with the
     /// hash made while the bytes are written.
     fn writer<'a>(&'a self, scope: &TempScope) -> Result<Box<dyn PlainWriter + 'a>, StoreError>;
+
+    /// A writer of a container whose chunks come one at a time: the same publication as
+    /// [`ArtifactStore::put`] with [`NameRule::Container`]. A container that carries packed items
+    /// is put whole.
+    fn create_container<'a>(
+        &'a self,
+        scope: &TempScope,
+        outline: Outline,
+    ) -> Result<Box<dyn ContainerWrite + 'a>, StoreError>;
 
     /// Reads a whole artifact and checks it before it gives a byte.
     fn get(&self, name: &ContentHash, budget: &ReadBudget) -> Result<Vec<u8>, StoreError>;
@@ -287,6 +304,19 @@ pub trait ArtifactStore: std::fmt::Debug + Send + Sync {
         budget: &ReadBudget,
     ) -> Result<Vec<u8>, StoreError>;
 
+    /// Reads the unpacked bytes of one chunk of a container in order, in bounded parts, and gives
+    /// their length: a chunk that is not coded is never held whole. As with
+    /// [`ArtifactStore::read_parts`] the check is complete only at the end: what `part` made of
+    /// the bytes counts only when this gives `Ok`.
+    fn chunk_parts(
+        &self,
+        name: &ContentHash,
+        head: &Head,
+        id: u32,
+        budget: &ReadBudget,
+        part: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> Result<u64, StoreError>;
+
     /// Reads several chunks of a container by its checked head, each checked as by
     /// [`ArtifactStore::chunk`] and under the same budget, in the order of `ids`: a ranged read
     /// of many chunks (the tiles of a region of a depth map) in one pass where the store can.
@@ -310,10 +340,7 @@ pub trait ArtifactStore: std::fmt::Debug + Send + Sync {
         &'a self,
         name: &ContentHash,
         budget: &ReadBudget,
-    ) -> Result<Box<dyn ContainerRead + 'a>, StoreError> {
-        let head = self.head(name, budget)?;
-        Ok(Box::new(ByCalls { store: self, name: *name, head }))
-    }
+    ) -> Result<Box<dyn ContainerRead + 'a>, StoreError>;
 
     /// The authoritative existence check of a name.
     fn check(&self, name: &ContentHash) -> Result<Existence, StoreError>;

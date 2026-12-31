@@ -3,6 +3,7 @@
 
 use egui::{Color32, Rect, Ui, pos2, vec2};
 
+use crate::icons;
 use crate::shell::Shell;
 
 pub(crate) fn show(shell: &mut Shell, ui: &mut Ui) {
@@ -26,11 +27,11 @@ pub(crate) fn show(shell: &mut Shell, ui: &mut Ui) {
     let mut factor = 1.0f32;
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut shell.raster.show_filled, t("Show filled pixels (tinted)"));
-        fit = ui.button(t("Fit")).clicked();
-        if ui.button(t("Zoom in")).clicked() {
+        fit = icons::button(ui, icons::RASTER_FIT, "raster", &t("Fit"), Ok(()));
+        if icons::button(ui, icons::ZOOM_IN, "raster", &t("Zoom in"), Ok(())) {
             factor = 2.0;
         }
-        if ui.button(t("Zoom out")).clicked() {
+        if icons::button(ui, icons::ZOOM_OUT, "raster", &t("Zoom out"), Ok(())) {
             factor = 0.5;
         }
     });

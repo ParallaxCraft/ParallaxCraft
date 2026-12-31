@@ -378,15 +378,26 @@ impl Head {
     }
 
     /// [`Head::check_chunk`] of stored bytes the caller owns: the same buffer back when the chunk
-    /// is not coded.
+    /// is not coded, else let go before the filter's buffer is made.
     pub fn take_chunk(&self, id: u32, stored: Vec<u8>) -> Result<Vec<u8>, ReadError> {
         let e = self.checked_entry(id, &stored)?;
-        if e.codec == Codec::None {
-            return Ok(stored);
-        }
-        codec::decode(e.codec, Cow::Borrowed(&stored), e.unpacked_len)
+        codec::decode(e.codec, Cow::Owned(stored), e.unpacked_len)
             .map(Cow::into_owned)
             .map_err(|x| ReadError::Malformed(format!("chunk {id}: {}", x.0)))
+    }
+
+    /// The chunk as it is stored, from the bytes read from its range, checked against its entry
+    /// and never decoded: what a writer puts in another container as it is.
+    pub fn stored_chunk(&self, id: u32, stored: Vec<u8>) -> Result<StoredChunk, ReadError> {
+        let e = self.checked_entry(id, &stored)?;
+        Ok(StoredChunk {
+            id,
+            elements: e.element_count,
+            unpacked: e.unpacked_len,
+            codec: e.codec,
+            bytes: stored,
+            hash: e.hash,
+        })
     }
 }
 
@@ -564,12 +575,14 @@ pub enum WriteError {
     BadChunkId(u32),
     #[error("too many chunks")]
     TooManyChunks,
+    #[error("the container has {written} of its {stated} chunks")]
+    ChunksMissing { stated: u32, written: u32 },
 }
 
 /// One chunk given to a writer: its id, element count, bytes, and the layout of its bytes for
 /// the record filter (empty: bytes with no structure).
-#[derive(Debug)]
-struct Pending {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chunk {
     id: u32,
     elements: u64,
     bytes: Vec<u8>,
@@ -579,26 +592,202 @@ struct Pending {
     raw: bool,
 }
 
-/// One chunk as it is stored, with its table values.
-struct Stored {
+impl Chunk {
+    /// Bytes with no structure for the record filter.
+    pub fn bytes(id: u32, element_count: u64, bytes: Vec<u8>) -> Self {
+        Self { id, elements: element_count, bytes, layout: Vec::new(), raw: false }
+    }
+
+    /// One column of records of `lanes` numbers of `lane` bytes each ([`Segment::numbers`]).
+    pub fn records(id: u32, element_count: u64, bytes: Vec<u8>, lane: u8, lanes: u8) -> Self {
+        let layout = vec![Segment::numbers(bytes.len(), lane, lanes)];
+        Self { id, elements: element_count, bytes, layout, raw: false }
+    }
+
+    /// The reference list ([`REFERENCES_CHUNK`]). It is never coded: it is read with no knowledge
+    /// of the kind.
+    fn references(references: &[Reference]) -> Self {
+        let bytes = encode_references(references);
+        let count = (bytes.len() / REFERENCE_LEN) as u64;
+        Self { id: REFERENCES_CHUNK, elements: count, bytes, layout: Vec::new(), raw: true }
+    }
+
+    /// The chunk as `coder` stores it; its unpacked bytes are let go.
+    fn stored(self, coder: codec::Coder) -> StoredChunk {
+        let unpacked = self.bytes.len() as u64;
+        let coded = if self.raw { None } else { codec::encode(coder, &self.layout, &self.bytes) };
+        let (codec, bytes) = coded.unwrap_or((Codec::None, self.bytes));
+        let hash = ContentHash::from_bytes(*blake3::hash(&bytes).as_bytes());
+        StoredChunk { id: self.id, elements: self.elements, unpacked, codec, bytes, hash }
+    }
+}
+
+/// One chunk as it is stored, with its table values: coded by a [`ChunkCoder`], or taken as it is
+/// from another container ([`Head::stored_chunk`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredChunk {
     id: u32,
     elements: u64,
     unpacked: u64,
     codec: Codec,
     bytes: Vec<u8>,
-    hash: blake3::Hash,
+    hash: ContentHash,
+}
+
+impl StoredChunk {
+    /// The chunk id.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// The stored bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Checks that the stored bytes decode to the unpacked length ([`codec::check`], which holds
+    /// no unpacked bytes).
+    pub fn check(&self) -> Result<(), ReadError> {
+        codec::check(self.codec, &self.bytes, self.unpacked)
+            .map_err(|x| ReadError::Malformed(format!("chunk {}: {}", self.id, x.0)))
+    }
+}
+
+/// The start of a container whose chunks are written one at a time, in ascending id order
+/// (pxc-29kb): what a [`ContainerWriter`] knows before the first of them. The bytes are those of
+/// a [`ContainerWriter`] with the same content.
+#[derive(Clone, Debug)]
+pub struct Outline {
+    kind: String,
+    schema_version: u32,
+    references: Vec<Reference>,
+    /// The chunks to come, without the reference list.
+    chunks: u32,
+}
+
+impl Outline {
+    /// A container of `kind` with schema version `schema_version`, these outgoing references and
+    /// `chunks` chunks beside their list.
+    pub fn new(
+        kind: &str,
+        schema_version: u32,
+        references: Vec<Reference>,
+        chunks: u32,
+    ) -> Result<Self, WriteError> {
+        if !valid_kind(kind) {
+            return Err(WriteError::BadKind(kind.to_string()));
+        }
+        Ok(Self { kind: kind.to_string(), schema_version, references, chunks })
+    }
+
+    /// The parts of its writer: the chunk of the references, which comes first, the coder of the
+    /// chunks after it, and the maker of the header and table.
+    pub fn start(self) -> Result<(StoredChunk, ChunkCoder, HeadWriter), WriteError> {
+        let count = self.chunks.checked_add(1).ok_or(WriteError::TooManyChunks)?;
+        let coder = ChunkCoder(codec::coder_of(&self.kind));
+        let head = HeadWriter::new(self.kind, self.schema_version, count)?;
+        Ok((Chunk::references(&self.references).stored(coder.0), coder, head))
+    }
+}
+
+/// Codes the chunks of a kind, each alone ([`codec::coder_of`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ChunkCoder(codec::Coder);
+
+impl ChunkCoder {
+    /// The chunk as it is stored; its unpacked bytes are let go.
+    pub fn code(self, chunk: Chunk) -> StoredChunk {
+        chunk.stored(self.0)
+    }
+}
+
+/// Makes the header and table of a container from its chunks in the order of the file: the place
+/// of each ([`HeadWriter::place`]), then the bytes before them all ([`HeadWriter::finish`]).
+#[derive(Debug)]
+pub struct HeadWriter {
+    kind: String,
+    schema_version: u32,
+    count: u32,
+    table: Vec<u8>,
+    /// The end of the last chunk placed (the table's when there is none).
+    end: u64,
+    last: Option<u32>,
+}
+
+impl HeadWriter {
+    /// The header and table of `count` chunks, the reference list with them.
+    fn new(kind: String, schema_version: u32, count: u32) -> Result<Self, WriteError> {
+        if count > MAX_CHUNKS {
+            return Err(WriteError::TooManyChunks);
+        }
+        let table_len = count as usize * ENTRY_LEN;
+        let end = (HEADER_LEN + table_len) as u64;
+        Ok(Self { kind, schema_version, count, table: Vec::with_capacity(table_len), end, last: None })
+    }
+
+    /// The offset of the next chunk from the start of the container (zero bytes fill the gap before
+    /// it). Chunks come in ascending id order.
+    pub fn place(&mut self, c: &StoredChunk) -> Result<u64, WriteError> {
+        if self.last.is_some_and(|last| c.id <= last) {
+            return Err(WriteError::BadChunkId(c.id));
+        }
+        if self.table.len() / ENTRY_LEN >= self.count as usize {
+            return Err(WriteError::TooManyChunks);
+        }
+        let len = c.bytes.len() as u64;
+        let offset = align_up(self.end).unwrap_or(u64::MAX);
+        let table = &mut self.table;
+        table.extend_from_slice(&c.id.to_le_bytes());
+        table.extend_from_slice(&c.codec.code().to_le_bytes());
+        table.extend_from_slice(&0u16.to_le_bytes());
+        table.extend_from_slice(&c.elements.to_le_bytes());
+        table.extend_from_slice(&offset.to_le_bytes());
+        table.extend_from_slice(&len.to_le_bytes());
+        table.extend_from_slice(&c.unpacked.to_le_bytes());
+        table.extend_from_slice(c.hash.as_bytes());
+        table.extend_from_slice(&0u64.to_le_bytes());
+        self.last = Some(c.id);
+        self.end = offset.saturating_add(len);
+        Ok(offset)
+    }
+
+    /// The name of the container, its header and table, and its length.
+    pub fn finish(self) -> Result<(ContentHash, Vec<u8>, u64), WriteError> {
+        let written = (self.table.len() / ENTRY_LEN) as u32;
+        if written != self.count {
+            return Err(WriteError::ChunksMissing { stated: self.count, written });
+        }
+        let mut out = Vec::with_capacity(HEADER_LEN + self.table.len());
+        out.extend_from_slice(&MAGIC);
+        out.extend_from_slice(&CONTAINER_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.schema_version.to_le_bytes());
+        out.extend_from_slice(&(HEADER_LEN as u32).to_le_bytes());
+        out.extend_from_slice(&self.count.to_le_bytes());
+        out.extend_from_slice(&(self.table.len() as u64).to_le_bytes());
+        out.extend_from_slice(&self.end.to_le_bytes());
+        let mut kind = [0u8; MAX_KIND_LEN];
+        for (slot, b) in kind.iter_mut().zip(self.kind.bytes()) {
+            *slot = b;
+        }
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&[0u8; 20]);
+        out.extend_from_slice(&self.table);
+        Ok((container_name(&out), out, self.end))
+    }
 }
 
 /// Builds a container. Chunks are written in ascending id order, whatever the order of
 /// [`ContainerWriter::chunk`] calls; the bytes depend only on the content (D24). Each chunk is
 /// coded alone with the coder of the kind ([`codec::coder_of`]): the same chunk gives the same
-/// stored bytes at any thread count.
+/// stored bytes at any thread count. It holds every chunk, and the container at the end; a large
+/// container whose chunks can come one at a time is written from an [`Outline`] instead.
 #[derive(Debug)]
 pub struct ContainerWriter {
     kind: String,
     schema_version: u32,
     references: Vec<Reference>,
-    chunks: Vec<Pending>,
+    chunks: Vec<Chunk>,
     coder: codec::Coder,
 }
 
@@ -636,7 +825,7 @@ impl ContainerWriter {
 
     /// Adds a chunk with its element count: bytes with no structure for the record filter.
     pub fn chunk(&mut self, id: u32, element_count: u64, bytes: Vec<u8>) -> Result<&mut Self, WriteError> {
-        self.chunk_with(id, element_count, bytes, Vec::new())
+        self.add(Chunk::bytes(id, element_count, bytes))
     }
 
     /// Adds a chunk of one column of records of `lanes` numbers of `lane` bytes each
@@ -649,8 +838,7 @@ impl ContainerWriter {
         lane: u8,
         lanes: u8,
     ) -> Result<&mut Self, WriteError> {
-        let layout = vec![Segment::numbers(bytes.len(), lane, lanes)];
-        self.chunk_with(id, element_count, bytes, layout)
+        self.add(Chunk::records(id, element_count, bytes, lane, lanes))
     }
 
     /// Adds a chunk with the layout of its bytes for the record filter. A layout that does not
@@ -662,7 +850,7 @@ impl ContainerWriter {
         bytes: Vec<u8>,
         layout: Vec<Segment>,
     ) -> Result<&mut Self, WriteError> {
-        self.push(Pending { id, elements: element_count, bytes, layout, raw: false })
+        self.add(Chunk { id, elements: element_count, bytes, layout, raw: false })
     }
 
     /// Adds a chunk that is stored as it is, never coded: its stored bytes are `bytes`, at one
@@ -673,10 +861,11 @@ impl ContainerWriter {
         element_count: u64,
         bytes: Vec<u8>,
     ) -> Result<&mut Self, WriteError> {
-        self.push(Pending { id, elements: element_count, bytes, layout: Vec::new(), raw: true })
+        self.add(Chunk { id, elements: element_count, bytes, layout: Vec::new(), raw: true })
     }
 
-    fn push(&mut self, chunk: Pending) -> Result<&mut Self, WriteError> {
+    /// Adds a chunk.
+    pub fn add(&mut self, chunk: Chunk) -> Result<&mut Self, WriteError> {
         if chunk.id == REFERENCES_CHUNK || self.chunks.iter().any(|c| c.id == chunk.id) {
             return Err(WriteError::BadChunkId(chunk.id));
         }
@@ -686,79 +875,30 @@ impl ContainerWriter {
 
     /// The name and the bytes of the container.
     pub fn finish(mut self) -> Result<(ContentHash, Vec<u8>), WriteError> {
-        let refs = encode_references(&self.references);
-        let ref_count = (refs.len() / REFERENCE_LEN) as u64;
-        // The reference list is never coded: it is read with no knowledge of the kind.
-        self.chunks.push(Pending {
-            id: REFERENCES_CHUNK,
-            elements: ref_count,
-            bytes: refs,
-            layout: Vec::new(),
-            raw: true,
-        });
+        self.chunks.push(Chunk::references(&self.references));
         self.chunks.sort_by_key(|c| c.id);
         let count = u32::try_from(self.chunks.len()).map_err(|_| WriteError::TooManyChunks)?;
-        if count > MAX_CHUNKS {
-            return Err(WriteError::TooManyChunks);
-        }
+        let mut head = HeadWriter::new(self.kind, self.schema_version, count)?;
         // Each chunk is coded and hashed alone; its unpacked bytes are dropped once it is coded,
         // so the writer holds at most the unpacked chunks not yet coded, the stored ones and the
         // file.
         let coder = self.coder;
-        let code = |c: Pending| {
-            let unpacked = c.bytes.len() as u64;
-            let coded = if c.raw { None } else { codec::encode(coder, &c.layout, &c.bytes) };
-            let (codec, bytes) = coded.unwrap_or((Codec::None, c.bytes));
-            let hash = blake3::hash(&bytes);
-            Stored { id: c.id, elements: c.elements, unpacked, codec, bytes, hash }
-        };
         let total: usize = self.chunks.iter().map(|c| c.bytes.len()).sum();
-        let stored: Vec<Stored> = if coder != codec::Coder::None && total >= PARALLEL_CODE {
-            self.chunks.into_par_iter().map(code).collect()
+        let stored: Vec<StoredChunk> = if coder != codec::Coder::None && total >= PARALLEL_CODE {
+            self.chunks.into_par_iter().map(|c| c.stored(coder)).collect()
         } else {
-            self.chunks.into_iter().map(code).collect()
+            self.chunks.into_iter().map(|c| c.stored(coder)).collect()
         };
-        let table_len = u64::from(count) * ENTRY_LEN as u64;
-        let body_start = align_up(HEADER_LEN as u64 + table_len).unwrap_or(u64::MAX);
-        let mut offset = body_start;
-        let mut table = Vec::with_capacity(table_len as usize);
-        let mut end = body_start;
         for c in &stored {
-            let len = c.bytes.len() as u64;
-            table.extend_from_slice(&c.id.to_le_bytes());
-            table.extend_from_slice(&c.codec.code().to_le_bytes());
-            table.extend_from_slice(&0u16.to_le_bytes());
-            table.extend_from_slice(&c.elements.to_le_bytes());
-            table.extend_from_slice(&offset.to_le_bytes());
-            table.extend_from_slice(&len.to_le_bytes());
-            table.extend_from_slice(&c.unpacked.to_le_bytes());
-            table.extend_from_slice(c.hash.as_bytes());
-            table.extend_from_slice(&0u64.to_le_bytes());
-            end = offset + len;
-            offset = align_up(end).unwrap_or(u64::MAX);
+            head.place(c)?;
         }
-        let total_len = end;
+        let (name, start, total_len) = head.finish()?;
         let mut out = Vec::with_capacity(total_len as usize);
-        out.extend_from_slice(&MAGIC);
-        out.extend_from_slice(&CONTAINER_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.schema_version.to_le_bytes());
-        out.extend_from_slice(&(HEADER_LEN as u32).to_le_bytes());
-        out.extend_from_slice(&count.to_le_bytes());
-        out.extend_from_slice(&table_len.to_le_bytes());
-        out.extend_from_slice(&total_len.to_le_bytes());
-        let mut kind = [0u8; MAX_KIND_LEN];
-        for (slot, b) in kind.iter_mut().zip(self.kind.bytes()) {
-            *slot = b;
-        }
-        out.extend_from_slice(&kind);
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&[0u8; 20]);
-        out.extend_from_slice(&table);
+        out.extend_from_slice(&start);
         for c in stored {
             out.resize(align_up(out.len() as u64).unwrap_or(u64::MAX) as usize, 0);
             out.extend_from_slice(&c.bytes);
         }
-        let name = container_name(&out[..HEADER_LEN + table.len()]);
         Ok((name, out))
     }
 }

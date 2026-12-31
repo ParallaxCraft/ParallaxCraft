@@ -29,8 +29,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BLOCK_SIDE, Bytes, Image, MEMORY_BASE, PARAM_MEMORY, PARAM_WINDOW, PARAM_WINDOW_PHOTOS, PHOTO_PER_PIXEL,
-    Payload, Photo, RasterPlan, WINDOW_PHOTOS, declared_memory, index_param, kind_info, load, parse_tile,
-    payload_chunk, payload_container, plan_of, put_packed, read_photo, tile_name, window_photos, wrong_input,
+    Parts, Payload, Photo, RasterPlan, WINDOW_PHOTOS, declared_memory, index_param, kind_info, load_part,
+    parse_tile, payload_chunk, payload_container, plan_of, put_packed, read_photo, tile_name, window_photos,
+    wrong_input,
 };
 use crate::stage::{Names, PlannedTask, get_json, put_json};
 use crate::task::{KindInfo, STAT_RAY_QUERIES, TaskEnv, TaskFailure, TaskInput, TaskKind};
@@ -46,8 +47,8 @@ const PARAM_NODES: &str = "nodes";
 /// The name of the field task, which the tasks that score read after the focus.
 pub(super) const SHARP_TASK: &str = "sharp";
 
-/// The colour tasks' groups of tiles in a nodes task: each loads the scene, which took about as
-/// long as its patches with one group (ours, pxc-6pcj).
+/// The colour tasks' groups of tiles in a nodes task: each loads its part of the surface, which
+/// neighbouring groups share (ours, pxc-6pcj).
 const GROUPS_PER_TASK: usize = 4;
 /// The cameras of a node the declarations count with (ours: a declaration, never a limit; 17 on
 /// `phone-42-checker`).
@@ -136,7 +137,7 @@ pub(super) fn plan_tasks(
     order: &[(u32, u32)],
     shared: &BTreeMap<String, String>,
     (photos, photo_pixels): (usize, u64),
-    scene: u64,
+    parts: &Parts,
 ) -> Vec<PlannedTask> {
     let per_task = (BLOCK_SIDE * BLOCK_SIDE) as usize * GROUPS_PER_TASK;
     let cameras = CAMERAS_PER_NODE.min(photos as u64).max(1);
@@ -145,7 +146,7 @@ pub(super) fn plan_tasks(
         let mut params = shared.clone();
         params.insert(PARAM_WINDOW_PHOTOS.to_string(), WINDOW_PHOTOS.to_string());
         let nodes = nodes_of(group.len(), plan.tile_size);
-        let memory = MEMORY_BASE + scene + nodes * (PER_NODE + cameras * PER_PATCH);
+        let memory = MEMORY_BASE + parts.size(group).with(nodes * (PER_NODE + cameras * PER_PATCH));
         params.insert(PARAM_MEMORY.to_string(), memory.to_string());
         tasks.push(PlannedTask {
             name: format!("sharp-nodes-{k}"),
@@ -361,11 +362,11 @@ impl TaskKind for NodesTask {
         let plan_name = input.inputs.get(4).ok_or_else(|| wrong_input("no plan input"))?;
         let plan = plan_of(env.store(), plan_name)?;
         let per = window_photos(&input.params)? as usize;
-        let l = tracing::info_span!("load").in_scope(|| load(env, input))?;
+        let tiles = input.items.iter().map(|i| parse_tile(i)).collect::<Result<Vec<_>, _>>()?;
+        let l = tracing::info_span!("load").in_scope(|| load_part(env, input, &plan, &tiles))?;
         let scene = l.scene(input)?;
         let mut nodes = Vec::new();
-        for item in &input.items {
-            let (tx, ty) = parse_tile(item)?;
+        for &(tx, ty) in &tiles {
             nodes.extend(nodes_in(&plan.grid.tile_rect(plan.tile_size, tx, ty)));
         }
         nodes.sort_unstable();
@@ -440,7 +441,7 @@ impl TaskKind for SharpWindowTask {
                 || wrong_input(format!("the photo {} is not {} × {}", photo.hash, size.0, size.1));
             let all: Vec<Patch> = patches.iter().map(|x| x.1).collect();
             let part = parallaxcraft_raster::sharp::part(&all, size).ok_or_else(wrong_size)?;
-            let (w, h, bands, data) = read_photo(env, input, &photo, size, part)?;
+            let (w, h, bands, data) = read_photo(env, input, &photo, size, part, None)?;
             if bands == 0 || data.len() < w as usize * h as usize * bands as usize {
                 return Err(wrong_size());
             }

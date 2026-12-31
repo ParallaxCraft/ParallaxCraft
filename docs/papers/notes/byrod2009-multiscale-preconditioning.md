@@ -1,7 +1,7 @@
 # Byröd, Åström, Bundle adjustment using conjugate gradients with multiscale preconditioning (BMVC 2009)
 
 - **DOI:** 10.5244/C.23.36 · **Link:** https://doi.org/10.5244/C.23.36 · **Open copy:** none recorded (the BMVC proceedings are open at the BMVA site; the direct link was not found for this note)
-- **Areas:** sparse · **Used by:** none yet (watch list `docs/papers/newer.md`); would apply to `plans/fv/sparse.md` §5.6 "The large problem" (the stronger preconditioner behind the block-Jacobi interface), bead pxc-773z · **Reference facts:** none
+- **Areas:** sparse · **Used by:** `plans/fv/sparse.md` §5.6 "The large problem" (the coarse space of the preconditioner; `crates/ba/src/precond.rs`), `plans/speed.md` §S4 decision 4 · **Reference facts:** none
 - **Reference code:** none known
 
 ## What it does
@@ -17,7 +17,13 @@ Block Jacobi removes the fast, local error of a bundle adjustment solve but not 
 
 ## What we take
 
-Nothing adopted. For pxc-773z it is one of three candidates when block Jacobi does not converge in budget on the ill-conditioned corridor (M2-09: "a stronger preconditioner if block Jacobi does not converge"): cluster-based (`kushal2012-visibility-preconditioning`), two-level with a coarse space (`katyan2020-two-grid-ba`), and this one. Our view: the slow modes of our hard cases are exactly the collective motions this basis names (a corridor's bending is a chain of group rotations), and the plan's partition engine (M2-09 partition part, pxc-1mk5) already computes the groups and their seven-parameter transforms. A coarse space of one similarity per sub-model reuses that partition and is the cheapest two-level preconditioner we could build; it should be the first stronger candidate to measure.
+The idea of the coarse space: the slow modes are collective motions of camera groups (a corridor's bending is a chain of group rotations). `crates/ba/src/precond.rs` (pxc-78m3) takes the seven of a similarity per group, on one level, and adds their exact Galerkin correction `P (Pᵀ S P)⁻¹ Pᵀ` to the inverted blocks of overlapping clusters (`kushal2012-visibility-preconditioning`). What differs from the paper:
+
+- One level of small groups (8 cameras) in place of a hierarchy: the coarse system is itself a sparse reduced camera system, so it is factored, and its long modes need no coarser level.
+- The motions fade from one group into the next by weights that sum to one at every camera. With sharp edges between the groups the coarse space cannot bend smoothly, and every edge costs energy.
+- The correction is solved with the whole coarse block, not by the diagonal in the new basis.
+
+Measured on the generated corridor, loop and block (`plans/speed.md` §S4 decision 4): every inner solve reaches its target, where block Jacobi missed nine in ten.
 
 ## Pitfalls
 

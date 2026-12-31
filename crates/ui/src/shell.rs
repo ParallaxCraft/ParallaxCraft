@@ -19,6 +19,7 @@ use parallaxcraft_pipeline::info::IMAGE_EXTENSIONS;
 use parallaxcraft_types::APP_NAME;
 use parallaxcraft_types::project_path::{HEAD_FILE_EXTENSION, ProjectPaths};
 use parallaxcraft_view3d::layer::{Geometry, Layer, Topology};
+use parallaxcraft_view3d::lod::TreeAnswer;
 
 use crate::backend::{Answer, Backend, Request};
 use crate::dialog::{Dialog, Preflight};
@@ -77,14 +78,14 @@ enum Pending {
         spread: Option<CloudSpread>,
         first: bool,
     },
-    /// The display tree of a surface shown in the 3D view (`surface.tiles`), for the show of it
-    /// numbered `show`.
+    /// The tree of levels of detail of a surface or dense cloud shown in the 3D view
+    /// (`surface.tiles`, `cloud.levels`), for the show of it numbered `show`.
     TileTree {
         show: u64,
         product: String,
     },
-    /// The faces of node `node` of the display tree of the generation `generation` of a shown
-    /// surface (a tree's generation names its layer: an answer for another is dropped).
+    /// The items of node `node` of the tree of the generation `generation` of a shown surface or
+    /// cloud (a tree's generation names its layer: an answer for another is dropped).
     Tile {
         product: String,
         generation: u64,
@@ -325,7 +326,7 @@ pub enum PathPick {
     Waiting(PickId),
 }
 
-/// The display tree of a shown surface, until the view has it.
+/// The tree of levels of detail of a shown surface or dense cloud, until the view has it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TreeAsk {
     /// The show of the product it belongs to.
@@ -1585,8 +1586,8 @@ impl Shell {
             None => self.view.camera,
         };
         let composition = parallaxcraft_view3d::layer::compose(&self.layers, |a, b| a == b);
-        let points = composition.drawn.iter().flat_map(|l| l.geometry()).flat_map(|g| &g.vertices);
-        if let Some(fitted) = crate::navigate::fit(&from, points.map(|v| v.position)) {
+        let outline = composition.drawn.iter().flat_map(|l| l.outline());
+        if let Some(fitted) = crate::navigate::fit(&from, outline) {
             self.view.apply(ViewAction::Camera { camera: fitted });
             self.view_fitted = true;
             self.auto_camera = Some(fitted);
@@ -1885,9 +1886,19 @@ impl Shell {
     /// less what the other shown products hold ([`Shell::view_memory`]): a kind read by sample
     /// levels (a dense cloud or a surface over one page) asks for its first level, an even sample of the whole
     /// object, and the next level as soon as that answer comes, then the ranks the budget
-    /// holds; other kinds read in order.
+    /// holds; other kinds read in order. A dense cloud with an octree reads no pages: the view
+    /// asks for its nodes ([`Shell::read_tiles`]), as for the tiles of a surface with its tree.
     fn start_layer(&mut self, row: &ProductRow) {
         let Some(pages) = pages_of(&row.kind) else { return };
+        let tiled = self.layers.iter().find(|l| l.product().header == row.header).and_then(|l| l.tiles_ref());
+        let (tiled, cloud) = (tiled.is_some(), tiled.is_some_and(|t| t.is_cloud()));
+        if tiled {
+            let ask = TreeAsk { show: self.layer_shows, waiting: false, again_at: f64::NEG_INFINITY };
+            self.tile_trees.insert(row.header.clone(), ask);
+        }
+        if cloud {
+            return;
+        }
         let held: usize = self
             .layers
             .iter()
@@ -1913,16 +1924,12 @@ impl Shell {
         let first = read.levels.pop_front();
         self.layer_reads.insert(row.header.clone(), read);
         self.ask_layer_page(&row.header, None, first);
-        if self.layers.iter_mut().any(|l| l.product().header == row.header && l.tiles().is_some()) {
-            let ask = TreeAsk { show: self.layer_shows, waiting: false, again_at: f64::NEG_INFINITY };
-            self.tile_trees.insert(row.header.clone(), ask);
-        }
     }
 
-    /// The reads of the surfaces the 3D view draws by levels of detail, at the view's time `now`
-    /// (s), for its camera in a viewport of `viewport` pixels: the display trees not there yet
-    /// (asked again while the engine makes them), then for each surface with its tree, the tiles
-    /// the view needs that it does not hold ([`parallaxcraft_view3d::lod`]). The surfaces share
+    /// The reads of the surfaces and dense clouds the 3D view draws by levels of detail, at the
+    /// view's time `now` (s), for its camera in a viewport of `viewport` pixels: the trees not there
+    /// yet (asked again while the engine makes them), then for each product with its tree, the
+    /// nodes the view needs that it does not hold ([`parallaxcraft_view3d::lod`]). They share
     /// what the memory holds less what the other layers hold. Gives whether the view waits for
     /// a tree (it draws again soon to ask).
     pub(crate) fn read_tiles(&mut self, now: f64, viewport: [f32; 2]) -> bool {
@@ -1935,10 +1942,11 @@ impl Shell {
             .map(|(h, _)| h.clone())
             .collect();
         for header in due {
-            if let Some(t) = self.tile_trees.get_mut(&header) {
+            let layer = self.layers.iter().find(|l| l.product().header == header);
+            let query = layer.and_then(|l| l.tiles_ref()).map(|t| t.query(&project, None));
+            if let (Some(t), Some(query)) = (self.tile_trees.get_mut(&header), query) {
                 t.waiting = true;
-                let pending = Pending::TileTree { show: t.show, product: header.clone() };
-                let query = Query::SurfaceTiles { project: project.clone(), surface: header, node: None };
+                let pending = Pending::TileTree { show: t.show, product: header };
                 self.submit(Request::Query(query), pending);
             }
         }
@@ -1988,52 +1996,45 @@ impl Shell {
             if let Some(t) = layer.tiles().filter(|t| t.has_tree()) {
                 let generation = t.generation();
                 for node in t.plan(&sight, budget, parallaxcraft_view3d::lod::READS_IN_FLIGHT) {
-                    asks.push((header.clone(), generation, node));
+                    let pending = Pending::Tile { product: header.clone(), generation, node };
+                    asks.push((t.query(&project, Some(node)), pending));
                 }
             }
         }
-        for (header, generation, node) in asks {
-            let pending = Pending::Tile { product: header.clone(), generation, node };
-            let query = Query::SurfaceTiles { project: project.clone(), surface: header, node: Some(node) };
+        for (query, pending) in asks {
             self.submit(Request::Query(query), pending);
         }
         waiting
     }
 
-    /// Takes the display tree of a shown surface: the layer draws by its tiles from now on and the
-    /// pages of its even sample stop; one the engine is still making is asked for again soon; one
-    /// that cannot be made leaves the sample, with the reason in the log.
+    /// Takes the tree of a shown surface or dense cloud: the layer draws by its nodes from now on
+    /// and the pages of a surface's even sample stop; one the engine is still making is asked for
+    /// again soon; one that cannot be had leaves the sample, with the reason in the log.
     fn take_tile_tree(&mut self, product: String, show: u64, result: parallaxcraft_client::QueryResult) {
         let Some(ask) = self.tile_trees.get_mut(&product).filter(|t| t.show == show) else { return };
         ask.waiting = false;
-        if result.status != Status::Ok {
-            self.tile_trees.remove(&product);
-            let mut r = CommandResult::new("surface.tiles", result.status);
-            r.reasons = result.reasons;
-            self.log.result(&r);
-            return;
-        }
-        let Some(tiles) = result.surface_tiles else {
-            self.tile_trees.remove(&product);
-            return;
-        };
-        if tiles.making {
-            ask.again_at = self.view_time + TREE_AGAIN_S;
-            return;
-        }
-        self.tile_trees.remove(&product);
-        let taken = self
-            .layers
-            .iter_mut()
-            .find(|l| l.product().header == product)
-            .and_then(|l| l.tiles())
-            .is_some_and(|t| t.set_tree(*tiles));
-        if taken {
-            self.layer_reads.remove(&product);
+        let (query, status) = (result.query.clone(), result.status);
+        let layer = self.layers.iter_mut().find(|l| l.product().header == product);
+        match layer.and_then(|l| l.tiles()).map(|t| t.take_tree(result)) {
+            Some(TreeAnswer::Making) => ask.again_at = self.view_time + TREE_AGAIN_S,
+            Some(TreeAnswer::Taken) => {
+                self.tile_trees.remove(&product);
+                self.layer_reads.remove(&product);
+            }
+            Some(TreeAnswer::Refused(why)) => {
+                self.tile_trees.remove(&product);
+                let mut r = CommandResult::new(&query, status);
+                r.reasons.push(why);
+                self.log.result(&r);
+            }
+            None => {
+                self.tile_trees.remove(&product);
+            }
         }
     }
 
-    /// Takes the faces of a tile of a shown surface.
+    /// Takes the items of a node of a shown surface or dense cloud. The root of a cloud, its first
+    /// picture, frames the view again while the user has not moved it.
     fn take_tile(
         &mut self,
         product: String,
@@ -2041,10 +2042,14 @@ impl Shell {
         node: u32,
         result: parallaxcraft_client::QueryResult,
     ) {
+        let untouched = self.camera_untouched();
         if let Some(t) =
             self.layers.iter_mut().find(|l| l.product().header == product).and_then(|l| l.tiles())
         {
-            t.take(generation, node, &result);
+            let first = t.is_cloud() && node == 0 && t.outline().next().is_none();
+            if t.take(generation, node, &result) && first && untouched {
+                self.view_fitted = false;
+            }
         }
     }
 

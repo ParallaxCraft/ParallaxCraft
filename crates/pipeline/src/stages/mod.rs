@@ -117,18 +117,16 @@ pub fn task_kind(id: &str) -> Option<&'static dyn TaskKind> {
 }
 
 /// Called by a runner before each attempt with its task kind: what kinds keep in the process
-/// for their next task of the same kind (C5's decoded maps, C10's scene) goes unless this
-/// attempt is of that kind, so a runner that goes on to other work keeps none.
+/// for their next task of the same kind (C5's decoded maps) goes unless this attempt is of that
+/// kind, so a runner that goes on to other work keeps none.
 pub fn before_attempt(kind: &str) {
     c05_depth::before_attempt(kind);
-    c10_orthomosaic::before_attempt(kind);
 }
 
 /// Drops what kinds keep in the process for their next task (a lost or replaced device, a
 /// panicked attempt).
 pub fn forget_kept() {
     c05_depth::before_attempt("");
-    c10_orthomosaic::forget_kept();
 }
 
 #[cfg(test)]

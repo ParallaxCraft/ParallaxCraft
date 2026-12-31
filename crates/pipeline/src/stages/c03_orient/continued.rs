@@ -16,7 +16,7 @@ use parallaxcraft_artifact::orientation::{
 use parallaxcraft_artifact::product::{Limit, ProductContent};
 use parallaxcraft_sfm::continued::{BasePublished, base_in};
 use parallaxcraft_sfm::end::{ComponentResult, GroupResult};
-use parallaxcraft_sfm::{SensorStart, view_graph_components};
+use parallaxcraft_sfm::{SensorStart, TrackImages, view_graph_components};
 use parallaxcraft_store::ArtifactStore;
 use parallaxcraft_types::sensor::{FrameTerm, FrameTerms, TermState};
 use parallaxcraft_types::{ContentHash, ContentRef, ImageId, LocalId};
@@ -150,13 +150,15 @@ fn keep_test(
     if fixed.is_empty() { String::new() } else { format!("fixed_term_differs ({})", fixed.join(",")) }
 }
 
-/// Continues `plan` (made by [`super::make_plan`] from the same inputs, its tracks in place) from
-/// `base`: the kept images and the targets, the kept and changed tracks, the held sensors, the
-/// base of the method, and the components of the run (those of the view graph with a target or
-/// a changed track, each joined to every base component that it touches). Gives the kept points.
+/// Continues `plan` (made by [`super::make_plan`] from the same inputs, its tracks in place, and
+/// their images in `tracks`) from `base`: the kept images and the targets, the kept and changed
+/// tracks, the held sensors, the base of the method, and the components of the run (those of the
+/// view graph with a target or a changed track, each joined to every base component that it
+/// touches). Gives the kept points.
 /// A base with no kept image is refused ([`BASE_NOT_USABLE`]), never a new start.
 pub fn continue_plan(
     plan: &mut OrientPlan,
+    tracks: &TrackImages,
     links: &Links,
     base: &BaseRead,
     matches: &ContentHash,
@@ -364,7 +366,7 @@ pub fn continue_plan(
     let held_set: BTreeSet<usize> = held.keys().copied().collect();
     plan.input.base = Some(base_in(&plan.input, &published, &kept_set, &target_set, &changed, &held_set));
     plan.groups = parallaxcraft_sfm::adjustment_groups(&plan.input, &sets);
-    plan.sizes = component_sizes(&plan.input, &sets);
+    plan.sizes = component_sizes(&plan.input.images, tracks, &sets, &plan.params);
     plan.components = sets.iter().map(|s| s.iter().copied().collect()).collect();
     plan.not_oriented.sort();
     plan.not_oriented.dedup();

@@ -72,7 +72,7 @@ with the strokes.
 | --- | --- | --- |
 | `project` | The outline of the box and the point | The project |
 | `block` | Two photos, one behind the other | A block of images |
-| `current`, `not_current` | The point, small; a small ring | The state of a product at the end of its row: the one the next steps read, and an older one. A product that is out of date has the warning diamond of the catalogue |
+| `current`, `not_current` | The point, small; a small ring | The state of a product at the end of its row: the one the next steps read, and an older one. A product that is out of date has the warning diamond of the catalogue. In a table or a list: an image or a file that is used, and one that is set aside |
 | `photo` | A photo with the point | The image inventory, ingest, the Images pane |
 | `photos_add` | A folder, plus | Add a folder of photos |
 | `photo_add` | A photo, plus | Add photo files |
@@ -112,6 +112,12 @@ with the strokes.
 
 `pick`, `measure`, `marker` and `scale_bar` are drawn for tools that have no
 entry in the window yet; each gets its place with its tool.
+
+## Marks inside the panes
+
+A mark before a line, a cell or a value is an icon (`Mark` in `crates/ui/src/icons.rs`), never a
+character in the text: the app's font has no geometric shapes or signs, so `●` or `⚠` draws as an
+empty box. The words stand beside the icon; where there is no room for words, the icon has a name.
 
 ## A new icon
 

@@ -9,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cap_std::fs::{Dir, File, OpenOptions};
 use craft_atomic_publish::{PublishError, publish_no_replace, sync, sync_dir};
 use parallaxcraft_artifact::container::{
-    ChunkEntry, Container, HEADER_LEN, Head, REFERENCES_CHUNK, ReadBudget, ReadError, ReferenceKind,
-    decode_references,
+    ChunkCoder, ChunkEntry, Codec, Container, HEADER_LEN, Head, HeadWriter, Outline, REFERENCES_CHUNK,
+    ReadBudget, ReadError, ReferenceKind, StoredChunk, decode_references,
 };
 use parallaxcraft_artifact::pack::{self, PackEntry};
 use parallaxcraft_artifact::{Integrity, NameRule, PlainHasher, check_whole, plain_hash};
@@ -18,8 +18,8 @@ use parallaxcraft_types::ContentHash;
 
 use crate::io_counts::{self, Op};
 use crate::{
-    ARTIFACTS, ArtifactStore, ContainerRead, Damage, Existence, LOCATED, PACKS, PlainWriter, Put, QUARANTINE,
-    Quarantined, StoreError, TMP, TempScope,
+    ARTIFACTS, ArtifactStore, ContainerRead, ContainerWrite, Damage, Existence, LOCATED, PACKS, PlainWriter,
+    Put, QUARANTINE, Quarantined, StoreError, TMP, TempScope,
 };
 
 /// The checked head and index of a pack.
@@ -104,6 +104,33 @@ fn read_range(file: &mut File, at: u64, len: u64) -> io::Result<Vec<u8>> {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the bytes are cut short"));
     }
     Ok(bytes)
+}
+
+/// Reads the `len` bytes at `at` of `file` in order, in parts of at most [`READ_PART`], and gives
+/// the plain hash and the count of the bytes read (fewer than `len` where the file ends before).
+fn stream(
+    file: &mut File,
+    at: u64,
+    len: u64,
+    part: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+) -> Result<(ContentHash, u64), StoreError> {
+    file.seek(SeekFrom::Start(at)).map_err(StoreError::storage("read an artifact"))?;
+    let mut file = Read::by_ref(file).take(len);
+    let size = usize::try_from(len).unwrap_or(READ_PART).clamp(1 << 16, READ_PART);
+    let mut buf = vec![0u8; size];
+    let (mut hasher, mut total) = (PlainHasher::new(), 0u64);
+    loop {
+        let n = io_counts::timed(Op::Read, || file.read(&mut buf))
+            .map_err(StoreError::storage("read an artifact"))?;
+        if n == 0 {
+            break;
+        }
+        let bytes = buf.get(..n).unwrap_or_default();
+        hasher.update(bytes);
+        part(bytes).map_err(StoreError::storage("use a part of an artifact"))?;
+        total += n as u64;
+    }
+    Ok((hasher.finish(), total))
 }
 
 /// The check of whole bytes read at a place: a packed item also against its indexed kind.
@@ -893,6 +920,37 @@ impl LocalFolder {
         }
     }
 
+    /// Seals the temporary file `file` of a writer, of `len` bytes, and publishes it under `name`; a
+    /// name that exists is checked (`confirm`). Nothing is published from a file that fails: it is
+    /// removed, and a failed removal leaves it to the clean-up of tmp/.
+    fn publish_written(
+        &self,
+        tmp_dir: &Dir,
+        tmp_name: &str,
+        file: File,
+        len: u64,
+        name: &ContentHash,
+        confirm: impl Fn(&Self, File) -> Result<Put, StoreError>,
+    ) -> Result<Put, StoreError> {
+        let result = (|| {
+            Self::seal_temp(tmp_dir, &file, len)?;
+            drop(file);
+            match self.open_artifact(name) {
+                Ok(existing) => {
+                    let _ = tmp_dir.remove_file(tmp_name);
+                    return confirm(self, existing);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StoreError::storage("open an artifact")(e)),
+            }
+            self.publish_temp(tmp_dir, tmp_name, name, &confirm)
+        })();
+        if result.is_err() {
+            let _ = tmp_dir.remove_file(tmp_name);
+        }
+        result
+    }
+
     /// [`Self::confirm_existing`] of a plain artifact of any size: its bytes are hashed in
     /// bounded parts, never held whole.
     fn confirm_existing_plain(&self, name: &ContentHash, file: File) -> Result<Put, StoreError> {
@@ -1042,6 +1100,14 @@ impl ContainerRead for OpenContainer {
     fn chunks(&mut self, ids: &[u32], budget: &ReadBudget) -> Result<Vec<Vec<u8>>, StoreError> {
         read_chunks(&self.name, &self.head, &mut self.place, ids, budget)
     }
+
+    fn stored(&mut self, id: u32, budget: &ReadBudget) -> Result<StoredChunk, StoreError> {
+        let entry = *self.head.entry_within(id, budget).map_err(|e| integrity_error(&self.name, e))?;
+        let (file, at) = (&mut self.place.file, self.place.base + entry.offset);
+        let bytes = io_counts::timed(Op::Read, || read_range(file, at, entry.stored_len))
+            .map_err(StoreError::storage("read a chunk"))?;
+        self.head.stored_chunk(id, bytes).map_err(|e| integrity_error(&self.name, e))
+    }
 }
 
 /// Reads and checks the header and table of the container `name` whose bytes are the `len`
@@ -1137,31 +1203,87 @@ impl PlainWriter for LocalWriter<'_> {
         })?;
         let file = io_counts::timed(Op::Write, || buffered.into_inner())
             .map_err(|e| StoreError::storage("write a temporary file")(e.into_error()))?;
-        let result = (|| {
-            LocalFolder::seal_temp(&self.tmp_dir, &file, self.len)?;
-            drop(file);
-            let name = self.hasher.finish();
-            match self.store.open_artifact(&name) {
-                Ok(existing) => {
-                    let _ = self.tmp_dir.remove_file(&self.tmp_name);
-                    return self.store.confirm_existing_plain(&name, existing);
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(StoreError::storage("open an artifact")(e)),
-            }
-            self.store
-                .publish_temp(&self.tmp_dir, &self.tmp_name, &name, |s, f| s.confirm_existing_plain(&name, f))
-        })();
-        if result.is_err() {
-            // Nothing is published from a failed writer; a failed removal leaves the file to the
-            // clean-up of tmp/.
-            let _ = self.tmp_dir.remove_file(&self.tmp_name);
-        }
-        result
+        let name = self.hasher.finish();
+        self.store.publish_written(&self.tmp_dir, &self.tmp_name, file, self.len, &name, |s, f| {
+            s.confirm_existing_plain(&name, f)
+        })
     }
 }
 
 impl Drop for LocalWriter<'_> {
+    /// A writer dropped before `finish` publishes nothing and removes its temporary file.
+    fn drop(&mut self) {
+        if self.file.take().is_some() {
+            let _ = self.tmp_dir.remove_file(&self.tmp_name);
+        }
+    }
+}
+
+/// The [`ContainerWrite`] of a [`LocalFolder`]: the chunks go to their places in the temporary
+/// file, after the room of the header and table, which are written last.
+struct LocalContainer<'a> {
+    store: &'a LocalFolder,
+    tmp_dir: Dir,
+    tmp_name: String,
+    /// `None` once finished.
+    file: Option<File>,
+    coder: ChunkCoder,
+    head: Option<HeadWriter>,
+    /// The bytes written: the start of the zero bytes before the next chunk.
+    end: u64,
+}
+
+impl LocalContainer<'_> {
+    fn finished() -> StoreError {
+        let source = io::Error::other("the writer is finished, or a chunk of it failed");
+        StoreError::Storage { op: "write a container", source }
+    }
+}
+
+impl ContainerWrite for LocalContainer<'_> {
+    fn coder(&self) -> ChunkCoder {
+        self.coder
+    }
+
+    fn stored(&mut self, chunk: StoredChunk) -> Result<(), StoreError> {
+        // The head comes back once the chunk is written: a writer that failed publishes nothing.
+        let (Some(file), Some(mut head)) = (&mut self.file, self.head.take()) else {
+            return Err(Self::finished());
+        };
+        if chunk.id() == pack::INDEX_CHUNK {
+            // Its items would not be in the registry ([`LocalFolder::register`]).
+            return Err(StoreError::NotAContainer("a container with packed items is put whole".into()));
+        }
+        chunk.check().map_err(|e| StoreError::NotAContainer(e.to_string()))?;
+        let at = head.place(&chunk).map_err(|e| StoreError::NotAContainer(e.to_string()))?;
+        // The first gap is the room of the header and table.
+        let gap = vec![0u8; usize::try_from(at - self.end).unwrap_or(0)];
+        io_counts::timed(Op::Write, || file.write_all(&gap).and_then(|()| file.write_all(chunk.bytes())))
+            .map_err(StoreError::storage("write a temporary file"))?;
+        self.end = at + chunk.bytes().len() as u64;
+        self.head = Some(head);
+        Ok(())
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<Put, StoreError> {
+        let head = self.head.take().ok_or_else(Self::finished)?;
+        let (name, start, len) = head.finish().map_err(|e| StoreError::NotAContainer(e.to_string()))?;
+        if let Some(file) = &mut self.file {
+            io_counts::timed(Op::Write, || {
+                file.seek(SeekFrom::Start(0))?;
+                file.write_all(&start)
+            })
+            .map_err(StoreError::storage("write a temporary file"))?;
+        }
+        // An error above leaves the file to the drop.
+        let file = self.file.take().ok_or_else(Self::finished)?;
+        self.store.publish_written(&self.tmp_dir, &self.tmp_name, file, len, &name, |s, f| {
+            s.confirm_existing(&name, f)
+        })
+    }
+}
+
+impl Drop for LocalContainer<'_> {
     /// A writer dropped before `finish` publishes nothing and removes its temporary file.
     fn drop(&mut self) {
         if self.file.take().is_some() {
@@ -1245,6 +1367,27 @@ impl ArtifactStore for LocalFolder {
         }))
     }
 
+    fn create_container<'a>(
+        &'a self,
+        scope: &TempScope,
+        outline: Outline,
+    ) -> Result<Box<dyn ContainerWrite + 'a>, StoreError> {
+        let (references, coder, head) =
+            outline.start().map_err(|e| StoreError::NotAContainer(e.to_string()))?;
+        let (tmp_dir, tmp_name, file) = self.create_temp(scope)?;
+        let mut writer = LocalContainer {
+            store: self,
+            tmp_dir,
+            tmp_name,
+            file: Some(file),
+            coder,
+            head: Some(head),
+            end: 0,
+        };
+        writer.stored(references)?;
+        Ok(Box::new(writer))
+    }
+
     fn get(&self, name: &ContentHash, budget: &ReadBudget) -> Result<Vec<u8>, StoreError> {
         let (bytes, place) = io_counts::timed(Op::Read, || {
             let Some(mut place) = self.place(name)? else { return Err(StoreError::Absent(*name)) };
@@ -1276,26 +1419,32 @@ impl ArtifactStore for LocalFolder {
             let detail = "a container, not a plain artifact".into();
             return Err(StoreError::Damaged { name: *name, detail });
         }
-        let len = place.len;
-        place.file.seek(SeekFrom::Start(place.base)).map_err(StoreError::storage("read an artifact"))?;
-        let mut file = Read::by_ref(&mut place.file).take(len);
-        let size = usize::try_from(len).unwrap_or(READ_PART).clamp(1 << 16, READ_PART);
-        let mut buf = vec![0u8; size];
-        let (mut hasher, mut total) = (PlainHasher::new(), 0u64);
-        loop {
-            let n = io_counts::timed(Op::Read, || file.read(&mut buf))
-                .map_err(StoreError::storage("read an artifact"))?;
-            if n == 0 {
-                break;
-            }
-            let bytes = buf.get(..n).unwrap_or_default();
-            hasher.update(bytes);
-            part(bytes).map_err(StoreError::storage("use a part of an artifact"))?;
-            total += n as u64;
-        }
-        if hasher.finish() != *name {
+        let (hash, total) = stream(&mut place.file, place.base, place.len, part)?;
+        if hash != *name {
             let detail = "the bytes do not hash to their name".into();
             return Err(StoreError::Damaged { name: *name, detail });
+        }
+        Ok(total)
+    }
+
+    fn chunk_parts(
+        &self,
+        name: &ContentHash,
+        head: &Head,
+        id: u32,
+        budget: &ReadBudget,
+        part: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Result<u64, StoreError> {
+        let Some(entry) = head.entry(id).copied().filter(|e| e.codec == Codec::None) else {
+            // A coded chunk is one block: unpacked whole, within the budget.
+            let bytes = self.chunk(name, head, id, budget)?;
+            part(&bytes).map_err(StoreError::storage("use a part of a chunk"))?;
+            return Ok(bytes.len() as u64);
+        };
+        let mut place = io_counts::timed(Op::Read, || self.place_of_head(name, head))?;
+        let (hash, total) = stream(&mut place.file, place.base + entry.offset, entry.stored_len, part)?;
+        if hash != entry.hash {
+            return Err(integrity_error(name, ReadError::ChunkDamaged(id)));
         }
         Ok(total)
     }

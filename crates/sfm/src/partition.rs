@@ -46,7 +46,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::input::SfmInput;
+use crate::input::{SfmInput, TrackImages};
 
 /// The stated values of the partition planner.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -184,7 +184,7 @@ impl Graph {
 
 /// The view graph of `images`: verified pairs between them, weighted by their shared selected
 /// tracks. Node `k` is the `k`-th image in ascending order.
-fn view_graph(input: &SfmInput, images: &[u32]) -> Graph {
+fn view_graph(input: &SfmInput, tracks: &TrackImages, images: &[u32]) -> Graph {
     let at: HashMap<u32, usize> = images.iter().enumerate().map(|(k, &i)| (i, k)).collect();
     let mut edges: HashMap<(usize, usize), u64> = HashMap::new();
     for p in &input.pairs {
@@ -195,9 +195,9 @@ fn view_graph(input: &SfmInput, images: &[u32]) -> Graph {
         }
     }
     let mut seen: Vec<usize> = Vec::new();
-    for t in input.tracks.iter().filter(|t| t.selected && !t.stationary) {
+    for t in tracks.iter().filter(|t| t.selected) {
         seen.clear();
-        seen.extend(t.obs.iter().filter_map(|o| at.get(&o.image).copied()));
+        seen.extend(t.images.iter().filter_map(|i| at.get(i).copied()));
         seen.sort_unstable();
         seen.dedup();
         for (n, &a) in seen.iter().enumerate() {
@@ -641,14 +641,16 @@ fn kept_images(input: &SfmInput, images: &BTreeSet<u32>) -> BTreeSet<u32> {
 /// Partitions the images of one view-graph component into sub-models of at most `size` own
 /// images ([`own_images`]), with the overlap of each border (and of each sub-model with the base
 /// of a continued run). Fewer than two parts: one sub-model of every image with no copies.
+/// `tracks` are those of the input, whose own list is not read.
 pub fn partition(
     input: &SfmInput,
+    tracks: &TrackImages,
     images: &BTreeSet<u32>,
     size: usize,
     params: &PartitionParams,
 ) -> Partition {
     let list: Vec<u32> = own_images(input, images).into_iter().collect();
-    let g = view_graph(input, &list);
+    let g = view_graph(input, tracks, &list);
     let (part, count) = parts_of(&g, size, params.imbalance);
     // The parts in the order of their lowest image; empty parts gone.
     let mut cores: Vec<Vec<u32>> = vec![Vec::new(); count];
@@ -662,7 +664,7 @@ pub fn partition(
         return Partition { submodels: vec![SubModel { core, copies: vec![] }], borders: vec![] };
     }
     let submodels: Vec<SubModel> = cores.into_iter().map(|core| SubModel { core, copies: vec![] }).collect();
-    overlap(input, submodels, &kept_images(input, images), params)
+    overlap(input, tracks, submodels, &kept_images(input, images), params)
 }
 
 /// The overlap of the borders of `submodels` (sub-models with no copies yet), heaviest pairs
@@ -671,6 +673,7 @@ pub fn partition(
 /// copies go into the sub-model only.
 pub fn overlap(
     input: &SfmInput,
+    all: &TrackImages,
     mut submodels: Vec<SubModel>,
     kept: &BTreeSet<u32>,
     params: &PartitionParams,
@@ -682,15 +685,11 @@ pub fn overlap(
     // The base: one side, numbered after the sub-models.
     let base = submodels.len();
     part_of.extend(kept.iter().map(|&i| (i, base)));
-    // The tracks of each image, and the images of each track (within the sub-models).
-    let tracks: Vec<&crate::input::TrackIn> =
-        input.tracks.iter().filter(|t| t.selected && !t.stationary).collect();
-    let mut of_image: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (ti, t) in tracks.iter().enumerate() {
-        for o in &t.obs {
-            if part_of.contains_key(&o.image) {
-                of_image.entry(o.image).or_default().push(ti);
-            }
+    // The tracks of each image (within the sub-models).
+    let mut of_image: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (ti, t) in all.iter().enumerate().filter(|(_, t)| t.selected) {
+        for i in t.images.iter().filter(|i| part_of.contains_key(i)) {
+            of_image.entry(*i).or_default().push(ti as u32);
         }
     }
     // The pairs across each border, with their track weight.
@@ -706,9 +705,9 @@ pub fn overlap(
         weight.insert((u.min(v), u.max(v)), 0);
     }
     let mut seen: Vec<u32> = Vec::new();
-    for t in &tracks {
+    for t in all.iter().filter(|t| t.selected) {
         seen.clear();
-        seen.extend(t.obs.iter().map(|o| o.image).filter(|i| part_of.contains_key(i)));
+        seen.extend(t.images.iter().copied().filter(|i| part_of.contains_key(i)));
         seen.sort_unstable();
         seen.dedup();
         for (n, &a) in seen.iter().enumerate() {
@@ -737,16 +736,13 @@ pub fn overlap(
         // Copies of this border: into p (images of q), into q (images of p).
         let (mut into_p, mut into_q): (BTreeSet<u32>, BTreeSet<u32>) = (BTreeSet::new(), BTreeSet::new());
         // Observations of each track in p + its copies, and in q + its copies.
-        let mut counts: HashMap<usize, (u32, u32)> = HashMap::new();
-        let count_in = |t: usize, k: usize, extra: &BTreeSet<u32>| -> u32 {
-            tracks[t]
-                .obs
-                .iter()
-                .filter(|o| part_of.get(&o.image) == Some(&k) || extra.contains(&o.image))
-                .count() as u32
+        let mut counts: HashMap<u32, (u32, u32)> = HashMap::new();
+        let count_in = |t: u32, k: usize, extra: &BTreeSet<u32>| -> u32 {
+            let images = all.track(t as usize).images;
+            images.iter().filter(|i| part_of.get(i) == Some(&k) || extra.contains(i)).count() as u32
         };
         // Tracks already shared without copies: two or more observations in each part's own.
-        let mut shared: BTreeSet<usize> = BTreeSet::new();
+        let mut shared: BTreeSet<u32> = BTreeSet::new();
         for i in core_of(p).iter().chain(core_of(q)) {
             for &t in of_image.get(i).into_iter().flatten() {
                 if let std::collections::hash_map::Entry::Vacant(e) = counts.entry(t) {

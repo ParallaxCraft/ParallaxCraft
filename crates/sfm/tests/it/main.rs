@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod cluster_cases;
 mod continued;
 mod extend_cases;
 mod global_cases;

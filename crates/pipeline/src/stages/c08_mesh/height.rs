@@ -46,8 +46,8 @@ use super::super::c06_dense_cloud::{read_block, read_dense_cloud};
 use super::{
     INFO, PARAM_COMPONENT, PARAM_MEMORY, PARAM_PARTIAL, PARAM_THRESHOLD, PRODUCT, PRODUCT_VERSION,
     ROLE_CAMERAS, ROLE_PLAN, ROLE_SURFACE, UNDECODABLE, USABLE_FACES, USABLE_VERTICES, colour_tasks,
-    colours_on, effective_threshold, output_of, put, put_colour_cameras, read_surface_mesh, step_params,
-    surface_header, wrong_input,
+    colours_on, effective_threshold, output_of, put, put_colour_cameras, put_surface, read_surface_mesh,
+    step_params, surface_header, wrong_input,
 };
 use crate::info::{CELL_RULE, CELL_SIZE};
 use crate::stage::{Assembled, Names, Planned, PlannedTask, StageError, StageInputs, get_json, put_json};
@@ -567,8 +567,7 @@ impl TaskKind for HeightsTask {
             observed: None,
             needs: Vec::new(),
         };
-        let (_, bytes) = surface.into_encoded().map_err(|e| wrong_input(e.to_string()))?;
-        put(env, &bytes)
+        put_surface(env, surface)
     }
 }
 

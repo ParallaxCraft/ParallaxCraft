@@ -41,8 +41,15 @@
 //! `refit_joined`). The merge transform is never the result: the adjustment of the group
 //! triangulates again and adjusts globally (sparse §5.5: SB-103).
 //!
+//! **Images that no part posed** then grow from the merged parts ([`grow_parts`]): the cut took
+//! the support that they have in the whole component.
+//!
 //! With `join` off (the sub-model review mode) the decisions are made as diagnostic data only:
 //! no set is joined, each image keeps one pose by the same rule, and each part stays apart.
+//!
+//! **What is held.** The decisions read the parts one at a time and keep what they share
+//! ([`decide`]); a part after the merge is made of the parts of its set alone ([`Sets::part`]).
+//! So with `join` off one part is enough in memory at a time (pxc-l3tw; [`crate::clusters`]).
 //!
 //! **A continued run** (plans/fv/sparse.md §5.5 "Continuing an orientation", "Scale and
 //! partition"). A part that grew from a base component ([`ReconRecord::base`]) is in that
@@ -63,10 +70,11 @@ use nalgebra::Vector2;
 use parallaxcraft_geometry::similarity::{self, JointEdge, Shared, Similarity};
 use serde::{Deserialize, Serialize};
 
+use crate::end::{CalibrationChoice, CalibrationCopy};
 use crate::input::SfmInput;
 use crate::link::{
-    CameraAt, CameraPair, FitRecord, Outcome, PartView, Tolerant, compose, correspondences, identity,
-    inverse, judge, move_pose, refit_joined,
+    CameraAt, CameraPair, FitRecord, Outcome, PartView, PointAt, Tolerant, compose, identity, inverse, judge,
+    move_pose, refit_joined,
 };
 use crate::model::{Ctx, Point, PointKey, Recon, build, camera_ray, write_back};
 use crate::params::Params;
@@ -126,6 +134,9 @@ pub struct MergeRecord {
     pub copies_replaced: u32,
     /// Copies removed with their observations: the image's kept pose is in another part.
     pub copies_removed: u32,
+    /// The images that no part posed and that got their pose in a merged part ([`pose_left`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub posed_after: Vec<u32>,
 }
 
 /// What the merge reads of the parts: the sub-model of each part, and the primary sub-model of
@@ -134,6 +145,98 @@ pub struct MergeRecord {
 pub struct Sources<'a> {
     pub submodel: &'a [usize],
     pub primary: &'a BTreeMap<u32, usize>,
+}
+
+/// Where the merge reads the parts, numbered from 0 in their order. It goes over them twice and
+/// keeps of each what the others share with it, so they need not be in memory together.
+pub(crate) trait Parts {
+    type Error;
+
+    /// Gives `read` each part: the sub-model it is of, and its record.
+    fn records(&self, read: &mut dyn FnMut(usize, &ReconRecord)) -> Result<(), Self::Error>;
+    /// Gives `read` the number and the state of each part that has one, in a context with the
+    /// observations of its own images at least.
+    fn states(&self, read: &mut dyn FnMut(&Ctx<'_>, usize, &PartView)) -> Result<(), Self::Error>;
+}
+
+/// The parts of a merge that holds them all, with every track.
+struct Held<'a> {
+    ctx: &'a Ctx<'a>,
+    parts: &'a [ReconRecord],
+    views: &'a [Option<PartView>],
+    submodel: &'a [usize],
+}
+
+impl Parts for Held<'_> {
+    type Error = std::convert::Infallible;
+
+    fn records(&self, read: &mut dyn FnMut(usize, &ReconRecord)) -> Result<(), Self::Error> {
+        for (k, r) in self.parts.iter().enumerate() {
+            read(self.submodel.get(k).copied().unwrap_or(k), r);
+        }
+        Ok(())
+    }
+
+    fn states(&self, read: &mut dyn FnMut(&Ctx<'_>, usize, &PartView)) -> Result<(), Self::Error> {
+        for (k, v) in self.views.iter().enumerate() {
+            v.iter().for_each(|v| read(self.ctx, k, v));
+        }
+        Ok(())
+    }
+}
+
+/// What the merge keeps of every part.
+struct Outline {
+    submodel: usize,
+    images: Vec<u32>,
+    /// Its oriented images; none when it has no state.
+    posed: Vec<u32>,
+    /// Its base component in a continued run: two parts with one are not judged (one frame, or
+    /// two whose join the link decision makes).
+    anchor: Option<usize>,
+}
+
+/// What the merge asks of a part: its cameras and tracks that are candidates of a decision, and
+/// its oriented images that another part posed too.
+#[derive(Default)]
+struct Wanted {
+    cameras: BTreeSet<u32>,
+    /// Ascending.
+    tracks: Vec<u32>,
+    posed_twice: Vec<u32>,
+}
+
+/// What a part shares with the others, as the evidence of the decisions on it.
+struct Shares {
+    length: f64,
+    /// The angle of a pixel ([`pixel_angle`]).
+    pixel: Option<f64>,
+    cameras: BTreeMap<u32, CameraAt>,
+    /// By track id, ascending.
+    points: Vec<(u32, PointAt)>,
+    /// The active observations of each image that another part posed too.
+    active: BTreeMap<u32, usize>,
+}
+
+impl Shares {
+    fn of(ctx: &Ctx<'_>, v: &PartView, wanted: &Wanted, factor: f64) -> Self {
+        let stats = camera_stats(ctx, v, &wanted.cameras);
+        let camera = |(&i, s): (&u32, &CameraStats)| Some((i, camera_at(ctx, v, i, s, factor)?));
+        // Kept for every part at once: no more room than its tracks need.
+        let mut points = Vec::with_capacity(wanted.tracks.len());
+        points.extend(wanted.tracks.iter().filter_map(|&t| Some((t, v.point_at(ctx, t)?))));
+        Self {
+            length: v.length(),
+            pixel: pixel_angle(ctx, v),
+            cameras: stats.iter().filter_map(camera).collect(),
+            points,
+            active: wanted.posed_twice.iter().map(|&i| (i, v.recon.active_count(ctx, i))).collect(),
+        }
+    }
+
+    fn point(&self, track: u32) -> Option<PointAt> {
+        self.points.binary_search_by_key(&track, |(t, _)| *t).ok().map(|k| self.points[k].1)
+    }
 }
 
 /// Per image of a part that is posed in another part too: its active observations, their mean
@@ -288,95 +391,120 @@ fn with_base(input: &SfmInput, c: usize, r: &mut ReconRecord) {
     r.images = images.into_iter().collect();
 }
 
-/// Merges the parts of overlapping sub-models (as [`ReconRecord::parts`] gives them, every
-/// chain's in order); `join` off keeps every part apart (the review mode). Returns the parts
-/// after the merge, in the order of their first part, and the record.
-pub fn merge(
+/// What a merge decided: the sets of parts with their transforms, and which part keeps the pose
+/// of each image. Each part after the merge is made of the parts of its set alone
+/// ([`Sets::part`]).
+pub(crate) struct Sets {
+    pub record: MergeRecord,
+    parts: Vec<Outline>,
+    /// The parts of each set, by its lowest one, and the set of each part.
+    members: BTreeMap<usize, BTreeSet<usize>>,
+    set_of: Vec<usize>,
+    /// The node of each part in the transforms: itself, or for a part of a base component the
+    /// first part of that component (all held at the identity, its frame).
+    node: Vec<usize>,
+    /// The transform of each node into the frame of its set.
+    to_root: BTreeMap<usize, Similarity>,
+    /// The part that keeps the pose of each oriented image.
+    owner: BTreeMap<u32, usize>,
+    /// The part that keeps each image that no part posed.
+    unposed: BTreeMap<u32, usize>,
+}
+
+/// Decides the merge of the parts that `parts` gives ([`merge`]), from what they share alone.
+/// `primary`: [`Sources::primary`]. Of `input` it reads the sensors and the base.
+pub(crate) fn decide<P: Parts>(
     input: &SfmInput,
     params: &Params,
-    parts: &[ReconRecord],
-    sources: Sources<'_>,
+    primary: &BTreeMap<u32, usize>,
     join: bool,
-) -> (Vec<ReconRecord>, MergeRecord) {
-    let ctx = Ctx::new(input, params);
+    parts: &P,
+) -> Result<Sets, P::Error> {
     let sp = params.link.similarity();
-    let views: Vec<Option<PartView>> = parts.iter().map(|r| r.recon(input).map(PartView::new)).collect();
-    let sub = |k: usize| sources.submodel.get(k).copied().unwrap_or(k);
     let mut record = MergeRecord::default();
 
-    // The parts that pose each image, and those with an evidence point of each track.
+    // The parts that pose each image, and the evidence points: (track, part).
+    let mut outlines: Vec<Outline> = Vec::new();
     let mut posed_in: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    let mut track_parts: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (k, v) in views.iter().enumerate() {
-        let Some(v) = v else { continue };
-        for &i in v.recon.poses.keys() {
-            posed_in.entry(i).or_default().push(k);
+    let mut track_parts: Vec<(u32, u32)> = Vec::new();
+    parts.records(&mut |submodel, r| {
+        let k = outlines.len();
+        let mut posed = Vec::new();
+        if r.cameras(input).is_some() {
+            posed.extend(r.poses.iter().map(|(i, _)| *i));
+            let evidence = r.points.iter().filter(|p| p.component == 0 && p.on && p.active.len() >= 2);
+            track_parts.extend(evidence.map(|p| (p.track, k as u32)));
         }
-        for (key, p) in &v.recon.points {
-            if key.1 == 0 && p.on && p.active.len() >= 2 {
-                track_parts.entry(key.0).or_default().push(k);
-            }
-        }
-    }
-    // The candidates of each two parts of different sub-models: shared cameras, shared tracks.
-    type Candidates = (BTreeSet<u32>, BTreeSet<u32>);
+        posed.iter().for_each(|i| posed_in.entry(*i).or_default().push(k));
+        outlines.push(Outline { submodel, images: r.images.clone(), posed, anchor: r.base.first().copied() });
+    })?;
+    track_parts.sort_unstable();
+    let count = outlines.len();
+    let sub = |k: usize| outlines[k].submodel;
+    let anchor = |k: usize| outlines[k].anchor;
+    let size = |k: usize| outlines[k].posed.len();
+    // The candidates of each two parts of different sub-models: shared cameras, shared tracks,
+    // both ascending.
+    type Candidates = (Vec<u32>, Vec<u32>);
     let mut between: BTreeMap<(usize, usize), Candidates> = BTreeMap::new();
     let mut pairs_of = |list: &[usize], f: &mut dyn FnMut(&mut Candidates)| {
         for (n, &p) in list.iter().enumerate() {
             for &q in &list[n + 1..] {
-                if sub(p) != sub(q) {
+                if sub(p) != sub(q) && (anchor(p).is_none() || anchor(q).is_none()) {
                     f(between.entry((p.min(q), p.max(q))).or_default());
                 }
             }
         }
     };
     for (&i, list) in &posed_in {
-        pairs_of(list, &mut |c| {
-            c.0.insert(i);
-        });
+        pairs_of(list, &mut |c| c.0.push(i));
     }
-    for (&t, list) in &track_parts {
-        pairs_of(list, &mut |c| {
-            c.1.insert(t);
-        });
+    let mut list: Vec<usize> = Vec::new();
+    for same in track_parts.chunk_by(|x, y| x.0 == y.0).filter(|same| same.len() > 1) {
+        list.clear();
+        list.extend(same.iter().map(|(_, k)| *k as usize));
+        pairs_of(&list, &mut |c| c.1.push(same[0].0));
     }
-    // The base component of a part of a continued run: two such parts are not judged (one frame,
-    // or two whose join the link decision makes).
-    let anchor = |k: usize| parts[k].base.first().copied();
-    between.retain(|(p, q), _| anchor(*p).is_none() || anchor(*q).is_none());
-    // The camera statistics of each part's shared images.
-    let mut shared_images: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
-    for ((p, q), (cams, _)) in &between {
-        shared_images.entry(*p).or_default().extend(cams);
-        shared_images.entry(*q).or_default().extend(cams);
+    drop(track_parts);
+    // The evidence of each part, read from its state while no other part is needed.
+    let mut wanted: Vec<Wanted> = (0..count).map(|_| Wanted::default()).collect();
+    for ((p, q), (cams, tracks)) in &between {
+        for k in [*p, *q] {
+            wanted[k].cameras.extend(cams);
+            wanted[k].tracks.extend(tracks);
+        }
     }
-    let stats: BTreeMap<usize, BTreeMap<u32, CameraStats>> = shared_images
-        .iter()
-        .filter_map(|(&k, images)| Some((k, camera_stats(&ctx, views[k].as_ref()?, images))))
-        .collect();
-    let factor = params.partition.camera_factor;
-    let camera_of = |k: usize, i: u32| -> Option<CameraAt> {
-        camera_at(&ctx, views[k].as_ref()?, i, stats.get(&k)?.get(&i)?, factor)
-    };
+    for (&i, list) in posed_in.iter().filter(|(_, list)| list.len() > 1) {
+        list.iter().for_each(|&k| wanted[k].posed_twice.push(i));
+    }
+    for w in &mut wanted {
+        w.tracks.sort_unstable();
+        w.tracks.dedup();
+    }
+    let mut shares: Vec<Option<Shares>> = (0..count).map(|_| None).collect();
+    if wanted.iter().any(|w| !w.cameras.is_empty() || !w.tracks.is_empty() || !w.posed_twice.is_empty()) {
+        parts.states(&mut |ctx, k, v| {
+            shares[k] = Some(Shares::of(ctx, v, &wanted[k], params.partition.camera_factor));
+        })?;
+    }
+    drop(wanted);
 
     let mut edges: Vec<Edge> = Vec::new();
     for ((p, q), (cams, tracks)) in &between {
-        let (Some(vp), Some(vq)) = (&views[*p], &views[*q]) else { continue };
-        let (a, b, va, vb) =
-            if vq.recon.poses.len() > vp.recon.poses.len() { (*p, *q, vp, vq) } else { (*q, *p, vq, vp) };
-        let cameras: Vec<CameraPair> = cams
-            .iter()
-            .filter_map(|&i| Some(CameraPair { image: i, a: camera_of(a, i)?, b: camera_of(b, i)? }))
-            .collect();
-        let candidates: BTreeSet<(u32, u32)> = tracks.iter().map(|t| (*t, *t)).collect();
-        let (pairs, dropped): (Vec<Tolerant>, u32) = correspondences(&ctx, va, vb, &candidates);
-        let dropped = dropped + (cams.len() - cameras.len()) as u32;
-        let floor_max = pixel_angle(&ctx, vb).map(|px| px * params.partition.deformation_max_px);
-        let j = judge(va, vb, &pairs, &cameras, &sp, params.link.check_every, floor_max);
+        let (a, b) = if size(*q) > size(*p) { (*p, *q) } else { (*q, *p) };
+        let (Some(of_a), Some(of_b)) = (&shares[a], &shares[b]) else { continue };
+        let camera =
+            |&i: &u32| Some(CameraPair { image: i, a: *of_a.cameras.get(&i)?, b: *of_b.cameras.get(&i)? });
+        let cameras: Vec<CameraPair> = cams.iter().filter_map(camera).collect();
+        let pairs: Vec<Tolerant> =
+            tracks.iter().filter_map(|&t| Some(((t, t), of_a.point(t)?, of_b.point(t)?))).collect();
+        let dropped = (tracks.len() - pairs.len() + cams.len() - cameras.len()) as u32;
+        let floor_max = of_b.pixel.map(|px| px * params.partition.deformation_max_px);
+        let j = judge(&|| of_b.length, &pairs, &cameras, &sp, params.link.check_every, floor_max);
         record.decisions.push(MergeDecision {
             parts: [a as u32, b as u32],
             submodels: [sub(a) as u32, sub(b) as u32],
-            part_images: [va.recon.poses.len() as u32, vb.recon.poses.len() as u32],
+            part_images: [size(a) as u32, size(b) as u32],
             cameras: cameras.len() as u32,
             points: pairs.len() as u32,
             dropped,
@@ -388,7 +516,8 @@ pub fn merge(
             held_out: j.held_out,
             joint: None,
         });
-        if let (Outcome::Accepted, Some(t)) = (j.outcome, j.transform) {
+        // Kept apart the parts need no transforms.
+        if let (true, Outcome::Accepted, Some(t)) = (join, j.outcome, j.transform) {
             edges.push(Edge {
                 decision: record.decisions.len() - 1,
                 a,
@@ -404,41 +533,37 @@ pub fn merge(
         y.strength.cmp(&x.strength).then((x.a.min(x.b), x.a.max(x.b)).cmp(&(y.a.min(y.b), y.a.max(y.b))))
     });
 
-    // The node of each part in the sets and their transforms: itself, or for a part of a base
-    // component the first part of that component (all held at the identity, its frame).
-    let mut node: Vec<usize> = (0..parts.len()).collect();
+    // The nodes of the parts ([`Sets::node`]).
+    let mut node: Vec<usize> = (0..count).collect();
     let mut first_of: BTreeMap<usize, usize> = BTreeMap::new();
     for (k, n) in node.iter_mut().enumerate() {
         if let Some(c) = anchor(k) {
             *n = *first_of.entry(c).or_insert(k);
         }
     }
-    let mut live: Vec<bool> = vec![join; edges.len()];
+    let mut live: Vec<bool> = vec![true; edges.len()];
     // A set holds one base component at most: a decision that would join two is refused,
     // strongest first.
-    if join {
-        let mut set = node.clone();
-        let mut holds: Vec<Option<usize>> = (0..parts.len()).map(anchor).collect();
-        for (n, e) in edges.iter().enumerate() {
-            let (ra, rb) = (root(&mut set, e.a), root(&mut set, e.b));
-            if ra == rb {
-                continue;
-            }
-            if holds[ra].is_some() && holds[rb].is_some() {
-                live[n] = false;
-                let d = &mut record.decisions[e.decision];
-                d.outcome = Outcome::Rejected;
-                d.reason = Some(crate::link::KEPT_BASES.into());
-                continue;
-            }
-            set[ra.max(rb)] = ra.min(rb);
-            holds[ra.min(rb)] = holds[ra].or(holds[rb]);
+    let mut set = node.clone();
+    let mut holds: Vec<Option<usize>> = (0..count).map(anchor).collect();
+    for (n, e) in edges.iter().enumerate() {
+        let (ra, rb) = (root(&mut set, e.a), root(&mut set, e.b));
+        if ra == rb {
+            continue;
         }
+        if holds[ra].is_some() && holds[rb].is_some() {
+            live[n] = false;
+            let d = &mut record.decisions[e.decision];
+            d.outcome = Outcome::Rejected;
+            d.reason = Some(crate::link::KEPT_BASES.into());
+            continue;
+        }
+        set[ra.max(rb)] = ra.min(rb);
+        holds[ra.min(rb)] = holds[ra].or(holds[rb]);
     }
 
     // The sets and their transforms, solved jointly where a set has a cycle; a decision that its
     // set's solution does not explain is rejected and the sets are made again.
-    let size = |k: usize| views[k].as_ref().map_or(0, |v| v.recon.poses.len());
     let mut to_root: BTreeMap<usize, Similarity> = BTreeMap::new();
     let mut members: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     loop {
@@ -450,7 +575,7 @@ pub fn merge(
             }
         }
         members.clear();
-        for k in 0..parts.len() {
+        for k in 0..count {
             let r = root(&mut set, k);
             members.entry(r).or_default().insert(k);
         }
@@ -529,28 +654,26 @@ pub fn merge(
     // One pose per physical image: the part that keeps it.
     let mut owner: BTreeMap<u32, usize> = BTreeMap::new();
     for (&i, list) in &posed_in {
-        let primary = sources.primary.get(&i).copied();
+        let primary = primary.get(&i).copied();
         let best = list.iter().copied().find(|&k| Some(sub(k)) == primary).or_else(|| {
-            list.iter().copied().max_by(|&x, &y| {
-                let count = |k: usize| views[k].as_ref().map_or(0, |v| v.recon.active_count(&ctx, i));
-                count(x).cmp(&count(y)).then(y.cmp(&x))
-            })
+            let active = |k: usize| shares[k].as_ref().and_then(|s| s.active.get(&i)).copied();
+            list.iter().copied().max_by(|&x, &y| active(x).cmp(&active(y)).then(y.cmp(&x)))
         });
         if let Some(k) = best {
             owner.insert(i, k);
         }
     }
-    let set_of: BTreeMap<usize, usize> =
-        members.iter().flat_map(|(r, list)| list.iter().map(move |k| (*k, *r))).collect();
+    let mut set_of: Vec<usize> = vec![0; count];
+    members.iter().for_each(|(r, list)| list.iter().for_each(|&k| set_of[k] = *r));
     // The images given to parts that no part posed: in the set of the first part of their
     // primary sub-model, else of the first part that has them.
     let mut unposed: BTreeMap<u32, usize> = BTreeMap::new();
-    for (k, r) in parts.iter().enumerate() {
+    for (k, r) in outlines.iter().enumerate() {
         for &i in &r.images {
             if owner.contains_key(&i) {
                 continue;
             }
-            let primary = sources.primary.get(&i).copied();
+            let primary = primary.get(&i).copied();
             match unposed.get(&i) {
                 Some(&k0) if Some(sub(k0)) == primary || Some(sub(k)) != primary => {}
                 _ => {
@@ -560,42 +683,51 @@ pub fn merge(
         }
     }
 
-    // A merged part holds the base components of its parts, as a join does (one at most).
-    let base_of = |order: &[usize]| -> Vec<usize> {
+    Ok(Sets { record, parts: outlines, members, set_of, node, to_root, owner, unposed })
+}
+
+/// A part of a set, for [`Sets::part`]: its number, its record, and its state.
+pub(crate) type Member<'a> = (usize, &'a ReconRecord, Option<&'a PartView>);
+
+impl Sets {
+    /// The sets, by the number of their lowest part.
+    fn keys(&self) -> Vec<usize> {
+        self.members.keys().copied().collect()
+    }
+
+    /// The parts of a set, that whose frame it takes first: its largest part of a base
+    /// component, else its largest part.
+    fn order(&self, key: usize) -> Vec<usize> {
+        let mut order: Vec<usize> = self.members.get(&key).into_iter().flatten().copied().collect();
+        let rank = |k: usize| (self.parts[k].anchor.is_some(), self.parts[k].posed.len());
+        let held = order.iter().copied().max_by(|x, y| rank(*x).cmp(&rank(*y)).then(y.cmp(x)));
+        order.sort_by_key(|k| (Some(*k) != held, *k));
         order
-            .iter()
-            .flat_map(|k| parts[*k].base.iter().copied())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    };
-    let base_links_of = |order: &[usize]| -> Vec<(u32, Vec<usize>)> {
-        order.iter().flat_map(|k| parts[*k].base_links.iter().cloned()).collect()
-    };
-    let mut out: Vec<ReconRecord> = Vec::new();
-    for (&key, list) in &members {
-        // The frame of the set: its largest part of a base component, else its largest part.
-        let order: Vec<usize> = {
-            let held = list
-                .iter()
-                .copied()
-                .max_by(|x, y| {
-                    (anchor(*x).is_some(), size(*x)).cmp(&(anchor(*y).is_some(), size(*y))).then(y.cmp(x))
-                })
-                .unwrap_or(key);
-            let mut o: Vec<usize> = list.iter().copied().collect();
-            o.sort_by_key(|k| (*k != held, *k));
-            o
-        };
-        let mut moved: Vec<(usize, Recon)> = Vec::new();
-        for &k in &order {
-            let Some(v) = &views[k] else { continue };
+    }
+
+    /// The part after the merge of the set `key`, from its parts in their order
+    /// ([`Sets::order`]), in a context with the observations of their images at least; `None`
+    /// when no image is left to it. The record names it and counts its copies.
+    pub(crate) fn part(&mut self, ctx: &Ctx<'_>, key: usize, parts: &[Member<'_>]) -> Option<ReconRecord> {
+        let Self { record, parts: outlines, set_of, node, to_root, owner, unposed, .. } = self;
+        let set_of = |k: &usize| set_of[*k];
+        // A merged part holds the base components of its parts, as a join does (one at most).
+        let base: BTreeSet<usize> = parts.iter().flat_map(|(_, r, _)| r.base.iter().copied()).collect();
+        let base: Vec<usize> = base.into_iter().collect();
+        let base_links: Vec<(u32, Vec<usize>)> =
+            parts.iter().flat_map(|(_, r, _)| r.base_links.iter().cloned()).collect();
+        let anchor = |k: usize| outlines[k].anchor;
+        // The parts that keep a pose, and their states in the frame of the set.
+        let mut posed: Vec<&ReconRecord> = Vec::new();
+        let mut recons: Vec<Recon> = Vec::new();
+        for (k, part, v) in parts {
+            let (k, Some(v)) = (*k, v) else { continue };
             let t = to_root.get(&node[k]).copied().unwrap_or(identity());
             let mut r = v.recon.clone();
             r.poses.retain(|i, _| {
                 let keep = owner.get(i) == Some(&k);
                 if !keep {
-                    if owner.get(i).and_then(|o| set_of.get(o)) == Some(&key) {
+                    if owner.get(i).map(set_of) == Some(key) {
                         record.copies_replaced += 1;
                     } else {
                         record.copies_removed += 1;
@@ -605,7 +737,7 @@ pub fn merge(
             });
             // Observations of images kept in another set go with their copies.
             for p in r.points.values_mut() {
-                p.active.retain(|i| owner.get(i).and_then(|o| set_of.get(o)) == Some(&key));
+                p.active.retain(|i| owner.get(i).map(set_of) == Some(key));
             }
             r.points.retain(|_, p| p.active.len() >= 2);
             r.principal.retain(|i, _| r.poses.contains_key(i));
@@ -626,25 +758,25 @@ pub fn merge(
                     p.x = t.apply(&p.x);
                 }
             }
-            moved.push((k, r));
+            posed.push(part);
+            recons.push(r);
         }
         let mut images: BTreeSet<u32> =
-            owner.iter().filter(|(_, k)| set_of.get(k) == Some(&key)).map(|(i, _)| *i).collect();
-        images.extend(unposed.iter().filter(|(_, k)| set_of.get(k) == Some(&key)).map(|(i, _)| *i));
+            owner.iter().filter(|(_, k)| set_of(k) == key).map(|(i, _)| *i).collect();
+        images.extend(unposed.iter().filter(|(_, k)| set_of(k) == key).map(|(i, _)| *i));
         if images.is_empty() {
-            continue;
+            return None;
         }
+        record.merged.push(parts.iter().map(|(k, _, _)| *k as u32).collect());
         let mut not_oriented: BTreeMap<u32, String> = BTreeMap::new();
-        for &k in &order {
-            for (i, why) in &parts[k].not_oriented {
-                if images.contains(i) && !owner.contains_key(i) {
-                    not_oriented.entry(*i).or_insert_with(|| why.clone());
-                }
+        for (i, why) in parts.iter().flat_map(|(_, r, _)| &r.not_oriented) {
+            if images.contains(i) && !owner.contains_key(i) {
+                not_oriented.entry(*i).or_insert_with(|| why.clone());
             }
         }
-        let first = &parts[order[0]];
-        let set_base = order.iter().find_map(|k| anchor(*k));
-        if moved.is_empty() {
+        let (_, first, _) = parts.first()?;
+        let set_base = parts.iter().find_map(|(k, _, _)| anchor(*k));
+        if recons.is_empty() {
             let mut r = ReconRecord {
                 images: images.into_iter().collect(),
                 sensors: first.sensors.clone(),
@@ -657,18 +789,15 @@ pub fn merge(
                 not_oriented: not_oriented.into_iter().collect(),
                 growth: None,
                 earlier: vec![],
-                base: base_of(&order),
-                base_links: base_links_of(&order),
+                base,
+                base_links,
             };
             if let Some(c) = set_base {
-                with_base(input, c, &mut r);
+                with_base(ctx.input, c, &mut r);
             }
-            out.push(r);
-            record.merged.push(order.iter().map(|k| *k as u32).collect());
-            continue;
+            return Some(r);
         }
-        let recons: Vec<Recon> = moved.iter().map(|(_, r)| r.clone()).collect();
-        let merged = crate::end::merge(&ctx, &recons);
+        let merged = crate::end::merge(ctx, &recons);
         let refit: Vec<u32> = recons
             .iter()
             .filter(|r| {
@@ -676,6 +805,7 @@ pub fn merge(
             })
             .flat_map(|r| r.poses.keys().copied())
             .collect();
+        drop(recons);
         // The points of one track folded into one: the union of their observations, the
         // position of the point with the most of them.
         let mut points: BTreeMap<PointKey, (Point, usize)> = BTreeMap::new();
@@ -711,26 +841,54 @@ pub fn merge(
                 .collect(),
             principal: merged.principal_record(),
             focal: merged.focal_record(),
-            start: parts[moved[0].0].start.clone(),
+            start: posed.first().and_then(|r| r.start.clone()),
             not_oriented: not_oriented.into_iter().collect(),
             growth: None,
             earlier: vec![],
-            base: base_of(&order),
-            base_links: base_links_of(&order),
+            base,
+            base_links,
         };
-        if !refit.is_empty() && moved.len() > 1 {
-            refit_joined(input, params, &mut joined, &refit);
+        if !refit.is_empty() && posed.len() > 1 {
+            refit_joined(ctx.input, ctx.params, &mut joined, &refit);
         }
         if let Some(c) = set_base {
-            with_base(input, c, &mut joined);
+            with_base(ctx.input, c, &mut joined);
         }
-        record.merged.push(order.iter().map(|k| *k as u32).collect());
-        out.push(joined);
+        Some(joined)
     }
+}
+
+/// Merges the parts of overlapping sub-models (as [`ReconRecord::parts`] gives them, every
+/// chain's in order); `join` off keeps every part apart (the review mode). Returns the parts
+/// after the merge, in the order of their first part, and the record. Holds every part and
+/// track; the review mode of the stage goes over them one chain at a time
+/// ([`crate::clusters`]).
+pub fn merge(
+    input: &SfmInput,
+    params: &Params,
+    parts: &[ReconRecord],
+    sources: Sources<'_>,
+    join: bool,
+) -> (Vec<ReconRecord>, MergeRecord) {
+    let ctx = Ctx::new(input, params);
+    let views: Vec<Option<PartView>> = parts.iter().map(|r| r.recon(input).map(PartView::new)).collect();
+    let held = Held { ctx: &ctx, parts, views: &views, submodel: sources.submodel };
+    let mut sets = match decide(input, params, sources.primary, join, &held) {
+        Ok(sets) => sets,
+        Err(never) => match never {},
+    };
+    let mut out: Vec<ReconRecord> = Vec::new();
+    for key in sets.keys() {
+        let list: Vec<Member<'_>> =
+            sets.order(key).into_iter().map(|k| (k, &parts[k], views[k].as_ref())).collect();
+        out.extend(sets.part(&ctx, key, &list));
+    }
+    let mut record = sets.record;
     // A base component that no part grew from (no sub-model held a kept image of it): a part of
     // its kept cameras alone, so that the base is published whole.
+    let grown: BTreeSet<usize> = sets.parts.iter().filter_map(|p| p.anchor).collect();
     for (c, comp) in input.base.iter().flat_map(|b| b.components.iter().enumerate()) {
-        if first_of.contains_key(&c) {
+        if grown.contains(&c) {
             continue;
         }
         let images: BTreeSet<u32> = comp.cameras.iter().map(|k| k.image).collect();
@@ -749,6 +907,10 @@ pub fn merge(
         out.push(ReconRecord::of(&images, &r));
         record.merged.push(vec![]);
     }
+    drop(views);
+    if join {
+        pose_left(&ctx, &mut out, &mut record);
+    }
     // The parts after the merge in the order of their lowest image.
     let mut keyed: Vec<(u32, ReconRecord, Vec<u32>)> = out
         .into_iter()
@@ -761,19 +923,133 @@ pub fn merge(
     (out, record)
 }
 
-/// The calibration of the review mode (plans/fv/sparse.md §5.5 "Sub-model review mode (R1)"):
-/// one copy per sensor by the rule of [`crate::end::merge`] over every part, given to every part
-/// (an image's own principal point kept where it was, now an offset from that copy), and the
-/// poses and points of a part whose own copy was another one fitted to it, the copy held (the
-/// part's own gauge). A fit that does not converge changes nothing but the copy; the end
-/// sequence of each part follows with the copy held.
-pub fn hold_calibration(input: &SfmInput, params: &Params, parts: &mut [ReconRecord]) {
-    let ctx = Ctx::new(input, params);
-    let recons: Vec<Recon> = parts.iter().filter_map(|r| r.recon(input)).collect();
-    if recons.is_empty() {
-        return;
+/// The seed of the growth of [`pose_left`], mixed with the part.
+const LEFT_SEED: u64 = 0x6c65_6674_6f76_6572;
+
+/// The images of `left` that verified pairs join to `posed`, directly or through each other.
+fn reached(input: &SfmInput, left: &BTreeSet<u32>, posed: &BTreeSet<u32>) -> BTreeSet<u32> {
+    let edges: Vec<(u32, u32)> = input
+        .pairs
+        .iter()
+        .flat_map(|p| [(p.a, p.b), (p.b, p.a)])
+        .filter(|(i, j)| left.contains(i) && (left.contains(j) || posed.contains(j)))
+        .collect();
+    let mut out: BTreeSet<u32> = BTreeSet::new();
+    loop {
+        let before = out.len();
+        for (i, j) in &edges {
+            if posed.contains(j) || out.contains(j) {
+                out.insert(*i);
+            }
+        }
+        if out.len() == before {
+            return out;
+        }
     }
-    let chosen = crate::end::merge(&ctx, &recons).cameras;
+}
+
+/// The images that no part after the merge poses, grown from the merged parts ([`grow_parts`]).
+/// An image that stays without a pose has the reason of the first part that tried it. A part
+/// whose images all went to others is gone.
+fn pose_left(ctx: &Ctx<'_>, out: &mut Vec<ReconRecord>, record: &mut MergeRecord) {
+    let left: BTreeSet<u32> = out
+        .iter()
+        .flat_map(|r| {
+            let posed: BTreeSet<u32> = r.poses.iter().map(|(i, _)| *i).collect();
+            r.images.iter().copied().filter(move |i| !posed.contains(i))
+        })
+        .collect();
+    let (posed, reasons) = grow_parts(ctx, out, left);
+    record.posed_after = posed.into_iter().collect();
+    for (i, why) in out.iter_mut().flat_map(|r| &mut r.not_oriented) {
+        if let Some(last) = reasons.get(i) {
+            why.clone_from(last);
+        }
+    }
+    let mut kept = out.iter().map(|r| !r.images.is_empty()).collect::<Vec<_>>().into_iter();
+    record.merged.retain(|_| kept.next().unwrap_or(true));
+    out.retain(|r| !r.images.is_empty());
+}
+
+/// Grows the parts `out` on `left`, images that none of them poses (plans/fv/sparse.md §5.5
+/// "Images that no sub-model posed"): the cut can leave an image without the support that it has
+/// in the whole component (a sub-model of one or two images whose borders are all weak cannot
+/// start; an image whose pairs mostly cross the cut fails its pose checks), and a merged part has
+/// it again. The parts take turns, the largest first, each by the growth steps of a sub-model with their
+/// pose checks, only the new images and their neighbours adjusted ([`crate::grow::grow_left`]).
+/// Gives the images that got a pose, and for each other tried image the reason of the first part
+/// that tried it.
+pub(crate) fn grow_parts(
+    ctx: &Ctx<'_>,
+    out: &mut [ReconRecord],
+    mut left: BTreeSet<u32>,
+) -> (BTreeSet<u32>, BTreeMap<u32, String>) {
+    left.retain(|i| ctx.usable_sensor(*i).is_some());
+    let posed_of = |r: &ReconRecord| r.poses.iter().map(|(i, _)| *i).collect::<BTreeSet<u32>>();
+    let mut order: Vec<usize> = (0..out.len()).filter(|&k| !out[k].poses.is_empty()).collect();
+    order.sort_by_key(|&k| (std::cmp::Reverse(out[k].poses.len()), k));
+    let mut all: BTreeSet<u32> = BTreeSet::new();
+    let mut reasons: BTreeMap<u32, String> = BTreeMap::new();
+    for k in order {
+        let near = reached(ctx.input, &left, &posed_of(&out[k]));
+        if near.is_empty() {
+            continue;
+        }
+        let Some(mut recon) = out[k].recon(ctx.input) else { continue };
+        let seed = parallaxcraft_geometry::sample::mix_seed(&[LEFT_SEED, out[k].seed()]);
+        for (i, why) in crate::grow::grow_left(ctx, &mut recon, &near, seed) {
+            reasons.entry(i).or_insert(why);
+        }
+        let new: BTreeSet<u32> = near.into_iter().filter(|i| recon.poses.contains_key(i)).collect();
+        if new.is_empty() {
+            continue;
+        }
+        left.retain(|i| !new.contains(i));
+        for r in out.iter_mut() {
+            r.images.retain(|i| !new.contains(i));
+            r.not_oriented.retain(|(i, _)| !new.contains(i));
+        }
+        let r = &out[k];
+        let images: BTreeSet<u32> = r.images.iter().chain(&new).copied().collect();
+        let grown = crate::grow::Reconstruction {
+            recon: Some(recon),
+            start: r.start.clone(),
+            not_oriented: r.not_oriented.iter().cloned().collect(),
+            earlier: vec![],
+            base: r.base.clone(),
+            base_links: r.base_links.clone(),
+        };
+        out[k] = ReconRecord::of(&images, &grown);
+        all.extend(new);
+    }
+    reasons.retain(|i, _| !all.contains(i));
+    (all, reasons)
+}
+
+/// The calibration copies of each part, for the choice of the one that the review mode holds
+/// ([`hold_calibration`]).
+pub(crate) fn calibration_copies(
+    input: &SfmInput,
+    params: &Params,
+    parts: &[ReconRecord],
+) -> Vec<Vec<CalibrationCopy>> {
+    let ctx = Ctx::new(input, params);
+    parts.iter().map(|r| r.recon(input).map(|x| CalibrationCopy::of(&ctx, &x)).unwrap_or_default()).collect()
+}
+
+/// The calibration of the review mode (plans/fv/sparse.md §5.5 "Sub-model review mode (R1)"):
+/// one copy per sensor, `chosen` by the rule of [`crate::end::merge`] over every part of the run,
+/// given to these parts (an image's own principal point kept where it was, now an offset from
+/// that copy), and the poses and points of a part whose own copy was another one fitted to it,
+/// the copy held (the part's own gauge). A fit that does not converge changes nothing but the
+/// copy; the end sequence of each part follows with the copy held.
+pub(crate) fn hold_calibration(
+    input: &SfmInput,
+    params: &Params,
+    parts: &mut [ReconRecord],
+    chosen: &CalibrationChoice,
+) {
+    let ctx = Ctx::new(input, params);
     for r in parts.iter_mut() {
         let Some(mut recon) = r.recon(input) else { continue };
         let mut differs = false;

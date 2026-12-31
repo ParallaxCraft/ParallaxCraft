@@ -464,6 +464,16 @@ enum CloudCommand {
         #[arg(long, default_value_t = 1000)]
         limit: u64,
     },
+    /// Show the octree of a dense cloud for the 3D view's levels of detail, or with `--node` the
+    /// points of one node.
+    Levels {
+        project: PathBuf,
+        /// The product header of the cloud.
+        cloud: String,
+        /// The node whose points to show.
+        #[arg(long)]
+        node: Option<u32>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2154,6 +2164,9 @@ fn request_of(top: Top) -> Result<Request, ExitCode> {
                 cloud,
                 threshold: threshold.choice(),
             }));
+        }
+        Top::Cloud { command: CloudCommand::Levels { project, cloud, node } } => {
+            return Ok(Request::Query(Query::CloudLevels { project: absolute(project), cloud, node }));
         }
         Top::Cloud { command: CloudCommand::Points { project, cloud, threshold, from, limit } } => {
             return Ok(Request::Query(Query::CloudPoints {

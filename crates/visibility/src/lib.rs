@@ -17,9 +17,9 @@
 //! # The index
 //!
 //! [`SurfaceIndex`] is a bounding volume hierarchy over the triangles, in the frame of the
-//! positions it is given (the internal frame of the component). The build splits the faces at
-//! the median of their centroids along the longest axis of the centroid bounds, with ties
-//! broken by the face id, down to leaves of at most [`LEAF_FACES`] faces. The build and every
+//! positions it is given (the internal frame of the component). The build splits the faces where
+//! the surface area heuristic costs least (Wald 2007, binned; [`split`]), with ties broken by the
+//! axis, the place and the face id, down to leaves of [`LEAF_FACES`] faces. The build and every
 //! query are deterministic: a result never depends on the order in which the tree is walked.
 //! The index holds all faces of the bound surface, so occluders outside a tile of the caller
 //! are in it ("all geometry of the component" means the one bound surface, never the union of
@@ -29,7 +29,8 @@
 //! crate (0.11.0) as the broad phase gave the same hits with this crate's triangle test and tie
 //! rule, its first-hit queries 1.2 to 1.6 times faster (an SAH tree) at 3.4 to 4.2 times the
 //! build's peak memory, and it was not adopted: it does not build for the web target, and it
-//! brings a second `nalgebra` and `rand`. The node layout here is also the device's
+//! brings a second `nalgebra` and `rand`. The build here has such a tree since pxc-oxbn. The node
+//! layout is also the device's
 //! ([`gpu`]).
 //!
 //! # The broad test
@@ -86,8 +87,9 @@ use nalgebra::Vector3;
 use rayon::prelude::*;
 
 /// The version of the index and the queries (part of the cache key of every task kind that uses
-/// them).
-pub const KERNEL_VERSION: u32 = 1;
+/// them). 2: the splits of the tree by the surface area heuristic, and with them the chunks
+/// ([`chunks`]) that a reader stores; the answers are those of version 1.
+pub const KERNEL_VERSION: u32 = 2;
 /// The most faces in a leaf of the tree.
 pub const LEAF_FACES: usize = 4;
 /// The closed margin of the barycentric bounds of a hit, so that a ray through a shared edge
@@ -99,8 +101,6 @@ pub const SELF_HIT_SHARE: f64 = 1e-7;
 /// The share of a box's size and coordinates by which each node box is made larger (rounding
 /// only; it changes no result).
 const BOX_PAD_SHARE: f64 = 1e-9;
-/// The bytes of one node in [`SurfaceIndex::tree_bytes`]: two corners and three numbers.
-const NODE_BYTES: usize = 6 * 8 + 3 * 4;
 
 /// A surface that cannot be indexed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -135,17 +135,25 @@ pub enum Seen {
     Undecided,
 }
 
-#[derive(Clone, Copy, Debug)]
+/// A node of the tree, in 32 bytes. Its box is relative to the centre of the index and rounded
+/// outward to `f32`, as on the device ([`rays`]): it holds what the box in `f64` holds, so a walk
+/// meets every face it met there, and the boxes decide no answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Node {
-    min: [f64; 3],
-    max: [f64; 3],
-    /// A leaf: the first index in `order`; an inner node: the index of the left child (the
-    /// right child follows the whole left subtree, at `right`).
+    min: [f32; 3],
+    /// A leaf: the first index in `order`; an inner node: the index of the left child, with the
+    /// right child next to it.
     first: u32,
+    max: [f32; 3],
     /// The face count of a leaf; 0 for an inner node.
     count: u32,
-    /// The right child of an inner node.
-    right: u32,
+}
+
+impl Node {
+    /// The children of an inner node.
+    fn children(&self) -> [usize; 2] {
+        [self.first as usize, self.first as usize + 1]
+    }
 }
 
 /// The index over the faces of one surface (see the crate document).
@@ -155,11 +163,25 @@ pub struct SurfaceIndex {
     triangles: Vec<[u32; 3]>,
     order: Vec<u32>,
     nodes: Vec<Node>,
+    /// The centre of the box of the faces, which the boxes of the nodes are relative to.
+    centre: Vector3<f64>,
+    /// The largest coordinate of the box of the faces.
+    scale: f64,
 }
 
-fn aabb_of(points: impl Iterator<Item = Vector3<f64>>) -> ([f64; 3], [f64; 3]) {
-    let mut min = [f64::INFINITY; 3];
-    let mut max = [f64::NEG_INFINITY; 3];
+/// A box: its least and its greatest corner.
+type Bounds = ([f64; 3], [f64; 3]);
+
+/// The box of nothing.
+const NO_BOUNDS: Bounds = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+
+/// The box of two boxes.
+fn union(a: Bounds, b: Bounds) -> Bounds {
+    ([0, 1, 2].map(|k| a.0[k].min(b.0[k])), [0, 1, 2].map(|k| a.1[k].max(b.1[k])))
+}
+
+fn aabb_of(points: impl Iterator<Item = Vector3<f64>>) -> Bounds {
+    let (mut min, mut max) = NO_BOUNDS;
     for p in points {
         for k in 0..3 {
             min[k] = min[k].min(p[k]);
@@ -169,185 +191,216 @@ fn aabb_of(points: impl Iterator<Item = Vector3<f64>>) -> ([f64; 3], [f64; 3]) {
     (min, max)
 }
 
-/// The nodes under a node of `n` faces, and under one of `n + 1`: a split halves the faces, so the
-/// shape of the tree is known from their number.
-fn nodes_below(n: usize) -> (usize, usize) {
-    if n < LEAF_FACES {
-        return (0, 0);
+/// Checks that a surface can be indexed: its numbers fit, its vertices are finite, and its faces
+/// name vertices it has.
+fn check(vertices: &[Vector3<f64>], triangles: &[[u32; 3]]) -> Result<(), IndexError> {
+    let count = u32::try_from(vertices.len()).map_err(|_| IndexError::TooLarge)?;
+    if u32::try_from(triangles.len()).is_err() {
+        return Err(IndexError::TooLarge);
     }
-    let (half, more) = nodes_below(n / 2);
-    // n + 1 faces: of an even n, the halves n/2 and n/2 + 1; of an odd n, twice n/2 + 1.
-    let (even, odd, next) = (2 + 2 * half, 2 + half + more, 2 + 2 * more);
-    let (here, above) = if n.is_multiple_of(2) { (even, odd) } else { (odd, next) };
-    (if n <= LEAF_FACES { 0 } else { here }, above)
+    if let Some(i) = vertices.iter().position(|p| !p.iter().all(|v| v.is_finite())) {
+        return Err(IndexError::NotFinite(i as u32));
+    }
+    for (f, t) in triangles.iter().enumerate() {
+        if let Some(&vertex) = t.iter().find(|&&v| v >= count) {
+            return Err(IndexError::VertexOutOfRange { face: f as u32, vertex, vertices: count });
+        }
+    }
+    Ok(())
+}
+
+/// The nodes under a node of `n` faces: its leaves are full but the last (see [`split`]), so
+/// their number is known from that of the faces, and a tree of `k` leaves has `k − 1` inner nodes.
+fn nodes_below(n: usize) -> usize {
+    (2 * split::leaves(n)).saturating_sub(2)
 }
 
 /// The faces from which the two sides of a split are built in parallel.
 const PARALLEL_FACES: usize = 1 << 12;
 
-/// The build of the tree: the same tree on any number of threads, each subtree in its own part
-/// of the nodes and of the order.
-struct Build<'a> {
-    vertices: &'a [Vector3<f64>],
-    triangles: &'a [[u32; 3]],
-    centroids: &'a [Vector3<f64>],
+/// The nodes of the tree over faces in its order, each subtree in its own part of the nodes.
+struct Nodes<'a> {
+    index: &'a SurfaceIndex,
 }
 
-impl Build<'_> {
-    /// Makes `node` over the faces `order` (from place `start` of the whole order) and the nodes
-    /// `below` it (from place `base` of the nodes): its two children, all nodes under the left
-    /// one, then those under the right one. Each step halves the faces, so the recursion is as
-    /// deep as the tree: 32 at most.
-    fn node(&self, node: &mut Node, below: &mut [Node], base: usize, order: &mut [u32], start: usize) {
-        let (min, max) = aabb_of(
-            order.iter().flat_map(|&f| self.triangles[f as usize].map(|v| self.vertices[v as usize])),
-        );
-        let (min, max) = pad(min, max);
+impl Nodes<'_> {
+    /// Makes `node`, at `depth`, over the faces `order` (from place `start` of the whole order)
+    /// with the borders `cuts` between its leaves, and the nodes `below` it (from place `base` of
+    /// the nodes): its two children, all nodes under the left one, then those under the right
+    /// one. Gives the bounds of the faces, before their padding: a node's are those of its
+    /// children's.
+    fn node(
+        &self,
+        node: &mut Node,
+        below: &mut [Node],
+        base: usize,
+        (order, start): (&[u32], usize),
+        (cuts, depth): (&[u8], u8),
+    ) -> Bounds {
         let n = order.len();
-        debug_assert_eq!(below.len(), nodes_below(n).0, "the nodes under a node of {n} faces");
-        let [left, right, below @ ..] = below else {
-            *node = Node { min, max, first: start as u32, count: n as u32, right: 0 };
-            return;
+        debug_assert_eq!(below.len(), nodes_below(n), "the nodes under a node of {n} faces");
+        let ([left, right, below @ ..], Some(at)) = (below, split::cut_at(cuts, depth)) else {
+            let own = self.index.bounds(order);
+            *node = self.boxed(own, start, n);
+            return own;
         };
-        let (cmin, cmax) = aabb_of(order.iter().map(|&f| self.centroids[f as usize]));
-        let extent = [cmax[0] - cmin[0], cmax[1] - cmin[1], cmax[2] - cmin[2]];
-        let axis = if extent[0] >= extent[1] && extent[0] >= extent[2] {
-            0
-        } else if extent[1] >= extent[2] {
-            1
-        } else {
-            2
-        };
-        let mid = n / 2;
-        order.select_nth_unstable_by(mid, |&a, &b| {
-            self.centroids[a as usize][axis].total_cmp(&self.centroids[b as usize][axis]).then(a.cmp(&b))
-        });
-        *node = Node { min, max, first: base as u32, count: 0, right: base as u32 + 1 };
-        let (order_left, order_right) = order.split_at_mut(mid);
-        let under_left = nodes_below(mid).0;
+        let mid = (at + 1) * LEAF_FACES;
+        let (order_left, order_right) = order.split_at(mid);
+        let (cuts_left, cuts_right) = (&cuts[..at], &cuts[at + 1..]);
+        let under_left = nodes_below(mid);
         let (below_left, below_right) = below.split_at_mut(under_left);
-        let base = base + 2;
-        let mut first = || self.node(left, below_left, base, order_left, start);
-        let mut second = || self.node(right, below_right, base + under_left, order_right, start + mid);
-        if n < PARALLEL_FACES {
-            first();
-            second();
-        } else {
-            rayon::join(first, second);
+        let under = base + 2;
+        let mut first = || self.node(left, below_left, under, (order_left, start), (cuts_left, depth + 1));
+        let mut second = || {
+            let faces = (order_right, start + mid);
+            self.node(right, below_right, under + under_left, faces, (cuts_right, depth + 1))
+        };
+        let (a, b) = if n < PARALLEL_FACES { (first(), second()) } else { rayon::join(first, second) };
+        let own = union(a, b);
+        *node = self.boxed(own, base, 0);
+        own
+    }
+
+    /// The node with the box of `own`, padded, relative to the centre and rounded outward.
+    fn boxed(&self, own: Bounds, first: usize, count: usize) -> Node {
+        let (min, max) = pad(own);
+        let centre = &self.index.centre;
+        Node {
+            min: [0, 1, 2].map(|k| down(min[k] - centre[k])),
+            first: first as u32,
+            max: [0, 1, 2].map(|k| up(max[k] - centre[k])),
+            count: count as u32,
         }
     }
+}
+
+/// The `f32` at or below `x`.
+fn down(x: f64) -> f32 {
+    let f = x as f32;
+    if f64::from(f) > x { f.next_down() } else { f }
+}
+
+/// The `f32` at or above `x`.
+fn up(x: f64) -> f32 {
+    let f = x as f32;
+    if f64::from(f) < x { f.next_up() } else { f }
+}
+
+/// The face order and the shape in `bytes` ([`SurfaceIndex::order_bytes`]), when it has each of
+/// `faces` faces once and its shape is one of a tree.
+fn read_order(bytes: &[u8], faces: usize) -> Option<(Vec<u32>, Vec<u8>)> {
+    let (order, cuts) = bytes.split_at_checked(faces.checked_mul(4)?)?;
+    if cuts.len() != split::leaves(faces).saturating_sub(1) || !split::is_shape(cuts, 0) {
+        return None;
+    }
+    let order: Vec<u32> = order.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+    let mut seen = vec![false; faces];
+    let once = |f: &u32| seen.get_mut(*f as usize).is_some_and(|s| !std::mem::replace(s, true));
+    order.iter().all(once).then(|| (order, cuts.to_vec()))
 }
 
 impl SurfaceIndex {
     /// Builds the index over the faces of a surface, in the frame of its positions.
     pub fn new(positions: &[[f64; 3]], triangles: &[[u32; 3]]) -> Result<Self, IndexError> {
-        let mut index = Self::unbuilt(positions, triangles)?;
-        index.build();
-        Ok(index)
+        Self::of(positions.iter().map(|p| Vector3::from(*p)).collect(), triangles.to_vec())
     }
 
-    /// The index over these positions and faces with the tree that [`SurfaceIndex::tree_bytes`]
-    /// gave for the same positions and faces: the index that [`SurfaceIndex::new`] builds,
-    /// without the build (a reader keeps the tree in its scratch cache, keyed by the positions
-    /// and faces and [`KERNEL_VERSION`]). `Ok(None)` when the tree does not fit them.
-    pub fn with_tree(
-        positions: &[[f64; 3]],
-        triangles: &[[u32; 3]],
-        tree: &[u8],
-    ) -> Result<Option<Self>, IndexError> {
-        let mut index = Self::unbuilt(positions, triangles)?;
-        Ok(index.read_tree(tree).map(|()| index))
-    }
-
-    /// The tree of the index: the face order and the nodes, little-endian.
-    pub fn tree_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + 4 * self.order.len() + NODE_BYTES * self.nodes.len());
-        out.extend_from_slice(&(self.order.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.nodes.len() as u32).to_le_bytes());
-        for f in &self.order {
-            out.extend_from_slice(&f.to_le_bytes());
+    /// The index over a surface it takes over ([`SurfaceIndex::of`]) with the `order` that
+    /// [`SurfaceIndex::order_bytes`] gave for the same positions and faces: the same index
+    /// without the splits of the build (a reader keeps the order in its scratch cache, keyed by
+    /// the positions and faces and [`KERNEL_VERSION`]). An order that does not have each face once
+    /// is not used: the index is built. Also gives whether the order was used.
+    pub fn with_order(
+        vertices: Vec<Vector3<f64>>,
+        triangles: Vec<[u32; 3]>,
+        order: &[u8],
+    ) -> Result<(Self, bool), IndexError> {
+        let mut index = Self::unbuilt(vertices, triangles)?;
+        let kept = read_order(order, index.triangles.len());
+        let used = kept.is_some();
+        match kept {
+            Some((order, cuts)) => index.fill(order, &cuts),
+            None => index.build(),
         }
-        for n in &self.nodes {
-            for v in n.min.iter().chain(&n.max) {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            for v in [n.first, n.count, n.right] {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+        Ok((index, used))
+    }
+
+    /// The faces in the order of the tree, little-endian, then its shape, a byte a border between
+    /// two leaves (the depth of the node that splits there): all of the tree that its build finds
+    /// (its boxes follow from the faces under them), in 4.25 bytes a face, where the nodes take 16
+    /// (pxc-vy2k: their bytes beside the index were the most a colour task held).
+    pub fn order_bytes(&self) -> Vec<u8> {
+        let faces = self.order.len();
+        let mut out = Vec::with_capacity(4 * faces + split::leaves(faces));
+        out.extend(self.order.iter().flat_map(|f| f.to_le_bytes()));
+        let borders = out.len();
+        out.resize(borders + split::leaves(faces).saturating_sub(1), 0);
+        let mut todo = vec![(0usize, 0u8)];
+        while let Some((node, depth)) = todo.pop() {
+            let Some(n) = self.nodes.get(node).filter(|n| n.count == 0) else { continue };
+            let [l, r] = n.children();
+            out[borders + self.first_face(r) / LEAF_FACES - 1] = depth;
+            todo.extend([(l, depth + 1), (r, depth + 1)]);
         }
         out
     }
 
-    /// Reads a tree and checks that it fits the faces: every face once in the order, every
-    /// leaf range inside it, every child after its parent and inside the nodes.
-    fn read_tree(&mut self, tree: &[u8]) -> Option<()> {
-        let n = self.triangles.len();
-        let u32_at = |at: usize| tree.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
-        let f64_at = |at: usize| tree.get(at..at + 8).and_then(|b| b.try_into().ok()).map(f64::from_le_bytes);
-        let (orders, nodes) = (u32_at(0)? as usize, u32_at(4)? as usize);
-        if orders != n || tree.len() != 8 + 4 * orders + NODE_BYTES * nodes || (n > 0) != (nodes > 0) {
-            return None;
+    /// The place in the face order of the first face under a node.
+    fn first_face(&self, mut node: usize) -> usize {
+        while self.nodes[node].count == 0 {
+            node = self.nodes[node].first as usize;
         }
-        let mut seen = vec![false; n];
-        let mut order = Vec::with_capacity(n);
-        for k in 0..n {
-            let f = u32_at(8 + 4 * k)?;
-            if std::mem::replace(seen.get_mut(f as usize)?, true) {
-                return None;
-            }
-            order.push(f);
-        }
-        let mut out = Vec::with_capacity(nodes);
-        for k in 0..nodes {
-            let at = 8 + 4 * n + NODE_BYTES * k;
-            let v = |i: usize| f64_at(at + 8 * i);
-            let node = Node {
-                min: [v(0)?, v(1)?, v(2)?],
-                max: [v(3)?, v(4)?, v(5)?],
-                first: u32_at(at + 48)?,
-                count: u32_at(at + 52)?,
-                right: u32_at(at + 56)?,
-            };
-            // A child after its parent: the walk of a query always ends.
-            let child = |c: u32| (c as usize) > k && (c as usize) < nodes;
-            let fits = if node.count > 0 {
-                node.first as usize + node.count as usize <= n
-            } else {
-                child(node.first) && child(node.right)
-            };
-            if !fits {
-                return None;
-            }
-            out.push(node);
-        }
-        self.order = order;
-        self.nodes = out;
-        Some(())
+        self.nodes[node].first as usize
     }
 
-    /// The checked vertices and faces, with no tree yet.
-    fn unbuilt(positions: &[[f64; 3]], triangles: &[[u32; 3]]) -> Result<Self, IndexError> {
-        let vertices_len = u32::try_from(positions.len()).map_err(|_| IndexError::TooLarge)?;
-        if u32::try_from(triangles.len()).is_err() {
-            return Err(IndexError::TooLarge);
+    /// The checked vertices and faces in the frame of their box, with no tree yet.
+    fn unbuilt(vertices: Vec<Vector3<f64>>, triangles: Vec<[u32; 3]>) -> Result<Self, IndexError> {
+        check(&vertices, &triangles)?;
+        let (order, nodes) = (Vec::new(), Vec::new());
+        let mut index =
+            SurfaceIndex { vertices, triangles, order, nodes, centre: Vector3::zeros(), scale: 0.0 };
+        if !index.triangles.is_empty() {
+            let corners = |t: &[u32; 3]| t.map(|v| index.vertices[v as usize]);
+            let bounds = |t: &[[u32; 3]]| aabb_of(t.iter().flat_map(corners));
+            let whole = index.triangles.par_chunks(PARALLEL_FACES).map(bounds).reduce(|| NO_BOUNDS, union);
+            let (min, max) = pad(whole);
+            index.centre = Vector3::from_fn(|k, _| 0.5 * (min[k] + max[k]));
+            index.scale = min.iter().chain(&max).fold(0.0, |m, v| v.abs().max(m));
         }
-        let mut vertices = Vec::with_capacity(positions.len());
-        for (i, p) in positions.iter().enumerate() {
-            if !p.iter().all(|v| v.is_finite()) {
-                return Err(IndexError::NotFinite(i as u32));
-            }
-            vertices.push(Vector3::new(p[0], p[1], p[2]));
-        }
-        for (f, t) in triangles.iter().enumerate() {
-            if let Some(&v) = t.iter().find(|&&v| v >= vertices_len) {
-                return Err(IndexError::VertexOutOfRange {
-                    face: f as u32,
-                    vertex: v,
-                    vertices: vertices_len,
-                });
-            }
-        }
-        Ok(SurfaceIndex { vertices, triangles: triangles.to_vec(), order: Vec::new(), nodes: Vec::new() })
+        Ok(index)
+    }
+
+    /// The index over a surface it takes over, so no second copy of it is held.
+    pub fn of(vertices: Vec<Vector3<f64>>, triangles: Vec<[u32; 3]>) -> Result<Self, IndexError> {
+        let mut index = Self::unbuilt(vertices, triangles)?;
+        index.build();
+        Ok(index)
+    }
+
+    /// The bytes of an index of so many vertices and faces, and those that its build holds past
+    /// them: the shape of the tree, and the boxes of the faces, let go before the nodes are made,
+    /// where they are the larger (the order takes the place of its records).
+    pub fn memory(vertices: u64, faces: u64) -> (u64, u64) {
+        let point = size_of::<Vector3<f64>>() as u64;
+        let nodes = Self::node_count(faces) * size_of::<Node>() as u64;
+        let boxes = faces * (size_of::<split::Boxed>() as u64 - 4);
+        let shape = faces.div_ceil(LEAF_FACES as u64);
+        (vertices * point + faces * (12 + 4) + nodes, shape + boxes.saturating_sub(nodes))
+    }
+
+    /// The nodes of the tree over so many faces.
+    pub fn node_count(faces: u64) -> u64 {
+        (2 * faces.div_ceil(LEAF_FACES as u64)).saturating_sub(1).max(1)
+    }
+
+    /// The vertices of the surface.
+    pub fn vertices(&self) -> &[Vector3<f64>] {
+        &self.vertices
+    }
+
+    /// The faces of the surface, each its three vertices.
+    pub fn triangles(&self) -> &[[u32; 3]] {
+        &self.triangles
     }
 
     /// The number of faces.
@@ -377,21 +430,38 @@ impl SurfaceIndex {
     }
 
     fn build(&mut self) {
-        let n = self.triangles.len();
-        self.order = (0..n as u32).collect();
-        if n == 0 {
+        // Every split before the first node: the boxes of the faces are never held beside the nodes
+        // (pxc-29kb).
+        let mut boxed: Vec<split::Boxed> = self
+            .triangles
+            .par_iter()
+            .zip(0..self.triangles.len() as u32)
+            .map(|(t, f)| split::Boxed::of(f, t.map(|v| self.vertices[v as usize]), &self.centre))
+            .collect();
+        let mut cuts = vec![0u8; split::leaves(boxed.len()).saturating_sub(1)];
+        let held = boxed.par_iter().map(|b| b.held).reduce(split::Held::default, |a, b| a.with(&b));
+        split::arrange(&mut boxed, &mut cuts, &held, 0);
+        // `collect` puts the order in the memory of the records, and does not give back the rest.
+        let mut order: Vec<u32> = boxed.into_iter().map(|b| b.face).collect();
+        order.shrink_to_fit();
+        self.fill(order, &cuts);
+    }
+
+    /// The box of `faces`.
+    fn bounds(&self, faces: &[u32]) -> Bounds {
+        aabb_of(faces.iter().flat_map(|&f| self.triangles[f as usize].map(|v| self.vertices[v as usize])))
+    }
+
+    /// Makes the nodes of the tree over the faces in its `order`, with the shape `cuts`.
+    fn fill(&mut self, order: Vec<u32>, cuts: &[u8]) {
+        if order.is_empty() {
             return;
         }
-        let (vertices, triangles) = (&self.vertices, &self.triangles);
-        let centroids: Vec<Vector3<f64>> = triangles
-            .par_iter()
-            .map(|t| (vertices[t[0] as usize] + vertices[t[1] as usize] + vertices[t[2] as usize]) / 3.0)
-            .collect();
-        self.nodes =
-            vec![Node { min: [0.0; 3], max: [0.0; 3], first: 0, count: 0, right: 0 }; 1 + nodes_below(n).0];
-        if let Some((root, below)) = self.nodes.split_first_mut() {
-            Build { vertices, triangles, centroids: &centroids }.node(root, below, 1, &mut self.order, 0);
+        let mut nodes = vec![Node::default(); 1 + nodes_below(order.len())];
+        if let Some((root, below)) = nodes.split_first_mut() {
+            Nodes { index: self }.node(root, below, 1, (&order, 0), (cuts, 0));
         }
+        (self.order, self.nodes) = (order, nodes);
     }
 
     /// The ray–triangle test of one face, both sides: the `t` of the hit in units of the
@@ -439,16 +509,17 @@ impl SurfaceIndex {
         if self.nodes.is_empty() || t_min.partial_cmp(&t_max).is_none_or(|o| o.is_gt()) {
             return;
         }
-        let inv = dir.map(|d| 1.0 / d);
+        let (from, inv) = (origin - self.centre, dir.map(|d| 1.0 / d));
         let mut stack = vec![0usize];
         while let Some(i) = stack.pop() {
             let node = self.nodes[i];
-            if !slab(&node, origin, &inv, t_min, t_max) {
+            if !slab(&node, &from, &inv, t_min, t_max) {
                 continue;
             }
             if node.count == 0 {
-                stack.push(node.right as usize);
-                stack.push(node.first as usize);
+                let [l, r] = node.children();
+                stack.push(r);
+                stack.push(l);
                 continue;
             }
             for &f in &self.order[node.first as usize..(node.first + node.count) as usize] {
@@ -480,16 +551,16 @@ impl SurfaceIndex {
         // child whose box centre is nearer along the ray goes first (pxc-oj58).
         let mut best: Option<Hit> = None;
         let mut reach = t_max;
-        let inv = dir.map(|d| 1.0 / d);
+        let (from, inv) = (origin - self.centre, dir.map(|d| 1.0 / d));
         let mut stack = vec![0usize];
         while let Some(i) = stack.pop() {
             let node = self.nodes[i];
-            if !slab(&node, origin, &inv, t_min, reach) {
+            if !slab(&node, &from, &inv, t_min, reach) {
                 continue;
             }
             if node.count == 0 {
-                let (l, r) = (node.first as usize, node.right as usize);
-                let along = |n: &Node| (0..3).map(|k| (n.min[k] + n.max[k]) * dir[k]).sum::<f64>();
+                let [l, r] = node.children();
+                let along = |n: &Node| (0..3).map(|k| f64::from(n.min[k] + n.max[k]) * dir[k]).sum::<f64>();
                 if along(&self.nodes[l]) <= along(&self.nodes[r]) {
                     stack.push(r);
                     stack.push(l);
@@ -547,7 +618,7 @@ impl SurfaceIndex {
 
 /// A node box made larger by [`BOX_PAD_SHARE`] of its size and coordinates, so that rounding in
 /// the slab test never drops a face that lies on the border of its box.
-fn pad(min: [f64; 3], max: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+fn pad((min, max): Bounds) -> Bounds {
     let mut scale = 0.0f64;
     for k in 0..3 {
         scale = scale.max(max[k] - min[k]).max(min[k].abs()).max(max[k].abs());
@@ -556,27 +627,28 @@ fn pad(min: [f64; 3], max: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     (min.map(|v| v - d), max.map(|v| v + d))
 }
 
-/// The slab test of a ray against a node's box, for `t` in `[t_min, t_max]`.
-fn slab(node: &Node, origin: &Vector3<f64>, inv: &Vector3<f64>, t_min: f64, t_max: f64) -> bool {
+/// The slab test of a ray against a node's box, for `t` in `[t_min, t_max]`; `from` is the
+/// ray's origin relative to the centre of the index.
+fn slab(node: &Node, from: &Vector3<f64>, inv: &Vector3<f64>, t_min: f64, t_max: f64) -> bool {
     let (mut lo, mut hi) = (t_min, t_max);
     for k in 0..3 {
-        let a = (node.min[k] - origin[k]) * inv[k];
-        let b = (node.max[k] - origin[k]) * inv[k];
+        let a = (f64::from(node.min[k]) - from[k]) * inv[k];
+        let b = (f64::from(node.max[k]) - from[k]) * inv[k];
         // A zero direction gives ±inf, or NaN when the origin is on the slab plane: NaN keeps
-        // the box (min/max ignore it), which is conservative.
+        // the box (it is neither above `lo` nor below `hi`), which is conservative.
         let (near, far) = if a <= b { (a, b) } else { (b, a) };
-        lo = lo.max(near);
-        hi = hi.min(far);
-        if lo > hi {
-            return false;
-        }
+        lo = if near > lo { near } else { lo };
+        hi = if far < hi { far } else { hi };
     }
-    true
+    // No axis ends the test early: three at once cost less than the branches (pxc-29kb).
+    lo <= hi
 }
 
+pub mod chunks;
 pub mod gpu;
 pub mod rays;
 pub mod reach;
+mod split;
 
 #[cfg(test)]
 mod tests;

@@ -135,6 +135,8 @@ pub enum DecimateError {
     Tolerance,
     #[error("the decimated surface failed an output check: {0}")]
     OutputCheck(String),
+    #[error("the states of the surface's vertices cannot be read: {0}")]
+    States(String),
     #[error("cancelled")]
     Cancelled,
 }

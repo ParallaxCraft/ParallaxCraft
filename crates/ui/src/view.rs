@@ -487,7 +487,8 @@ fn shown_products(shell: &mut Shell, ui: &mut Ui) {
     let mut hide = None;
     for (header, text) in rows {
         ui.horizontal(|ui| {
-            if ui.button(shell.tr.t("Hide")).clicked() {
+            let label = shell.tr.t("Hide");
+            if crate::icons::button(ui, crate::icons::HIDE, &header, label, Ok(())) {
                 hide = Some(header);
             }
             ui.label(text);

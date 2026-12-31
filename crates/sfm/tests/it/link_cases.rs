@@ -20,10 +20,10 @@ use crate::fitted_errors;
 use crate::scene::{Scene, look_at, relative, uniform};
 
 /// The id offset of the second half of a split track.
-const SPLIT: u32 = 10_000;
+pub const SPLIT: u32 = 10_000;
 
 /// A record of a state (a finished reconstruction of the given images).
-fn record(r: &Recon, images: impl IntoIterator<Item = u32>) -> ReconRecord {
+pub fn record(r: &Recon, images: impl IntoIterator<Item = u32>) -> ReconRecord {
     ReconRecord {
         images: images.into_iter().collect(),
         sensors: r.cameras.iter().map(|(s, c)| (*s, *c.terms())).collect(),
@@ -53,7 +53,7 @@ fn record(r: &Recon, images: impl IntoIterator<Item = u32>) -> ReconRecord {
 
 /// A state of `images` at the given poses and points (by track id), the true calibration,
 /// every observation of these images active.
-fn state(
+pub fn state(
     scene: &Scene,
     input: &SfmInput,
     images: &[u32],
@@ -84,12 +84,12 @@ fn state(
 
 /// The true point of a track (the second half of a split track has the id of its point plus
 /// [`SPLIT`]).
-fn truth(scene: &Scene, t: &TrackIn) -> Vector3<f64> {
+pub fn truth(scene: &Scene, t: &TrackIn) -> Vector3<f64> {
     scene.points[(t.id % SPLIT) as usize - 1]
 }
 
 /// `x_B = s Q x_A + τ` on a pose of frame A.
-fn moved(s: f64, q: &UnitQuaternion<f64>, tau: &Vector3<f64>, pose: &Pose) -> Pose {
+pub fn moved(s: f64, q: &UnitQuaternion<f64>, tau: &Vector3<f64>, pose: &Pose) -> Pose {
     let rotation = pose.rotation * q.inverse();
     Pose { rotation, translation: pose.translation * s - rotation * tau }
 }
@@ -97,13 +97,13 @@ fn moved(s: f64, q: &UnitQuaternion<f64>, tau: &Vector3<f64>, pose: &Pose) -> Po
 /// Twelve cameras on an arc, split into two view-graph components (images 1-6 and 7-12) whose
 /// tracks are apart: a track seen in both halves is two tracks, the second half's id plus
 /// [`SPLIT`]. The halves share no verified pair.
-fn split_arc() -> Scene {
+pub fn split_arc() -> Scene {
     let mut scene = Scene::ring(12, 200, 21);
     scene.start = scene.truth;
     scene
 }
 
-fn split_tracks(scene: &Scene) -> Vec<TrackIn> {
+pub fn split_tracks(scene: &Scene) -> Vec<TrackIn> {
     let mut out = Vec::new();
     for t in scene.tracks() {
         let (a, b): (Vec<ObsIn>, Vec<ObsIn>) = t.obs.iter().partition(|o| o.image <= 6);
@@ -119,7 +119,7 @@ fn split_tracks(scene: &Scene) -> Vec<TrackIn> {
 }
 
 /// The matches of a link between images `a` and `b` mapped to tracks: the points seen in both.
-fn link_tracks(tracks: &[TrackIn], a: u32, b: u32) -> Vec<(u32, u32)> {
+pub fn link_tracks(tracks: &[TrackIn], a: u32, b: u32) -> Vec<(u32, u32)> {
     let sees = |i: u32| -> BTreeMap<u32, u32> {
         tracks.iter().filter(|t| t.obs.iter().any(|o| o.image == i)).map(|t| (t.id % SPLIT, t.id)).collect()
     };
@@ -472,7 +472,7 @@ fn stationary_outcome(scene: &Scene, extra: Vec<TrackIn>) -> (BTreeSet<u32>, BTr
 }
 
 /// Five marks fixed in the image (within 0.3 px) in images 3 to 10: an overlay.
-fn overlay(scene: &Scene, seed: u64) -> Vec<TrackIn> {
+pub fn overlay(scene: &Scene, seed: u64) -> Vec<TrackIn> {
     let mut s = Sampler::new(seed);
     (0..5u32)
         .map(|k| TrackIn {

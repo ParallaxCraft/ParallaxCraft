@@ -171,9 +171,9 @@ impl Scene {
         modes.into_iter().find(|(m, why)| *m == by && why.is_some()).and_then(|(_, why)| why)
     }
 
-    /// The surfaces drawn by levels of detail: their display trees (waiting while the engine
-    /// makes them) and the tiles the camera of `state` needs in a viewport of `viewport` pixels,
-    /// within what the memory holds less what the other layers hold, shared by the surfaces.
+    /// The surfaces and dense clouds drawn by levels of detail: their trees (waiting while the
+    /// engine makes one) and the nodes the camera of `state` needs in a viewport of `viewport`
+    /// pixels, within what the memory holds less what the other layers hold, shared by them.
     fn read_tiles(
         &mut self,
         project: &Path,
@@ -242,8 +242,7 @@ impl Scene {
     /// The camera that frames the drawn products from the direction of `state`'s camera.
     fn fitted(&self, state: &ViewState) -> Option<parallaxcraft_commands::view::ViewCamera> {
         let composition = compose(&self.layers, |a, b| a == b);
-        let points = composition.drawn.iter().flat_map(|l| l.geometry()).flat_map(|g| &g.vertices);
-        moves::fit(&state.camera, points.map(|v| v.position))
+        moves::fit(&state.camera, composition.drawn.iter().flat_map(|l| l.outline()))
     }
 }
 
@@ -421,4 +420,86 @@ fn draw(
 #[cfg(target_arch = "wasm32")]
 fn draw(_: &Scene, _: &ViewState, _: &Path, _: u32, _: u32) -> Result<ImageReport, String> {
     Err("the web build draws the view in its page, not to an image file".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use parallaxcraft_commands::{CloudLevelNode, CloudLevels, CloudPoint, LEVEL_NODES};
+
+    use super::*;
+    use crate::memory::ViewMemory;
+    use crate::render::FACE_VERTEX_BYTES;
+
+    /// Answers like the engine for one dense cloud of 200 points along x, with an octree of a root
+    /// of 10 of them over two leaves.
+    fn engine(query: Query) -> QueryResult {
+        let node = |lo: f64, hi: f64, children: Vec<u32>, points| CloudLevelNode {
+            lo: [lo, -1.0, -1.0],
+            hi: [hi, 1.0, 1.0],
+            error: if children.is_empty() { 0.0 } else { 20.0 },
+            children,
+            points,
+        };
+        let points = |from: u32, to: u32, step: usize| {
+            let at = |i: u32| CloudPoint {
+                key: format!("point:{i:016x}"),
+                position: [f64::from(i), 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                colour: Some([200, 10, 10]),
+                support: 3,
+            };
+            (from..to).step_by(step).map(at).collect()
+        };
+        let mut r = QueryResult::new("answer", Status::Ok);
+        match query {
+            Query::ProductsList { .. } => r.products.push(ProductRow {
+                header: "ab".repeat(32),
+                kind: products::DENSE_CLOUD.into(),
+                scope: "component:0".into(),
+                current: true,
+                out_of_date: None,
+                job: "1".into(),
+                counts: [("points".to_string(), 200), (LEVEL_NODES.to_string(), 3)].into(),
+                limits: Vec::new(),
+                settings: Default::default(),
+            }),
+            Query::CloudLevels { node: None, .. } => {
+                let nodes = vec![
+                    node(0.0, 200.0, vec![1, 2], 10),
+                    node(0.0, 100.0, vec![], 100),
+                    node(100.0, 200.0, vec![], 100),
+                ];
+                r.cloud_levels = Some(Box::new(CloudLevels { stored_points: 200, nodes }));
+            }
+            Query::CloudLevels { node: Some(0), .. } => r.points = points(0, 200, 20),
+            Query::CloudLevels { node: Some(1), .. } => r.points = points(0, 100, 1),
+            Query::CloudLevels { .. } => r.points = points(100, 200, 1),
+            _ => r.status = Status::Refused,
+        }
+        r
+    }
+
+    /// The CLI and MCP show a cloud with an octree by its levels, as the GUI does: `view.show` reads
+    /// its root and frames the whole cloud, and a frame reads the nodes its camera needs; with
+    /// memory for less than that, the frame is coarser and its note says so.
+    #[test]
+    fn a_cloud_over_the_memory_is_shown_by_its_levels_with_the_notice() {
+        let show = ViewCommand::ViewShow {
+            project: "p.pxc".into(),
+            product: "ab".into(),
+            alone: false,
+            state: None,
+        };
+        for (vertices, drawn, note) in [(1_000, 200, false), (150, 10, true)] {
+            let memory = ViewMemory { gpu: vertices * FACE_VERTEX_BYTES, available: || None };
+            let mut scene = Scene { memory, ..Scene::default() };
+            let r = run(&show, ViewState::default(), &mut scene, &mut engine);
+            assert_eq!((r.status, r.layers[0].vertices), (Status::Ok, 10), "{:?}", r.reasons);
+            assert_eq!(r.state.camera.target, [90.0, 0.0, 0.0], "the middle of the cloud");
+            scene.read_tiles(Path::new("p.pxc"), &r.state, [800.0, 600.0], &mut engine);
+            let layer = &scene.reports(&r.state)[0];
+            assert_eq!((layer.vertices, layer.note.is_some()), (drawn, note), "{:?}", layer.note);
+            assert!(!note || layer.note.as_ref().is_some_and(|n| n.contains("10 of 200 points")));
+        }
+    }
 }

@@ -5,7 +5,8 @@
 //! MCP read them in turn ([`read_layer`]); both take each page through [`take_page`], so both
 //! draw the same. How many vertices a view holds is no fixed count: the budget a read is given
 //! follows the machine's memory ([`crate::memory`]); a dense cloud or a surface over it is shown as
-//! an even sample ([`spread_levels`]) and the view says so.
+//! an even sample ([`spread_levels`]) and the view says so. A dense cloud with an octree, and a
+//! surface once it has its display tree, are drawn by levels of detail instead ([`crate::lod`]).
 //!
 //! - `orientation` (C3): the cameras as frusta (lines), then the tie points, of the component
 //!   the engine names, in its internal frame (each component is in its own frame).
@@ -205,38 +206,13 @@ struct PagedLayer {
 }
 
 impl PagedLayer {
-    /// The layer holds points with values to colour (a dense cloud).
-    fn has_values(&self) -> bool {
-        self.geometry.iter().any(|g| g.values.is_some())
-    }
-
-    /// Every point held has its colour.
-    fn has_colours(&self) -> bool {
-        self.geometry.iter().filter_map(|g| g.values.as_ref()).all(|v| v.colours.is_some())
-    }
-
-    /// The mode it colours by: the one asked for, or confidence for colour with no colours.
-    fn effective(&self) -> PointColour {
-        match self.colouring.by {
-            PointColour::Colour if !self.has_colours() => PointColour::Confidence,
-            by => by,
+    /// Takes the height scale from the points held now, when the mode needs one: the first page
+    /// is an even sample of the whole cloud.
+    fn scale(&mut self) {
+        if self.colouring.wants_heights() {
+            let points = self.geometry.iter().filter(|g| g.values.is_some()).flat_map(|g| &g.vertices);
+            self.colouring.scale_by(points.map(|v| v.position));
         }
-    }
-
-    /// Colours every point held again by the layer's colouring (a new key for the renderer).
-    fn recolour(&mut self) {
-        self.colouring.epoch += 1;
-        let (by, c) = (self.effective(), self.colouring);
-        for g in &mut self.geometry {
-            colour_geometry(g, by, c.up, c.heights);
-        }
-    }
-
-    /// The height scale of the points held now.
-    fn heights(&self) -> Option<[f64; 2]> {
-        let up = self.colouring.up;
-        let all = self.geometry.iter().filter(|g| g.values.is_some()).flat_map(|g| &g.vertices);
-        height_range(all.map(|v| height(v.position, up)).collect())
     }
 }
 
@@ -266,22 +242,11 @@ impl Layer for PagedLayer {
             }
         }
         if !geometry.vertices.is_empty() {
-            let had_colours = self.has_colours();
+            let again = self.colouring.note(&geometry);
             self.geometry.push(geometry);
-            if self.colouring.by == PointColour::Height && self.colouring.heights.is_none() {
-                // The first page is an even sample of the whole cloud: its heights set the scale.
-                self.colouring.heights = self.heights();
-            }
-            if had_colours && !self.has_colours() {
-                // A page with no colours: the colour mode becomes confidence for all.
-                self.recolour();
-            } else {
-                let c = self.colouring;
-                let by = self.effective();
-                if let Some(g) = self.geometry.last_mut() {
-                    colour_geometry(g, by, c.up, c.heights);
-                }
-            }
+            self.scale();
+            let new = if again { 0 } else { self.geometry.len() - 1 };
+            self.geometry[new..].iter_mut().for_each(|g| self.colouring.paint(g));
         }
         if less.is_some() {
             self.less = less;
@@ -289,26 +254,14 @@ impl Layer for PagedLayer {
     }
 
     fn point_modes(&self) -> Vec<(PointColour, Option<String>)> {
-        if !self.has_values() {
-            return Vec::new();
-        }
-        let no_colours = (!self.has_colours())
-            .then(|| "the dense cloud was made without colours (point colours off)".to_string());
-        PointColour::ALL
-            .iter()
-            .map(|m| (*m, if *m == PointColour::Colour { no_colours.clone() } else { None }))
-            .collect()
+        self.colouring.modes()
     }
 
     fn colour_points(&mut self, by: PointColour, up: [f64; 3]) {
-        let same = self.colouring.by == by && self.colouring.up == up;
-        if same && self.colouring.epoch > 0 {
-            return;
+        if self.colouring.set(by, up) {
+            self.scale();
+            self.geometry.iter_mut().for_each(|g| self.colouring.paint(g));
         }
-        self.colouring.by = by;
-        self.colouring.up = up;
-        self.colouring.heights = if by == PointColour::Height { self.heights() } else { None };
-        self.recolour();
     }
 
     fn colour_key(&self) -> u64 {
@@ -316,33 +269,20 @@ impl Layer for PagedLayer {
     }
 
     fn legend(&self) -> Option<Legend> {
-        if !self.has_values() {
-            return None;
-        }
-        match self.effective() {
-            PointColour::Colour => None,
-            PointColour::Confidence => Some(Legend {
-                title: "Confidence (support count)".into(),
-                low: 1.0,
-                high: f64::from(CONFIDENCE_HIGH),
-                unit: "depth maps".into(),
-            }),
-            PointColour::Height => self.colouring.heights.map(|[low, high]| Legend {
-                title: "Height".into(),
-                low,
-                high,
-                unit: "units of the frame".into(),
-            }),
-        }
+        self.colouring.legend()
     }
 }
 
-/// An empty layer of a product, to fill from its pages (a kind with no pages stays empty); a
+/// An empty layer of a product, to fill from its pages (a kind with no pages stays empty). A
 /// surface draws by the levels of detail of its display tree ([`crate::lod`]), filled from the
-/// pages of its even sample until it has the tree.
+/// pages of its even sample until it has the tree; a dense cloud with an octree draws by its
+/// levels alone, never from pages.
 pub fn layer(p: &ProductRow) -> Box<dyn Layer> {
-    if matches!(p.kind.as_str(), SURFACE | DECIMATED_SURFACE) {
-        return Box::new(crate::lod::TiledSurface::new(shown(p)));
+    if is_surface(&p.kind) {
+        return Box::new(crate::lod::Tiled::surface(shown(p)));
+    }
+    if p.kind == DENSE_CLOUD && p.counts.contains_key(parallaxcraft_commands::LEVEL_NODES) {
+        return Box::new(crate::lod::Tiled::cloud(shown(p)));
     }
     let part =
         (p.kind == ORIENTATION).then(|| p.counts.get("components").filter(|n| **n > 1)).flatten().map(|n| {
@@ -401,7 +341,9 @@ pub fn page_query(
 /// The layer of a product, read page after page through `ask` within `budget` vertices (the
 /// memory of the machine, [`crate::memory`]): a cloud or a surface over one page by its sample
 /// levels ([`spread_levels`]), so the view holds an even sample of the whole object when the budget
-/// does not hold it all, as the GUI's view reads it; none for a kind a view does not draw.
+/// does not hold it all, as the GUI's view reads it; none for a kind a view does not draw. Of a
+/// cloud drawn by its octree, the tree and its root, an even sample of the whole cloud: the nodes
+/// that a camera needs come when it draws ([`crate::lod::read_view`]).
 pub fn read_layer(
     p: &ProductRow,
     project: &Path,
@@ -410,6 +352,11 @@ pub fn read_layer(
 ) -> Option<Box<dyn Layer>> {
     let pages = pages_of(&p.kind)?;
     let mut layer = layer(p);
+    if let Some(t) = layer.tiles().filter(|t| t.is_cloud()) {
+        crate::lod::read_tree(t, project, ask);
+        crate::lod::read_root(t, project, budget, ask);
+        return Some(layer);
+    }
     let total = pages.total(p);
     let levels = pages.spread.zip(pages.levels(total, budget));
     let Some((spread_query, levels)) = levels else {
@@ -617,19 +564,23 @@ fn cloud_spread_query(
 /// its key (`block:index`); a point whose key does not read is drawn, and not selectable. With
 /// them, the values a display mode colours them by.
 fn cloud_geometry(result: &QueryResult) -> Geometry {
+    points_geometry(result, ItemKind::CloudPoint)
+}
+
+/// The points of an answer, each the item of `kind` that its key names (see [`cloud_geometry`]).
+pub(crate) fn points_geometry(result: &QueryResult, kind: ItemKind) -> Geometry {
     let (vertices, ids): (Vec<Vertex>, Vec<u64>) = result
         .points
         .iter()
         .map(|p| {
             let [r, g, b] = p.colour.unwrap_or_else(|| confidence_colour(p.support));
-            let id = ItemKind::CloudPoint.parse(&p.key).unwrap_or(u64::MAX);
+            let id = kind.parse(&p.key).unwrap_or(u64::MAX);
             (Vertex { position: p.position, colour: [r, g, b, 255] }, id)
         })
         .unzip();
     let colours = result.points.iter().map(|p| p.colour).collect::<Option<Vec<_>>>();
     let support = result.points.iter().map(|p| p.support).collect();
-    let mut g =
-        Geometry::of_items(Topology::Points, vertices, Items::Each { kind: ItemKind::CloudPoint, ids });
+    let mut g = Geometry::of_items(Topology::Points, vertices, Items::Each { kind, ids });
     g.values = Some(PointValues { colours, support });
     g
 }
@@ -656,20 +607,103 @@ fn height_range(mut heights: Vec<f64>) -> Option<[f64; 2]> {
     Some([low, high])
 }
 
-/// How a cloud layer colours its points: the mode it was asked for, the up direction of the
-/// heights, and the height scale taken from the first points it held.
+/// How a cloud layer colours its points, read page by page or by levels of detail: the mode it was
+/// asked for, the up direction of the heights, and the height scale taken from an even sample of
+/// the whole cloud.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Colouring {
+pub(crate) struct Colouring {
     by: PointColour,
     up: [f64; 3],
     heights: Option<[f64; 2]>,
+    /// Every point taken has its colour; none before the layer has taken points with values.
+    coloured: Option<bool>,
     /// Counts the colourings, for [`Layer::colour_key`].
-    epoch: u64,
+    pub(crate) epoch: u64,
 }
 
 impl Default for Colouring {
     fn default() -> Self {
-        Self { by: PointColour::Colour, up: [0.0, 0.0, 1.0], heights: None, epoch: 0 }
+        Self { by: PointColour::Colour, up: [0.0, 0.0, 1.0], heights: None, coloured: None, epoch: 0 }
+    }
+}
+
+impl Colouring {
+    /// Takes note of a new batch `g`. Gives whether the points taken before are to be painted
+    /// again (the first batch with no colours: the colour mode becomes confidence for all).
+    pub(crate) fn note(&mut self, g: &Geometry) -> bool {
+        let Some(values) = &g.values else { return false };
+        let has = values.colours.is_some();
+        let before = self.coloured;
+        self.coloured = Some(before.unwrap_or(true) && has);
+        let again = before == Some(true) && !has && self.by == PointColour::Colour;
+        self.epoch += u64::from(again);
+        again
+    }
+
+    /// Whether the mode is by height and has no scale yet.
+    pub(crate) fn wants_heights(&self) -> bool {
+        self.by == PointColour::Height && self.heights.is_none()
+    }
+
+    /// Takes the height scale from `positions`, an even sample of the whole cloud.
+    pub(crate) fn scale_by(&mut self, positions: impl Iterator<Item = [f64; 3]>) {
+        let up = self.up;
+        self.heights = height_range(positions.map(|p| height(p, up)).collect());
+    }
+
+    /// Takes the mode `by` with the heights along `up`; a height scale is taken anew
+    /// ([`Colouring::wants_heights`]). Gives whether every point is to be painted again.
+    pub(crate) fn set(&mut self, by: PointColour, up: [f64; 3]) -> bool {
+        if self.by == by && self.up == up {
+            return false;
+        }
+        (self.by, self.up, self.heights) = (by, up, None);
+        self.epoch += 1;
+        true
+    }
+
+    /// The mode it colours by: the one asked for, or confidence for colour with no colours.
+    fn effective(&self) -> PointColour {
+        match self.by {
+            PointColour::Colour if self.coloured == Some(false) => PointColour::Confidence,
+            by => by,
+        }
+    }
+
+    /// Colours the points of `g`.
+    pub(crate) fn paint(&self, g: &mut Geometry) {
+        colour_geometry(g, self.effective(), self.up, self.heights);
+    }
+
+    /// The modes its points can be coloured by ([`Layer::point_modes`]).
+    pub(crate) fn modes(&self) -> Vec<(PointColour, Option<String>)> {
+        let Some(coloured) = self.coloured else { return Vec::new() };
+        let no_colours =
+            (!coloured).then(|| "the dense cloud was made without colours (point colours off)".to_string());
+        PointColour::ALL
+            .iter()
+            .map(|m| (*m, if *m == PointColour::Colour { no_colours.clone() } else { None }))
+            .collect()
+    }
+
+    /// The legend of its scale ([`Layer::legend`]).
+    pub(crate) fn legend(&self) -> Option<Legend> {
+        self.coloured?;
+        match self.effective() {
+            PointColour::Colour => None,
+            PointColour::Confidence => Some(Legend {
+                title: "Confidence (support count)".into(),
+                low: 1.0,
+                high: f64::from(CONFIDENCE_HIGH),
+                unit: "depth maps".into(),
+            }),
+            PointColour::Height => self.heights.map(|[low, high]| Legend {
+                title: "Height".into(),
+                low,
+                high,
+                unit: "units of the frame".into(),
+            }),
+        }
     }
 }
 

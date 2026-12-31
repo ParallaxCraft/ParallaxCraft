@@ -2,6 +2,8 @@
 //! selection, and verified pairs with their relative-pose hypotheses (C2). The stage adapter
 //! maps the products into these types; the engine never reads an artifact.
 
+use std::collections::{BTreeSet, HashMap};
+
 use parallaxcraft_types::Pose;
 use parallaxcraft_types::sensor::{CameraModelKind, FrameTermStates, FrameTerms};
 use serde::{Deserialize, Serialize};
@@ -90,6 +92,168 @@ pub struct TrackIn {
     /// removes it ([`crate::link`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stationary: bool,
+}
+
+/// The tracks of an input that the engine needs for a part of it, so that a run by parts reads
+/// no others (pxc-jp5z). On its slice each step gives what it gives on every track: the order of
+/// the tracks stays, and what is left out is never asked for.
+#[derive(Clone, Debug)]
+pub struct TrackSlice {
+    /// Whether each image is in the part, by its id; `None`: every track.
+    part: Option<Vec<bool>>,
+    /// Whether a track is cut to the images of the part.
+    cut: bool,
+}
+
+impl TrackSlice {
+    /// Every track.
+    pub fn whole() -> Self {
+        Self { part: None, cut: false }
+    }
+
+    /// For the growth of `images` ([`crate::reconstruct_segment`]): their observations, of the
+    /// tracks with two or more of them. Growth asks for no image but its own, and a track seen
+    /// once in them is never a point.
+    pub fn growth(images: &BTreeSet<u32>) -> Self {
+        Self { part: Some(Self::flags(images)), cut: true }
+    }
+
+    /// For the end sequence of the group of `images` ([`crate::end_round`]) and the steps after
+    /// it: the whole tracks with an observation in them. A published track names its
+    /// observations outside the group too, and the track extension ([`crate::extend`]) and the
+    /// verification again ([`crate::again`]) must know each location of an image that is in a
+    /// track, also of a track seen once in the group.
+    pub fn adjustment(images: &BTreeSet<u32>) -> Self {
+        Self { part: Some(Self::flags(images)), cut: false }
+    }
+
+    fn flags(images: &BTreeSet<u32>) -> Vec<bool> {
+        let mut flags = vec![false; images.last().map_or(0, |i| *i as usize + 1)];
+        for &i in images {
+            flags[i as usize] = true;
+        }
+        flags
+    }
+
+    /// Whether the slice can hold a track with an observation in `image`.
+    pub fn asks(&self, image: u32) -> bool {
+        self.part.as_ref().is_none_or(|p| p.get(image as usize).copied().unwrap_or(false))
+    }
+
+    /// Cuts the observations of a track to the slice; gives whether the track is in it.
+    pub fn take(&self, obs: &mut Vec<ObsIn>) -> bool {
+        if self.cut {
+            obs.retain(|o| self.asks(o.image));
+            obs.len() >= 2
+        } else {
+            self.part.is_none() || obs.iter().any(|o| self.asks(o.image))
+        }
+    }
+}
+
+/// The tracks of an input as the planning reads them (the view graph and its partition
+/// ([`crate::partition`]), the sizes of the parts, the reduction of a large adjustment): of each
+/// observation its image and the cell of the image's grid, 5 bytes where an [`ObsIn`] takes 40.
+/// The plan is so made of tracks that pass one by one and are never held together (pxc-jp5z).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TrackImages {
+    /// The width and height of each image.
+    sizes: HashMap<u32, (u32, u32)>,
+    ids: Vec<u32>,
+    selected: Vec<bool>,
+    /// The end of each track's observations in `images` and `cells`.
+    ends: Vec<usize>,
+    images: Vec<u32>,
+    cells: Vec<u8>,
+}
+
+/// One track of [`TrackImages`].
+#[derive(Clone, Copy, Debug)]
+pub struct TrackImagesOf<'a> {
+    pub id: u32,
+    /// In the tie-point selection, and no stationary candidate.
+    pub selected: bool,
+    /// The images of its observations, in the order of the track.
+    pub images: &'a [u32],
+    /// The cell of the 4 × 4 grid of its image of each observation ([`crate::model::cell_bit`],
+    /// its bit's number).
+    pub cells: &'a [u8],
+}
+
+impl TrackImages {
+    /// No track yet, of an input with these images and sensors.
+    pub fn new(images: &[ImageIn], sensors: &[SensorIn]) -> Self {
+        let size = |i: &ImageIn| sensors.get(i.sensor).map_or((1, 1), |s| (s.width, s.height));
+        Self { sizes: images.iter().map(|i| (i.id, size(i))).collect(), ..Self::default() }
+    }
+
+    /// The tracks of an input that holds them.
+    pub fn of(input: &SfmInput) -> Self {
+        let mut out = Self::new(&input.images, &input.sensors);
+        for t in &input.tracks {
+            out.push(t);
+        }
+        out
+    }
+
+    /// The tracks in the order of their ids.
+    pub fn by_id(self) -> Self {
+        if self.ids.is_sorted() {
+            return self;
+        }
+        let mut order: Vec<usize> = (0..self.len()).collect();
+        order.sort_by_key(|&k| self.ids[k]);
+        let mut out = Self { sizes: self.sizes.clone(), ..Self::default() };
+        for t in order.into_iter().map(|k| self.track(k)) {
+            out.ids.push(t.id);
+            out.selected.push(t.selected);
+            out.images.extend_from_slice(t.images);
+            out.cells.extend_from_slice(t.cells);
+            out.ends.push(out.images.len());
+        }
+        out
+    }
+
+    /// The next track.
+    pub fn push(&mut self, track: &TrackIn) {
+        self.ids.push(track.id);
+        self.selected.push(track.selected && !track.stationary);
+        for o in &track.obs {
+            let (w, h) = self.sizes.get(&o.image).copied().unwrap_or((1, 1));
+            let pixel = nalgebra::Vector2::new(o.pixel[0], o.pixel[1]);
+            self.images.push(o.image);
+            self.cells.push(crate::model::cell_bit(&pixel, w, h).trailing_zeros() as u8);
+        }
+        self.ends.push(self.images.len());
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    /// The observations of all tracks.
+    pub fn observations(&self) -> usize {
+        self.images.len()
+    }
+
+    /// The `k`-th track; panics past the last.
+    pub fn track(&self, k: usize) -> TrackImagesOf<'_> {
+        let range = if k == 0 { 0 } else { self.ends[k - 1] }..self.ends[k];
+        TrackImagesOf {
+            id: self.ids[k],
+            selected: self.selected[k],
+            images: &self.images[range.clone()],
+            cells: &self.cells[range],
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = TrackImagesOf<'_>> {
+        (0..self.len()).map(|k| self.track(k))
+    }
 }
 
 /// The support kind of a verified pair.

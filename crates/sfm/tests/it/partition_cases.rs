@@ -8,11 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use nalgebra::Vector3;
 use parallaxcraft_geometry::sample::Sampler;
 use parallaxcraft_sfm::continued::BasePublished;
+use parallaxcraft_sfm::grow::reconstruct;
 use parallaxcraft_sfm::link::Outcome;
-use parallaxcraft_sfm::partition::{PartitionParams, partition};
+use parallaxcraft_sfm::partition::{PartitionParams, overlap, partition};
 use parallaxcraft_sfm::{
-    ImageIn, ObsIn, Orientation, PairIn, Params, SfmInput, SupportKind, TrackIn, orient, orient_with,
-    pose_bits,
+    Ctx, ImageIn, ObsIn, Orientation, PairIn, Params, Partition, ReconRecord, SfmInput, SubModel,
+    SupportKind, TrackImages, TrackIn, TrackSlice, adjust_after_end, adjust_group, grow_after_end,
+    merge_parts, orient, orient_with, pose_bits,
 };
 use parallaxcraft_types::Pose;
 
@@ -80,8 +82,9 @@ fn partition_overlap_is_deterministic() {
     grid_input(6, 5, 0, &mut s, &mut tracks);
     let input = graph_input(30, tracks);
     let images: BTreeSet<u32> = (1..=30).collect();
-    let p = partition(&input, &images, 10, &params);
-    assert_eq!(p, partition(&input, &images, 10, &params), "the same graph, the same partition");
+    let p = partition(&input, &TrackImages::of(&input), &images, 10, &params);
+    let again = partition(&input, &TrackImages::of(&input), &images, 10, &params);
+    assert_eq!(p, again, "the same graph, the same partition");
     assert_eq!(p.submodels.len(), 3, "{p:?}");
     let mut own: Vec<u32> = p.submodels.iter().flat_map(|m| m.core.iter().copied()).collect();
     own.sort_unstable();
@@ -126,7 +129,7 @@ fn partition_overlap_is_deterministic() {
     }
     let input = graph_input(32, tracks);
     let images: BTreeSet<u32> = (1..=32).collect();
-    let p = partition(&input, &images, 16, &params);
+    let p = partition(&input, &TrackImages::of(&input), &images, 16, &params);
     assert_eq!(p.submodels.len(), 2, "{p:?}");
     assert_eq!(p.submodels[0].core, (1..=16).collect::<Vec<_>>(), "cut at the bridge");
     assert_eq!(p.borders.len(), 1);
@@ -136,7 +139,13 @@ fn partition_overlap_is_deterministic() {
 
 /// An aerial block: the cells of `cols` × `rows` that `keep` keeps, cameras 10 above a ground of
 /// points with relief, 2.5 apart, looking down; the true calibration as the start.
-fn block(cols: usize, rows: usize, points: usize, seed: u64, keep: &dyn Fn(usize, usize) -> bool) -> Scene {
+pub fn block(
+    cols: usize,
+    rows: usize,
+    points: usize,
+    seed: u64,
+    keep: &dyn Fn(usize, usize) -> bool,
+) -> Scene {
     let mut s = Sampler::new(seed);
     let mut scene = Scene::ring(2, 0, seed);
     scene.poses = (0..rows)
@@ -206,6 +215,117 @@ fn merged_model_equals_unpartitioned() {
     // One calibration, near the one-model run's.
     let f = |o: &Orientation| o.groups[0].1.sensors.first().map_or(0.0, |s| s.terms.f);
     assert!((f(&cut) / f(&whole) - 1.0).abs() < 2e-3, "f {} against {}", f(&cut), f(&whole));
+}
+
+/// Each task of a run by parts reads the tracks of its part alone (pxc-jp5z; [`TrackSlice`]) and
+/// gives what it gives on every track, bit for bit: the growth of a sub-model and of a component
+/// beside it, and the end sequence of each. They are of one block with no pair between them, so
+/// most tracks have observations in both.
+#[test]
+fn a_part_needs_only_its_tracks() {
+    let mut input = block(4, 3, 500, 41, &|_, _| true).input();
+    // The last row by another camera: a component of its own.
+    input.sensors.push(input.sensors[0].clone());
+    input.images.iter_mut().filter(|i| i.id > 8).for_each(|i| i.sensor = 1);
+    input.pairs.retain(|p| (p.a > 8) == (p.b > 8));
+    let params = Params::default();
+    let of = |slice: &TrackSlice| {
+        let mut part = SfmInput { tracks: vec![], ..input.clone() };
+        for t in &input.tracks {
+            let mut obs = t.obs.clone();
+            if slice.take(&mut obs) {
+                part.tracks.push(TrackIn { obs, ..t.clone() });
+            }
+        }
+        part
+    };
+    let observations = |i: &SfmInput| i.tracks.iter().map(|t| t.obs.len()).sum::<usize>();
+    let grown = |input: &SfmInput, images: &BTreeSet<u32>| {
+        ReconRecord::of(images, &reconstruct(&Ctx::new(input, &params), images, 7))
+    };
+    let mut outside = 0;
+    for unit in [vec![1, 2, 3, 5, 6, 7], vec![9, 10, 11, 12]] {
+        let unit: BTreeSet<u32> = unit.into_iter().collect();
+        let part = of(&TrackSlice::growth(&unit));
+        assert!(observations(&part) * 10 < observations(&input) * 7, "{unit:?}: nothing left out");
+        let start = grown(&input, &unit);
+        assert_eq!(start.poses.len(), unit.len(), "{:?}", start.not_oriented);
+        assert_eq!(grown(&part, &unit), start, "the growth of {unit:?}");
+
+        let part = of(&TrackSlice::adjustment(&unit));
+        assert!(part.tracks.len() < input.tracks.len(), "{unit:?}: nothing left out");
+        let adjusted = |input: &SfmInput| {
+            let recons: Vec<_> = start.recon(input).into_iter().collect();
+            adjust_group(&Ctx::new(input, &params), &recons)
+        };
+        let whole = adjusted(&input);
+        assert_eq!(whole.components.len(), 1, "{:?}", whole.failure);
+        assert_eq!(adjusted(&part), whole, "the end sequence of {unit:?}");
+        // The product names the observations of a published track outside the group: they are
+        // in the slice.
+        let of_id: BTreeMap<u32, &TrackIn> = part.tracks.iter().map(|t| (t.id, t)).collect();
+        for p in &whole.components[0].points {
+            let full = &input.tracks[input.tracks.partition_point(|t| t.id < p.track)];
+            assert_eq!(of_id[&p.track].obs, full.obs);
+            outside += full.obs.iter().filter(|o| !unit.contains(&o.image)).count();
+        }
+    }
+    assert!(outside > 100, "{outside} observations outside the group");
+}
+
+/// Two images that the cut leaves alone (pxc-ckfr; sparse §5.5 "Images that no sub-model
+/// posed"): their sub-model has only weak borders, so it holds no copies and cannot start (a
+/// start needs three cameras). On phone-28 such images were not oriented, though the run with no
+/// partition orients them. They get their poses from the merged part; and from the published component when
+/// it is the end sequence that leaves them out.
+#[test]
+fn images_that_no_submodel_posed_grow_from_the_merged_part() {
+    let scene = block(4, 3, 500, 41, &|_, _| true);
+    let mut input = scene.input();
+    // Images 11 and 12 keep the pair between them and one pair each to the others.
+    let weak = [(11, 12), (10, 11), (8, 12)];
+    input.pairs.retain(|p| p.a.max(p.b) < 11 || weak.contains(&(p.a.min(p.b), p.a.max(p.b))));
+    let params = Params::default();
+    let cores = [vec![1, 2, 5, 6, 9], vec![3, 4, 7, 8, 10], vec![11, 12]];
+    let cut = |n: usize| {
+        let parts = cores[..n].iter().map(|c| SubModel { core: c.clone(), copies: vec![] }).collect();
+        overlap(&input, &TrackImages::of(&input), parts, &BTreeSet::new(), &params.partition)
+    };
+    let ctx = Ctx::new(&input, &params);
+    let grown = |p: &Partition| -> Vec<ReconRecord> {
+        let units = p.submodels.iter().map(SubModel::images);
+        units.map(|u| ReconRecord::of(&u, &reconstruct(&ctx, &u, 7))).collect()
+    };
+    let near_truth = |poses: &[(u32, Pose)]| {
+        let (centre, rotation) = fitted_errors(&scene.poses, poses);
+        assert!(centre < 5e-3 && rotation < 0.1, "centres {centre:.2e}, rotations {rotation:.4}°");
+    };
+
+    let p = cut(3);
+    assert!(p.submodels[2].copies.is_empty(), "the third sub-model stands alone: {:?}", p.borders);
+    let records = grown(&p);
+    assert!(records[2].poses.is_empty(), "two images alone started");
+    let (parts, record) = merge_parts(&input, &params, &[p], &records);
+    assert_eq!(record.posed_after, [11, 12], "{:?}", parts.iter().map(|r| &r.not_oriented));
+    assert_eq!((parts.len(), record.merged.len()), (1, 1), "the emptied part is gone");
+    assert_eq!((parts[0].images.len(), parts[0].poses.len()), (12, 12));
+    assert!(parts[0].not_oriented.is_empty());
+    near_truth(&parts[0].poses);
+
+    // The same two images left out by the end sequence.
+    let p = cut(2);
+    let (parts, _) = merge_parts(&input, &params, std::slice::from_ref(&p), &grown(&p));
+    let recons: Vec<_> = parts.iter().filter_map(|r| r.recon(&input)).collect();
+    let result = adjust_group(&ctx, &recons);
+    assert_eq!(result.components[0].images.len(), 10);
+    let after = grow_after_end(&input, &params, &result, BTreeSet::from([11, 12]), false);
+    assert_eq!(after.posed, BTreeSet::from([11, 12]));
+    let (again, from_grown) =
+        adjust_after_end(&input, &params, &result, &after, false, false).expect("the grown component");
+    assert!(from_grown);
+    let poses: Vec<(u32, Pose)> = again.components[0].images.iter().map(|c| (c.image, c.pose)).collect();
+    assert_eq!(poses.len(), 12);
+    near_truth(&poses);
 }
 
 /// The review mode (sparse §5.5 "Sub-model review mode (R1)"): with the global adjustment left

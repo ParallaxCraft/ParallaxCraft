@@ -1,7 +1,8 @@
 //! Selection in a view (app subplan §3.5 "Each view action has a command": `view.select`): which
 //! item of the drawn products is under a screen point or in a screen rectangle, and the drawn
 //! form of a selection. The items and their keys are those of [`crate::layer::Items`]: the points
-//! of a dense cloud (`block:index`), the tie points of an orientation (`tie:<index>`) and its
+//! of a dense cloud (`point:<hash>` of one drawn by levels of detail, the same at every level;
+//! `block:index` of one read page by page), the tie points of an orientation (`tie:<index>`) and its
 //! cameras (the image id). Screen positions are in pixels from the viewport's top left corner.
 
 use std::collections::HashSet;
@@ -100,7 +101,7 @@ pub fn pick(
 }
 
 /// The leaves of a surface's display tree that a pick needs and the view does not hold: by the
-/// header of the surface (`crate::lod::TiledSurface::want_for_pick`).
+/// header of the surface (`crate::lod::Tiled::want_for_pick`).
 pub type Needs = Vec<(String, Vec<u32>)>;
 
 /// The first point where `ray` meets a face of a shown product, after the section `cut` (a face
@@ -117,7 +118,7 @@ pub fn first_hit(
     let mut best: Option<f64> = None;
     let mut unheld: Vec<(&str, Vec<(f64, u32)>)> = Vec::new();
     for layer in &composition.drawn {
-        if let Some(t) = layer.tiles_ref().filter(|t| t.has_tree()) {
+        if let Some(t) = layer.tiles_ref().filter(|t| t.has_tree() && !t.is_cloud()) {
             let (hit, missing) = t.stored_hit(ray, cut);
             best = nearer(best, hit);
             unheld.push((&layer.product().header, missing));
@@ -243,7 +244,7 @@ impl Highlight {
         if selection.is_empty() {
             return None;
         }
-        let kinds = [ItemKind::CloudPoint, ItemKind::TiePoint, ItemKind::Image];
+        let kinds = [ItemKind::CloudPoint, ItemKind::LevelPoint, ItemKind::TiePoint, ItemKind::Image];
         let wanted: HashSet<(ItemKind, u64)> = selection
             .iter()
             .flat_map(|key| kinds.iter().filter_map(move |k| Some((*k, k.parse(key)?))))

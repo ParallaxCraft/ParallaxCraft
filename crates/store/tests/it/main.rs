@@ -10,7 +10,10 @@ use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use craft_atomic_publish::observe::{self, Step};
 use craft_atomic_publish::{Identity, identity};
-use parallaxcraft_artifact::container::{ContainerWriter, ReadBudget};
+use parallaxcraft_artifact::container::{
+    Chunk, ContainerWriter, Outline, ReadBudget, Reference, ReferenceKind,
+};
+use parallaxcraft_artifact::pack::INDEX_CHUNK;
 use parallaxcraft_artifact::{NameRule, plain_hash};
 use parallaxcraft_store::source::{SourceError, list_folder, read_source};
 use parallaxcraft_store::{
@@ -108,6 +111,77 @@ fn a_streamed_write_publishes_what_put_publishes() {
     std::fs::write(path_of(&tmp, &put.name), &damaged).unwrap();
     assert!(matches!(write(&[&bytes]), Err(StoreError::CorruptExisting { .. })));
     assert_eq!(std::fs::read(path_of(&tmp, &put.name)).unwrap(), damaged);
+    assert_eq!(std::fs::read_dir(tmp.path().join("run/tmp/node-1")).unwrap().count(), 0);
+}
+
+/// A container written a chunk at a time (pxc-29kb) is the one that `put` publishes, with a
+/// chunk that it takes over as another container stores it; a chunk out of order, one too many, one
+/// missing and a pack's index are refused, and a writer that failed or did not finish publishes
+/// nothing and leaves no file.
+#[test]
+fn a_container_written_by_chunks_is_the_one_put_publishes() {
+    let (tmp, s) = store();
+    let scope = TempScope::new("node-1", "attempt-1").unwrap();
+    // A kind with a coder: its chunks are stored coded, those that do not shrink as they are.
+    let kind = "pxc.surface";
+    let floats: Vec<u8> = (0..9_000u32).flat_map(|i| (f64::from(i) * 0.25).to_le_bytes()).collect();
+    let noise: Vec<u8> = (0..1_001u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let need = Reference { target: plain_hash(b"needed"), kind: ReferenceKind::NeedsBytes };
+    let chunks = || {
+        [
+            Chunk::bytes(1, 1, b"header".to_vec()),
+            Chunk::records(10, 3_000, floats.clone(), 8, 3),
+            Chunk::bytes(15, 1_001, noise.clone()),
+        ]
+    };
+    let whole = |chunks: &[Chunk]| {
+        let mut w = ContainerWriter::new(kind, 1).unwrap();
+        w.reference(need.target, need.kind);
+        for c in chunks {
+            w.add(c.clone()).unwrap();
+        }
+        w.finish().unwrap()
+    };
+    let start = |chunks| s.create_container(&scope, Outline::new(kind, 1, vec![need], chunks).unwrap());
+    let all = ReadBudget::unlimited();
+
+    let (name, bytes) = whole(&chunks());
+    let mut w = start(3).unwrap();
+    for c in chunks() {
+        w.chunk(c).unwrap();
+    }
+    let put = w.finish().unwrap();
+    assert_eq!((put.name, put.existed), (name, false));
+    assert_eq!(std::fs::read(path_of(&tmp, &name)).unwrap(), bytes);
+    assert!(s.put(&scope, &bytes, NameRule::Container).unwrap().existed);
+
+    // The same content but its header: the other chunks go over as they are stored.
+    let [_, a, b] = chunks();
+    let (other, bytes) = whole(&[Chunk::bytes(1, 1, b"another header".to_vec()), a, b]);
+    let mut from = s.open_container(&name, &all).unwrap();
+    assert!(from.stored(10, &all).unwrap().bytes().len() < floats.len(), "the positions are not coded");
+    let mut w = start(3).unwrap();
+    w.chunk(Chunk::bytes(1, 1, b"another header".to_vec())).unwrap();
+    for id in [10, 15] {
+        w.stored(from.stored(id, &all).unwrap()).unwrap();
+    }
+    assert_eq!(w.finish().unwrap().name, other);
+    assert_eq!(std::fs::read(path_of(&tmp, &other)).unwrap(), bytes);
+
+    // Each writer has its one chunk, so it could finish but for the chunk that it refused.
+    let byte = |id| Chunk::bytes(id, 1, vec![0]);
+    let refused = [(10, "a chunk twice"), (1, "out of order"), (11, "too many"), (INDEX_CHUNK, "an index")];
+    for (id, what) in refused {
+        let mut w = start(1).unwrap();
+        w.chunk(byte(10)).unwrap();
+        assert!(w.chunk(byte(id)).is_err(), "{what}");
+        assert!(w.finish().is_err(), "a writer that failed publishes nothing: {what}");
+    }
+    let mut w = start(2).unwrap();
+    w.chunk(byte(10)).unwrap();
+    assert!(w.finish().is_err(), "a chunk is missing");
+    drop(start(1).unwrap());
+    assert_eq!(s.list().unwrap().len(), 2);
     assert_eq!(std::fs::read_dir(tmp.path().join("run/tmp/node-1")).unwrap().count(), 0);
 }
 
@@ -306,9 +380,23 @@ fn chunks_read_together_are_each_the_chunk_asked() {
         let read = s.chunks(&name, &head, ids, &budget).unwrap();
         assert_eq!(read, ids.iter().map(|id| of(*id)).collect::<Vec<_>>(), "{ids:?}");
     }
+    // The parts of a chunk are its bytes, coded or not (pxc-jp5z).
+    let parts = |id: u32| {
+        let mut all = Vec::new();
+        s.chunk_parts(&name, &head, id, &budget, &mut |b| {
+            all.extend_from_slice(b);
+            Ok(())
+        })
+        .map(|n| (n, all))
+    };
+    for id in [2, 5, 7] {
+        assert_eq!(parts(id).unwrap(), (of(id).len() as u64, of(id)));
+    }
     let mut damaged = bytes;
     damaged[usize::try_from(head.entry(2).unwrap().offset).unwrap()] ^= 1;
     std::fs::write(path_of(&tmp, &name), &damaged).unwrap();
+    let parts = |id: u32| s.chunk_parts(&name, &head, id, &budget, &mut |_| Ok(()));
+    assert!(matches!(parts(2), Err(StoreError::Damaged { .. })) && parts(3).is_ok());
     assert_eq!(s.chunks(&name, &head, &[1, 3], &budget).unwrap(), [of(1), of(3)]);
     assert!(matches!(s.chunks(&name, &head, &[1, 2, 3], &budget), Err(StoreError::Damaged { .. })));
 }

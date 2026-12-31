@@ -88,6 +88,19 @@ pub fn vertex_word(segment_word: u32, texels: [u32; 4]) -> u32 {
     w
 }
 
+/// The word of a vertex that no device looked at (the device was another task's): the CPU decides
+/// its segment and walks each texel that the photo has, with the same colours. Such a texel is
+/// [`PRESENT`] also where its pixel has no ray, which the CPU then finds.
+pub fn undecided_word(v: &TapVertex) -> u32 {
+    let texel = |c: usize| if v.mask & (1 << c) == 0 { 0 } else { PRESENT | UNLISTED };
+    vertex_word(CLOSE, [0, 1, 2, 3].map(texel))
+}
+
+/// The answer class of a close segment plus one ([`SegmentAnswer::from_words`]).
+///
+/// [`SegmentAnswer::from_words`]: parallaxcraft_visibility::rays::SegmentAnswer::from_words
+const CLOSE: u32 = 3;
+
 /// The four bits of texel `c` of a vertex word.
 pub fn texel_bits(word: u32, c: usize) -> u32 {
     (word >> (4 + 4 * c)) & 0xf

@@ -3,13 +3,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nalgebra::{UnitQuaternion, Vector3};
+use nalgebra::{Matrix2x3, UnitQuaternion, Vector3};
+use parallaxcraft_geometry::homography::{self, SignedMap};
+use parallaxcraft_geometry::observation::{RayObservation, RayPair};
 use parallaxcraft_geometry::sample::Sampler;
+use parallaxcraft_sfm::evidence::{self, EvidenceParams, PairEvidence};
 use parallaxcraft_sfm::rotavg::{self, RelativeRotation, RotationParams};
 use parallaxcraft_sfm::{
-    Ctx, Engine, GlobalParams, LinkIn, ObsIn, Orientation, Params, SupportKind, TrackIn, orient,
+    Ctx, Engine, GlobalParams, LinkIn, ObsIn, Orientation, Params, SfmInput, SupportKind, TrackIn, orient,
 };
 use parallaxcraft_types::Pose;
+use parallaxcraft_types::sensor::FrameTerms;
 
 use crate::scene::{Scene, gauss, look_at, relative, uniform};
 use crate::{fitted_errors, nothing_published};
@@ -77,16 +81,10 @@ fn rotation_averaging_removes_planted_outliers() {
     assert!(worst < 1.5, "rotation error {worst}°");
 
     // A scene with a provisional link (a wrong rotation on purpose) and an ambiguous planar pair:
-    // the link gives nothing, and the pair gives its true hypothesis where the triangles of the
-    // view graph choose it, else nothing.
-    let scene = Scene::ring(6, 150, 2);
+    // the link gives nothing, and each pair its true rotation.
+    let mut scene = Scene::ring(6, 150, 2);
+    scene.start = scene.truth;
     let mut input = scene.input();
-    let plain = {
-        let params = Params::default();
-        let ctx = Ctx::new(&input, &params);
-        let images: BTreeSet<u32> = (1..=6).collect();
-        rotavg::pair_rotations(&ctx, &images, &RotationParams::default())
-    };
     let wrong =
         Pose { rotation: UnitQuaternion::from_euler_angles(0.5, 0.2, 0.1), translation: Vector3::x() };
     input.links.push(LinkIn {
@@ -96,16 +94,122 @@ fn rotation_averaging_removes_planted_outliers() {
         hypotheses: vec![wrong],
         ..LinkIn::default()
     });
-    let first = input.pairs[0].clone();
+    let first = input.pairs[0].hypotheses[0].rotation;
     input.pairs[0].kind = SupportKind::Planar;
-    input.pairs[0].hypotheses.push(Pose { rotation: wrong.rotation * first.hypotheses[0].rotation, ..wrong });
+    input.pairs[0].hypotheses.push(Pose { rotation: wrong.rotation * first, ..wrong });
+    let edges = pair_edges(&input);
+    assert_eq!(edges.len(), input.pairs.len());
+    assert!(worst_edge(&scene, &edges) < 0.5, "{}°", worst_edge(&scene, &edges));
+}
+
+/// The rotations that the averaging gets from the pairs of `input`, read with its start
+/// calibration.
+fn pair_edges(input: &SfmInput) -> Vec<RelativeRotation> {
     let params = Params::default();
-    let ctx = Ctx::new(&input, &params);
-    let images: BTreeSet<u32> = (1..=6).collect();
-    let with = rotavg::pair_rotations(&ctx, &images, &RotationParams::default());
-    let others: Vec<&RelativeRotation> = plain.iter().filter(|e| (e.a, e.b) != (first.a, first.b)).collect();
-    assert!(with.iter().all(|e| plain.contains(e)), "an edge that the pairs alone do not give");
-    assert!(others.iter().all(|e| with.contains(e)), "an edge of the pairs is lost");
+    let ctx = Ctx::new(input, &params);
+    let images: BTreeSet<u32> = input.images.iter().map(|i| i.id).collect();
+    let ep = EvidenceParams::default();
+    let found = evidence::pairs(&ctx, &evidence::start_cameras(&ctx, &images), &images, &ep);
+    evidence::choose(&found, &ep, RotationParams::default().outlier_deg)
+}
+
+/// The largest angle between an edge and the true rotation of its pair, degrees.
+fn worst_edge(scene: &Scene, edges: &[RelativeRotation]) -> f64 {
+    let truth = |i: u32| scene.poses[i as usize - 1].rotation;
+    edges.iter().map(|e| e.r.angle_to(&(truth(e.b) * truth(e.a).inverse())).to_degrees()).fold(0.0, f64::max)
+}
+
+/// The second decomposition of the homography that the plane z = 0 gives between two poses.
+fn plane_twin(a: &Pose, b: &Pose) -> Pose {
+    let r = b.rotation * a.rotation.inverse();
+    let t = b.translation - r * a.translation;
+    let n = a.rotation * Vector3::z();
+    // n·x_a = d on the plane, d of either sign: n/d does not depend on it.
+    let h = r.to_rotation_matrix().into_inner() + t * (n / n.dot(&a.translation)).transpose();
+    let rays: Vec<RayPair> = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (-1.0, -1.0)]
+        .into_iter()
+        .map(|(x, y)| {
+            let ray = |p: &Pose| {
+                let v = p.rotation * Vector3::new(x, y, 0.0) + p.translation;
+                RayObservation::new(v.normalize(), &Matrix2x3::identity()).expect("a finite ray")
+            };
+            RayPair { a: ray(a), b: ray(b) }
+        })
+        .collect();
+    let all: Vec<usize> = (0..rays.len()).collect();
+    homography::decompose(&SignedMap { matrix: h, sign: 1.0 }, &rays, &all)
+        .into_iter()
+        .map(|q| Pose { rotation: UnitQuaternion::from_matrix(&q.rotation), translation: q.translation })
+        .max_by(|x, y| x.rotation.angle_to(&r).total_cmp(&y.rotation.angle_to(&r)))
+        .expect("a decomposition")
+}
+
+/// Every pair of a group that sees one plane, with a few points off it, carries only the twin of
+/// the plane (the wrong group on hard-line, pxc-ue5l: a "general" pair has one pose, and the twins
+/// of one plane close their triangles). The points give the true rotations.
+#[test]
+fn a_general_pair_with_the_twin_of_its_plane_gives_the_true_rotation() {
+    let mut scene = Scene::ring(5, 0, 5);
+    scene.start = scene.truth;
+    let mut rng = Sampler::new(5);
+    scene.points = (0..220)
+        .map(|k| {
+            let z = if k % 6 == 0 { uniform(&mut rng, -0.8, 0.8) } else { 0.0 };
+            Vector3::new(uniform(&mut rng, -3.0, 3.0), uniform(&mut rng, -2.0, 2.0), z)
+        })
+        .collect();
+    let mut input = scene.input();
+    let mut twins = Vec::new();
+    for p in &mut input.pairs {
+        let twin = plane_twin(&scene.poses[p.a as usize - 1], &scene.poses[p.b as usize - 1]);
+        twins.push(RelativeRotation { a: p.a, b: p.b, r: twin.rotation, weight: 1.0 });
+        p.hypotheses = vec![twin];
+    }
+    assert!(worst_edge(&scene, &twins) > 10.0, "the twins are other rotations");
+    let edges = pair_edges(&input);
+    assert_eq!(edges.len(), input.pairs.len());
+    assert!(worst_edge(&scene, &edges) < 0.5, "{}°", worst_edge(&scene, &edges));
+}
+
+/// Rivals that the triangles support alike (each image turned by an offset of its own) give no
+/// rotation; one more pair that supports the true set decides it.
+#[test]
+fn rivals_with_equal_votes_give_no_rotation() {
+    let turn = |i: u32, k: f64| UnitQuaternion::from_scaled_axis(Vector3::new(0.2, k, -0.1) * f64::from(i));
+    let pair = |a: u32, b: u32, sets: &[f64]| PairEvidence {
+        a,
+        b,
+        inliers: 100,
+        rotations: sets.iter().map(|k| turn(b, *k) * turn(a, *k).inverse()).collect(),
+    };
+    let ep = EvidenceParams::default();
+    let both = [0.1, 0.4];
+    let mut pairs = vec![pair(1, 2, &both), pair(1, 3, &both), pair(2, 3, &both)];
+    assert!(evidence::choose(&pairs, &ep, 5.0).is_empty());
+    pairs[0] = pair(1, 2, &both[..1]);
+    let edges = evidence::choose(&pairs, &ep, 5.0);
+    assert_eq!(edges.len(), 3);
+    for e in &edges {
+        assert!(e.r.angle_to(&(turn(e.b, 0.1) * turn(e.a, 0.1).inverse())) < 1e-6);
+    }
+}
+
+/// A start focal length 30 % off: the triangles close only near the true one, and the
+/// calibration is found before any reconstruction. A right start stays as it is.
+#[test]
+fn the_start_calibration_comes_from_the_closure_of_the_triangles() {
+    let mut scene = Scene::ring(5, 100, 12);
+    let found = |scene: &Scene| {
+        let (input, params) = (scene.input(), Params::default());
+        let ctx = Ctx::new(&input, &params);
+        let images: BTreeSet<u32> = (1..=5).collect();
+        evidence::calibrate(&ctx, &images, &EvidenceParams::default(), 7)[&0].terms().f
+    };
+    scene.start = FrameTerms { f: 1.3 * scene.truth.f, ..FrameTerms::default() };
+    let f = found(&scene);
+    assert!((f / scene.truth.f - 1.0).abs() < 0.04, "f {f} against {}", scene.truth.f);
+    scene.start = scene.truth;
+    assert_eq!(found(&scene), scene.truth.f);
 }
 
 /// The global engine and the hybrid orient a small ring completely, within the bound of the
@@ -195,37 +299,40 @@ fn hard_cases_fail_honestly_global() {
     let r = nothing_published(&orient(&input, &params, 7), 5, "no_valid_start: global");
     assert!(r.is_ok(), "pure rotation: {r:?}");
 
-    // A planar block, every pair with two decompositions. Twins that differ pair by pair do not
-    // close the triangles, so the vote takes the true ones and the block is oriented; twins that
-    // form a second consistent set of rotations (each image turned by its own offset) tie with the
-    // true ones, and nothing is published.
+    // A planar block, every pair with two poses. The points decide, not the stated poses: twins
+    // that differ pair by pair, twins that form a second consistent set of rotations (each image
+    // turned by its own offset), and the plane's own second decomposition all leave the block
+    // oriented as it is.
     let mut s = Scene::ring(4, 150, 3);
     let mut rng = Sampler::new(3);
     s.points = (0..150)
         .map(|_| Vector3::new(uniform(&mut rng, -3.0, 3.0), uniform(&mut rng, -2.0, 2.0), 0.0))
         .collect();
-    let planar = |twin: &dyn Fn(u32, u32, UnitQuaternion<f64>) -> UnitQuaternion<f64>| {
+    let offset =
+        |i: u32| UnitQuaternion::from_scaled_axis(Vector3::new(0.3 * f64::from(i), 0.5, -0.2 * f64::from(i)));
+    type Twin<'a> = &'a dyn Fn(u32, u32, Pose) -> Pose;
+    let twins: [(&str, Twin); 3] = [
+        ("pair by pair", &|a, b, t| {
+            let turn = Vector3::new(0.1 * f64::from(a), 0.4, 0.1 * f64::from(b));
+            Pose { rotation: UnitQuaternion::from_scaled_axis(turn) * t.rotation, ..t }
+        }),
+        ("a second set", &|a, b, t| Pose { rotation: offset(b) * t.rotation * offset(a).inverse(), ..t }),
+        ("of the plane", &|a, b, _| plane_twin(&s.poses[a as usize - 1], &s.poses[b as usize - 1])),
+    ];
+    for (name, twin) in twins {
         let mut input = s.input();
         for p in &mut input.pairs {
             let truth = relative(&s.poses[p.a as usize - 1], &s.poses[p.b as usize - 1]).expect("a baseline");
             p.kind = SupportKind::Planar;
-            p.hypotheses = vec![truth, Pose { rotation: twin(p.a, p.b, truth.rotation), ..truth }];
+            p.hypotheses = vec![truth, twin(p.a, p.b, truth)];
         }
-        orient(&input, &params, 7)
-    };
-    let o = planar(&|a, b, r| {
-        UnitQuaternion::from_scaled_axis(Vector3::new(0.1 * f64::from(a), 0.4, 0.1 * f64::from(b))) * r
-    });
-    assert_eq!(published(&o), [vec![1, 2, 3, 4]], "{:?}", o.not_oriented);
-    let est: Vec<(u32, Pose)> =
-        o.groups[0].1.components[0].images.iter().map(|p| (p.image, p.pose)).collect();
-    let (centre, rotation) = fitted_errors(&s.poses, &est);
-    assert!(centre < 0.02 && rotation < 0.5, "planar: centre {centre}, rotation {rotation}°");
-    let offset =
-        |i: u32| UnitQuaternion::from_scaled_axis(Vector3::new(0.3 * f64::from(i), 0.5, -0.2 * f64::from(i)));
-    let o = planar(&|a, b, r| offset(b) * r * offset(a).inverse());
-    let r = nothing_published(&o, 4, "no_valid_start: global: no_rotation_evidence");
-    assert!(r.is_ok(), "planar twins of a second solution: {r:?}");
+        let o = orient(&input, &params, 7);
+        assert_eq!(published(&o), [vec![1, 2, 3, 4]], "{name}: {:?}", o.not_oriented);
+        let est: Vec<(u32, Pose)> =
+            o.groups[0].1.components[0].images.iter().map(|p| (p.image, p.pose)).collect();
+        let (centre, rotation) = fitted_errors(&s.poses, &est);
+        assert!(centre < 0.02 && rotation < 0.5, "{name}: centre {centre}, rotation {rotation}°");
+    }
 
     // Two halves of an arc whose tracks are apart, joined by one verified pair (6, 7) whose
     // points no third image sees: their scale and place against each other are open. Never one

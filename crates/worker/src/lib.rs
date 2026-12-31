@@ -315,7 +315,7 @@ impl GpuClock {
 /// "Warm runners"): opened by the first GPU attempt, kept with its device and compiled pipelines
 /// while it stays usable, with the text of the setting it was opened for. Its idle buffers are
 /// freed at the end of each attempt, so an idle runner keeps no GPU working memory but what a
-/// kind keeps for its next task (C10's device index), which the runner reports
+/// kind keeps for its next task (none does now), which the runner reports
 /// ([`kept_gpu_bytes`]) and the worker counts while it is idle ([`Worker::reclaim_kept_gpu`]).
 static WARM_GPU: Mutex<Option<(String, Arc<GpuRunner>)>> = Mutex::new(None);
 
@@ -2437,7 +2437,7 @@ mod tests {
         assert_eq!(to_retire(keeping, gib(20), room), [3, 2, 1], "all it can, then admission refuses");
     }
 
-    /// Device memory that idle runners keep (C10's kept device index, pxc-lvzp) counts against the
+    /// Device memory that idle runners keep (a kind's device index, pxc-lvzp) counts against the
     /// node's GPU memory beside the reservations (plans/fv/platform.md §3.6 "Warm runners"): a GPU
     /// attempt that fits beside it keeps them warm; one that does not retires the runner that keeps
     /// the most first, until it fits; a lease task counts its lease memory once. Catches kept

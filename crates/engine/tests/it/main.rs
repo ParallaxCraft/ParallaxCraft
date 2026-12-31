@@ -288,6 +288,9 @@ fn ingest_lists_every_file_once() {
                 Ok(parallaxcraft_store::Existence::Present(_))
             ));
         }
+        // The read task published its thumbnails in its manifest, not one file a photo.
+        let holder = store.needs(&i.content.thumbnail, &parallaxcraft_store::READ_BUDGET).unwrap();
+        assert_eq!(holder.len(), 1, "the thumbnail of {} has a file of its own", i.label);
     }
 
     // Sensors by the exact key: rule (1), rule (2), "no focal length", and a zoom step that

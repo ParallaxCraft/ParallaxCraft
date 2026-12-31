@@ -31,10 +31,9 @@
 //! holds no reservation (a runner keeps no large buffers between tasks; one that ran a GPU
 //! attempt keeps its device and compiled pipelines, and frees its GPU buffers at the end of
 //! each attempt; one whose last attempt was a C5 filter keeps that task's decoded maps for the
-//! next, at most `c05_depth::KEPT_BYTES`, and one whose last attempt was a C10 colour task on the
-//! GPU keeps its scene and device index for the next of the same scene; both are dropped when
-//! it starts any other attempt, and the worker counts what an idle runner keeps, on the host and
-//! on the device, and retires it when an attempt needs that memory).
+//! next, at most `c05_depth::KEPT_BYTES`, dropped when it starts any other attempt; the worker
+//! counts what an idle runner keeps, on the host and on the device, and retires it when an
+//! attempt needs that memory).
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};

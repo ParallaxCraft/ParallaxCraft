@@ -519,6 +519,8 @@ pub fn decimate_surface(
         Err(DecimateError::OutputCheck(e)) => {
             return Err(TaskFailure::Error { code: "output_check".into(), detail: e });
         }
+        // Only a reduction in parts reads states; a decimation holds its own.
+        Err(e @ DecimateError::States(_)) => return Err(wrong_input(e.to_string())),
     };
     match out {
         Outcome::WithinBudget { faces } => Err(wrong_input(format!(

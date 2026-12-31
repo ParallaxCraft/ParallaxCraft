@@ -586,7 +586,9 @@ pub static STAGES: &[StageKinds] = &[
         stage: "c10",
         title: "Orthomosaic",
         kinds: &[
-            cpu("c10.plan", |s, _| s.get(Fact::Faces), 4.0e-4),
+            // With the cut of the surface into the parts of the tiles (pxc-i8ie): gopro-415, 22.4 M
+            // faces, 9.0 s before it and 16.1 s with it on a busy host.
+            cpu("c10.plan", |s, _| s.get(Fact::Faces), 7.0e-4),
             // The blur of the photos' cells beside the plan, and the focus task after it (pxc-mzeu,
             // phone-42-checker on a busy host: the blur tasks 55 task-s against the windows' 64, each
             // photo decoded whole once; the focus task 1.9 s against the plan's 1.5).
@@ -595,6 +597,18 @@ pub static STAGES: &[StageKinds] = &[
                 ..cpu("c10.blur", |s, _| s.get(Fact::Pixels), 1.3e-5)
             },
             cpu("c10.focus", |s, _| s.get(Fact::Faces), 5.0e-4),
+            // The colour fringes of the sensors, beside the plan too: an even sample of at most 24
+            // photos of a sensor (here: of one) decoded whole and measured (pxc-nwxq, gopro-415's
+            // photos of 27 MP on a busy host: 0.3 s and 0.6 s a photo).
+            KindInfo {
+                tasks: |s| (s.get(Fact::Photos).min(24.0) / 4.0).ceil(),
+                ..cpu(
+                    "c10.fringe",
+                    |s, _| s.get(Fact::Pixels) * (24.0 / s.get(Fact::Photos).max(24.0)),
+                    3.3e-5,
+                )
+            },
+            cpu("c10.fringe_fit", |_, _| 1.0, 50.0),
             // The measured sharpness of the photos (pxc-6pcj, phone-42-checker on a busy host, 57.1 M
             // pixels: the nodes tasks 98 task-s of which 45 loading the scene, now a quarter as many
             // tasks; the windows 61 task-s against the colour windows' 42; the field 0.2 s).

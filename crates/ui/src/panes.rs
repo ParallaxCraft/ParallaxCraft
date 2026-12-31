@@ -28,6 +28,7 @@ use craft_ui::layout_components::Stack;
 use craft_ui::runtime::commands::{AppCatalog, CommandStates};
 
 use crate::dialog::Preflight;
+use crate::icons::Mark;
 use crate::inventory::InventoryTab;
 use crate::jobs::{CloseChoice, CloseState, count_text};
 use crate::log::Level;
@@ -442,6 +443,15 @@ pub(crate) fn command_item(shell: &Shell, ui: &mut Ui, id: &str, label: &str) ->
     response.clicked()
 }
 
+/// The icon button of a registered command in a pane: the rule of [`command_item`], the icon of
+/// the command ([`crate::icons::of_command`]), and `label` as its name and tooltip.
+fn command_button(shell: &Shell, ui: &mut Ui, id: &str, label: &str) -> bool {
+    let Some(icon) = crate::icons::of_command(id) else { return command_item(shell, ui, id, label) };
+    let rule = shell.enabled(id);
+    let rule = rule.as_ref().copied().map_err(|reason| shell.tr.t(reason));
+    crate::icons::button(ui, icon, id, shell.tr.t(label), rule)
+}
+
 /// The status area (app subplan §6.5 "Status area"): the frame status with its limit on
 /// metric use, the solution status, the current component, the revision state and the length
 /// unit are always visible; the engine gives them with the products, and a value it has not
@@ -455,7 +465,8 @@ fn status_area(shell: &Shell, ui: &mut Ui) {
             None => ui.label(t("No project is open.")),
         };
         if let Some(reason) = &shell.read_only {
-            ui.label(format!("● {} {reason}", t("Read-only:")));
+            Mark::ReadOnly.show(ui);
+            ui.label(format!("{} {reason}", t("Read-only:")));
         }
         let (status, older) = shown_status(shell);
         if let Some(p) = older {
@@ -556,14 +567,14 @@ fn sensors_part(shell: &mut Shell, ui: &mut Ui) {
             ui.separator();
             ui.label(format!("{} ({}), {} {}", s.name, s.id, s.images, t("images")));
             ui.label(format!("{} {}", t("Start:"), s.start_source));
-            let f = s.f_px.map_or_else(|| format!("◇ {}", t("no focal length")), |f| format!("{f:.1} px"));
+            let f = s.f_px.map_or_else(|| t("no focal length").to_string(), |f| format!("{f:.1} px"));
             ui.label(format!("{} {f}", t("f:")));
             let pixel = s
                 .pixel_mm
                 .map_or_else(|| t("not known").to_string(), |p| format!("{:.5} × {:.5} mm", p[0], p[1]));
             ui.label(format!("{} {pixel}", t("Pixel size:")));
             if let Some(why) = &s.no_focal {
-                ui.label(format!("◇ {} {why}", t("No focal length:")));
+                Mark::Info.line(ui, format!("{} {why}", t("No focal length:")));
             }
             for note in &s.notes {
                 ui.label(format!("{} {note}", t("Note:")));
@@ -587,15 +598,22 @@ fn files_part(shell: &mut Shell, ui: &mut Ui) {
     egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_height, rows, |ui, range| {
         visible = range.clone();
         for i in range {
-            let text = match shell.files.row(i as u64) {
-                // A file that became an image has the ● mark; any other outcome ○ and its word.
-                Some(f) => {
-                    let mark = if f.outcome == "image" { "●" } else { "○" };
-                    format!("{mark} {}  {}  {}: {}", f.root, f.path, shell.tr.t(&f.outcome), f.detail)
-                }
-                None => shell.tr.t("…").to_string(),
+            let Some(f) = shell.files.row(i as u64) else {
+                ui.add_sized([ui.available_width(), row_height], egui::Label::new(shell.tr.t("…")));
+                continue;
             };
-            ui.label(text);
+            // The outcome is in the text too; the mark tells the images and the errors at a glance.
+            let mark = match f.outcome.as_str() {
+                "image" => Mark::Used,
+                "error" => Mark::NotUsable,
+                _ => Mark::SetAside,
+            };
+            let text = format!("{}  {}  {}: {}", f.root, f.path, shell.tr.t(&f.outcome), f.detail);
+            ui.horizontal(|ui| {
+                ui.set_height(row_height);
+                mark.show(ui);
+                ui.add(egui::Label::new(text).truncate());
+            });
         }
     });
     if total.is_none() {
@@ -635,6 +653,7 @@ fn jobs_pane(shell: &mut Shell, ui: &mut Ui) {
                     "Outcome",
                     "Tasks",
                     "Committed",
+                    "From the cache",
                     "Skipped",
                     "With failed attempts",
                     "Device",
@@ -648,6 +667,7 @@ fn jobs_pane(shell: &mut Shell, ui: &mut Ui) {
                     ui.label(&s.outcome);
                     ui.label(s.tasks.to_string());
                     ui.label(s.committed.to_string());
+                    ui.label(s.hits.to_string());
                     ui.label(s.skipped.to_string());
                     ui.label(s.with_failed_attempts.to_string());
                     // Where the stage's tasks ran (`ran_on`: the CPU, a GPU device, or both).
@@ -690,7 +710,7 @@ fn jobs_pane(shell: &mut Shell, ui: &mut Ui) {
     }
     ui.horizontal(|ui| {
         for (id, label) in [("job.pause", "Pause"), ("job.resume", "Continue"), ("job.cancel", "Cancel")] {
-            if command_item(shell, ui, id, label) {
+            if command_button(shell, ui, id, label) {
                 shell.job_action(id);
             }
         }

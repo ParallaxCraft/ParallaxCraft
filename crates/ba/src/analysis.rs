@@ -83,19 +83,20 @@ pub struct CheckLimits {
     /// The matrix-free rank check: the stated bound of the probability that it establishes the
     /// rank of a system with a null direction (plans/plan.md Appendix C "Solution status": a
     /// versioned limit). 1e-6 (pxc-773z): its steps grow with the logarithm of its inverse
-    /// only (the bound of `spectrum::random_bounds`).
+    /// only (the bounds of `spectrum::random_bounds`).
     #[serde(default = "default_rank_probability")]
     pub rank_probability: f64,
-    /// Its most Lanczos steps (products with the reduced system). 16384: with a probability
-    /// of 1e-6 on 60,000 unknowns, enough for a preconditioned condition number of about 10⁶;
-    /// past it the rank is "not established".
+    /// The most steps of its Lanczos runs (products with the reduced system). 16384: with a
+    /// probability of 1e-6, enough for a condition number of about 10⁶ of the preconditioned
+    /// system; past it the rank is "not established".
     #[serde(default = "default_rank_steps")]
     pub rank_steps: usize,
     /// The seed of its random start vector (D24: a stated value, so in the key; below 2^53,
     /// the largest integer of canonical JSON).
     #[serde(default = "default_rank_seed")]
     pub rank_seed: u64,
-    /// The bytes that its Krylov basis may hold for full reorthogonalisation.
+    /// The bytes that the Krylov basis of a run may hold for reorthogonalisation (two vectors of
+    /// the reduced system a step).
     #[serde(default = "default_rank_basis_bytes")]
     pub rank_basis_bytes: usize,
     /// The matrix-free observability test: the bound of the error of its marginal matrix (the
@@ -166,7 +167,9 @@ impl Default for CheckLimits {
 pub struct RankCheck {
     /// Full rank established for the gauge-fixed system.
     pub established: bool,
-    /// The smallest eigenvalue ratio of the scaled reduced system (1 when it is empty).
+    /// The estimated ratio of the smallest to the largest eigenvalue of the scaled reduced
+    /// system (1 when it is empty): from above with either method, and never what establishes the
+    /// rank.
     pub system_ratio: f64,
     /// Points whose block is rank deficient.
     pub weak_points: Vec<usize>,
@@ -182,11 +185,10 @@ pub struct RankCheck {
 pub enum RankMethod {
     /// A factorisation of the shifted system decides (deterministic).
     Factorisation,
-    /// A random-start Lanczos run on the block-Jacobi-preconditioned system: the rank holds
-    /// with probability at least `1 − probability` over the start vector (the assumptions are
-    /// those of `spectrum::random_bounds`); when it establishes the rank,
-    /// [`RankCheck::system_ratio`] is a lower bound of the scaled system's eigenvalue ratio
-    /// with that probability.
+    /// A random-start Lanczos run on the shifted system under the preconditioner of the solves:
+    /// when it establishes the rank, the eigenvalue ratio of the scaled system is above the
+    /// stated limit ([`CheckLimits::system_rank`]) with probability at least `1 − probability`
+    /// over the start vector (the assumptions are those of `spectrum::random_bounds`).
     RandomLanczos { steps: usize, probability: f64, seed: u64, reorthogonalised: bool },
 }
 
@@ -403,62 +405,73 @@ fn rank_test(st: &Structure, rows: &[Vec<f64>], positive: &[bool], count: usize,
     RankTest { ratio, established, factored: Some(factored) }
 }
 
-/// The matrix-free rank test of the undamped reduced system, or of its camera block (the
+/// The matrix-free rank test of the undamped reduced system `S`, or of its camera block (the
 /// sensor terms held), at the limit `τ` of the factorisation test ([`rank_test`]), never formed
-/// (plans/fv/sparse.md §5.6 "The large problem"; M2-09):
+/// (plans/fv/sparse.md §5.6 "The large problem"; M2-09, pxc-fmoc). `D = diag S`,
+/// `Ŝ = D^(−½) S D^(−½)` the Jacobi-scaled system of the factorisation test, `M` the two-level
+/// preconditioner of the solves ([`crate::precond`]):
 ///
-/// 1. The diagonal blocks `M_i` of `S` (each node), Jacobi-scaled, must be positive definite:
-///    else a node alone has a null direction. `m_hi` is the largest eigenvalue of these scaled
-///    blocks (at most their width).
-/// 2. A random-start Lanczos run on the Jacobi-scaled system `Ŝ = D^(−½) S D^(−½)`
-///    (`D = diag S`), the system of the factorisation test, bounds `λ_max(Ŝ) ≤ Θ` and
-///    `λ_min(Ŝ) ≥ ℓ`, both with probability at least `1 − δ` ([`spectrum::random_bounds`];
-///    `δ` = [`CheckLimits::rank_probability`], its seed [`CheckLimits::rank_seed`]). The rank is
-///    established when `ℓ ≥ τ Θ`, the statement of the factorisation test. The run stops when
-///    its Ritz values show that the ratio is below `τ` (`ρ/θ`, the ratio of the extreme Ritz
-///    values, is an upper bound of `λ_min(Ŝ)/λ_max(Ŝ)` whatever the start): a null direction,
-///    deterministic.
+/// 1. `M` must form: its clusters are principal blocks of `S` and its coarse system a Galerkin
+///    product, so on a system of full rank they factor, up to rounding. Without it: not proven.
+/// 2. A short random-start run on `D⁻¹ S` ([`spectrum::random_bounds`]) bounds
+///    `λ_max(Ŝ) ≤ Θ`.
+/// 3. A few inverse iterations (solves with `S`, preconditioned) give a vector whose Rayleigh
+///    quotient `ρ` is near `λ_min(Ŝ)`, and never below it. `ρ/θ < τ`, `θ` the largest Ritz value
+///    of 2, is a null direction whatever the start; so is a solve that meets no positive curvature.
+/// 4. A random-start run on `M⁻¹ (S − σ D)`, `σ = τ Θ`. All its eigenvalues are positive exactly
+///    when `S − σ D` is positive definite (Sylvester's law of inertia, `M` being so), which is
+///    `λ_min(Ŝ) > τ Θ ≥ τ λ_max(Ŝ)`: the statement of the factorisation test. The rank is
+///    established when the run's lower bound is above zero, refuted when a Ritz value is not.
 ///
-/// The run is on `Ŝ`, not on the block-Jacobi-preconditioned `L⁻¹ S L⁻ᵀ` whose PCG runs in the
-/// solves: that one converges in fewer steps, but turning its bounds into the ratio of `Ŝ`
-/// loses the spread `m_hi/m_lo` of the scaled diagonal blocks twice, and a camera of a nadir
-/// strip (rotation against translation) makes that spread large: on a generated corridor of 300
-/// images the camera block that the factorisation established could never be established that
-/// way (pxc-773z). With full reorthogonalisation the run on `Ŝ` closes at order `n` and is then
-/// exact up to rounding.
+/// The bounds of 2 and 4 hold together with probability at least `1 − δ`
+/// ([`CheckLimits::rank_probability`], half for each; the start from
+/// [`CheckLimits::rank_seed`]).
 ///
-/// The reported ratio is `ℓ/Θ` when the rank is established, else the upper bound `ρ/θ`.
+/// Why the shift under `M`: a run on `Ŝ` alone needs about `15/√ratio` steps to place
+/// `λ_min(Ŝ)` above zero, 480,000 at a ratio of 1e-9 (before, it proved such a ratio only where it
+/// could close at the order of the system, up to about 950 images). `M` takes the weak
+/// directions out, so the steps follow the condition of the preconditioned system. And
+/// turning a bound of `λ_min(M⁻¹ S)` into one of `λ_min(Ŝ)` would lose the spread of `M` against
+/// `D`; the shift asks for the sign alone, which loses nothing.
 struct FreeRank {
     established: bool,
+    /// `ρ/θ`, an estimate from above of the eigenvalue ratio of `Ŝ`, like the Lanczos estimate of
+    /// the factorisation test.
     ratio: f64,
-    /// `ℓ`, the lower bound of `λ_min(Ŝ)` when established.
-    lower: f64,
-    /// `m_hi` of step 1: `D⁻¹ ⪯ m_hi M⁻¹` (`M` the block-Jacobi preconditioner).
-    m_hi: f64,
-    /// `diag S` of the checked unknowns, in their order.
-    diagonal: Vec<f64>,
+    /// A lower bound of the smallest eigenvalue of `M⁻¹ S` when established: `S⁻¹ ⪯ M⁻¹/strength`.
+    strength: f64,
     method: RankMethod,
     reason: Option<String>,
 }
 
+/// The bound `Θ` of the largest eigenvalue is close enough at this many times the Ritz value.
+/// Not tunable: a wider one only raises the shift, a closer one takes more steps (25 at 1.25).
+const TOP_MARGIN: f64 = 1.25;
+/// The shift `σ` is raised by this share for the rounding of the products with `S`, taken as a
+/// change of `S` by up to 50 units of rounding of `D`: 1e-14 `D` against `σ ≥ 1e-12 D` at the
+/// stated `τ`. An assumption, not a bound: the factorisation test forms `S` by the same
+/// differences and has the same error in it. Not tunable: it moves the limit by 2 %.
+const SHIFT_ROUNDING: f64 = 1.0 / 64.0;
+/// The inverse iterations of step 3, and the relative residual of their solves. Not tunable: they
+/// make an estimate, and refuse a null direction early; the proof does not read them.
+const ESTIMATE_ITERATIONS: usize = 3;
+const ESTIMATE_RESIDUAL: f64 = 1e-2;
+/// The lower bound that a check of the camera block runs to, as a share of the smallest Ritz
+/// value: the marginal solves divide their target by it. Any share proves the rank; the steps grow
+/// by 15 % from none to this one.
+const STRENGTH_SHARE: f64 = 0.25;
+
 impl FreeRank {
     fn refused(reason: String, method: RankMethod) -> Self {
-        FreeRank {
-            established: false,
-            ratio: 0.0,
-            lower: 0.0,
-            m_hi: 0.0,
-            diagonal: Vec::new(),
-            method,
-            reason: Some(reason),
-        }
+        FreeRank { established: false, ratio: 0.0, strength: 0.0, method, reason: Some(reason) }
     }
 }
 
+/// The test on `op`, whose preconditioner was made for the same system
+/// ([`Operator::strengthen`] with the same `cameras_only`).
 fn matrix_free_rank(op: &Operator<'_>, cameras_only: bool, limits: &CheckLimits) -> FreeRank {
     let nodes = op.nodes();
-    let count = if cameras_only { nodes.cameras } else { nodes.len() };
-    let n = if cameras_only { nodes.camera_unknowns } else { op.len() };
+    let order = if cameras_only { nodes.camera_unknowns } else { op.len() };
     let what = if cameras_only { "camera block" } else { "gauge-fixed system" };
     let method_of = |steps, reorthogonalised| RankMethod::RandomLanczos {
         steps,
@@ -467,95 +480,132 @@ fn matrix_free_rank(op: &Operator<'_>, cameras_only: bool, limits: &CheckLimits)
         reorthogonalised,
     };
     let refuse = |reason: String| FreeRank::refused(reason, method_of(0, false));
-    if n == 0 {
+    if order == 0 {
         return FreeRank {
             established: true,
             ratio: 1.0,
-            lower: 1.0,
-            m_hi: 1.0,
-            diagonal: Vec::new(),
+            strength: 1.0,
             method: RankMethod::Factorisation,
             reason: None,
         };
     }
-    // Step 1: the scaled diagonal blocks, and the diagonal.
-    let mut diagonal = vec![0.0; n];
-    let (mut m_lo, mut m_hi) = (f64::INFINITY, 0.0f64);
-    for i in 0..count {
-        let (o, w, b) = (nodes.offset[i], nodes.width[i], &op.diagonal[i]);
-        let d: Vec<f64> = (0..w).map(|r| b[r * w + r]).collect();
-        if d.iter().any(|v| !(v.is_finite() && *v > 0.0)) {
-            return refuse(format!("the {what} has an unknown with no information"));
-        }
-        diagonal[o..o + w].copy_from_slice(&d);
-        let scaled = DMatrix::from_fn(w, w, |r, q| b[r * w + q] / (d[r] * d[q]).sqrt());
-        let Some(eig) = SymmetricEigen::try_new(scaled, f64::EPSILON, DECOMPOSITION_ITERATIONS) else {
-            return refuse(format!("the decomposition of a diagonal block of the {what} did not converge"));
-        };
-        m_lo = m_lo.min(eig.eigenvalues.min());
-        m_hi = m_hi.max(eig.eigenvalues.max());
-    }
-    // The rounding of the small decompositions, against the bound.
-    m_lo *= 1.0 - 1e-9;
-    m_hi *= 1.0 + 1e-9;
-    if !(m_lo > 0.0 && m_hi.is_finite()) {
-        return refuse(format!("a diagonal block of the {what} has a null direction"));
-    }
-    // Step 2: on Ŝ = D^(−½) S D^(−½).
-    let tau = limits.system_rank;
-    let root: Vec<f64> = diagonal.iter().map(|d| d.sqrt()).collect();
+    let Some(spread) = op.strong_bound() else {
+        return refuse(format!(
+            "the {what} is not proven of full rank (a block of its preconditioner does not factor, as with a null direction)"
+        ));
+    };
+    // The vectors have the full length; with the camera block alone the sensor entries stay zero.
     let full = op.len();
-    let mut u = vec![nalgebra::Vector3::zeros(); op.points()];
-    let (mut fx, mut fy) = (vec![0.0; full], vec![0.0; full]);
-    let apply = |x: &[f64], y: &mut [f64]| {
-        for ((f, v), r) in fx.iter_mut().zip(x).zip(&root) {
-            *f = v / r;
+    let mut diagonal = vec![1.0; full];
+    for (n, block) in op.diagonal.iter().enumerate() {
+        let (o, w) = (nodes.offset[n], nodes.width[n]);
+        for r in 0..w {
+            diagonal[o + r] = block[r * w + r];
         }
-        for v in fx[n..].iter_mut() {
-            *v = 0.0;
-        }
-        if cameras_only {
-            op.apply_cameras(&fx, &mut fy, &mut u);
-        } else {
-            op.apply(&fx, &mut fy, &mut u);
-        }
-        for ((v, f), r) in y.iter_mut().zip(&fy).zip(&root) {
-            *v = f / r;
-        }
-    };
-    let passes = |b: &spectrum::RandomBounds| b.bounds.is_some_and(|(up, lo)| lo > 0.0 && lo >= tau * up);
-    let run = spectrum::random_bounds(
-        n,
-        apply,
-        (limits.rank_seed, limits.rank_probability, limits.rank_steps, limits.rank_basis_bytes),
-        |b| if passes(b) || b.smallest < tau * b.largest { Verdict::Stop } else { Verdict::More },
-    );
-    let Some(b) = run else {
-        return refuse(format!("the matrix-free check of the {what} met a value that is not finite"));
-    };
-    let method = method_of(b.steps, b.reorthogonalised);
-    if passes(&b) {
-        let (up, lo) = b.bounds.unwrap_or((1.0, 0.0));
-        return FreeRank {
-            established: true,
-            ratio: (lo / up).min(1.0),
-            lower: lo,
-            m_hi,
-            diagonal,
-            method,
-            reason: None,
-        };
     }
-    let ratio = if b.largest > 0.0 { (b.smallest / b.largest).clamp(0.0, 1.0) } else { 0.0 };
-    let reason = if ratio < tau {
-        format!("the {what} has a null direction (its Ritz values bound the eigenvalue ratio by {ratio:.3e})")
+    let mut vector = spectrum::gaussian(order, limits.rank_seed);
+    for (v, d) in vector.iter_mut().zip(&diagonal) {
+        *v *= d.sqrt();
+    }
+    vector.resize(full, 0.0);
+    let mut u = vec![Vector3::zeros(); op.points()];
+    let mut product = |x: &[f64], y: &mut [f64]| {
+        if cameras_only {
+            op.apply_cameras(x, y, &mut u);
+        } else {
+            op.apply(x, y, &mut u);
+        }
+    };
+    let precondition = |r: &[f64], z: &mut [f64]| op.precondition(r, z, cameras_only);
+    let not_finite = || refuse(format!("the matrix-free check of the {what} met a value that is not finite"));
+    // Half of the stated probability for each of the two runs.
+    let run = |steps| (0.5 * limits.rank_probability, steps, limits.rank_basis_bytes);
+    let tau = limits.system_rank;
+    // Step 2.
+    let jacobi = |r: &[f64], z: &mut [f64]| {
+        for ((z, r), d) in z.iter_mut().zip(r).zip(&diagonal) {
+            *z = r / d;
+        }
+    };
+    let start = spectrum::Start { vector, order, spread: 1.0 };
+    let top = spectrum::random_bounds((&mut product, jacobi), &start, run(limits.rank_steps), |b| {
+        let near = b.bounds.is_some_and(|(up, _)| up <= TOP_MARGIN * b.largest);
+        if near { Verdict::Stop } else { Verdict::More }
+    });
+    let Some(top) = top else { return not_finite() };
+    let Some((upper, _)) = top.bounds else {
+        return refuse(format!(
+            "the matrix-free check of the {what} is not proven within {} steps",
+            top.steps
+        ));
+    };
+    // Step 3.
+    let mut x = vec![0.0; full];
+    precondition(&start.vector, &mut x);
+    let mut sx = vec![0.0; full];
+    let mut ratio = f64::INFINITY;
+    for k in 0..=ESTIMATE_ITERATIONS {
+        product(&x, &mut sx);
+        let size: f64 = x.iter().zip(&diagonal).fold(0.0, |s, (x, d)| s + x * x * d);
+        let quotient = dot(&x, &sx) / size;
+        if !quotient.is_finite() {
+            return not_finite();
+        }
+        ratio = ratio.min(quotient / top.largest);
+        if ratio < tau {
+            let ratio = ratio.max(0.0);
+            let reason =
+                format!("the {what} has a null direction (a direction of eigenvalue ratio {ratio:.3e})");
+            return FreeRank { ratio, ..refuse(reason) };
+        }
+        if k == ESTIMATE_ITERATIONS {
+            break;
+        }
+        let scale = 1.0 / size.sqrt();
+        let b: Vec<f64> = x.iter().zip(&diagonal).map(|(x, d)| scale * x * d).collect();
+        let target = PcgLimits {
+            target: ESTIMATE_RESIDUAL,
+            max_iterations: limits.marginal_iterations,
+            stagnation: 50,
+        };
+        let (y, inner) = pcg(&mut product, precondition, &b, target);
+        match inner.end {
+            InnerEnd::NotFinite => return not_finite(),
+            InnerEnd::NonPositiveCurvature => {
+                return refuse(format!("the {what} is not positive definite: it has a null direction"));
+            }
+            _ => x = y,
+        }
+    }
+    // Step 4.
+    let shift = tau * upper * (1.0 + SHIFT_ROUNDING);
+    let shifted = |x: &[f64], y: &mut [f64]| {
+        product(x, y);
+        for ((y, x), d) in y.iter_mut().zip(x).zip(&diagonal) {
+            *y -= shift * d * x;
+        }
+    };
+    let share = if cameras_only { STRENGTH_SHARE } else { 0.0 };
+    let start = spectrum::Start { spread, ..start };
+    let proof = spectrum::random_bounds((shifted, precondition), &start, run(limits.rank_steps), |b| {
+        let proven = b.bounds.is_some_and(|(_, lo)| lo > 0.0 && lo >= share * b.smallest);
+        if proven || b.smallest <= 0.0 { Verdict::Stop } else { Verdict::More }
+    });
+    let Some(proof) = proof else { return not_finite() };
+    let method = method_of(proof.steps, proof.reorthogonalised);
+    let strength = proof.bounds.map_or(0.0, |b| b.1);
+    if strength > 0.0 {
+        return FreeRank { established: true, ratio, strength, method, reason: None };
+    }
+    let reason = if proof.smallest <= 0.0 {
+        format!("the {what} has a null direction (its eigenvalue ratio is not above {tau:e})")
     } else {
         format!(
-            "the {what} is not proven of full rank by the matrix-free check within {} steps (its Ritz values bound the eigenvalue ratio by {ratio:.3e})",
-            b.steps
+            "the {what} is not proven of full rank by the matrix-free check within {} steps (estimated ratio {ratio:.3e})",
+            proof.steps
         )
     };
-    FreeRank { established: false, ratio, lower: 0.0, m_hi, diagonal, method, reason: Some(reason) }
+    FreeRank { established: false, ratio, strength: 0.0, method, reason: Some(reason) }
 }
 
 /// The rank check of the problem as given: its observations, its free variables, its gauge.
@@ -663,7 +713,7 @@ pub fn null_bodies(problem: &Problem, limits: &CheckLimits) -> Result<Vec<Vec<us
     };
     let mut basis = orthonormal(
         (0..n.min(NULL_BLOCK) as u64)
-            .map(|k| spectrum::random_start(n, limits.rank_seed.wrapping_add(k)))
+            .map(|k| spectrum::gaussian(n, limits.rank_seed.wrapping_add(k)))
             .collect(),
     );
     for _ in 0..NULL_ITERATIONS {
@@ -945,7 +995,10 @@ impl CheckSystem {
         if limits.reduced == ReducedMethod::MatrixFree {
             let nodes = Nodes::new(problem, layout);
             let free = match Operator::new((layout, nrm, &nodes), None) {
-                Ok(op) => matrix_free_rank(&op, false, limits),
+                Ok(mut op) => {
+                    op.strengthen(problem, false);
+                    matrix_free_rank(&op, false, limits)
+                }
                 Err(_) => FreeRank::refused(
                     "a diagonal block of the gauge-fixed system has a null direction".into(),
                     method,
@@ -1352,15 +1405,14 @@ struct TermAt {
 /// coupling of term `t` to the cameras and `z_t` the solve of `S_cc z_t = c_t`:
 /// `M_ab = S_ab − c_aᵀz_b − z_aᵀc_b + z_aᵀ S_cc z_b`. Its error is `E_aᵀ S_cc E_b` of the solves'
 /// errors `E`, positive semidefinite and second order; its trace is at most
-/// `Σ r_tᵀ D⁻¹ r_t / ℓ` (`r_t` the true residual, `D` the diagonal of `S_cc`, `ℓ` the lower
-/// bound of the matrix-free rank test of the Jacobi-scaled camera block). Each solve runs to the
-/// residual that keeps its share of that trace under its `accuracy` (unscaled; `None`: a term
-/// with no effect, whose entries are not used and not solved): its PCG target in the norm of
-/// `M⁻¹` (`M` the camera preconditioner) is half of that share over `m_hi` (`D⁻¹ ⪯ m_hi M⁻¹`),
-/// and its true residual is checked in the norm of `D⁻¹`. A term whose solve does not reach it
-/// is marked not shown (`true` in the second value; [`HoldReason::NotShown`]): its entries are
-/// not used, and the entries of the other terms do not use its solve, so they are its marginal
-/// with that term held.
+/// `Σ r_tᵀ M⁻¹ r_t / ℓ` (`r_t` the true residual, `M` the preconditioner of the camera block, `ℓ`
+/// the lower bound of the smallest eigenvalue of `M⁻¹ S_cc` that the matrix-free rank test
+/// proved). Each solve runs to the residual that keeps its share of that trace under its
+/// `accuracy` (unscaled; `None`: a term with no effect, whose entries are not used and not
+/// solved): its PCG target, in the same norm, is half of that share, and its true residual is
+/// checked against the whole. A term whose solve does not reach it is marked not shown (`true` in
+/// the second value; [`HoldReason::NotShown`]): its entries are not used, and the entries of the
+/// other terms do not use its solve, so they are its marginal with that term held.
 fn solved_marginal(
     problem: &Problem,
     layout: &Layout,
@@ -1375,8 +1427,10 @@ fn solved_marginal(
         return Ok((DMatrix::zeros(nt, nt), vec![false; nt]));
     }
     let nodes = Nodes::new(problem, layout);
-    let op = Operator::new((layout, nrm, &nodes), None)
+    let mut op = Operator::new((layout, nrm, &nodes), None)
         .map_err(|_| "a diagonal block of the reduced system has a null direction".to_string())?;
+    // Of the camera block alone: a term may have no information that the cameras do not take.
+    op.strengthen(problem, true);
     let rank = matrix_free_rank(&op, true, limits);
     if !rank.established {
         return Err(rank.reason.unwrap_or_else(|| camera_block_reason(rank.ratio, limits)));
@@ -1411,9 +1465,9 @@ fn solved_marginal(
         let mut mc = vec![0.0; n];
         op.precondition(&c, &mut mc, true);
         let cmc = dot(&c, &mc);
-        // The residual this solve may leave (`rᵀ D⁻¹ r`): its share of the bound of the trace.
-        let allowed = acc * rank.lower / solved;
-        let target = if cmc > 0.0 { (allowed / (2.0 * rank.m_hi * cmc)).sqrt() } else { 1.0 };
+        // The residual this solve may leave (`rᵀ M⁻¹ r`): its share of the bound of the trace.
+        let allowed = acc * rank.strength / solved;
+        let target = if cmc > 0.0 { (allowed / (2.0 * cmc)).sqrt() } else { 1.0 };
         let pcg_limits = PcgLimits { target, max_iterations: limits.marginal_iterations, stagnation: 50 };
         let (z, inner) =
             pcg(|x, y| op.apply_cameras(x, y, &mut u), |r, z| op.precondition(r, z, true), &c, pcg_limits);
@@ -1421,9 +1475,10 @@ fn solved_marginal(
         let mut sz = vec![0.0; n];
         op.apply_cameras(&z, &mut sz, &mut u);
         let r: Vec<f64> = c.iter().zip(&sz).map(|(a, b)| a - b).collect();
-        let rdr = r[..cu].iter().zip(&rank.diagonal).fold(0.0, |s, (v, d)| s + v * v / d);
+        op.precondition(&r, &mut mc, true);
+        let rmr = dot(&r, &mc);
         // A residual that is not finite is not shown either.
-        let reached = rdr.is_finite() && rdr <= allowed;
+        let reached = rmr.is_finite() && rmr <= allowed;
         if inner.end != InnerEnd::Converged || !reached {
             unshown[t] = true;
             cols.push(None);

@@ -198,12 +198,16 @@ impl PlanRect {
 
 /// The plan extent: the box of the surface vertices in plan, clipped to the box of the work
 /// volume in plan; `None` when they do not meet or there is no vertex.
-pub fn plan_extent(positions: &[[f64; 3]], frame: &PlanFrame, volume: &Volume) -> Option<PlanRect> {
+pub fn plan_extent<P: Copy + Into<Vector3<f64>>>(
+    positions: &[P],
+    frame: &PlanFrame,
+    volume: &Volume,
+) -> Option<PlanRect> {
     let (vlo, vhi) = volume.model_bounds(frame);
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
     for p in positions {
-        let m = frame.to_model(&Vector3::from(*p));
+        let m = frame.to_model(&(*p).into());
         for k in 0..2 {
             lo[k] = lo[k].min(m[k]);
             hi[k] = hi[k].max(m[k]);
@@ -220,11 +224,11 @@ pub fn plan_extent(positions: &[[f64; 3]], frame: &PlanFrame, volume: &Volume) -
 /// inside its plan projection, which is inside that box, so every other tile has no top point
 /// anywhere: all its pixels are surface gaps, with no ray asked (crate document, "Tiles").
 /// A face with a vertex out of range or not finite marks every tile.
-pub fn occupied_tiles(
+pub fn occupied_tiles<P: Copy + Into<Vector3<f64>>>(
     grid: &Grid,
     tile: u32,
     frame: &PlanFrame,
-    positions: &[[f64; 3]],
+    positions: &[P],
     faces: &[[u32; 3]],
 ) -> Vec<bool> {
     let (nx, ny) = grid.tiles(tile);
@@ -235,7 +239,7 @@ pub fn occupied_tiles(
     let plan: Vec<[f64; 2]> = positions
         .iter()
         .map(|p| {
-            let m = frame.to_model(&Vector3::from(*p));
+            let m = frame.to_model(&(*p).into());
             // Continuous pixel coordinates: the centre of pixel i is at i + 0.5.
             [m[0] / grid.pixel - grid.left as f64, grid.top as f64 - m[1] / grid.pixel]
         })

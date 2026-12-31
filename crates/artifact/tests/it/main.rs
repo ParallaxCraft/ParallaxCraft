@@ -8,9 +8,10 @@ use std::collections::BTreeMap;
 use parallaxcraft_artifact::container::{
     Container, ContainerWriter, HEADER_LEN, ReadBudget, ReadError, Reference, ReferenceKind, container_name,
 };
+use parallaxcraft_artifact::matches::{Observation, TrackImage, Tracks, TracksHeader, TracksTable};
 use parallaxcraft_artifact::product::{ItemTally, ProductContent, RoleHash};
 use parallaxcraft_artifact::{Integrity, NameRule, check_whole, plain_hash};
-use parallaxcraft_types::{ContentHash, SolutionStatus};
+use parallaxcraft_types::{ContentHash, ImageId, SolutionStatus};
 
 fn sample(order_reversed: bool) -> (ContentHash, Vec<u8>) {
     let mut w = ContainerWriter::new("test.kind", 3).unwrap();
@@ -25,6 +26,82 @@ fn sample(order_reversed: bool) -> (ContentHash, Vec<u8>) {
     w.reference(plain_hash(b"needed"), ReferenceKind::NeedsBytes);
     w.reference(plain_hash(b"provenance"), ReferenceKind::Provenance);
     w.finish().unwrap()
+}
+
+/// The observations of some tracks, read in parts of any length (pxc-jp5z), give the tracks of
+/// the whole read, each once and in order; bytes that end inside a track, or an observation
+/// of another track, are refused.
+#[test]
+fn tracks_come_whole_from_any_parts_of_their_observations() {
+    let image = |k: u32| TrackImage {
+        image: ImageId(u64::from(k) + 10),
+        width: 100,
+        height: 80,
+        features: Some(plain_hash(&k.to_le_bytes())),
+        absent: None,
+        locations: 50,
+        keypoints: 50,
+        tracks: 1,
+        low_coverage: false,
+    };
+    let mut t = Tracks {
+        header: TracksHeader {
+            method: "test".into(),
+            images: (0..5).map(image).collect(),
+            pairs: vec![],
+            weak_cuts: vec![],
+            joined: 0,
+            rejected: 0,
+            masked: 0,
+            starts: vec![],
+            tie_masks: vec![],
+        },
+        observations: vec![],
+        spans: vec![],
+        stationary: (0..40).map(|k| k % 7 == 0).collect(),
+    };
+    for track in 0..40 {
+        let len = 2 + track % 4;
+        t.spans.push((t.observations.len() as u32, len));
+        t.observations.extend((0..len).map(|image| Observation {
+            track,
+            image,
+            location: track + image,
+            x: track as f32 / 3.0,
+            y: -(image as f32),
+            sigma: 1.5,
+        }));
+    }
+    let (name, bytes) = t.clone().encode().unwrap();
+    let budget = ReadBudget::unlimited();
+    let c = Container::parse(&bytes, Some(&name), &budget).unwrap();
+    let chunks: Vec<_> =
+        TracksTable::chunks_of(c.head()).iter().map(|id| c.chunk(*id, &budget).unwrap()).collect();
+    let table = TracksTable::decode_chunks(c.head(), &chunks).unwrap();
+    assert_eq!((&table.header, &table.spans, &table.stationary), (&t.header, &t.spans, &t.stationary));
+    let stored = c.chunk(TracksTable::OBSERVATIONS, &budget).unwrap();
+    for part in [1, 7, 23, 24, 25, 100, stored.len()] {
+        let mut stream = table.observations();
+        let (mut ids, mut read) = (vec![], vec![]);
+        for bytes in stored.chunks(part) {
+            stream
+                .feed(bytes, &mut |k, obs| {
+                    ids.push(k);
+                    read.extend_from_slice(obs);
+                })
+                .unwrap();
+        }
+        stream.finish().unwrap();
+        assert_eq!(ids, (0..40).collect::<Vec<_>>(), "parts of {part} bytes");
+        assert_eq!(read, t.observations, "parts of {part} bytes");
+    }
+    let mut short = table.observations();
+    short.feed(&stored[..stored.len() - 24], &mut |_, _| ()).unwrap();
+    assert!(short.finish().is_err());
+    // The first observation says that it is of track 1.
+    let mut other = stored.to_vec();
+    other[0] = 1;
+    assert!(table.observations().feed(&other, &mut |_, _| ()).is_err());
 }
 
 #[test]

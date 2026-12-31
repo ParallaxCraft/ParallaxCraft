@@ -122,7 +122,7 @@ pub enum ReducedMethod {
     #[default]
     Factored,
     /// Never formed: products with the operator, solved by preconditioned conjugate gradients
-    /// with block Jacobi (inexact steps).
+    /// with overlapping clusters of cameras and a coarse space (inexact steps).
     MatrixFree,
 }
 
@@ -1833,6 +1833,7 @@ pub fn solve_segment(
                         stagnation: options.pcg.stagnation,
                     };
                     inexact_step(
+                        problem,
                         (&layout, &normal, nodes),
                         Damping { lambda, reduced: &dr, points: dp_step },
                         limits,
@@ -2076,13 +2077,15 @@ fn meet(a: &[usize], b: &[usize]) -> bool {
 /// the points back. `None` for the step when the operator does not form, the inner solve
 /// failed, or a value is not finite; the inner solve's end when it ran.
 fn inexact_step(
+    problem: &Problem,
     (layout, normal, nodes): (&Layout, &Normal, &Nodes),
     damping: Damping<'_>,
     limits: PcgLimits,
 ) -> (Option<Step>, Option<Inner>) {
-    let Ok(op) = Operator::new((layout, normal, nodes), Some(damping)) else {
+    let Ok(mut op) = Operator::new((layout, normal, nodes), Some(damping)) else {
         return (None, None);
     };
+    op.strengthen(problem, false);
     let mut u = vec![Vector3::zeros(); op.points()];
     let b = op.rhs(&mut u);
     let (x, inner) = pcg(|x, y| op.apply(x, y, &mut u), |r, z| op.precondition(r, z, false), &b, limits);
