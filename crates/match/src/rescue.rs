@@ -1,17 +1,20 @@
-//! The rescue pass for separate parts (plans/fv/sparse.md §5.3 "Rescue pass", "Cheap pair check";
+//! The rescue pass between the parts of a block (plans/fv/sparse.md §5.3 "Rescue pass", "Cheap pair check";
 //! pxc-kzxj). The global descriptor of pair selection compares what two photos are made of, not
 //! what they look at: two passes over one scene can leave every true pair between them outside
-//! the budget. When the verified pairs leave the images in separate parts, this pass
-//! looks for pairs between the parts:
+//! the budget. When the verified pairs leave the images in separate parts, or in parts that weak
+//! links alone join ([`crate::graph::firm_parts`]; pxc-mkn6), this pass looks for pairs between
+//! the parts:
 //!
 //! 1. **Proposals** ([`proposals`]): each image proposes the most similar images of the other
 //!    parts, up to a budget of its own, without the pairs already tried. A part of at most that
 //!    many images is thus compared with every image outside it, whatever the similarity says.
+//!    A part has an approximate index of its own where that is the faster search ([`searches`]).
 //! 2. **The cheap check** ([`Strong`], [`Strong::matches`]): the exact search over the
 //!    [`SUBSET`] largest locations per cell of both images, then the neighbour filter
-//!    ([`crate::neighbours`]); the check's score is the number of matches left.
+//!    ([`crate::neighbours`]); the check's score is the number of matches left. A task checks a
+//!    run of the proposals and holds the locations of its images alone ([`check_runs`]).
 //! 3. **The choice** ([`chosen`]): a pair with at least [`MIN_MATCHES`] of them stays when it is
-//!    among the [`PER_IMAGE`] best of either of its images.
+//!    among the [`PER_IMAGE`] best of either of its images, over all checks.
 //!
 //! The chosen pairs are then matched and verified as any other pair: this pass proposes, it never
 //! links. The values were measured on two passes over one scene, 372 and 43 photos (pxc-kzxj): of
@@ -20,8 +23,13 @@
 //! check (102 pairs) verified. A subset of 1,000 locations lost 45 of the 156 pairs that 2,048
 //! found. In the stage the pass checked the other 14,818 pairs and chose 477, of which 168
 //! verified and made the block one part.
+//!
+//! With two large parts the budget is not enough (pxc-6wtv): the same pairs scaled to parts of
+//! 1,024 images keep 3 of the 103 true pairs among the most similar 64. Better proposals there are
+//! open (pxc-lt9or).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 
 use rayon::prelude::*;
@@ -35,8 +43,10 @@ use parallaxcraft_gpu::{
 };
 use parallaxcraft_types::{ContentHash, ImageId};
 
-use crate::global::GlobalDescriptor;
+use crate::global::{ExactIndex, GlobalDescriptor, QUERY_TILE, SimilarIndex, best};
+use crate::hnsw::{HnswIndex, HnswParams};
 use crate::neighbours;
+use crate::pairs::Search;
 use crate::search::{self, Rule, Tiles};
 use crate::search_gpu;
 use crate::subset::{self, Rank, Restricted};
@@ -113,35 +123,141 @@ impl Parts {
     }
 }
 
+/// The search over the images of each part, which the images of all other parts ask: that of pair
+/// selection ([`Search::for_block`]) for a block of as many images as the smaller of the two sides:
+/// the exact search costs the product of the sides, an index the build of the part and the queries
+/// of the rest, so a small side never pays for one. The size is a cautious one, for the exact search
+/// misses nothing: two parts of 30,000 synthetic descriptors took 167 s exactly and 73 s by index
+/// on 16 busy CPUs (pxc-6wtv), but an index is slower on real descriptors ([`pairs::EXACT_UP_TO`]).
+///
+/// [`pairs::EXACT_UP_TO`]: crate::pairs::EXACT_UP_TO
+pub fn searches(parts: &[Vec<ImageId>]) -> Vec<Search> {
+    let all: usize = parts.iter().map(Vec::len).sum();
+    parts.iter().map(|p| Search::for_block(p.len().min(all - p.len()))).collect()
+}
+
 /// The pairs to check: each image of `parts` with a descriptor proposes its `budget` most similar
 /// images of the other parts (cosine, ties to the lower image id), without the pairs of `tried`.
-/// Canonical pairs, each once, ascending.
+/// Canonical pairs, each once, ascending. A part with an approximate search in `searches` (one for
+/// each part, [`searches`]) has an index of its own; the others are compared with every image
+/// outside them. Either is asked for as many images more as the image was tried with already.
 pub fn proposals(
     parts: &[Vec<ImageId>],
     descriptors: &BTreeMap<ImageId, GlobalDescriptor>,
-    tried: &BTreeSet<[ImageId; 2]>,
+    tried: &[[ImageId; 2]],
     budget: u32,
+    searches: &[Search],
 ) -> Vec<[ImageId; 2]> {
-    let items: Vec<(usize, ImageId, &GlobalDescriptor)> = parts
+    // The images part by part, the parts of the exact search first: what an image compares itself
+    // with is then the front of the list without its own part.
+    let (mut exact, mut indexed) = (Vec::new(), Vec::new());
+    for (part, search) in parts.iter().zip(searches) {
+        match search {
+            Search::Exact => exact.push(part),
+            Search::Hnsw(params) => indexed.push((part, *params)),
+        }
+    }
+    let mut items: Vec<(ImageId, &GlobalDescriptor)> = Vec::new();
+    let mut add = |part: &[ImageId]| {
+        let start = items.len();
+        items.extend(part.iter().filter_map(|i| Some((*i, descriptors.get(i)?))));
+        start..items.len()
+    };
+    let mut ranges: Vec<Range<usize>> = exact.into_iter().map(|p| add(p)).collect();
+    let compared = ranges.last().map_or(0, |r| r.end);
+    let indexed: Vec<(Range<usize>, HnswParams)> = indexed.into_iter().map(|(p, h)| (add(p), h)).collect();
+    let indexes: Vec<(usize, HnswIndex<'_>)> =
+        indexed.iter().map(|(r, h)| (r.start, HnswIndex::new(&items[r.clone()], *h))).collect();
+    ranges.extend(indexed.into_iter().map(|(r, _)| r));
+
+    // The partners of each image in other parts that were tried already.
+    let part_of: BTreeMap<ImageId, usize> =
+        ranges.iter().enumerate().flat_map(|(p, r)| items[r.clone()].iter().map(move |x| (x.0, p))).collect();
+    let mut known: BTreeMap<ImageId, BTreeSet<ImageId>> = BTreeMap::new();
+    for &[a, b] in tried {
+        if let (Some(x), Some(y)) = (part_of.get(&a), part_of.get(&b))
+            && x != y
+        {
+            known.entry(a).or_default().insert(b);
+            known.entry(b).or_default().insert(a);
+        }
+    }
+    let none = BTreeSet::new();
+    let known = |image: &ImageId| known.get(image).unwrap_or(&none);
+
+    let tiles: Vec<(&Range<usize>, Range<usize>)> = ranges
         .iter()
-        .enumerate()
-        .flat_map(|(p, images)| images.iter().filter_map(move |i| Some((p, *i, descriptors.get(i)?))))
+        .flat_map(|own| own.clone().step_by(QUERY_TILE).map(move |s| (own, s..(s + QUERY_TILE).min(own.end))))
         .collect();
-    let found: BTreeSet<[ImageId; 2]> = items
+    let mut found: Vec<[ImageId; 2]> = tiles
         .par_iter()
-        .flat_map_iter(|(part, image, own)| {
-            let pair = |j: &ImageId| [*image.min(j), *image.max(j)];
-            let mut ranked: Vec<(f64, ImageId)> = items
-                .iter()
-                .filter(|(p, j, _)| p != part && !tried.contains(&pair(j)))
-                .map(|(_, j, other)| (own.cosine(other), *j))
-                .collect();
-            ranked.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
-            ranked.truncate(budget as usize);
-            ranked.into_iter().map(move |(_, j)| [*image.min(&j), *image.max(&j)])
+        .flat_map_iter(|(own, tile)| {
+            let tile = &items[tile.clone()];
+            let ask = |image: &ImageId| budget as usize + known(image).len();
+            let most = tile.iter().map(|(image, _)| ask(image)).max().unwrap_or(0);
+            let mut near: Vec<Vec<(f64, ImageId)>> = vec![Vec::new(); tile.len()];
+            for others in [&items[..own.start.min(compared)], &items[own.end.min(compared)..compared]] {
+                let scores = ExactIndex::new(others).scores(tile, most, false);
+                near.iter_mut().zip(scores).for_each(|(n, s)| n.extend(s));
+            }
+            for (_, index) in indexes.iter().filter(|(start, _)| *start != own.start) {
+                for (n, (image, global)) in near.iter_mut().zip(tile) {
+                    n.extend(index.nearest(global, ask(image), None));
+                }
+            }
+            let new = near.into_iter().zip(tile).flat_map(|(mut near, (image, _))| {
+                near.retain(|(_, j)| !known(image).contains(j));
+                best(near, budget as usize).into_iter().map(|(_, j)| [*image.min(&j), *image.max(&j)])
+            });
+            new.collect::<Vec<_>>()
         })
         .collect();
-    found.into_iter().collect()
+    found.par_sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The most pairs of one task of the cheap check: about 8 s on a GPU and a minute on 32 CPU threads
+/// at the rates of gopro-415 (14,818 pairs in 1.8 s and in 14.2 s: pxc-ttlw, pxc-kzxj), so that a
+/// large block is shared by the nodes and a stopped job loses little.
+pub const CHECK_PAIRS: usize = 1 << 16;
+
+/// The pairs of each task of the cheap check: runs of `proposed` (canonical, ascending) of at most
+/// `pairs` pairs that name at most `images` images (at least two), whose strong locations the task
+/// holds. The named images are cut into blocks in image order, and a run holds the pairs between
+/// two blocks: it then checks many pairs for each image it reads, however the proposals are spread
+/// over the block. Neighbouring runs that fit together are one.
+pub fn check_runs(proposed: &[[ImageId; 2]], images: usize, pairs: usize) -> Vec<Vec<[ImageId; 2]>> {
+    let (images, pairs) = (images.max(2), pairs.max(1));
+    let named: BTreeSet<ImageId> = proposed.iter().flatten().copied().collect();
+    let block_of = |blocks: usize| named.len().div_ceil(blocks).max(1);
+    let enough = |blocks: usize| {
+        let held = if blocks == 1 { named.len() } else { 2 * block_of(blocks) };
+        held <= images && blocks * (blocks + 1) / 2 * pairs >= proposed.len()
+    };
+    let blocks = (1..).find(|&b| enough(b)).unwrap_or(1);
+    let place: BTreeMap<ImageId, usize> =
+        named.iter().enumerate().map(|(k, id)| (*id, k / block_of(blocks))).collect();
+    let mut tiles: BTreeMap<[usize; 2], Vec<[ImageId; 2]>> = BTreeMap::new();
+    for pair in proposed {
+        tiles.entry(pair.map(|i| place[&i])).or_default().push(*pair);
+    }
+    let mut runs: Vec<Vec<[ImageId; 2]>> = Vec::new();
+    let mut held: BTreeSet<ImageId> = BTreeSet::new();
+    for run in tiles.values().flat_map(|t| t.chunks(pairs)) {
+        let both: BTreeSet<ImageId> = held.iter().chain(run.iter().flatten()).copied().collect();
+        match runs.last_mut() {
+            Some(last) if last.len() + run.len() <= pairs && both.len() <= images => {
+                last.extend_from_slice(run);
+                held = both;
+            }
+            _ => {
+                runs.push(run.to_vec());
+                held = run.iter().flatten().copied().collect();
+            }
+        }
+    }
+    runs
 }
 
 /// The strong locations of one image, as the cheap check reads them.
@@ -351,8 +467,9 @@ mod tests {
         );
         assert_eq!(parts.lists(), vec![(1..=8).map(id).collect::<Vec<_>>(), vec![id(9), id(10)]]);
 
-        let tried = BTreeSet::from([[id(1), id(9)]]);
-        let found = proposals(&parts.lists(), &descriptors, &tried, 2);
+        let tried = [[id(1), id(9)]];
+        let lists = parts.lists();
+        let found = proposals(&lists, &descriptors, &tried, 2, &searches(&lists));
         let all: Vec<[ImageId; 2]> =
             (1..=8).flat_map(|a| [9, 10].map(|b| [id(a), id(b)])).filter(|p| !tried.contains(p)).collect();
         assert_eq!(found, all);
@@ -360,8 +477,72 @@ mod tests {
         // Three large parts and a budget of 1: at most one proposal of each image.
         let parts: Vec<Vec<ImageId>> =
             vec![vec![id(1), id(2), id(3)], vec![id(4), id(5)], vec![id(6), id(7)]];
-        let found = proposals(&parts, &descriptors, &BTreeSet::new(), 1);
+        let found = proposals(&parts, &descriptors, &[], 1, &searches(&parts));
         assert!(!found.is_empty() && found.len() <= 7, "{found:?}");
+    }
+
+    /// Whatever parts have an index, the proposals are those of the plain rule (every image of the
+    /// other parts ranked, without the pairs tried): a part left out, an image proposed inside its
+    /// own part, or a budget used up by pairs already tried would lose the pairs that join two
+    /// parts. The index looks at every image of a part this small, so it is exact here.
+    #[test]
+    fn a_part_with_an_index_gives_the_proposals_of_the_exact_search() {
+        let unit = |n: u64| {
+            let angle = 0.37 * n as f64;
+            let v = [angle.cos(), angle.sin()].map(|x| (x * 32_767.0).round() as i16);
+            GlobalDescriptor::new(v.to_vec()).unwrap()
+        };
+        // Parts of 90, 70, 1 and 40 images, their ids mixed; image 7 has no descriptor.
+        let part = |n: u64| [0, 1, 0, 3, 1, 0, 1, 0, 3, 1][n as usize % 10];
+        let mut parts: Vec<Vec<ImageId>> = vec![Vec::new(); 4];
+        (1..=200).for_each(|n| parts[part(n)].push(id(n)));
+        parts[2].push(id(201));
+        let descriptors: BTreeMap<ImageId, GlobalDescriptor> =
+            (1..=201).filter(|n| *n != 7).map(|n| (id(n), unit(n))).collect();
+        let tried: Vec<[ImageId; 2]> =
+            (1..=60).flat_map(|a| (a + 1..=a + 9).map(move |b| [id(a), id(b)])).collect();
+
+        let budget = 5;
+        let mut plain = BTreeSet::new();
+        for (p, images) in parts.iter().enumerate() {
+            for i in images.iter().filter(|i| descriptors.contains_key(i)) {
+                let others = parts.iter().enumerate().filter(|(q, _)| *q != p).flat_map(|(_, o)| o);
+                let mut near: Vec<(f64, ImageId)> = others
+                    .filter(|j| !tried.contains(&[*i.min(j), *i.max(j)]))
+                    .filter_map(|j| Some((descriptors[i].cosine(descriptors.get(j)?), *j)))
+                    .collect();
+                near.sort_by(|x, y| y.0.total_cmp(&x.0).then(x.1.cmp(&y.1)));
+                plain.extend(near.iter().take(budget).map(|(_, j)| [*i.min(j), *i.max(j)]));
+            }
+        }
+        let plain: Vec<[ImageId; 2]> = plain.into_iter().collect();
+        let (exact, index) = (Search::Exact, Search::Hnsw(crate::pairs::HNSW));
+        for searches in [[exact; 4], [index, exact, exact, index], [index; 4]] {
+            let found = proposals(&parts, &descriptors, &tried, budget as u32, &searches);
+            assert_eq!(found, plain, "{searches:?}");
+        }
+    }
+
+    /// The runs of the cheap check hold every proposal once and keep to both bounds, down to a
+    /// node with room for two images: a lost pair could be the one that joins two parts, and a run
+    /// past its images would not fit the memory it declares. A block that fits is one run.
+    #[test]
+    fn the_check_runs_hold_every_proposal_within_their_bounds() {
+        let proposed: Vec<[ImageId; 2]> = (1..=40)
+            .flat_map(|a| (41..=100).filter(move |b| (a * b) % 7 < 3).map(move |b| [id(a), id(b)]))
+            .collect();
+        assert_eq!(check_runs(&proposed, 100, proposed.len()), vec![proposed.clone()]);
+        assert!(check_runs(&[], 100, 10).is_empty());
+        for (images, pairs) in [(99, 5_000), (30, 5_000), (7, 5_000), (2, 5_000), (100, 100), (30, 9)] {
+            let runs = check_runs(&proposed, images, pairs);
+            for run in &runs {
+                let named: BTreeSet<&ImageId> = run.iter().flatten().collect();
+                assert!(!run.is_empty() && named.len() <= images && run.len() <= pairs, "{images} {pairs}");
+            }
+            let mut all = runs.concat();
+            all.sort_unstable();
+            assert_eq!(all, proposed, "{images} {pairs}");
+        }
     }
 
     /// The GPU check row has pairs on both sides of the choice: with no matches in any pair, or the

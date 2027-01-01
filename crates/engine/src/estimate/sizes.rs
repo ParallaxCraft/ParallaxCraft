@@ -356,14 +356,21 @@ pub static STAGES: &[StageKinds] = &[
                 ..cpu("c02.global", |s, _| s.get(Fact::Features), 4.0e-2)
             },
             KindInfo { usual: never, ..cpu("c02.focal", |s, _| s.get(Fact::Pairs), 5.0) },
-            // Only when the pairs leave separate parts: 270 s of CPU on 415 photos (pxc-kzxj), or
-            // 2 s with the search on the GPU (pxc-ttlw).
+            // Only when the pairs leave separate or weakly linked parts: the proposals (as the pairs), their check,
+            // which takes 270 s of CPU on 415 photos (pxc-kzxj), or 2 s with the search on the
+            // GPU (pxc-ttlw), and the choice.
+            KindInfo {
+                need: Need::All,
+                usual: never,
+                ..cpu("c02.rescue.propose", |s, _| s.get(Fact::Photos).powi(2), 0.06)
+            },
             KindInfo {
                 need: Need::All,
                 usual: never,
                 gpu_ms: Some(4.8),
-                ..cpu("c02.rescue", |s, _| s.get(Fact::Photos), 650.0)
+                ..cpu("c02.rescue.check", |s, _| s.get(Fact::Photos), 650.0)
             },
+            KindInfo { usual: never, ..cpu("c02.rescue", |s, _| s.get(Fact::Photos), 0.1) },
             cpu("c02.pairs", |s, _| s.get(Fact::Photos).powi(2), 0.06),
             KindInfo {
                 tasks: |s| (s.get(Fact::Pairs) / 30.0).ceil(),

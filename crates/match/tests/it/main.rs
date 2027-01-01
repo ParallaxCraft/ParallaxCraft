@@ -1247,6 +1247,33 @@ fn pair_selection_finds_known_overlaps_at_scale() {
     assert!(got.contains(&pair(0, n - 1)), "the loop pair");
     assert!(got.contains(&pair(junction, n)), "the bridge to the side street");
 
+    // The rescue proposals of a block this size (pxc-6wtv): the odd and the even photos of the
+    // street as two parts, by the search the pass takes and by an index of each part. The checks
+    // of these proposals on a node with room for 8,000 images read an image for many pairs.
+    let globals: BTreeMap<ImageId, GlobalDescriptor> =
+        views.iter().take(n as usize).enumerate().map(|(i, g)| (id(i as u64), g.clone())).collect();
+    let halves: Vec<Vec<ImageId>> = [0, 1].map(|h| (h..n).step_by(2).map(id).collect()).to_vec();
+    let across: Vec<[ImageId; 2]> =
+        truth.iter().filter(|[a, b]| (a + b) % 2 == 1).map(|p| p.map(ImageId)).collect();
+    let index = Search::Hnsw(parallaxcraft_match::pairs::HNSW);
+    for searches in [rescue::searches(&halves), vec![index; 2]] {
+        let started = std::time::Instant::now();
+        let proposed = rescue::proposals(&halves, &globals, &[], rescue::DEFAULT_BUDGET, &searches);
+        let seconds = started.elapsed().as_secs_f64();
+        let hit = across.iter().filter(|p| proposed.binary_search(p).is_ok()).count();
+        let runs = rescue::check_runs(&proposed, 8_000, rescue::CHECK_PAIRS);
+        let reads: usize = runs.iter().map(|r| r.iter().flatten().collect::<BTreeSet<_>>().len()).sum();
+        eprintln!(
+            "rescue of two halves by {}: {} proposals, {hit} of {} overlapping pairs, in {seconds:.1} s; {} checks read {reads} images",
+            searches[0].key(),
+            proposed.len(),
+            across.len(),
+            runs.len()
+        );
+        assert!(hit as f64 >= 0.99 * across.len() as f64, "{hit} of {}", across.len());
+        assert!(reads < proposed.len() / 2, "{reads} images read for {} pairs", proposed.len());
+    }
+
     // Two passes: the second's light is a component of its own, as large as the place.
     let (places, step) = (2_400u64, 2u64);
     let mut passes: Vec<(u64, GlobalDescriptor)> =
@@ -1275,8 +1302,8 @@ fn pair_selection_finds_known_overlaps_at_scale() {
     assert_eq!(lists.len(), 2, "the passes stay apart: {} parts, the first {sizes:?}", lists.len());
     let descriptors: BTreeMap<ImageId, GlobalDescriptor> =
         described.iter().map(|d| (d.id, d.global.unwrap().clone())).collect();
-    let tried: BTreeSet<[ImageId; 2]> = list.pairs.iter().copied().collect();
-    let proposed = rescue::proposals(&lists, &descriptors, &tried, rescue::DEFAULT_BUDGET);
+    let searches = rescue::searches(&lists);
+    let proposed = rescue::proposals(&lists, &descriptors, &list.pairs, rescue::DEFAULT_BUDGET, &searches);
     let first = places;
     let between: BTreeSet<[ImageId; 2]> = (0..first)
         .flat_map(|a| (first..passes.len() as u64).map(move |b| [id(a), id(b)]))

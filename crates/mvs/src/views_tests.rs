@@ -364,3 +364,109 @@ fn conventions_survive_every_boundary_of_a_virtual_view() -> Result<(), String> 
     assert!(matches!(lens.project(&ray), Projection::InRaster(_)));
     Ok(())
 }
+
+/// The footprint summaries of a fisheye's views together count each pixel of its photo once, with
+/// the footprint of a photo pixel (pxc-irnb: they counted view pixels, up to 2.8 times the
+/// photo's). On the true maps, each view keeping what it owns, against the photo's own pixels.
+#[test]
+fn the_footprints_of_the_views_are_those_of_the_photo() -> Result<(), String> {
+    let room = room()?;
+    let (volume, level) = (&room.plan.volume, room.plan.size_level);
+    let views: Vec<_> = room.plan.views_of(image_id(0).image).map(|v| v.view).collect();
+    let camera = room.scene.cameras[0].physical();
+    let lens = level_model_camera(&camera, level).map_err(|e| e.to_string())?;
+    let (mut samples, mut medians) = (0u64, Vec::new());
+    for (k, est) in room.maps_of(0).into_iter().enumerate() {
+        let view = est.header.view;
+        let (w, h) = (view.width, view.height);
+        let keep: Vec<bool> = (0..est.valid.len())
+            .map(|i| {
+                let (u, v) = ((i % w as usize) as f64, (i / w as usize) as f64);
+                let x = view.pose.camera_to_scene(&view.point(u, v, f64::from(est.depth[i])));
+                est.valid[i] && owner_view(&views, &x).map(|o| o.0) == Some(k)
+            })
+            .collect();
+        let kept = crate::filter::kept_level(w, h, &est.depth, &est.normal, &keep, &vec![2; keep.len()]);
+        let (_, bins) = crate::filter::footprint_summary(volume, &kept, &view, &camera, level, &params());
+        samples += bins.iter().map(|b| b.samples).sum::<u64>();
+        medians.extend(bins.iter().map(|b| (b.median, b.samples)));
+    }
+    // The photo's pixels that see the room in the work volume, and the footprint of each from the
+    // surface points of the pixels beside it.
+    let pose = crate::view::physical_pose(&views[0]);
+    let surface = |x: f64, y: f64| -> Option<Vector3<f64>> {
+        let ray = lens.back_project(&nalgebra::Vector2::new(x, y)).ok()?.direction.into_inner();
+        let (k, _) = owner_view(&views, &pose.camera_to_scene(&ray))?;
+        let (u, v) = views[k].project(&(crate::view::from_physical(&views[k]) * ray))?;
+        let (z, _) = room.scene.surface(&views[k], u, v)?;
+        Some(views[k].pose.camera_to_scene(&views[k].point(u, v, z)))
+    };
+    let (w, h) = lens.size();
+    let mut truth = Vec::new();
+    for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (f64::from(x), f64::from(y)))) {
+        let (Some(a), Some(b), Some(c)) = (surface(x, y), surface(x + 0.1, y), surface(x, y + 0.1)) else {
+            continue;
+        };
+        truth.push((b - a).cross(&(c - a)).norm().sqrt() * 10.0);
+    }
+    let share = samples as f64 / truth.len() as f64;
+    assert!((share - 1.0).abs() < 0.05, "{samples} samples of {} photo pixels", truth.len());
+    truth.sort_by(f64::total_cmp);
+    medians.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let half = samples / 2;
+    let mut below = 0;
+    let median = medians.iter().find(|m| {
+        below += m.1;
+        below > half
+    });
+    let (median, true_median) = (median.map_or(0.0, |m| m.0), truth[truth.len() / 2]);
+    assert!((median / true_median - 1.0).abs() < 0.1, "footprint {median}, the photo's {true_median}");
+    Ok(())
+}
+
+/// The view a neighbour with virtual views is matched through holds the patches of the surfaces
+/// that its photo sees: its border takes no sample from them (pxc-irnb: on the room 7 % of the
+/// samples, in the pairs that face each other up to 80 %, were outside a view cut at 80°).
+#[test]
+fn a_wide_neighbour_is_read_through_a_view_that_holds_the_patches_it_sees() -> Result<(), String> {
+    use crate::view::{neighbour_pixel, neighbour_view, physical_pose};
+    let room = room()?;
+    let level = room.plan.size_level;
+    let (mut seen, mut lost) = (0u64, 0u64);
+    for (vp, est) in &room.truth {
+        for n in &vp.neighbours {
+            let first = room.plan.view_of(n.image).ok_or("no plan")?;
+            if is_photo_view(&first.view) {
+                continue;
+            }
+            let pose = physical_pose(&first.view);
+            let cam = level_model_camera(&first.camera, level).map_err(|e| e.to_string())?;
+            let view =
+                neighbour_view(&vp.view, vp.proposal, &room.plan.volume, &first.camera, pose, level, true)
+                    .map_err(|e| e.to_string())?;
+            let w = est.header.view.width as usize;
+            for i in (0..est.valid.len()).step_by(7).filter(|i| est.valid[*i]) {
+                let (x, y) = ((i % w) as f64, (i / w) as f64);
+                let normal = Vector3::from(parallaxcraft_artifact::depth::decode_normal(est.normal[i]));
+                let x0 = vp.view.ray(x, y) * f64::from(est.depth[i]);
+                // The corners of the patch on its plane.
+                for (dx, dy) in [(-2.0, -2.0), (2.0, -2.0), (-2.0, 2.0), (2.0, 2.0)] {
+                    let ray = vp.view.ray(x + dx, y + dy);
+                    let t = normal.dot(&x0) / normal.dot(&ray);
+                    let s = vp.view.pose.camera_to_scene(&(ray * t));
+                    let in_photo = matches!(cam.project(&pose.scene_to_camera(&s)), Projection::InRaster(_));
+                    if !(t.is_finite() && t > 0.0 && in_photo) {
+                        continue;
+                    }
+                    seen += 1;
+                    let held = neighbour_pixel(&view, &view.pose.scene_to_camera(&s))
+                        .is_some_and(|(a, b)| view.in_raster(a, b));
+                    lost += u64::from(!held);
+                }
+            }
+        }
+    }
+    assert!(seen > 50_000, "{seen} samples");
+    assert!(lost * 1000 < seen, "{lost} of {seen} samples outside the view");
+    Ok(())
+}

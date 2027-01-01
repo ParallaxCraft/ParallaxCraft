@@ -70,7 +70,37 @@ struct Cli {
     task: Task,
 }
 
-/// The arguments of `memory-report` (boxed: the parser of the command enum keeps a small frame).
+/// The arguments of `held-out` (boxed: the parser of the command enum keeps a small frame).
+#[derive(clap::Args)]
+struct HeldOutArgs {
+    /// The folder of the sets, outside the repository: a folder per set with its manifest.
+    #[arg(long, value_parser = absolute())]
+    sets: PathBuf,
+    /// The kept projects and the results by label (default: target/held-out).
+    #[arg(long, value_parser = absolute())]
+    out: Option<PathBuf>,
+    /// The name of this run's results.
+    #[arg(long)]
+    label: String,
+    /// Only these sets (repeat for more).
+    #[arg(long)]
+    only: Vec<String>,
+    /// The last step kind to run, for a trial of an earlier stage (default: orthomosaic).
+    #[arg(long, value_parser = ["orient", "depth", "dense_cloud", "mesh", "decimate"])]
+    last: Option<String>,
+    /// Run from the photos in a project of the label's own: for a change of the code with no new
+    /// stage version or setting, which the kept project would take for the stage before it.
+    #[arg(long)]
+    fresh: bool,
+    /// The `--gpu` setting of the runs (default: the product's, `auto`).
+    #[arg(long)]
+    gpu: Option<String>,
+    /// No run: the results that `--label` has, beside those of this earlier label.
+    #[arg(long)]
+    against: Option<String>,
+}
+
+/// The arguments of `memory-report` (boxed likewise).
 #[derive(clap::Args)]
 struct MemoryReportArgs {
     /// The PARALLAXCRAFT_DATA_DIR of the run (without `--run`).
@@ -305,6 +335,12 @@ enum Task {
         #[arg(long)]
         why: Option<String>,
     },
+    /// Runs C1 to C10 on the held-out photo sets, which no method value was chosen on, and prints
+    /// one table: photos placed, reprojection error, depth, cloud and surface against truth where
+    /// a set has it, coverage, seams, failures. The CLI of the run is `PARALLAXCRAFT_CLI`, else the
+    /// release build. Once, on a final rule: a value is never chosen here. Heavy (GPU): through
+    /// Swarm/jobs.py run --gpu, a set or two a job (`--only`).
+    HeldOut(Box<HeldOutArgs>),
     /// Downloads the open-access PDFs of docs/papers/papers.json into docs/papers/pdf/ (gitignored).
     Papers {
         /// Checks the manifest and the notes only; no network.
@@ -581,6 +617,25 @@ fn main() -> ExitCode {
                 }
             }
             ExitCode::SUCCESS
+        }
+        Task::HeldOut(args) => {
+            use parallaxcraft_eval::held_out;
+            let HeldOutArgs { sets, out, label, only, last, fresh, gpu, against } = *args;
+            let out = out.unwrap_or_else(|| repo.join("target").join("held-out"));
+            let table = match against {
+                Some(before) => held_out::table(&out, &[&before, &label]),
+                None => held_out::run(&held_out::Options { repo, sets, out, label, only, last, fresh, gpu }),
+            };
+            match table {
+                Ok(table) => {
+                    println!("{table}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("held-out: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Task::Accuracy { suite: Some(suite), out, run: _, only, gpu } => {
             let out = out.unwrap_or_else(|| accuracy::default_out(&repo).join(&suite));

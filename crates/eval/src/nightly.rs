@@ -105,7 +105,38 @@ pub fn run_graph_ended(
     options: &GraphOptions<'_>,
 ) -> Result<RunOutput, String> {
     let text = std::fs::read_to_string(repo.join(GRAPH_FILE)).map_err(|e| format!("{GRAPH_FILE}: {e}"))?;
-    let files = graph_files(&text, photos, options)?;
+    run_files(repo, &graph_files(&text, photos, options)?, work, options.gpu, "nightly")
+}
+
+/// [`run_graph_ended`] on the project that an earlier call left in `work`, when there is one: its
+/// results stand for the steps that did not change. `request` names this call's requests; a
+/// request of the same name with the same steps gives that request's result again.
+pub fn run_graph_kept(
+    repo: &Path,
+    photos: &Path,
+    work: &Path,
+    options: &GraphOptions<'_>,
+    request: &str,
+) -> Result<RunOutput, String> {
+    let text = std::fs::read_to_string(repo.join(GRAPH_FILE)).map_err(|e| format!("{GRAPH_FILE}: {e}"))?;
+    let mut files = graph_files(&text, photos, options)?;
+    if let Some(project) = files.first_mut().and_then(|f| f.get_mut("project")?.as_table_mut())
+        && project.get("path").and_then(toml::Value::as_str).is_some_and(|p| work.join(p).exists())
+    {
+        project.insert("mode".into(), "open".into());
+    }
+    run_files(repo, &files, work, options.gpu, request)
+}
+
+/// Runs the pipeline files one after another through the CLI, in `work` (made if missing), and
+/// gives the last one's result, or the first that ended without its own.
+fn run_files(
+    repo: &Path,
+    files: &[toml::Table],
+    work: &Path,
+    gpu: Option<&str>,
+    request: &str,
+) -> Result<RunOutput, String> {
     let cli = cli_program(repo)?;
     let (data, scratch) = (work.join("data"), work.join("scratch"));
     for folder in [work, &data, &scratch] {
@@ -122,9 +153,9 @@ pub fn run_graph_ended(
         let output = std::process::Command::new(&cli)
             .env("PARALLAXCRAFT_DATA_DIR", &data)
             .env("PARALLAXCRAFT_SCRATCH", &scratch)
-            .args(["--gpu", options.gpu.unwrap_or(GPU), "pipeline", "run"])
+            .args(["--gpu", gpu.unwrap_or(GPU), "pipeline", "run"])
             .arg(&file_path)
-            .args(["--request-id", &format!("nightly-{}", n + 1)])
+            .args(["--request-id", &format!("{request}-{}", n + 1)])
             .stderr(std::process::Stdio::inherit())
             .output()
             .map_err(|e| format!("{}: {e}", cli.display()))?;

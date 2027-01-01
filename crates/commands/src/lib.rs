@@ -636,8 +636,8 @@ pub enum Command {
     /// (the default): the union of order, position and similarity. With a selective mode: `pair_neighbours` (the
     /// window, or the k nearest; default 48) and `pair_budget` (the most proposals of one image;
     /// default 64); with `similarity` and `combined`: `pair_rescue` (when the pairs leave the images
-    /// in separate parts, the most pairs to other parts that one image proposes; default 64, 0
-    /// for none); with `order` and `combined`: `pair_loop` (`open`, the default, or `closed`);
+    /// in separate parts, or in parts joined by weak links alone, the most pairs to other parts that
+    /// one image proposes; default 64, 0 for none); with `order` and `combined`: `pair_loop` (`open`, the default, or `closed`);
     /// with `combined`: the shares of the budget in percent, `pair_share_order`,
     /// `pair_share_position` (together below 100; similarity has the rest) and
     /// `pair_share_outside_window` (of similarity's share, for images outside the order window).

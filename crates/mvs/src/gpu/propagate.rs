@@ -865,7 +865,7 @@ fn level_uniform(work: &Work<'_>, places: &[Vec<[u32; 4]>], first: &[u32], piece
                 }
                 let v = &nb.view;
                 u.f(&[v.fx, v.fy, v.skew, v.cx]);
-                u.f(&[v.cy, nb.scale, 0.0, 0.0]);
+                u.f(&[v.cy, nb.scale, if crate::view::is_wide(v) { 1.0 } else { 0.0 }, 0.0]);
                 let places = &places[j + 1];
                 u.u(&[places.len() as u32, first(j), 0, 0]);
                 for k in 0..MAX_MIPS {

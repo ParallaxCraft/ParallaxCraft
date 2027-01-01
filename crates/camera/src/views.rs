@@ -671,10 +671,36 @@ impl VirtualView {
 /// The tile number of a directed view ([`directed_view`]): it is not one of the fixed set.
 pub const DIRECTED_TILE: u16 = u16::MAX;
 
-/// A perspective view of `camera` looking along the mean of `directions` (rays in the physical
-/// camera frame), for reading a wide image as a matching neighbour: its extent is the box of the
-/// directions within [`MAX_VIEW_ANGLE`] of that axis, widened by `margin` (radians) on each side
-/// and cut at [`MAX_VIEW_ANGLE`]; its focal length follows the rule of the fixed views
+/// The steps of [`cone_axis`]: its axis is within about a degree of the smallest cone's.
+const CONE_STEPS: u32 = 100;
+
+/// The axis (unit) of a small circular cone around `directions` (rays in a camera's frame): the
+/// centre of the smallest ball around the unit directions, found by moving towards the farthest of
+/// them in shrinking steps (Badoiu and Clarkson, 2003), lies on that of the smallest cone. That
+/// holds within a half space; past it (a very wide lens) the camera's own axis can be nearer to
+/// all of them, so it and the mean are tried too, and the one whose farthest direction is nearest
+/// is taken. None for no direction.
+fn cone_axis(directions: &[Vector3<f64>]) -> Option<Vector3<f64>> {
+    let unit: Vec<Vector3<f64>> = directions.iter().filter_map(|d| d.try_normalize(0.0)).collect();
+    let mean = unit.iter().sum::<Vector3<f64>>() / unit.len().max(1) as f64;
+    let mut centre = mean;
+    for k in 1..=CONE_STEPS {
+        let far = unit
+            .iter()
+            .max_by(|a, b| (*a - centre).norm_squared().total_cmp(&(*b - centre).norm_squared()))?;
+        centre += (far - centre) / f64::from(k + 1);
+    }
+    let least = |axis: &Vector3<f64>| unit.iter().map(|d| d.dot(axis)).fold(f64::INFINITY, f64::min);
+    [centre, mean, Vector3::z()]
+        .iter()
+        .filter_map(|c| c.try_normalize(1e-6))
+        .max_by(|a, b| least(a).total_cmp(&least(b)))
+}
+
+/// A perspective view of `camera` looking along the axis of a small cone around `directions` (rays
+/// in the physical camera frame), for reading a wide image as a matching neighbour: its extent is
+/// the box of the directions within [`MAX_VIEW_ANGLE`] of that axis, widened by `margin` (radians)
+/// on each side and cut at [`MAX_VIEW_ANGLE`]; its focal length follows the rule of the fixed views
 /// (`FOCAL_SAFETY · max σ_max(∂g/∂q) ÷ scale` over a grid of the extent, or under a sampling
 /// bound its rule over the grid points that project into the raster), lowered only as far as
 /// `max_pixels` needs. The view frame has its z on the axis and its x in the plane of the
@@ -692,8 +718,7 @@ pub fn directed_view(
     if !(scale.is_finite() && scale > 0.0 && margin.is_finite() && margin >= 0.0) || max_pixels == 0 {
         return Err(ViewRefusal::Request("a scale, margin or budget out of range"));
     }
-    let sum: Vector3<f64> = directions.iter().filter_map(|d| d.try_normalize(0.0)).sum();
-    let Some(axis) = sum.try_normalize(1e-12) else { return Err(ViewRefusal::NoUsableRay) };
+    let Some(axis) = cone_axis(directions) else { return Err(ViewRefusal::NoUsableRay) };
     let rotation = axis_rotation(&axis);
     let cos_max = MAX_VIEW_ANGLE.cos();
     let mut lo = Vector2::repeat(f64::INFINITY);
@@ -754,6 +779,107 @@ pub fn directed_view(
         id: ViewId { image, face: ViewFace::of(&axis), tile: DIRECTED_TILE },
         rotation,
         camera: view_camera,
+    })
+}
+
+/// A stereographic view of a camera: point `p` of the view frame is at
+/// `c + f · (p.x, p.y) / stereographic_divisor(p)`. It holds directions far past the 90° of a
+/// perspective view, keeps angles, and its sampling grows only as `1 / cos²(θ/2)` with the angle
+/// θ from its axis (a perspective view's as `1 / cos² θ`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WideView {
+    /// The physical camera frame to the view frame.
+    pub rotation: Rotation3<f64>,
+    pub width: u32,
+    pub height: u32,
+    pub f: f64,
+    pub cx: f64,
+    pub cy: f64,
+}
+
+/// The largest angle from the axis of a [`WideView`].
+pub const WIDE_VIEW_ANGLE: f64 = 150.0 * std::f64::consts::PI / 180.0;
+
+/// What the x and y of a point are divided by in a stereographic view (its z in a perspective
+/// one): zero only opposite the axis.
+pub fn stereographic_divisor(p: &Vector3<f64>) -> f64 {
+    0.5 * (p.norm() + p.z)
+}
+
+/// The direction at the stereographic coordinates `(x, y)`; its [`stereographic_divisor`] is 1.
+pub fn stereographic_ray(x: f64, y: f64) -> Vector3<f64> {
+    Vector3::new(x, y, 1.0 - 0.25 * (x * x + y * y))
+}
+
+/// The stereographic view of `camera` around `directions` (rays in the physical camera frame), for
+/// reading a wide image as a matching neighbour: its axis is that of a small cone around them, its
+/// extent the box of those within [`WIDE_VIEW_ANGLE`] of the axis, each
+/// widened by `margin` (radians); its focal length follows the sampling bound of the fixed views
+/// over the extent, lowered only as far as `max_pixels` needs.
+pub fn wide_view(
+    camera: &Camera,
+    directions: &[Vector3<f64>],
+    margin: f64,
+    max_pixels: u64,
+    sampling_bound: f64,
+) -> Result<WideView, ViewRefusal> {
+    if !(margin.is_finite() && margin >= 0.0 && sampling_bound.is_finite() && sampling_bound >= 1.0)
+        || max_pixels == 0
+    {
+        return Err(ViewRefusal::Request("a margin, budget or sampling bound out of range"));
+    }
+    let Some(axis) = cone_axis(directions) else { return Err(ViewRefusal::NoUsableRay) };
+    let rotation = axis_rotation(&axis);
+    let cos_max = WIDE_VIEW_ANGLE.cos();
+    let mut lo = Vector2::repeat(f64::INFINITY);
+    let mut hi = Vector2::repeat(f64::NEG_INFINITY);
+    for d in directions {
+        let v = rotation * d;
+        if v.z > cos_max * v.norm() {
+            let q = v.xy() / stereographic_divisor(&v);
+            // An angle at q is this much longer in the view than at its axis.
+            let grow = Vector2::repeat(margin * (1.0 + 0.25 * q.norm_squared()));
+            lo = lo.inf(&(q - grow));
+            hi = hi.sup(&(q + grow));
+        }
+    }
+    if lo.x > hi.x {
+        return Err(ViewRefusal::NoUsableRay);
+    }
+    let back = rotation.inverse();
+    let n = VIEW_GRID_SAMPLES;
+    let (mut most, mut least) = (0.0f64, f64::INFINITY);
+    for i in 0..n {
+        for j in 0..n {
+            let t = |k: usize| k as f64 / (n - 1) as f64;
+            let q = Vector2::new(lo.x + (hi.x - lo.x) * t(i), lo.y + (hi.y - lo.y) * t(j));
+            let p = back * stereographic_ray(q.x, q.y);
+            if !matches!(camera.project(&p), Projection::InRaster(_)) {
+                continue;
+            }
+            let Some(d) = camera.project_with_derivatives(&p) else { continue };
+            let a = d.d_point * (back * Vector3::new(1.0, 0.0, -0.5 * q.x));
+            let b = d.d_point * (back * Vector3::new(0.0, 1.0, -0.5 * q.y));
+            let s = singular_values(&Matrix2::new(a.x, b.x, a.y, b.y)).0;
+            if s > 0.0 {
+                most = most.max(s);
+                least = least.min(s);
+            }
+        }
+    }
+    if most <= 0.0 {
+        return Err(ViewRefusal::NoUsableRay);
+    }
+    let size = hi - lo;
+    let f = (most * least).sqrt().max(most / sampling_bound);
+    let f = f.min((max_pixels as f64 / (size.x * size.y)).sqrt() * 0.999);
+    Ok(WideView {
+        rotation,
+        width: (size.x * f).ceil().max(1.0) as u32,
+        height: (size.y * f).ceil().max(1.0) as u32,
+        f,
+        cx: -0.5 - lo.x * f,
+        cy: -0.5 - lo.y * f,
     })
 }
 

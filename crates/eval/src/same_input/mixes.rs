@@ -120,6 +120,8 @@ pub(super) fn put_levels(
             &map.header.work_volume,
             &map.levels[0],
             &map.header.view,
+            &map.header.camera,
+            map.header.size_level,
             &params,
         );
         map.header.valid = valid;

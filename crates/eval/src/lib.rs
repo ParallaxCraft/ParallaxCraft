@@ -29,6 +29,7 @@
 //! - [`accuracy`]: `cargo xtask accuracy`: every manifest and every case, into records and a
 //!   report.
 //! - [`nightly`]: the tier 1 frame: `phone-28` through the current graph, then its checks.
+//! - [`held_out`]: `cargo xtask held-out`: C1 to C10 on photo sets that no value was chosen on.
 //! - [`surface`]: the dense and surface measure on a rendered scene (accuracy, completeness,
 //!   F-score at the manifest's distance), for a mesh and for a point cloud.
 //! - [`depth`]: the depth measure on a rendered scene: each map lifted and aligned, its
@@ -73,6 +74,7 @@ pub mod exports;
 pub mod fixture;
 pub mod frozen;
 pub mod height_bench;
+pub mod held_out;
 pub mod manifest;
 pub mod nightly;
 pub mod orientation;

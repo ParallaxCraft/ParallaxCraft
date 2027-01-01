@@ -15,9 +15,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use nalgebra::Vector3;
-use parallaxcraft_camera::Camera;
 use parallaxcraft_gpu::GpuError;
 use parallaxcraft_gpu::runner::KeptIdle;
+use parallaxcraft_texture::colour::PixelRays;
 use parallaxcraft_texture::gpu::GpuTaps;
 use parallaxcraft_texture::taps::{TapImage, TapVertex, Taps, undecided_word};
 use parallaxcraft_visibility::gpu::GpuRays;
@@ -167,7 +167,7 @@ impl Taps for HeldTaps<'_> {
     }
 
     /// Uploads only, which run no pass: without the device, as the index.
-    fn tables(&self, cameras: &[Camera]) -> Result<Vec<Option<usize>>, GpuError> {
+    fn tables(&self, cameras: &[&PixelRays]) -> Result<Vec<Option<usize>>, GpuError> {
         self.taps.tables(cameras)
     }
 

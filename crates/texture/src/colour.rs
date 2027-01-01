@@ -667,8 +667,10 @@ pub fn footprint_level(spacing: f64, dist: f64, f: f64, fine: u32, coarse: u32) 
 }
 
 /// The camera-frame directions of the texel rays of one camera ([`RAY_BLOCK`]² pixels a block,
-/// each block filled the first time one of its pixels is asked): `back_project` once a pixel.
-pub(crate) struct PixelRays {
+/// each block filled the first time one of its pixels is asked): `back_project` once a pixel. The
+/// device's table of the camera is made from it ([`crate::taps::RayTable`]).
+#[derive(Debug)]
+pub struct PixelRays {
     camera: Camera,
     width: u32,
     height: u32,
@@ -684,6 +686,11 @@ impl PixelRays {
         let blocks =
             (0..across as usize * height.div_ceil(RAY_BLOCK) as usize).map(|_| OnceLock::new()).collect();
         Self { camera, width, height, across, blocks }
+    }
+
+    /// The camera whose pixels' rays these are.
+    pub(crate) fn camera(&self) -> &Camera {
+        &self.camera
     }
 
     /// The direction of the ray of the pixel at whole-number raster coordinates (x, y), as
@@ -860,12 +867,14 @@ where
     drop(chains);
     let cos_max = params.max_facing_deg.to_radians().cos();
     let ordered = Ordered::new(vertices, cos_max);
+    let tables: Vec<Vec<PixelRays>> =
+        shared.into_iter().map(|c| c.cameras.into_iter().map(PixelRays::new).collect()).collect();
     // The tables on the device of the tap path (crate::taps), by shared camera and level: only
     // at the levels a vertex can take in an image of the camera (a table back-projects every
     // pixel of its level). A level without one reads its rays on the CPU, the same rays.
     let on_device: Vec<Vec<Option<usize>>> = match rays {
         Rays::Taps(t) => {
-            let mut needed: Vec<Vec<bool>> = shared.iter().map(|c| vec![false; c.cameras.len()]).collect();
+            let mut needed: Vec<Vec<bool>> = tables.iter().map(|t| vec![false; t.len()]).collect();
             let per_image: Vec<Option<(usize, Vec<bool>)>> = (0..n)
                 .into_par_iter()
                 .map(|i| {
@@ -880,10 +889,10 @@ where
                     }
                 }
             }
-            let flat: Vec<Camera> = shared
+            let flat: Vec<&PixelRays> = tables
                 .iter()
                 .zip(&needed)
-                .flat_map(|(c, need)| c.cameras.iter().zip(need).filter(|(_, n)| **n).map(|(c, _)| *c))
+                .flat_map(|(t, need)| t.iter().zip(need).filter(|(_, n)| **n).map(|(t, _)| t))
                 .collect();
             let mut on = t.tables(&flat).map_err(ColourError::Gpu)?.into_iter();
             needed
@@ -891,10 +900,8 @@ where
                 .map(|need| need.iter().map(|n| if *n { on.next().flatten() } else { None }).collect())
                 .collect()
         }
-        _ => shared.iter().map(|c| vec![None; c.cameras.len()]).collect(),
+        _ => tables.iter().map(|t| vec![None; t.len()]).collect(),
     };
-    let tables: Vec<Vec<PixelRays>> =
-        shared.into_iter().map(|c| c.cameras.into_iter().map(PixelRays::new).collect()).collect();
     let threads = rayon::current_num_threads().max(1);
     let ahead = AHEAD * threads;
     let sums = Mutex::new(Sums {

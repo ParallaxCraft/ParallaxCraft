@@ -149,8 +149,8 @@ pub use region::{
     RADIAL_DERIVATIVE_MARGIN, RADIUS_STEP, REGION_WORK_LIMIT, RING_SAMPLES, Region, RegionEnd,
 };
 pub use views::{
-    DIRECTED_TILE, ViewFace, ViewId, ViewRefusal, ViewRequest, VirtualView, VirtualViews, axis_rotation,
-    directed_view, virtual_views,
+    DIRECTED_TILE, ViewFace, ViewId, ViewRefusal, ViewRequest, VirtualView, VirtualViews, WideView,
+    axis_rotation, directed_view, stereographic_divisor, stereographic_ray, virtual_views, wide_view,
 };
 
 use nalgebra::{Matrix2x3, SMatrix, Unit, Vector2, Vector3};

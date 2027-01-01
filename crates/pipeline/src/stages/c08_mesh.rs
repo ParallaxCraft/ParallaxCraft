@@ -1089,14 +1089,16 @@ pub fn plan_surface(
                         .levels
                         .first()
                         .ok_or_else(|| wrong_input(format!("the map {map} has no level")))?;
-                    footprint_summary(&volume, level, &full.header.view, &dp)
+                    let head = &full.header;
+                    footprint_summary(&volume, level, &head.view, &head.camera, head.size_level, &dp)
                 }
             };
-            let held: Vec<[u32; 2]> = bins
-                .iter()
-                .filter(|b| b.samples > 0)
-                .map(|b| [b.bin, u32::try_from(b.samples).unwrap_or(u32::MAX)])
-                .collect();
+            // The summary of a virtual view counts places of its photo, the reach the map's own
+            // samples (each makes its cubes); a photo's one view has as many of both.
+            let places: u64 = bins.iter().map(|b| b.samples).sum();
+            let own = |samples: u64| (samples as f64 * (h.valid as f64 / places as f64)).round() as u32;
+            let held: Vec<[u32; 2]> =
+                bins.iter().filter(|b| b.samples > 0).map(|b| [b.bin, own(b.samples)]).collect();
             view_bins.push(bins);
             let Some(cov) = coverage(store, &map, &h, &dp)? else { continue };
             if octree {

@@ -930,7 +930,8 @@ fn match_end_to_end_on_synthetic_object() {
 /// only that every run ends and that the exact run passes the phone-28 condition. Both parts
 /// together run over the 15 minutes of a GPU job, so they are two jobs: by default the three runs
 /// and the truth tests (about 7 minutes), with `PXC_T_MATCH_0_POLICIES=exact_full/1` the exact run
-/// and the costs.
+/// and the costs. The CPU class (pxc-psbs) is a CPU job of about 2 minutes, `PXC_T_MATCH_0_GPU=off
+/// PXC_T_MATCH_0_POLICIES=exact_full/1,shortlist/1`: the exact search against the shortlist search.
 #[test]
 #[ignore = "tier 1: phone-28 on a real GPU (trial T-MATCH-0)"]
 fn t_match_0_on_phone_28() {
@@ -954,10 +955,9 @@ fn t_match_0_on_phone_28() {
     // `PXC_T_MATCH_0_POLICIES` (a comma list, the exact one first) splits the trial into GPU
     // jobs under the job limit: `exact_full/1` alone gives the exact run and the costs.
     let chosen = std::env::var("PXC_T_MATCH_0_POLICIES").ok();
-    let policies: Vec<&str> = ["exact_full/1", "subset_size/1", "subset_response/1"]
-        .into_iter()
-        .filter(|p| chosen.as_deref().is_none_or(|c| c.split(',').any(|x| x == *p)))
-        .collect();
+    let chosen = chosen.as_deref().unwrap_or("exact_full/1,subset_size/1,subset_response/1");
+    let policies: Vec<&str> = chosen.split(',').collect();
+    let gpu = std::env::var("PXC_T_MATCH_0_GPU").unwrap_or_else(|_| "auto".into());
     assert_eq!(policies.first(), Some(&"exact_full/1"), "the trial needs the exact run");
     // Per policy: verified pairs with their inliers, critical pairs, counts, c02 speed, C3 values.
     struct Outcome {
@@ -983,12 +983,10 @@ fn t_match_0_on_phone_28() {
         fs::write(&file, text).unwrap();
         let data = tempfile::tempdir().unwrap();
         let mut command = program(data.path());
-        if policy != policies[0] {
-            command.env(TRIAL_SEARCH_POLICY_ENV, policy);
-        }
+        command.env(TRIAL_SEARCH_POLICY_ENV, policy);
         let started = Instant::now();
         let out = command
-            .args(["--gpu", "auto", "pipeline", "run", file.to_str().unwrap(), "--request-id", name])
+            .args(["--gpu", &gpu, "pipeline", "run", file.to_str().unwrap(), "--request-id", name])
             .output()
             .unwrap();
         let seconds = started.elapsed().as_secs_f64();
@@ -1030,7 +1028,8 @@ fn t_match_0_on_phone_28() {
             let key = (p.a.0, p.b.0);
             if let Some(c) = p.candidates {
                 let c = Candidates::decode(&store.get(&c, &budget).unwrap(), &c, &budget).unwrap();
-                o.subset_pairs += usize::from(c.header.search != search::SEARCH);
+                o.subset_pairs +=
+                    usize::from(subset::kind_of(&c.header.search).unwrap() != subset::Kind::ExactFull);
             }
             if let Some(v) = p.verified {
                 let v = Verified::decode(&store.get(&v, &budget).unwrap(), &v, &budget).unwrap();
@@ -1045,7 +1044,7 @@ fn t_match_0_on_phone_28() {
         }
         let speed = &c02["speed"];
         o.line = format!(
-            "{policy}: {seconds:.1} s; c02 wall {} ms, cpu {} ms, gpu {} ms, ran on {}; {} subset pairs, {} fallbacks; \
+            "{policy}: {seconds:.1} s; c02 wall {} ms, cpu {} ms, gpu {} ms, ran on {}; {} pairs by another search, {} fallbacks; \
              verified pairs {}, matches {:?}, guided {}, tracks {:?}; c03 {} {:?}; phone-28 condition {state:?}; values {values:?}",
             speed["wall_ms"],
             speed["cpu_ms"],

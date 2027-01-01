@@ -160,16 +160,13 @@ fn another_batch_gives_the_same_item_bytes(gpu: Option<parallaxcraft_gpu::GpuSet
         let batches = |prefix: &str| state.tasks.keys().filter(|t| t.as_str().starts_with(prefix)).count();
         assert_eq!(["c02/features-", "c02/matches-", "c02/verify-"].map(batches), [1, 1, 1]);
         // The search policy is in the group's key and each pair's search in its item key (M1-16,
-        // sparse §5.4): production runs the full exact search with the default match rule
-        // (pxc-35qk), and the candidates record it.
+        // sparse §5.4): the policy by what the node offers (pxc-psbs: the shortlist search on
+        // the CPU alone, the full exact search with a GPU), the default match rule (pxc-35qk).
         for t in state.tasks.values().filter(|t| t.spec.id.as_str().starts_with("c02/matches-")) {
-            assert_eq!(t.spec.params.get("search_policy").map(String::as_str), Some("exact_full/1"));
-            assert!(
-                t.spec
-                    .item_specs
-                    .iter()
-                    .all(|i| i.params.get("search").is_some_and(|s| s == "exact_full+either_way"))
-            );
+            let search = if gpu.is_some() { "exact_full" } else { "shortlist" };
+            let (policy, item) = (format!("{search}/1"), format!("{search}+either_way"));
+            assert_eq!(t.spec.params.get("search_policy").map(String::as_str), Some(policy.as_str()));
+            assert!(t.spec.item_specs.iter().all(|i| i.params.get("search").is_some_and(|s| *s == item)));
             // Its GPU variant reserves what its search holds, from its sets (pxc-rvjp), not the
             // kernel's typical 256 MiB: these photos are too small for key points, so nothing.
             assert_eq!(t.spec.params.get("gpu_memory").map(String::as_str), Some("0"));
@@ -793,7 +790,8 @@ fn separate_parts_are_joined_by_the_rescue_pass() {
     let (ran, on) = run(&mut h, list, &params);
     let m = read_matches(h.engine().project().store(), &on).unwrap();
     let report = m.pairs.selection.as_ref().and_then(|s| s.rescue.as_ref()).unwrap();
-    assert!(ran.iter().any(|t| t == "rescue"), "{ran:?}");
+    let pass: Vec<&String> = ran.iter().filter(|t| t.starts_with("rescue")).collect();
+    assert_eq!(pass, ["rescue", "rescue-check-0", "rescue-propose"], "{ran:?}");
     assert_eq!((report.parts, components(&h, &on).as_str()), (2, "1"), "{report:?}");
     // The first pairs stay, and only the new ones are matched.
     let new = m.pairs.pairs.iter().filter(|p| !off.pairs.pairs.contains(p)).copied().collect::<Vec<_>>();

@@ -245,9 +245,12 @@ pub fn linear_window(image: &DecodedImage, level: u32, window: &Window) -> Resul
 }
 
 /// The pixels of each `(level, window)` of [`linear_window`], the same values, with the photo
-/// summed once (M5-07: the vertices of a colour range read one photo at several levels): the
-/// finest level asked is made over the whole image, and each coarser one is its 2 × 2 means, as
-/// every level is. With a level whose side is shorter than a block, each window on its own.
+/// summed once (M5-07: the vertices of a colour range read one photo at several levels): each row
+/// of the finest level asked is made once, and each coarser row is the 2 × 2 means of two rows of
+/// the level below, as every level is. Only the windows and two rows a level are held, never a
+/// raster of a level beside its window (pxc-e9hd: with a photo a thread those rasters were most of
+/// what the colour task held). With a level whose side is shorter than a block, each window on its
+/// own.
 pub fn linear_windows(image: &DecodedImage, windows: &[(u32, Window)]) -> Result<Vec<Vec<[f32; 3]>>, String> {
     let short = |l: u32| l >= 32 || (image.width >> l) == 0 || (image.height >> l) == 0;
     let (Some(fine), Some(top)) = (windows.iter().map(|w| w.0).min(), windows.iter().map(|w| w.0).max())
@@ -257,30 +260,136 @@ pub fn linear_windows(image: &DecodedImage, windows: &[(u32, Window)]) -> Result
     if windows.len() < 2 || short(top) {
         return windows.iter().map(|(l, w)| linear_window(image, *l, w)).collect();
     }
-    let (w, h) = level_size(image.width, image.height, fine);
-    let mut level = linear_window(image, fine, &Window::full(w, h))?;
-    let (mut cw, mut ch) = (w as usize, h as usize);
-    let mut out = vec![Vec::new(); windows.len()];
-    for l in fine..=top {
-        for (k, (wl, window)) in windows.iter().enumerate() {
-            if *wl != l {
-                continue;
-            }
-            if window.x1 as usize > cw
-                || window.y1 as usize > ch
-                || window.x0 >= window.x1
-                || window.y0 >= window.y1
-            {
-                return Err(format!("the window {window:?} is not within the level raster {cw} × {ch}"));
-            }
-            out[k] = cut(&level, cw, window);
-        }
-        if l < top {
-            level = halved((cw, ch), |x, y| level[y * cw + x]);
-            (cw, ch) = ((cw / 2).max(1), (ch / 2).max(1));
+    for (l, window) in windows {
+        let (w, h) = (image.width >> l, image.height >> l);
+        if window.x1 > w || window.y1 > h || window.x0 >= window.x1 || window.y0 >= window.y1 {
+            return Err(format!("the window {window:?} is not within the level raster {w} × {h}"));
         }
     }
+    let (w, h, bands) = (image.width as usize, image.height as usize, usize::from(image.bands));
+    let table: Vec<f32> = (0..256).map(|v| srgb_to_linear(f64::from(v) / 255.0) as f32).collect();
+    let whole;
+    let rows = match (&image.samples, <&[f32; 256]>::try_from(table.as_slice())) {
+        (Samples::U8(s), Ok(table)) if fine > 0 && bands > 0 && s.len() == w * h * bands => {
+            let sw = (w >> fine) << fine;
+            FineRows::Photo(Photo8 { s, table, width: w, bands, origin: (0, 0), sw })
+        }
+        _ => {
+            whole = linear_window(image, fine, &Window::full(image.width >> fine, image.height >> fine))?;
+            FineRows::Raster(&whole)
+        }
+    };
+    let pyramid = Pyramid { rows, fine, width: w };
+    // The rows that no row of a coarser level is made of: every row of the coarsest level, then the
+    // last row of each finer level of an odd height. In this order the rows of each level that they
+    // are made of ascend, so each takes its part of the windows in turn.
+    let mut roots: Vec<(u32, usize)> = (0..h >> top).map(|y| (top, y)).collect();
+    roots.extend((fine..top).rev().filter(|l| (h >> l) % 2 == 1).map(|l| (l, (h >> l) - 1)));
+    let mut out: Vec<Vec<[f32; 3]>> = windows.iter().map(|(_, w)| vec![[0f32; 3]; w.pixels()]).collect();
+    let mut rest: Vec<&mut [[f32; 3]]> = out.iter_mut().map(Vec::as_mut_slice).collect();
+    let mut jobs = Vec::with_capacity(roots.len());
+    for (level, y) in roots {
+        let mut parts = Vec::new();
+        for ((l, window), rest) in windows.iter().zip(&mut rest) {
+            if *l > level {
+                continue;
+            }
+            let (from, to) = (y << (level - l), (y + 1) << (level - l));
+            let (from, to) = (from.max(window.y0 as usize), to.min(window.y1 as usize));
+            if from < to {
+                let (part, after) = std::mem::take(rest).split_at_mut((to - from) * window.width() as usize);
+                *rest = after;
+                parts.push(Part {
+                    level: *l,
+                    x0: window.x0 as usize,
+                    width: window.width() as usize,
+                    from,
+                    part,
+                });
+            }
+        }
+        jobs.push((level, y, parts));
+    }
+    jobs.into_par_iter().for_each(|(level, y, mut parts)| {
+        let mut row = vec![[0f32; 3]; w >> level];
+        // Two rows of each level below the root's, from the finest.
+        let mut below: Vec<[Vec<[f32; 3]>; 2]> =
+            (fine..level).map(|l| [vec![[0f32; 3]; w >> l], vec![[0f32; 3]; w >> l]]).collect();
+        pyramid.row(level, y, &mut row, &mut below, &mut parts);
+    });
     Ok(out)
+}
+
+/// The rows of the finest level of [`linear_windows`]: from an 8-bit photo, or of its raster.
+enum FineRows<'a> {
+    Photo(Photo8<'a>),
+    Raster(&'a [[f32; 3]]),
+}
+
+/// The levels of a photo `width` pixels wide from level `fine` on, a row at a time.
+struct Pyramid<'a> {
+    rows: FineRows<'a>,
+    fine: u32,
+    width: usize,
+}
+
+/// The rows from `from` on of a window of level `level` that one job of [`linear_windows`] fills.
+struct Part<'a> {
+    level: u32,
+    x0: usize,
+    width: usize,
+    from: usize,
+    part: &'a mut [[f32; 3]],
+}
+
+impl Pyramid<'_> {
+    /// Row `y` of `level` into `out`, and into the windows' `parts` that hold it, with all the rows
+    /// it is made of; `below` has two rows of each level from the finest to the one below.
+    fn row(
+        &self,
+        level: u32,
+        y: usize,
+        out: &mut [[f32; 3]],
+        below: &mut [[Vec<[f32; 3]>; 2]],
+        parts: &mut [Part<'_>],
+    ) {
+        if let Some(([a, b], below)) = below.split_last_mut() {
+            self.row(level - 1, 2 * y, a, below, parts);
+            self.row(level - 1, 2 * y + 1, b, below, parts);
+            halve_rows(a, b, out);
+        } else {
+            match &self.rows {
+                FineRows::Photo(photo) => level_row(photo, level, y, out),
+                FineRows::Raster(rgb) => {
+                    let w = self.width >> self.fine;
+                    out.copy_from_slice(&rgb[y * w..(y + 1) * w]);
+                }
+            }
+        }
+        for p in parts.iter_mut().filter(|p| p.level == level && y >= p.from) {
+            if let Some(row) = p.part.chunks_exact_mut(p.width).nth(y - p.from) {
+                row.copy_from_slice(&out[p.x0..p.x0 + p.width]);
+            }
+        }
+    }
+}
+
+/// The mean of four pixels of a level, summed in this order ([`halved`]'s).
+fn mean4(px: [[f32; 3]; 4]) -> [f32; 3] {
+    let mut sum = [0f32; 3];
+    for s in px {
+        for c in 0..3 {
+            sum[c] += s[c];
+        }
+    }
+    sum.map(|v| v / 4.0)
+}
+
+/// The 2 × 2 means of two rows of a level: a row of the next one.
+fn halve_rows(a: &[[f32; 3]], b: &[[f32; 3]], out: &mut [[f32; 3]]) {
+    for ((o, a), b) in out.iter_mut().zip(a.as_chunks::<2>().0).zip(b.as_chunks::<2>().0) {
+        *o = mean4([a[0], a[1], b[0], b[1]]);
+    }
 }
 
 /// The 8-bit samples of a photo under a window: the photo's samples, the linear value of each
@@ -298,15 +407,6 @@ struct Photo8<'a> {
 /// its order (each whole: a window side at a level is a whole number of photo blocks).
 fn level_row(photo: &Photo8<'_>, k: u32, y: usize, out: &mut [[f32; 3]]) {
     let Photo8 { s, table, width: w, bands, origin, sw } = *photo;
-    let mean = |a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| -> [f32; 3] {
-        let mut sum = [0f32; 3];
-        for s in [a, b, c, d] {
-            for c in 0..3 {
-                sum[c] += s[c];
-            }
-        }
-        sum.map(|v| v / 4.0)
-    };
     if k == 1 {
         let row = |r: usize| {
             let start = ((origin.1 + 2 * y + r) * w + origin.0) * bands;
@@ -323,7 +423,7 @@ fn level_row(photo: &Photo8<'_>, k: u32, y: usize, out: &mut [[f32; 3]]) {
             }
         };
         for (x, o) in out.iter_mut().enumerate() {
-            *o = mean(px(r0, 2 * x), px(r0, 2 * x + 1), px(r1, 2 * x), px(r1, 2 * x + 1));
+            *o = mean4([px(r0, 2 * x), px(r0, 2 * x + 1), px(r1, 2 * x), px(r1, 2 * x + 1)]);
         }
         return;
     }
@@ -331,9 +431,7 @@ fn level_row(photo: &Photo8<'_>, k: u32, y: usize, out: &mut [[f32; 3]]) {
     let mut b = vec![[0f32; 3]; 2 * out.len()];
     level_row(photo, k - 1, 2 * y, &mut a);
     level_row(photo, k - 1, 2 * y + 1, &mut b);
-    for (x, o) in out.iter_mut().enumerate() {
-        *o = mean(a[2 * x], a[2 * x + 1], b[2 * x], b[2 * x + 1]);
-    }
+    halve_rows(&a, &b, out);
 }
 
 /// The pixels of `window` of a raster `width` pixels wide.
@@ -472,21 +570,25 @@ mod tests {
                     assert_eq!(bits(&part), bits(&cut(&whole, lw as usize, &win)), "{bands} {level} {win:?}");
                 }
             }
-            // Several levels at once, from a finest level above 0, each window as on its own.
-            let asked: Vec<(u32, Window)> = (1..4u32)
-                .flat_map(|l| {
-                    let (lw, lh) = level_size(w, h, l);
-                    [
-                        (l, Window { x0: lw / 3, y0: 0, x1: lw, y1: lh }),
-                        (l, Window { x0: 0, y0: lh / 2, x1: 1, y1: lh }),
-                    ]
-                })
-                .rev()
-                .collect();
-            let together = linear_windows(&image, &asked)?;
-            for ((l, win), got) in asked.iter().zip(&together) {
-                let bits = |v: &[[f32; 3]]| v.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
-                assert_eq!(bits(got), bits(&linear_window(&image, *l, win)?), "{bands} {l} {win:?}");
+            // Several levels at once, from level 0 and from one above it, with a level between that
+            // no window asks, each window as on its own.
+            for levels in [&[1u32, 2, 3][..], &[0, 1, 4], &[2, 4]] {
+                let asked: Vec<(u32, Window)> = levels
+                    .iter()
+                    .flat_map(|&l| {
+                        let (lw, lh) = level_size(w, h, l);
+                        [
+                            (l, Window { x0: lw / 3, y0: 0, x1: lw, y1: lh }),
+                            (l, Window { x0: 0, y0: lh / 2, x1: 1, y1: lh }),
+                        ]
+                    })
+                    .rev()
+                    .collect();
+                let together = linear_windows(&image, &asked)?;
+                for ((l, win), got) in asked.iter().zip(&together) {
+                    let bits = |v: &[[f32; 3]]| v.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(bits(got), bits(&linear_window(&image, *l, win)?), "{bands} {l} {win:?}");
+                }
             }
         }
         Ok(())

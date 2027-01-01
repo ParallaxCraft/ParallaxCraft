@@ -14,12 +14,23 @@ use parallaxcraft_types::ContentHash;
 use super::program;
 
 /// Seven photos of the corner walk, two groups of three with all their pairs joined by one
-/// listed pair (2-4), a critical bridge. With the strong-subset search every pair is first
-/// matched on the subset; the bridge is matched again with the full exact search, its new
-/// result is the link, and the report counts it. (With the full exact search no re-match is
-/// planned: the task lists of `crates/engine/tests/it/c02.rs` hold none.)
+/// listed pair (2-4), a critical bridge. With a search other than the full exact one every pair is
+/// first matched by it; the bridge is matched again with the full exact search, its new result is
+/// the link, and the report counts it. (With the full exact search no re-match is planned: the
+/// task lists of `crates/engine/tests/it/c02.rs` hold none.)
 #[test]
 fn rematch_replaces_subset_result() {
+    rematch_replaces_the_result_of(Some("subset_size/1"), subset::Kind::Subset(subset::Rank::Size));
+}
+
+/// The same with the default policy of a node without a GPU, the shortlist search (pxc-psbs): it
+/// reaches the kernel and the record of each pair, and the bridge gets the exact search.
+#[test]
+fn rematch_replaces_shortlist_result() {
+    rematch_replaces_the_result_of(None, subset::Kind::Shortlist);
+}
+
+fn rematch_replaces_the_result_of(policy: Option<&str>, first: subset::Kind) {
     let tmp = tempfile::tempdir().unwrap();
     let photos = tmp.path().join("photos");
     fs::create_dir(&photos).unwrap();
@@ -40,8 +51,11 @@ fn rematch_replaces_subset_result() {
     );
     fs::write(&file, text).unwrap();
     let data = tempfile::tempdir().unwrap();
-    let out = program(data.path())
-        .env(TRIAL_SEARCH_POLICY_ENV, "subset_size/1")
+    let mut command = program(data.path());
+    if let Some(policy) = policy {
+        command.env(TRIAL_SEARCH_POLICY_ENV, policy);
+    }
+    let out = command
         .args(["--gpu", "off", "pipeline", "run", file.to_str().unwrap(), "--request-id", "subset"])
         .output()
         .unwrap();
@@ -62,8 +76,8 @@ fn rematch_replaces_subset_result() {
     let budget = ReadBudget { bytes: 1 << 26 };
     let published: ContentHash = c02["published"].as_str().unwrap().parse().unwrap();
     let m = read_matches(store, &published).unwrap();
-    // Each verified pair: whether its link's search was the full exact one, and its evidence.
-    let links: Vec<(bool, Option<Critical>)> = m
+    // Each verified pair: the search of its link, and its evidence.
+    let links: Vec<(subset::Kind, Option<Critical>)> = m
         .tracks
         .header
         .pairs
@@ -72,21 +86,21 @@ fn rematch_replaces_subset_result() {
         .map(|p| {
             let c = p.candidates.unwrap();
             let c = Candidates::decode(&store.get(&c, &budget).unwrap(), &c, &budget).unwrap();
-            (subset::rank_of(&c.header.search).unwrap().is_none(), p.critical)
+            (subset::kind_of(&c.header.search).unwrap(), p.critical)
         })
         .collect();
     assert_eq!(links.len(), pairs.len(), "every listed pair verifies: {links:?}");
-    // The ordinary links keep their subset results; the bridge's link is the exact one.
+    // The ordinary links keep their first results; the bridge's link is the exact one.
     let (bridge, ordinary): (Vec<_>, Vec<_>) = links.into_iter().partition(|(_, c)| c.is_some());
-    assert_eq!(bridge, [(true, Some(Critical::Bridge))]);
-    assert!(ordinary.iter().all(|(full, _)| !full), "{ordinary:?}");
+    assert_eq!(bridge, [(subset::Kind::ExactFull, Some(Critical::Bridge))]);
+    assert!(ordinary.iter().all(|(kind, _)| *kind == first), "{ordinary:?}");
 }
 
 /// The rescue pass on real photos (M2-10, tier 1): phone-28 through the program, pair selection
-/// by similarity with a budget small enough that the first view graph leaves separate parts
+/// by similarity with a budget small enough that the first view graph leaves separate parts and weak links
 /// (`PXC_PAIR_BUDGET`, default 3, the neighbours too), matched and oriented with the rescue pass off and on. With it
 /// on rescue pairs between the parts verify and the orientation is at least as complete
-/// (2026-12-16, pxc-b958: 2 parts, 3 rescue pairs, 1 verified; 24 images oriented either way). Prints both runs'
+/// (2026-12-31, pxc-mkn6: 9 parts, 124 rescue pairs, 102 verified; 24 -> 28 images oriented). Prints both runs'
 /// counts: parts, rescue pairs, re-matched pairs, components, oriented images, times.
 #[test]
 #[ignore = "tier 1: phone-28 end to end"]
@@ -167,7 +181,7 @@ fn rescue_on_phone_28() {
             count(&oriented, "orient.oriented_images"),
         ));
     }
-    let [(parts_off, none, oriented_off), (_, [parts, joined], oriented_on)] = seen[..] else {
+    let [(parts_off, none, oriented_off), (parts_on, [parts, joined], oriented_on)] = seen[..] else {
         unreachable!()
     };
     assert_eq!(none, [0, 0]);
@@ -175,6 +189,8 @@ fn rescue_on_phone_28() {
     // A rescue link that is the only link between two parts is critical: it joins them as a
     // provisional link, which the orientation checks (sparse §5.4), so the components of the
     // accepted graph stay; the orientation must not lose an image.
-    assert!(parts > 1 && joined > 0, "the rescue pass ran on {parts} parts and verified {joined} pairs");
+    assert!(joined > 0, "the rescue pass ran on {parts} parts and verified {joined} pairs");
+    // The weak links split the separate parts further (pxc-mkn6), and no weak place is left.
+    assert!(parts > parts_off && parts_on == 1, "{parts_off} parts, {parts} looked at, {parts_on} left");
     assert!(oriented_on >= oriented_off, "oriented {oriented_off} -> {oriented_on}");
 }

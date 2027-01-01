@@ -14,7 +14,7 @@
 //! # The texel ray on the device
 //!
 //! The CPU's texel ray is `R·t` in `f64`, `R` the image's rotation (camera to scene) and `t` the
-//! direction of the pixel's ray in the camera frame ([`crate::colour::texel_direction`], the
+//! direction of the pixel's ray in the camera frame ([`crate::colour::PixelRays`], the
 //! table of the camera's pixels). The device holds `t` rounded to `f32` ([`RayTable`]) and the
 //! rows of `R` rounded to `f32`, and takes each component as a dot product: by the WGSL rules
 //! (rays.rs, the bounds) each component is within `4u·Σⱼ|Rₖⱼ||tⱼ| ≤ 4u‖t‖₁` of the CPU's (the
@@ -48,7 +48,7 @@ use parallaxcraft_visibility::rays::{FIRST_WORDS, Mirror, RayService, Segment};
 use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 use rayon::slice::ParallelSliceMut;
 
-use crate::colour::texel_direction;
+use crate::colour::{PixelRays, RAY_BLOCK};
 
 /// One rounding of an `f32` operation: 2⁻²³.
 const U: f32 = f32::EPSILON;
@@ -123,28 +123,29 @@ pub struct RayTable {
 pub const PIXEL_BYTES: usize = 16;
 
 impl RayTable {
-    /// The table of `camera`, each pixel back-projected once ([`texel_direction`]), the rows in
-    /// parallel.
-    pub fn of(camera: &Camera) -> Self {
-        let (width, height) = camera.size_of();
-        let (bytes, sum) = Self::rows(camera, 0..height);
+    /// The table of a camera's `pixels`, the rows in parallel.
+    pub fn of(pixels: &PixelRays) -> Self {
+        let (width, height) = pixels.camera().size_of();
+        let (bytes, sum) = Self::rows(pixels, 0..height);
         Self { width, height, bytes, sum }
     }
 
-    /// The bytes of rows `rows` of the table of `camera` and their largest `‖t‖₁`, the rows in
-    /// parallel.
-    pub fn rows(camera: &Camera, rows: std::ops::Range<u32>) -> (Vec<u8>, f32) {
-        let (width, _) = camera.size_of();
+    /// The bytes of rows `rows` of the table of a camera's `pixels` and their largest `‖t‖₁`, the
+    /// rows in parallel, those of a block together. The blocks it fills stay in `pixels` for the
+    /// texels that the CPU decides, so each pixel is back-projected once for both (pxc-e9hd).
+    pub fn rows(pixels: &PixelRays, rows: std::ops::Range<u32>) -> (Vec<u8>, f32) {
+        let (width, _) = pixels.camera().size_of();
         let mut bytes = vec![0u8; width as usize * rows.len() * PIXEL_BYTES];
         let row = (width as usize * PIXEL_BYTES).max(1);
         let sum = bytes
-            .par_chunks_mut(row)
+            .par_chunks_mut(row * RAY_BLOCK as usize)
             .enumerate()
             .map(|(k, out)| {
-                let y = f64::from(rows.start) + k as f64;
+                let first = f64::from(rows.start) + k as f64 * f64::from(RAY_BLOCK);
                 let mut sum = 0f32;
-                for (x, px) in out.as_chunks_mut::<PIXEL_BYTES>().0.iter_mut().enumerate() {
-                    let w = match texel_direction(camera, x as f64, y) {
+                for (at, px) in out.as_chunks_mut::<PIXEL_BYTES>().0.iter_mut().enumerate() {
+                    let (x, y) = (at % width as usize, at / width as usize);
+                    let w = match pixels.direction(x as f64, first + y as f64) {
                         Some(d) => {
                             let t = [d.x as f32, d.y as f32, d.z as f32];
                             sum = sum.max(t[0].abs() + t[1].abs() + t[2].abs());
@@ -227,9 +228,9 @@ pub trait Taps: Sync {
     /// The ray queries of the images whose camera has no table on the device, and of the CPU's
     /// confirmations.
     fn rays(&self) -> &dyn RayService;
-    /// The tables of `cameras` on the device, by number; None for a camera the device does not
-    /// take (its raster is beyond the device's texture side).
-    fn tables(&self, cameras: &[Camera]) -> Result<Vec<Option<usize>>, GpuError>;
+    /// The tables of `cameras` on the device, by number, made from their pixels' rays; None for a
+    /// camera the device does not take (its raster is beyond the device's texture side).
+    fn tables(&self, cameras: &[&PixelRays]) -> Result<Vec<Option<usize>>, GpuError>;
     /// The size of table `table`.
     fn table_size(&self, table: usize) -> (u32, u32);
     /// The most vertices of one batch.
@@ -427,7 +428,7 @@ impl Taps for MirrorTaps {
         &self.mirror
     }
 
-    fn tables(&self, cameras: &[Camera]) -> Result<Vec<Option<usize>>, GpuError> {
+    fn tables(&self, cameras: &[&PixelRays]) -> Result<Vec<Option<usize>>, GpuError> {
         let mut t = self.tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(cameras
             .iter()

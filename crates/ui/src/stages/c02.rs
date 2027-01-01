@@ -32,7 +32,7 @@ const COUNTS: &[(&str, &str)] = &[
     ("verified_pairs", "verified"),
     ("unresolved_pairs", "unresolved"),
     ("absent_pairs", "absent"),
-    ("rescue_parts", "separate parts looked at again"),
+    ("rescue_parts", "separate or weakly linked parts looked at again"),
     ("rescue_pairs", "pairs between them"),
     ("rescue_verified", "of them verified"),
     ("verified_matches", "verified matches"),

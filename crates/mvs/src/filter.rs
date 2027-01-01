@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use nalgebra::{UnitQuaternion, Vector3};
 use parallaxcraft_artifact::depth::{
     Absent, DepthEstimate, DepthLevel, DepthMap, DepthView, FootprintBin, MAX_NEIGHBOURS, MapOutcome,
-    Partition, STORED_LEVELS, VolumeBox, decode_normal, level_size,
+    Partition, PhysicalCamera, STORED_LEVELS, VolumeBox, decode_normal, level_size,
 };
 use rayon::prelude::*;
 
@@ -700,7 +700,8 @@ pub(crate) fn assemble(
         let (cw, ch) = level_size(view.width, view.height, l);
         levels.push(reduce(finer, &fview, &view.at_level(l, cw, ch), params));
     }
-    let footprints = footprint_summary(&plan.volume, &levels[0], &view, params);
+    let footprints =
+        footprint_summary(&plan.volume, &levels[0], &view, &view_plan.camera, plan.size_level, params);
     let outcome = if kept > 0 {
         MapOutcome::Depth
     } else {
@@ -816,12 +817,24 @@ fn reduce(finer: &DepthLevel, fview: &DepthView, cview: &DepthView, params: &Dep
 /// `volume`, the count and the median tangent-plane footprint of its samples. The one
 /// definition: a later stage that finds a summary missing, or made for another work volume,
 /// makes it again with this from the map's finest level.
+///
+/// The samples of a virtual view stand for the places of the photo (`camera` at `size_level`), not
+/// for the view's own pixels, which are finer or coarser ([`view_samples`]): a map keeps the
+/// samples its view owns, so the views of a photo count each place once.
 pub fn footprint_summary(
     volume: &VolumeBox,
     level: &DepthLevel,
     view: &DepthView,
+    camera: &PhysicalCamera,
+    size_level: u32,
     params: &DepthParams,
 ) -> (Partition, Vec<FootprintBin>) {
+    if !crate::view::is_photo_view(view)
+        && let Ok(lens) = crate::view::level_model_camera(camera, size_level)
+    {
+        let p = partition(volume, params.footprint_bins);
+        return (p, view_samples(volume, &p, level, view, &lens));
+    }
     let p = partition(volume, params.footprint_bins);
     let rotation = volume.rotation().unwrap_or_else(|_| UnitQuaternion::identity());
     let w = view.width as usize;
@@ -853,6 +866,58 @@ pub fn footprint_summary(
         })
         .collect();
     (p, summary)
+}
+
+/// The [`footprint_summary`] of a virtual view of the photo with `lens`: a sample counts as many
+/// photo pixels as its view pixel covers (the area of its image through the lens), and its
+/// footprint is that of one photo pixel on its tangent plane; the median is over photo pixels.
+fn view_samples(
+    volume: &VolumeBox,
+    p: &Partition,
+    level: &DepthLevel,
+    view: &DepthView,
+    lens: &parallaxcraft_camera::Camera,
+) -> Vec<FootprintBin> {
+    let rotation = volume.rotation().unwrap_or_else(|_| UnitQuaternion::identity());
+    let back = crate::view::from_physical(view).inverse().to_rotation_matrix();
+    let (right, down) = (back * Vector3::x() / view.fx, back * Vector3::y() / view.fy);
+    let w = view.width as usize;
+    // Each sample's bin, footprint and photo pixels in parallel, then the samples to their bins.
+    let samples: Vec<(u32, f32, f64)> = (0..level.valid.len())
+        .into_par_iter()
+        .filter(|i| level.valid[*i])
+        .filter_map(|i| {
+            let z = f64::from(level.depth[i]);
+            let d = view.ray((i % w) as f64, (i / w) as f64);
+            let j = lens.project_with_derivatives(&(back * d))?.d_point;
+            let (a, b) = (j * right, j * down);
+            let pixels = (a.x * b.y - a.y * b.x).abs();
+            // The view pixel on the tangent plane: its solid angle is 1 / (fx fy |d|³).
+            let cos = Vector3::from(decode_normal(level.normal[i])).dot(&d.normalize()).abs().max(1e-6);
+            let area = z * z / (view.fx * view.fy * d.norm() * cos);
+            let footprint = (area / pixels).sqrt();
+            let scene = view.pose.camera_to_scene(&(d * z));
+            (pixels > 0.0 && footprint.is_finite())
+                .then(|| (bin_of(volume, &rotation, p, &scene), pixels as f32, footprint))
+        })
+        .collect();
+    let mut bins: BTreeMap<u32, Vec<(f64, f32)>> = BTreeMap::new();
+    for (bin, pixels, footprint) in samples {
+        bins.entry(bin).or_default().push((footprint, pixels));
+    }
+    bins.into_par_iter()
+        .map(|(bin, mut f)| {
+            f.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            let total: f64 = f.iter().map(|s| f64::from(s.1)).sum();
+            let mut below = 0.0;
+            let median = f.iter().find(|s| {
+                below += f64::from(s.1);
+                2.0 * below > total
+            });
+            let median = median.or(f.last()).map_or(0.0, |s| s.0);
+            FootprintBin { bin, samples: (total.round() as u64).max(1), median }
+        })
+        .collect()
 }
 
 #[cfg(test)]

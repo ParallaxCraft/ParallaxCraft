@@ -241,8 +241,9 @@
 //! then the axis closest to its ray, then the lower view id): the filter's vote, the footprint,
 //! fusion and the colours read the owner only, so a neighbour image gives one cost and one vote
 //! however many views it has. Each view has its own neighbours (from the tie points it owns), and
-//! a neighbour with virtual views is read through one view directed at the reference view's
-//! footprint ([`view::neighbour_view`], sampled by the same bound). A view's map counts its depth
+//! a neighbour with virtual views is read through one view of its photo directed at the reference
+//! view's footprint ([`view::neighbour_view`]: stereographic for the propagation, so that it holds
+//! footprints of any width, perspective for the sweep). A view's map counts its depth
 //! in places of the physical grid (`places` of its header), and C6 extracts its points over those
 //! places (`parallaxcraft_fusion::cloud::owner_samples`).
 //!

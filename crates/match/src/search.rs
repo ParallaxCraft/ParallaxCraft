@@ -179,6 +179,14 @@ impl Rows {
         Self { rows, norms }
     }
 
+    /// The squared distance of descriptor `i` and descriptor `j` of `other`, exact.
+    #[inline(always)]
+    pub(crate) fn distance(&self, i: usize, other: &Rows, j: usize) -> Option<u32> {
+        let (a, b): (&[i16; DESCRIPTOR_LEN], &[i16; DESCRIPTOR_LEN]) =
+            (pulp::bytemuck::cast_ref(self.rows.get(i)?), pulp::bytemuck::cast_ref(other.rows.get(j)?));
+        Some((self.norms.get(i)? + other.norms.get(j)? - 2 * dot(a, b)) as u32)
+    }
+
     /// The rows are those of a set of this many descriptors.
     fn fits(&self, set: &FeatureSet) -> bool {
         self.rows.len() == set.descriptors.len()
@@ -357,7 +365,7 @@ pub(crate) fn distance(a: &[u8; DESCRIPTOR_LEN], b: &[u8; DESCRIPTOR_LEN]) -> u3
 }
 
 /// One empty top two per location of the set.
-fn empty_tops(f: &FeatureSet) -> Vec<Top2> {
+pub(crate) fn empty_tops(f: &FeatureSet) -> Vec<Top2> {
     vec![Top2 { best: NONE, second: NONE }; f.header.locations as usize]
 }
 

@@ -5,9 +5,10 @@
 //! **The policy.** The plan task fixes the search of each pair before dispatch by a versioned
 //! selection policy ([`Policy`]); the policy is a parameter of the match task's key and the
 //! search of each pair a parameter of its item's key, and the candidates record the search that
-//! gave them (`CandidateHeader::search`). A worker never changes it. In the first version
-//! production runs use [`Policy::ExactFull`] only: every pair the full exact search
-//! ([`crate::search`]). The strong-subset policies are an internal trial until M2-10.
+//! gave them (`CandidateHeader::search`). A worker never changes it. Production runs use
+//! [`Policy::production`]: the full exact search ([`crate::search`]) on a node that offers a GPU,
+//! the shortlist search ([`crate::shortlist`]) on one that has the CPU alone (trial T-MATCH-0,
+//! pxc-psbs). The strong-subset policies are an internal trial.
 //!
 //! **The strong subset.** The exact top-two search over a strong subset of each image's
 //! locations ([`subset_size`]: the larger of 2,000 and 10 % of the image's feature limit),
@@ -24,6 +25,7 @@
 use parallaxcraft_artifact::matches::{CandidateMatch, FeatureHeader, FeatureSet};
 
 use crate::search::{self, SEARCH, Tiles};
+use crate::shortlist;
 
 /// The version of the selection rules of [`Policy`].
 pub const POLICY_VERSION: u32 = 1;
@@ -46,17 +48,28 @@ pub enum Rank {
 /// The selection policy of a match task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy {
-    /// Every pair the full exact search: production (first version).
+    /// Every pair the full exact search: production on a node with a GPU.
     ExactFull,
+    /// The shortlist search, whose matches have their exact best two: production on the CPU alone.
+    Shortlist,
     /// The strong subset by `Rank`, then guided matching (internal trial T-MATCH-0).
     Subset(Rank),
 }
 
 impl Policy {
+    const ALL: [Policy; 4] =
+        [Policy::ExactFull, Policy::Shortlist, Policy::Subset(Rank::Size), Policy::Subset(Rank::Response)];
+
+    /// The default policy of a node by its device class (sparse §5.4, T-MATCH-0).
+    pub fn production(gpu: bool) -> Self {
+        if gpu { Policy::ExactFull } else { Policy::Shortlist }
+    }
+
     /// The policy as a key parameter: its name and [`POLICY_VERSION`].
     pub fn text(self) -> String {
         let name = match self {
             Policy::ExactFull => "exact_full",
+            Policy::Shortlist => "shortlist",
             Policy::Subset(Rank::Size) => "subset_size",
             Policy::Subset(Rank::Response) => "subset_response",
         };
@@ -65,16 +78,17 @@ impl Policy {
 
     /// [`Policy::text`] read back; an error for a policy of another version or name.
     pub fn parse(text: &str) -> Result<Self, String> {
-        [Policy::ExactFull, Policy::Subset(Rank::Size), Policy::Subset(Rank::Response)]
+        Self::ALL
             .into_iter()
             .find(|p| p.text() == text)
             .ok_or_else(|| format!("the search policy {text:?} is not known to this version"))
     }
 
-    /// The search of a pair: the full exact search, except the strong subset of a subset
-    /// policy for a pair whose two images have a usable start (`starts`).
+    /// The search of a pair: that of the policy for a pair whose two images have a usable start
+    /// (`starts`), else the full exact search.
     pub fn search_of(self, starts: bool) -> &'static str {
         match self {
+            Policy::Shortlist if starts => shortlist::SEARCH,
             Policy::Subset(Rank::Size) if starts => SEARCH_SIZE,
             Policy::Subset(Rank::Response) if starts => SEARCH_RESPONSE,
             _ => SEARCH,
@@ -82,13 +96,24 @@ impl Policy {
     }
 }
 
-/// The rank of a pair search's subset: `None` for the full exact search, an error for a search
-/// this version does not know.
-pub fn rank_of(search: &str) -> Result<Option<Rank>, String> {
+/// How a pair was searched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// The full exact search.
+    ExactFull,
+    /// The shortlist search ([`crate::shortlist`]).
+    Shortlist,
+    /// The exact search over the strong subsets by `Rank`.
+    Subset(Rank),
+}
+
+/// The kind of a pair's search; an error for a search this version does not know.
+pub fn kind_of(search: &str) -> Result<Kind, String> {
     match split_rule(search)?.0 {
-        s if s == SEARCH => Ok(None),
-        SEARCH_SIZE => Ok(Some(Rank::Size)),
-        SEARCH_RESPONSE => Ok(Some(Rank::Response)),
+        s if s == SEARCH => Ok(Kind::ExactFull),
+        s if s == shortlist::SEARCH => Ok(Kind::Shortlist),
+        SEARCH_SIZE => Ok(Kind::Subset(Rank::Size)),
+        SEARCH_RESPONSE => Ok(Kind::Subset(Rank::Response)),
         other => Err(format!("the search {other:?} is not known to this version")),
     }
 }
@@ -304,18 +329,19 @@ mod tests {
     /// exact search under every policy, and a search of another version is refused.
     #[test]
     fn the_policy_names_the_search_of_each_pair() {
-        for p in [Policy::ExactFull, Policy::Subset(Rank::Size), Policy::Subset(Rank::Response)] {
+        for p in Policy::ALL {
             assert_eq!(Policy::parse(&p.text()), Ok(p));
             assert_eq!(p.search_of(false), SEARCH);
             assert_eq!(
-                rank_of(p.search_of(true)),
+                kind_of(p.search_of(true)),
                 Ok(match p {
-                    Policy::ExactFull => None,
-                    Policy::Subset(r) => Some(r),
+                    Policy::ExactFull => Kind::ExactFull,
+                    Policy::Shortlist => Kind::Shortlist,
+                    Policy::Subset(r) => Kind::Subset(r),
                 })
             );
         }
-        assert!(Policy::parse("exact_full/0").is_err() && rank_of("hnsw").is_err());
+        assert!(Policy::parse("exact_full/0").is_err() && kind_of("hnsw").is_err());
         assert_eq!(subset_size(12_192), 2_000);
         assert_eq!(subset_size(40_000), 4_000);
     }

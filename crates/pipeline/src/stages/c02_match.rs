@@ -18,8 +18,10 @@
 //! The batches publish their item outputs packed in their item manifest (plans/fv/platform.md
 //! §3.4 "Pack files"): one publication a task, not one an item (pxc-q6v8). Each output keeps its
 //! own name, and the store reads it from its range in the manifest.
-//! | `c02.rescue` | 3, by similarity only, when the verified pairs leave separate parts | one task; then the new pairs as in round 2 | required | the pair list, the global descriptors and the feature set of each image (`features`); the parts; the budget | `c02.pairs`: the list with the rescue pairs |
-//! | `c02.match.group`, `c02.verify` of the exact re-match (M2-10) | 3, after the rescue pass, with a search policy other than the full exact search | groups `rematch-*` and verifications `rematchverify-*` as in round 2, of the critical links (classified from the heads of the verified pairs, and those the graph before the rescue pairs held) whose first result came from a subset search | skippable: the first result stays, the link stays provisional, and the report lists it (`critical_link_not_checked`) | as in round 2, the search the full exact one, the starts those of the first verification | the new result replaces the first in the view graph; both stay in the cache |
+//! | `c02.rescue.propose` | 3, by similarity only, when the verified pairs leave separate parts, or parts that weak links alone join | one task | required | the pair list and the global descriptors; the feature set of each image (`features`); the parts; the budget; the search (`index`) where a part has an approximate one | `c02.rescue.proposed`: the pairs to check |
+//! | `c02.rescue.check` | 3, after the proposals | runs of proposals, cut so that the node's memory holds the strong locations of their images ([`RescueRoom`]), of at most [`rescue::CHECK_PAIRS`] pairs; GPU variant first | required | the feature sets of its images; its pairs | `c02.rescue.checked`: the pairs with enough matches |
+//! | `c02.rescue` | 3, after the checks | one task; then the new pairs as in round 2 | required | the pair list, the proposals and every check; the budget | `c02.pairs`: the list with the rescue pairs |
+//! | `c02.match.group`, `c02.verify` of the exact re-match (M2-10) | 3, after the rescue pass, with a search policy other than the full exact search | groups `rematch-*` and verifications `rematchverify-*` as in round 2, of the critical links (classified from the heads of the verified pairs, and those the graph before the rescue pairs held) whose first result came from another search | skippable: the first result stays, the link stays provisional, and the report lists it (`critical_link_not_checked`) | as in round 2, the search the full exact one, the starts those of the first verification | the new result replaces the first in the view graph; both stay in the cache |
 //! | `c02.sort` | 3 | slices of the pair list, by the inliers of their verified pairs ([`runs`]) | required | the verified pairs of its slice; the slice | `c02.run`: the slice's pair records and its inlier matches sorted in the quality order |
 //! | `c02.tracks` | 3 | one task, one join of the runs merged (plans/fv/sparse.md §5.4 "Out-of-core tracks") | required | every feature set and run | `c02.tracks`, with the view graph |
 //! | `c02.select` | 3 | one task | required | the tracks; the tie-point limit | `c02.selection` |
@@ -96,7 +98,9 @@ use parallaxcraft_gpu::{
 use parallaxcraft_image::DecodedImage;
 use parallaxcraft_match::global::{self, GlobalDescriptor};
 use parallaxcraft_match::search::Rows;
-use parallaxcraft_match::{focal, graph, pairs, rescue, search, search_gpu, select, subset, tracks, verify};
+use parallaxcraft_match::{
+    focal, graph, pairs, rescue, search, search_gpu, select, shortlist, subset, tracks, verify,
+};
 use parallaxcraft_store::{ArtifactStore, READ_BUDGET as BUDGET, TempScope};
 use parallaxcraft_types::canonical::to_canonical_json;
 use parallaxcraft_types::sensor::{CameraModelKind, StartSource};
@@ -656,6 +660,10 @@ struct GlobalTask;
 #[derive(Debug)]
 struct FocalTask;
 #[derive(Debug)]
+struct RescueProposeTask;
+#[derive(Debug)]
+struct RescueCheckTask;
+#[derive(Debug)]
 struct RescueTask;
 
 static FEATURES: FeaturesTask = FeaturesTask;
@@ -666,9 +674,23 @@ static TRACKS: TracksTask = TracksTask;
 static SELECT: SelectTask = SelectTask;
 static GLOBAL: GlobalTask = GlobalTask;
 static FOCAL: FocalTask = FocalTask;
+static RESCUE_PROPOSE: RescueProposeTask = RescueProposeTask;
+static RESCUE_CHECK: RescueCheckTask = RescueCheckTask;
 static RESCUE: RescueTask = RescueTask;
-static KINDS: [&dyn TaskKind; 10] =
-    [&FEATURES, &PAIRS, &MATCH_GROUP, &VERIFY, &runs::SORT, &TRACKS, &SELECT, &GLOBAL, &FOCAL, &RESCUE];
+static KINDS: [&dyn TaskKind; 12] = [
+    &FEATURES,
+    &PAIRS,
+    &MATCH_GROUP,
+    &VERIFY,
+    &runs::SORT,
+    &TRACKS,
+    &SELECT,
+    &GLOBAL,
+    &FOCAL,
+    &RESCUE_PROPOSE,
+    &RESCUE_CHECK,
+    &RESCUE,
+];
 
 /// The parameter of a global descriptor task: the method with its codebook
 /// ([`global::Codebook::method`]), so that another codebook is another key.
@@ -711,14 +733,17 @@ const MATCH_BYTES: u64 = 28;
 
 /// The memory of a match group of feature sets with `sets` key points, whose `pairs` name them
 /// by place: each set's file, the decoded set and its strong subset; each pair's matches,
-/// decoded and encoded; the lists that the GPU search holds on the host.
-fn match_group_memory(sets: &[u64], pairs: &[(u32, u32)]) -> u64 {
+/// decoded and encoded; the lists that the GPU search holds on the host. With `hashed` (some pair
+/// takes the shortlist search), the hash tables of each set, at two key lengths at most in all
+/// but odd groups: a length holds for a doubling of the key points.
+fn match_group_memory(sets: &[u64], pairs: &[(u32, u32)], hashed: bool) -> u64 {
     let of = |k: u32| sets.get(k as usize).copied().unwrap_or(0);
     let read = sets.iter().sum::<u64>() * 3 * SET_KEYPOINT_BYTES;
     let matches: u64 = pairs.iter().map(|&(a, b)| of(a).max(of(b)) * 2 * MATCH_BYTES).sum();
     let lists: u64 =
         pairs.iter().map(|&(a, b)| search_gpu::list_bytes_of(of(a) as usize, of(b) as usize)).sum();
-    MATCH_TASK_BASE + read + matches + lists.min(search_gpu::HOST_LIST_BYTES)
+    let hashes = if hashed { sets.iter().sum::<u64>() * 2 * shortlist::KEYPOINT_BYTES } else { 0 };
+    MATCH_TASK_BASE + read + matches + lists.min(search_gpu::HOST_LIST_BYTES) + hashes
 }
 
 /// The working data of the verification of one pair, per key point of its larger set: the
@@ -1283,15 +1308,7 @@ impl TaskKind for PairsTask {
         used.sort_by_key(|i| i.id);
         let pairing = match input.params.get("pairs") {
             None => Pairing::of(&input.params, PAIR_MODE_PARAM).map_err(bad_task)?,
-            Some(text) => Pairing::List(
-                text.split_whitespace()
-                    .map(|p| {
-                        let (a, b) = p.split_once('-')?;
-                        Some([a.parse().ok()?, b.parse().ok()?])
-                    })
-                    .collect::<Option<Vec<[ImageId; 2]>>>()
-                    .ok_or_else(|| bad_task("pairs is not a list of image id pairs"))?,
-            ),
+            Some(text) => Pairing::List(pairs_of_text(text)?),
         };
         let globals = read_globals(env.store(), input, global_names)?;
         let mut list = pairing.select(&used, &globals.iter().map(|(i, (_, d))| (*i, d.clone())).collect());
@@ -1301,6 +1318,16 @@ impl TaskKind for PairsTask {
         }
         put(env, list.encode())
     }
+}
+
+/// The image pairs `a-b` of a parameter, split by spaces.
+fn pairs_of_text(text: &str) -> Result<Vec<[ImageId; 2]>, TaskFailure> {
+    let pair = |p: &str| {
+        let (a, b) = p.split_once('-')?;
+        Some([a.parse().ok()?, b.parse().ok()?])
+    };
+    let pairs: Option<Vec<[ImageId; 2]>> = text.split_whitespace().map(pair).collect();
+    pairs.ok_or_else(|| bad_task("pairs is not a list of image id pairs"))
 }
 
 /// The images with their feature sets of the parameter [`FEATURES_PARAM`].
@@ -1347,19 +1374,189 @@ fn read_globals(
     Ok(out)
 }
 
-/// The rescue task's parameter of the separate parts: the image ids of a part split by commas, the
-/// parts by spaces.
+/// The proposing task's parameter of the parts: the image ids of a part split by commas,
+/// the parts by spaces.
 const PARTS_PARAM: &str = "parts";
-/// The memory of the rescue task for each image: its strong locations (up to four key points of
-/// 156 bytes each) and its global descriptor.
-const RESCUE_IMAGE_BYTES: u64 = 4 * 156 * rescue::SUBSET + (32 << 10);
-/// The memory of the rescue task for each pair of the list it reads whole: the list's text and its
-/// pairs decoded, the set of the pairs tried, and the list it writes (text and pairs).
+/// The memory of the rescue tasks for each pair of a list they read or write whole: its text, the
+/// pairs decoded, and the pairs tried by image.
 const RESCUE_PAIR_BYTES: u64 = 128;
 
-/// The memory of the rescue task of `images` images whose pair list holds `pairs` pairs.
-fn rescue_memory(images: u64, pairs: u64) -> u64 {
-    Resources::TASK_PARALLEL.memory + images * RESCUE_IMAGE_BYTES + pairs * RESCUE_PAIR_BYTES
+/// The memory of the proposing task of `images` images whose global descriptors have `components`
+/// components, with `pairs` pairs tried and proposed: as the pair selection of as many images, and
+/// the lists.
+fn rescue_propose_memory(images: u64, components: u64, pairs: u64) -> u64 {
+    pairs_memory(images, components, 0) + pairs * RESCUE_PAIR_BYTES
+}
+
+/// The memory of the cheap check of the rescue pass on a node: a task holds the strong locations of
+/// the images its pairs name, whatever the size of the block, so the planner cuts its pairs by
+/// [`RescueRoom::images`].
+#[derive(Clone, Copy, Debug)]
+struct RescueRoom {
+    /// The strong locations of one image, at two key points each: a location has up to four, one for
+    /// each orientation, but 1.1 on average (2,300 key points an image on gopro-415, pxc-ttlw).
+    image: u64,
+    /// What a task holds whatever its images: first the sets being read, one a thread, each with
+    /// its file; when they are gone, the lists of the GPU search on the host.
+    fixed: u64,
+}
+
+impl RescueRoom {
+    /// For feature sets of at most `keypoints` key points, read on `threads` threads.
+    fn new(keypoints: u64, threads: u32) -> Self {
+        let read = u64::from(threads) * keypoints * 3 * SET_KEYPOINT_BYTES;
+        Self {
+            image: keypoints.min(2 * rescue::SUBSET) * SET_KEYPOINT_BYTES,
+            fixed: MATCH_TASK_BASE + read.max(search_gpu::HOST_LIST_BYTES),
+        }
+    }
+
+    /// The memory of a check of `pairs` pairs of `images` images.
+    fn memory(&self, images: usize, pairs: usize) -> u64 {
+        self.fixed + images as u64 * self.image + pairs as u64 * RESCUE_PAIR_BYTES
+    }
+
+    /// The most images of a check that `room` holds, with all the pairs a check may have.
+    fn images(&self, room: Room) -> usize {
+        let left = room.less(self.memory(0, rescue::CHECK_PAIRS)).memory;
+        usize::try_from(left / self.image.max(1)).unwrap_or(usize::MAX)
+    }
+}
+
+/// The artifact kind of [`Proposed`].
+const PROPOSED_KIND: &str = "c02.rescue.proposed";
+/// The artifact kind of [`Checked`].
+const CHECKED_KIND: &str = "c02.rescue.checked";
+
+/// The pairs between the parts to check.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Proposed {
+    /// The number of parts.
+    parts: u32,
+    /// Canonical pairs, ascending.
+    pairs: Vec<[ImageId; 2]>,
+}
+
+/// The pairs of one cheap check that reach the fewest matches, with their matches.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checked {
+    passed: Vec<([ImageId; 2], u32)>,
+}
+
+/// The most proposals of one image: the parameter [`PAIR_RESCUE`].
+fn rescue_budget(input: &TaskInput) -> Result<u32, TaskFailure> {
+    param(input, PAIR_RESCUE)?.parse().map_err(|_| bad_task(format!("{PAIR_RESCUE} is not a whole number")))
+}
+
+impl TaskKind for RescueProposeTask {
+    fn info(&self) -> KindInfo {
+        KindInfo {
+            id: "c02.rescue.propose",
+            version: rescue::KERNEL_VERSION,
+            required: true,
+            input_errors: &["wrong_input"],
+            variants: 1,
+        }
+    }
+
+    /// Every CPU slot: nothing else of the stage runs beside it.
+    fn resources(&self, _items: &[String], _params: &BTreeMap<String, String>) -> Vec<Resources> {
+        vec![Resources::TASK_PARALLEL]
+    }
+
+    /// The global descriptors and the lists of pairs ([`rescue_propose_memory`]).
+    fn memory(&self, _items: &[String], params: &BTreeMap<String, String>) -> Option<u64> {
+        runs::declared_memory(params)
+    }
+
+    /// The first step of the rescue pass (sparse §5.3 "Rescue pass", `parallaxcraft_match::rescue`):
+    /// the pairs between the parts to check, by similarity.
+    fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
+        let (list, globals) =
+            input.inputs.split_first().ok_or_else(|| bad_task("inputs: the pair list first"))?;
+        let list = read_pairs(env.store(), list)?;
+        let parts = param(input, PARTS_PARAM)?
+            .split_whitespace()
+            .map(|p| p.split(',').map(|i| i.parse().ok()).collect::<Option<Vec<ImageId>>>())
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bad_task(format!("{PARTS_PARAM} is not lists of image ids")))?;
+        let descriptors: BTreeMap<ImageId, GlobalDescriptor> =
+            read_globals(env.store(), input, globals)?.into_iter().map(|(i, (_, d))| (i, d)).collect();
+        env.check_cancel()?;
+        let searches = rescue::searches(&parts);
+        let pairs = rescue::proposals(&parts, &descriptors, &list.pairs, rescue_budget(input)?, &searches);
+        let parts = u32::try_from(parts.len()).map_err(|_| bad_task("more parts than image ids"))?;
+        put_json(env.store(), env.scope(), PROPOSED_KIND, &Proposed { parts, pairs }, &Names::NONE)
+    }
+}
+
+impl TaskKind for RescueCheckTask {
+    fn info(&self) -> KindInfo {
+        KindInfo {
+            id: "c02.rescue.check",
+            version: rescue::KERNEL_VERSION,
+            required: true,
+            input_errors: &["wrong_input"],
+            variants: 1,
+        }
+    }
+
+    /// Every CPU slot: the checks of a pass follow each other on a node.
+    fn resources(&self, _items: &[String], _params: &BTreeMap<String, String>) -> Vec<Resources> {
+        vec![Resources::TASK_PARALLEL]
+    }
+
+    /// The strong locations of the images of its pairs, on both variants ([`RescueRoom`]).
+    fn memory(&self, _items: &[String], params: &BTreeMap<String, String>) -> Option<u64> {
+        runs::declared_memory(params)
+    }
+
+    /// The GPU variant: the search of the cheap check on the device, equal counts.
+    fn gpu_kernel(&self) -> Option<&'static str> {
+        Some(rescue::KERNEL_ID)
+    }
+
+    /// The cheap check of a run of proposals (sparse §5.3 "Cheap pair check").
+    fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
+        use rayon::prelude::*;
+        let proposed = pairs_of_text(param(input, "pairs")?)?;
+        let strong: BTreeMap<ImageId, rescue::Strong> = features_param(input)?
+            .par_iter()
+            .map(|(id, f)| {
+                env.check_cancel()?;
+                Ok((*id, rescue::Strong::of(&read_features(env.store(), f, false)?)))
+            })
+            .collect::<Result<_, TaskFailure>>()?;
+        let check_span =
+            tracing::info_span!("rescue.check", gpu = input.on_gpu(), pairs = proposed.len()).entered();
+        let missing = || bad_task("a pair names an image without its feature set");
+        let mut passed: Vec<([ImageId; 2], u32)> = if input.on_gpu() {
+            let place: BTreeMap<ImageId, usize> = strong.keys().enumerate().map(|(k, id)| (*id, k)).collect();
+            let sets: Vec<&rescue::Strong> = strong.values().collect();
+            let places: Vec<(usize, usize)> = proposed
+                .iter()
+                .map(|[a, b]| Some((*place.get(a)?, *place.get(b)?)))
+                .collect::<Option<_>>()
+                .ok_or_else(missing)?;
+            let runner = env.gpu()?;
+            let (found, _) = rescue::matches_gpu(&runner, &sets, &places, env.cancel())?;
+            proposed.into_iter().zip(found).collect()
+        } else {
+            let cancelled = || env.cancel().load(std::sync::atomic::Ordering::Relaxed);
+            proposed
+                .par_iter()
+                .map(|pair| {
+                    let (a, b) = strong.get(&pair[0]).zip(strong.get(&pair[1])).ok_or_else(missing)?;
+                    Ok((*pair, a.matches(b, &cancelled).ok_or(TaskFailure::Cancelled)?))
+                })
+                .collect::<Result<_, TaskFailure>>()?
+        };
+        drop(check_span);
+        passed.retain(|(_, n)| *n >= rescue::MIN_MATCHES);
+        put_json(env.store(), env.scope(), CHECKED_KIND, &Checked { passed }, &Names::NONE)
+    }
 }
 
 impl TaskKind for RescueTask {
@@ -1373,83 +1570,31 @@ impl TaskKind for RescueTask {
         }
     }
 
-    /// Every CPU slot: nothing else of the stage runs beside it.
-    fn resources(&self, _items: &[String], _params: &BTreeMap<String, String>) -> Vec<Resources> {
-        vec![Resources::TASK_PARALLEL]
-    }
-
-    /// The strong locations of every image and the pair list, on both variants ([`rescue_memory`]).
+    /// The lists of pairs ([`RESCUE_PAIR_BYTES`]).
     fn memory(&self, _items: &[String], params: &BTreeMap<String, String>) -> Option<u64> {
         runs::declared_memory(params)
     }
 
-    /// The GPU variant: the search of the cheap check on the device, equal counts.
-    fn gpu_kernel(&self) -> Option<&'static str> {
-        Some(rescue::KERNEL_ID)
-    }
-
-    /// The rescue pass for separate parts (sparse §5.3 "Rescue pass", `parallaxcraft_match::rescue`):
-    /// the pair list of the pairs task with the pairs between the parts that the cheap check
-    /// chose, and the report of both. It proposes only: matching and verification decide.
+    /// The last step of the rescue pass: the pair list of the pairs task with the pairs that the
+    /// checks chose, and the report of the pass. It proposes only: matching and verification
+    /// decide.
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
-        use rayon::prelude::*;
-        let (list, rest) =
-            input.inputs.split_first().ok_or_else(|| bad_task("inputs: the pair list first"))?;
-        let mut list = read_pairs(env.store(), list)?;
-        // After the list, the inputs are the feature sets and the global descriptors.
-        let features = features_param(input)?;
-        let sets: BTreeSet<ContentHash> = features.iter().map(|(_, f)| *f).collect();
-        let names: Vec<ContentHash> = rest.iter().filter(|n| !sets.contains(*n)).copied().collect();
-        let parts = param(input, PARTS_PARAM)?
-            .split_whitespace()
-            .map(|p| p.split(',').map(|i| i.parse().ok()).collect::<Option<Vec<ImageId>>>())
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| bad_task(format!("{PARTS_PARAM} is not lists of image ids")))?;
-        let budget: u32 = param(input, PAIR_RESCUE)?
-            .parse()
-            .map_err(|_| bad_task(format!("{PAIR_RESCUE} is not a whole number")))?;
-        let descriptors: BTreeMap<ImageId, GlobalDescriptor> =
-            read_globals(env.store(), input, &names)?.into_iter().map(|(i, (_, d))| (i, d)).collect();
-        let tried: BTreeSet<[ImageId; 2]> = list.pairs.iter().copied().collect();
-        let proposed = rescue::proposals(&parts, &descriptors, &tried, budget);
-        env.check_cancel()?;
-        // Only the strong locations of the images that a proposal names stay in memory.
-        let named: BTreeSet<ImageId> = proposed.iter().flatten().copied().collect();
-        let strong: BTreeMap<ImageId, rescue::Strong> = features
-            .par_iter()
-            .filter(|(id, _)| named.contains(id))
-            .map(|(id, f)| {
-                env.check_cancel()?;
-                Ok((*id, rescue::Strong::of(&read_features(env.store(), f, false)?)))
-            })
-            .collect::<Result<_, TaskFailure>>()?;
-        let check_span =
-            tracing::info_span!("rescue.check", gpu = input.on_gpu(), pairs = proposed.len()).entered();
-        let checked: Vec<([ImageId; 2], u32)> = if input.on_gpu() {
-            let place: BTreeMap<ImageId, usize> = strong.keys().enumerate().map(|(k, id)| (*id, k)).collect();
-            let sets: Vec<&rescue::Strong> = strong.values().collect();
-            let (pairs, places): (Vec<[ImageId; 2]>, Vec<(usize, usize)>) = proposed
-                .iter()
-                .filter_map(|pair| Some((*pair, (*place.get(&pair[0])?, *place.get(&pair[1])?))))
-                .unzip();
-            let runner = env.gpu()?;
-            let (found, _) = rescue::matches_gpu(&runner, &sets, &places, env.cancel())?;
-            pairs.into_iter().zip(found).collect()
-        } else {
-            let cancelled = || env.cancel().load(std::sync::atomic::Ordering::Relaxed);
-            proposed
-                .par_iter()
-                .filter_map(|pair| Some((pair, strong.get(&pair[0])?, strong.get(&pair[1])?)))
-                .map(|(pair, a, b)| Ok((*pair, a.matches(b, &cancelled).ok_or(TaskFailure::Cancelled)?)))
-                .collect::<Result<_, TaskFailure>>()?
+        let [list, proposed, checks @ ..] = input.inputs.as_slice() else {
+            return Err(bad_task("inputs: the pair list, the proposals, then their checks"));
         };
-        drop(check_span);
-        let added = rescue::chosen(&checked);
+        let mut list = read_pairs(env.store(), list)?;
+        let proposed: Proposed = get_json(env.store(), proposed, PROPOSED_KIND)?;
+        let mut passed = Vec::new();
+        for check in checks {
+            let checked: Checked = get_json(env.store(), check, CHECKED_KIND)?;
+            passed.extend(checked.passed);
+        }
+        let added = rescue::chosen(&passed);
         let report = list.selection.get_or_insert_default();
         report.rescue = Some(RescueReport {
-            budget,
-            parts: parts.len() as u64,
-            checked: checked.len() as u64,
+            budget: rescue_budget(input)?,
+            parts: u64::from(proposed.parts),
+            checked: proposed.pairs.len() as u64,
             added: added.clone(),
         });
         list.pairs.extend(added);
@@ -1552,7 +1697,7 @@ impl TaskKind for MatchGroupTask {
         // The policy is in the key; the search of each pair, which it fixed, in the item's key.
         subset::Policy::parse(param(input, SEARCH_POLICY_PARAM)?).map_err(bad_task)?;
         let mut pairs = Vec::with_capacity(input.items.len());
-        let mut ranks = Vec::with_capacity(input.items.len());
+        let mut kinds = Vec::with_capacity(input.items.len());
         let mut rules = Vec::with_capacity(input.items.len());
         for item in input.batch_items()? {
             let [a, b] = item.spec.inputs.as_slice() else {
@@ -1560,7 +1705,7 @@ impl TaskKind for MatchGroupTask {
             };
             let search =
                 item.spec.params.get(SEARCH_PARAM).ok_or_else(|| bad_task("a pair item names no search"))?;
-            ranks.push(subset::rank_of(search).map_err(bad_task)?);
+            kinds.push(subset::kind_of(search).map_err(bad_task)?);
             rules.push(subset::rule_of(search).map_err(bad_task)?);
             pairs.push((*a as usize, *b as usize));
         }
@@ -1576,8 +1721,8 @@ impl TaskKind for MatchGroupTask {
         let mut restricted: Vec<subset::Restricted> = Vec::new();
         let mut made: BTreeMap<(usize, bool), usize> = BTreeMap::new();
         let mut searched = pairs.clone();
-        for ((i, j), rank) in searched.iter_mut().zip(&ranks) {
-            let Some(rank) = rank else { continue };
+        for ((i, j), kind) in searched.iter_mut().zip(&kinds) {
+            let subset::Kind::Subset(rank) = kind else { continue };
             for k in [i, j] {
                 let key = (*k, *rank == subset::Rank::Size);
                 let at = *made.entry(key).or_insert_with(|| {
@@ -1590,8 +1735,11 @@ impl TaskKind for MatchGroupTask {
             }
         }
         let refs: Vec<&FeatureSet> = sets.iter().chain(restricted.iter().map(|r| &r.set)).collect();
-        let search_span = tracing::info_span!("search", gpu = input.on_gpu(), pairs = pairs.len()).entered();
-        let found: Vec<Vec<CandidateMatch>> = if input.on_gpu() {
+        // The shortlist search has a CPU form alone: a group planned for a node without a GPU
+        // runs it on any node.
+        let gpu = input.on_gpu() && !kinds.contains(&subset::Kind::Shortlist);
+        let search_span = tracing::info_span!("search", gpu, pairs = pairs.len()).entered();
+        let found: Vec<Vec<CandidateMatch>> = if gpu {
             // One rule for the group's pairs: the rule is a setting of the block.
             let rule = rules.first().copied().unwrap_or_default();
             if rules.iter().any(|r| *r != rule) {
@@ -1601,24 +1749,45 @@ impl TaskKind for MatchGroupTask {
             search_gpu::search_pairs_by(&runner, &refs, &searched, rule, env.cancel())?.0
         } else {
             let cancelled = || env.cancel().load(std::sync::atomic::Ordering::Relaxed);
+            // Each set of a shortlist pair hashed once for each key length of its pairs.
+            let bits = |i: usize, j: usize| {
+                shortlist::key_bits(refs[i].descriptors.len(), refs[j].descriptors.len())
+            };
+            let wanted: BTreeSet<(usize, usize)> = searched
+                .iter()
+                .zip(&kinds)
+                .filter(|(_, kind)| **kind == subset::Kind::Shortlist)
+                .flat_map(|(&(i, j), _)| [(i, bits(i, j)), (j, bits(i, j))])
+                .collect();
+            let hashed: BTreeMap<(usize, usize), shortlist::Hashed> = wanted
+                .into_par_iter()
+                .map(|(k, bits)| ((k, bits), shortlist::Hashed::of(refs[k], bits)))
+                .collect();
             searched
                 .par_iter()
                 .zip(&rules)
                 .map(|(&(i, j), rule)| {
-                    search::search_by(refs[i], refs[j], search::Tiles::default(), *rule, &cancelled)
+                    let n = bits(i, j);
+                    match (hashed.get(&(i, n)), hashed.get(&(j, n))) {
+                        (Some(a), Some(b)) => {
+                            shortlist::search_by((refs[i], a), (refs[j], b), *rule, &cancelled)
+                        }
+                        _ => search::search_by(refs[i], refs[j], search::Tiles::default(), *rule, &cancelled),
+                    }
                 })
                 .collect::<Option<Vec<_>>>()
                 .ok_or(TaskFailure::Cancelled)?
         };
         drop(search_span);
         let mut encoded = Vec::with_capacity(pairs.len());
-        for ((((&(i, j), &(si, sj)), matches), rank), rule) in
-            pairs.iter().zip(&searched).zip(found).zip(&ranks).zip(&rules)
+        for ((((&(i, j), &(si, sj)), matches), kind), rule) in
+            pairs.iter().zip(&searched).zip(found).zip(&kinds).zip(&rules)
         {
             let (fa, fb) = (input.inputs[i], input.inputs[j]);
-            let (matches, search) = match rank {
-                None => (matches, search::SEARCH),
-                Some(rank) => {
+            let (matches, search) = match kind {
+                subset::Kind::ExactFull => (matches, search::SEARCH),
+                subset::Kind::Shortlist => (matches, shortlist::SEARCH),
+                subset::Kind::Subset(rank) => {
                     let (ra, rb) = (&restricted[si - sets.len()], &restricted[sj - sets.len()]);
                     let back = subset::back(matches, ra, rb)
                         .ok_or_else(|| bad_task("a subset match is out of range"))?;
@@ -1856,7 +2025,7 @@ fn verify_pair(
     // back to the full exact search of the pair, verified as any other; guided matching then
     // acts as on any pair. The output records the fallback.
     let mut fallback = None;
-    if subset::rank_of(&candidates.header.search).map_err(wrong_input)?.is_some()
+    if matches!(subset::kind_of(&candidates.header.search).map_err(wrong_input)?, subset::Kind::Subset(_))
         && !matches!(first.outcome, VerifyOutcome::Verified { .. })
     {
         if !guided_on {
@@ -2531,8 +2700,9 @@ struct Block {
     local_contrast: bool,
     mask_keypoints: bool,
     mask_tie_points: bool,
-    /// The search policy of the match groups (production: the full exact search; the trial
-    /// policies only through [`TRIAL_SEARCH_POLICY_ENV`] and with guided matching on).
+    /// The search policy of the match groups (production: [`subset::Policy::production`] by what
+    /// the node offers; another only through [`TRIAL_SEARCH_POLICY_ENV`], a subset policy only with
+    /// guided matching on).
     search_policy: subset::Policy,
     /// How pairs are matched, filtered and searched (production: [`Method::default`]; the
     /// others only through [`TRIAL_MATCH_METHOD_ENV`]).
@@ -2597,9 +2767,11 @@ impl Block {
         let on = |key: &str| switch(inputs.settings, key);
         let guided = on(GUIDED_MATCHING)?;
         let search_policy = match std::env::var(TRIAL_SEARCH_POLICY_ENV) {
-            Ok(text) if guided => subset::Policy::parse(&text).map_err(StageError::Invalid)?,
-            _ => subset::Policy::ExactFull,
-        };
+            Ok(text) => Some(subset::Policy::parse(&text).map_err(StageError::Invalid)?),
+            Err(_) => None,
+        }
+        .filter(|p| guided || !matches!(p, subset::Policy::Subset(_)))
+        .unwrap_or(subset::Policy::production(inputs.budget.gpu > 0));
         let method = match std::env::var(TRIAL_MATCH_METHOD_ENV) {
             Ok(text) => Method::trial(&text).map_err(StageError::Invalid)?,
             Err(_) => Method::default(),
@@ -2667,10 +2839,9 @@ type ToMatch = (ImageId, ImageId, ContentHash, ContentHash, BTreeMap<String, Str
 const SEARCH_POLICY_PARAM: &str = "search_policy";
 /// The key parameter of a pair item of a match group: its search ([`subset::Policy::search_of`]).
 const SEARCH_PARAM: &str = "search";
-/// The environment variable of the internal trial T-MATCH-0 (M1-16): a search policy other than
-/// the full exact search ([`subset::Policy::text`]). It acts only with guided matching on, and
-/// it is in the keys through the policy; production runs never set it (sparse §5.4: the
-/// strong-subset form stays an internal trial until M2-10).
+/// The environment variable of the internal trial T-MATCH-0 (M1-16): another search policy than
+/// the node's default ([`subset::Policy::text`]). A subset policy acts only with guided matching
+/// on. It is in the keys through the policy; production runs never set it.
 pub const TRIAL_SEARCH_POLICY_ENV: &str = "PXC_TRIAL_SEARCH_POLICY";
 
 /// The parameter of a verification with its pair filter: `neighbours` or `none` ([`Method`]).
@@ -2742,7 +2913,10 @@ impl Method {
     }
 }
 
-/// The name of the rescue task.
+/// The names of the rescue pass's tasks: the proposals, each check (with its number), and the
+/// choice, which gives the pair list.
+const RESCUE_PROPOSE_NAME: &str = "rescue-propose";
+const RESCUE_CHECK_PREFIX: &str = "rescue-check-";
 const RESCUE_NAME: &str = "rescue";
 
 /// The item spec of a pair of a match group: its two feature sets and its search.
@@ -3295,34 +3469,60 @@ fn read_candidate_header(
     read().map_err(|e| StageError::Unavailable(format!("{name}: {e}")))
 }
 
-/// The critical links of the view graph of `pairs` (in list order) with the verification that
-/// `verification` gives each (sparse §5.4 "Which links are critical"), classified as the tracks
-/// task classifies them: on the image table of the block, by the searched inliers, read from
-/// the headers of the verified pairs alone. Each with its verified header.
+/// The stated values by which the planner classifies the view graph: those of the tracks task.
+fn graph_settings() -> graph::CriticalSettings {
+    graph::CriticalSettings { hop_limit: HOP_LIMIT, ..Default::default() }
+}
+
+/// The view graph of the verified pairs as the tracks task will see it, for the planner: on the
+/// image table of the block, by the searched inliers, read from the headers of the verified pairs
+/// alone (the inliers stay on disk).
+struct ViewGraph {
+    images: Vec<ImageId>,
+    links: Vec<graph::Link>,
+    /// The pair and the verified header of each link.
+    linked: Vec<([ImageId; 2], VerifiedHeader)>,
+}
+
+impl ViewGraph {
+    /// The graph of `pairs` (in list order) with the verification that `verification` gives each.
+    fn read(
+        inputs: &StageInputs<'_>,
+        block: &Block,
+        pairs: &[[ImageId; 2]],
+        verification: impl Fn(ImageId, ImageId) -> Option<ContentHash>,
+    ) -> Result<Self, StageError> {
+        use rayon::prelude::*;
+        let images: Vec<ImageId> = block.images().iter().map(|i| i.id).collect();
+        let index: BTreeMap<ImageId, u32> = (0u32..).zip(&images).map(|(k, i)| (*i, k)).collect();
+        let named: Vec<([ImageId; 2], ContentHash)> =
+            pairs.iter().filter_map(|&[a, b]| Some(([a, b], verification(a, b)?))).collect();
+        let headers: Vec<VerifiedHeader> =
+            named.par_iter().map(|(_, v)| read_verified_header(inputs.store, v)).collect::<Result<_, _>>()?;
+        let (mut links, mut linked) = (Vec::new(), Vec::new());
+        for ((pair, _), header) in named.into_iter().zip(headers) {
+            let VerifyOutcome::Verified { inliers, guided, .. } = header.outcome else { continue };
+            let (Some(&a), Some(&b)) = (index.get(&pair[0]), index.get(&pair[1])) else { continue };
+            links.push(graph::Link { a, b, quality: inliers.saturating_sub(guided) });
+            linked.push((pair, header));
+        }
+        Ok(Self { images, links, linked })
+    }
+}
+
+/// The critical links of the view graph of `pairs` with the verification that `verification`
+/// gives each (sparse §5.4 "Which links are critical"), classified as the tracks task classifies
+/// them. Each with its verified header.
 fn critical_links(
     inputs: &StageInputs<'_>,
     block: &Block,
     pairs: &[[ImageId; 2]],
     verification: impl Fn(ImageId, ImageId) -> Option<ContentHash>,
 ) -> Result<BTreeMap<[ImageId; 2], (Critical, VerifiedHeader)>, StageError> {
-    use rayon::prelude::*;
-    let index: BTreeMap<ImageId, u32> =
-        block.images().iter().enumerate().map(|(i, im)| (im.id, i as u32)).collect();
-    let named: Vec<([ImageId; 2], ContentHash)> =
-        pairs.iter().filter_map(|&[a, b]| Some(([a, b], verification(a, b)?))).collect();
-    let headers: Vec<VerifiedHeader> =
-        named.par_iter().map(|(_, v)| read_verified_header(inputs.store, v)).collect::<Result<_, _>>()?;
-    let mut links = Vec::new();
-    let mut linked = Vec::new();
-    for ((pair, _), header) in named.into_iter().zip(headers) {
-        let VerifyOutcome::Verified { inliers, guided, .. } = header.outcome else { continue };
-        let (Some(&a), Some(&b)) = (index.get(&pair[0]), index.get(&pair[1])) else { continue };
-        links.push(graph::Link { a, b, quality: inliers.saturating_sub(guided) });
-        linked.push((pair, header));
-    }
-    let settings = graph::CriticalSettings { hop_limit: HOP_LIMIT, ..Default::default() };
-    let classes = graph::classify(index.len(), &links, &settings);
-    Ok(linked
+    let graph = ViewGraph::read(inputs, block, pairs, verification)?;
+    let classes = graph::classify(graph.images.len(), &graph.links, &graph_settings());
+    Ok(graph
+        .linked
         .into_iter()
         .zip(classes)
         .filter_map(|((pair, header), class)| Some((pair, (critical_of(class)?, header))))
@@ -3629,14 +3829,18 @@ impl MatchPackage {
                     _ => None,
                 })
                 .collect();
-            let memory = match_group_memory(&sets, &places);
+            let kinds: Vec<_> = group.iter().map(|p| subset::kind_of(&p.5)).collect();
+            let memory = match_group_memory(&sets, &places, kinds.contains(&Ok(subset::Kind::Shortlist)));
             let mut params = BTreeMap::from([
                 (SEARCH_POLICY_PARAM.to_string(), policy.text()),
                 (runs::PARAM_MEMORY.to_string(), memory.to_string()),
             ]);
             // The GPU memory of a group of full searches from its sets (a subset search reads
-            // smaller sets made in the task: the kernel's typical size).
-            if group.iter().all(|p| matches!(subset::rank_of(&p.5), Ok(None))) {
+            // smaller sets made in the task: the kernel's typical size); a group with shortlist
+            // searches holds none.
+            if kinds.contains(&Ok(subset::Kind::Shortlist)) {
+                params.insert(GPU_MEMORY_PARAM.to_string(), "0".to_string());
+            } else if kinds.iter().all(|k| *k == Ok(subset::Kind::ExactFull)) {
                 let counts: Vec<usize> = sets.iter().map(|&n| n as usize).collect();
                 let pairs: Vec<(usize, usize)> =
                     places.iter().map(|&(a, b)| (a as usize, b as usize)).collect();
@@ -3673,9 +3877,10 @@ impl MatchPackage {
     }
 
     /// After the verifications and the calibration-start sequence: the rescue pass (sparse §5.3
-    /// "Rescue pass") when the verified pairs leave the images in separate parts, else the
-    /// tracks. It belongs to the modes by similarity; a list, an order or a position that the
-    /// user chose stays as it is. An image with no features is in no part.
+    /// "Rescue pass") when the verified pairs leave the images in separate parts or in parts that
+    /// weak links alone join ([`graph::firm_parts`]), else the tracks. It belongs to the modes by
+    /// similarity; a list, an order or a position that the user chose stays as it is. An image with
+    /// no features is in no part.
     fn plan_rescue(&self, inputs: &StageInputs<'_>, block: &Block) -> Result<Planned, StageError> {
         if block.rescue == 0 || !block.pairing.needs_features() {
             return self.plan_rematch(inputs, block);
@@ -3685,46 +3890,131 @@ impl MatchPackage {
             list.selection.iter().flat_map(|s| &s.descriptors).map(|d| d.global).collect();
         let features: BTreeMap<ImageId, ContentHash> =
             features_of(inputs, block).into_iter().filter_map(|(i, f)| Some((i, f.ok()?))).collect();
-        // A pair inside a part tells nothing new, so a block in one part reads about one verified
-        // pair per image.
-        let mut parts = rescue::Parts::new(features.keys().copied());
-        let verifications = Verifications::of(inputs);
-        for &[a, b] in &list.pairs {
-            if parts.count() < 2 {
-                break;
-            }
-            if parts.together(a, b) {
-                continue;
-            }
-            let Ok(name) = verifications.latest(a, b) else { continue };
-            let pair = Verified::decode(&read_bytes(inputs.store, &name)?, &name, &BUDGET)
-                .map_err(|e| StageError::Invalid(format!("{name}: {e}")))?;
-            if matches!(pair.header.outcome, VerifyOutcome::Verified { .. }) {
-                parts.join(a, b);
-            }
+        // With every pair tried there is nothing to propose.
+        if list.pairs.len() as u64 >= pairs::pair_count(list.images.len() as u64) {
+            return self.plan_rematch(inputs, block);
         }
-        if parts.count() < 2 || list.pairs.len() as u64 >= pairs::pair_count(list.images.len() as u64) {
+        let verifications = Verifications::of(inputs);
+        let graph = ViewGraph::read(inputs, block, &list.pairs, |a, b| verifications.latest(a, b).ok())?;
+        let lists: Vec<Vec<ImageId>> = graph::firm_parts(graph.images.len(), &graph.links, &graph_settings())
+            .into_iter()
+            .map(|part| {
+                let images = part.into_iter().map(|i| graph.images[i as usize]);
+                images.filter(|i| features.contains_key(i)).collect::<Vec<_>>()
+            })
+            .filter(|part| !part.is_empty())
+            .collect();
+        if lists.len() < 2 {
             return self.plan_rematch(inputs, block);
         }
         let text = |ids: &Vec<ImageId>| ids.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
-        let parts: Vec<String> = parts.lists().iter().map(text).collect();
+        let parts: Vec<String> = lists.iter().map(text).collect();
         let named: Vec<String> = features.iter().map(|(i, f)| format!("{i}:{f}")).collect();
-        let memory = rescue_memory(named.len() as u64, list.pairs.len() as u64);
+        let components =
+            (global::Codebook::builtin().map_err(StageError::Invalid)?.k() * DESCRIPTOR_LEN) as u64;
+        let images = named.len() as u64;
+        let most = (images * u64::from(block.rescue)).min(pairs::pair_count(images));
+        let memory = rescue_propose_memory(images, components, list.pairs.len() as u64 + most);
         Room::of(&inputs.budget, 1).holds(memory, &format!("the rescue of {} parts", parts.len()))?;
-        let mut declared: Vec<ContentHash> = globals.into_iter().chain(features.into_values()).collect();
-        declared.sort_unstable();
-        declared.dedup();
+        let mut globals = globals;
+        globals.sort_unstable();
+        globals.dedup();
+        let mut params = BTreeMap::from([
+            (PARTS_PARAM.to_string(), parts.join(" ")),
+            (FEATURES_PARAM.to_string(), named.join(" ")),
+            (PAIR_RESCUE.to_string(), block.rescue.to_string()),
+            (runs::PARAM_MEMORY.to_string(), memory.to_string()),
+        ]);
+        // The index and its parameters are an input of the key where a part has one, as in the
+        // pairs task's.
+        if let Some(index) = rescue::searches(&lists).iter().find(|s| **s != pairs::Search::Exact) {
+            params.insert(SIMILARITY_INDEX.to_string(), index.key());
+        }
+        let task = PlannedTask {
+            name: RESCUE_PROPOSE_NAME.into(),
+            kind: &RESCUE_PROPOSE,
+            items: vec![],
+            item_specs: vec![],
+            inputs: std::iter::once(list_name).chain(globals).collect(),
+            after: vec![],
+            after_items: vec![],
+            params,
+        };
+        Ok(Planned { tasks: vec![task], complete: false })
+    }
+
+    /// The proposals of the rescue pass: their artifact and its content.
+    fn rescue_proposed(inputs: &StageInputs<'_>) -> Result<(ContentHash, Proposed), StageError> {
+        let name = task_named(inputs, RESCUE_PROPOSE_NAME)
+            .and_then(|t| t.output)
+            .ok_or_else(|| StageError::Invalid("the rescue pass has no proposals".into()))?;
+        Ok((name, get_json(inputs.store, &name, PROPOSED_KIND)?))
+    }
+
+    /// After the proposals: the cheap checks, each of as many pairs as a node's memory holds the
+    /// images of ([`RescueRoom`]), up to [`rescue::CHECK_PAIRS`]. With nothing to check it goes
+    /// on to the choice.
+    fn plan_rescue_checks(&self, inputs: &StageInputs<'_>, block: &Block) -> Result<Planned, StageError> {
+        let (_, proposed) = Self::rescue_proposed(inputs)?;
+        if proposed.pairs.is_empty() {
+            return self.plan_rescue_choice(inputs, block);
+        }
+        let named: BTreeSet<ImageId> = proposed.pairs.iter().flatten().copied().collect();
+        let features: BTreeMap<ImageId, ContentHash> = features_of(inputs, block)
+            .into_iter()
+            .filter_map(|(i, f)| Some((i, f.ok().filter(|_| named.contains(&i))?)))
+            .collect();
+        let largest = keypoints_of(inputs, features.values().copied())?.into_values().max().unwrap_or(0);
+        let node = Room::of(&inputs.budget, 1);
+        let room = RescueRoom::new(largest, inputs.budget.cpu.max(1));
+        node.holds(room.memory(2, rescue::CHECK_PAIRS), "the cheap check of a rescue pair")?;
+        let runs = rescue::check_runs(&proposed.pairs, room.images(node), rescue::CHECK_PAIRS);
+        let mut tasks = Vec::with_capacity(runs.len());
+        for (k, run) in runs.iter().enumerate() {
+            let images: BTreeSet<ImageId> = run.iter().flatten().copied().collect();
+            let sets: Vec<(ImageId, ContentHash)> =
+                images.iter().filter_map(|i| Some((*i, *features.get(i)?))).collect();
+            let texts: Vec<String> = sets.iter().map(|(i, f)| format!("{i}:{f}")).collect();
+            let pairs: Vec<String> = run.iter().map(|[a, b]| format!("{a}-{b}")).collect();
+            tasks.push(PlannedTask {
+                name: format!("{RESCUE_CHECK_PREFIX}{k}"),
+                kind: &RESCUE_CHECK,
+                items: vec![],
+                item_specs: vec![],
+                inputs: sets.iter().map(|(_, f)| *f).collect::<BTreeSet<_>>().into_iter().collect(),
+                after: vec![],
+                after_items: vec![],
+                params: BTreeMap::from([
+                    ("pairs".to_string(), pairs.join(" ")),
+                    (FEATURES_PARAM.to_string(), texts.join(" ")),
+                    (runs::PARAM_MEMORY.to_string(), room.memory(images.len(), run.len()).to_string()),
+                ]),
+            });
+        }
+        Ok(Planned { tasks, complete: false })
+    }
+
+    /// After the cheap checks: the choice of the pairs to match in full, which needs the best of
+    /// each image over all checks.
+    fn plan_rescue_choice(&self, inputs: &StageInputs<'_>, block: &Block) -> Result<Planned, StageError> {
+        let (list_name, list) = pair_list(inputs)?;
+        let (proposed_name, proposed) = Self::rescue_proposed(inputs)?;
+        let checks = inputs.tasks.iter().filter(|t| t.name.starts_with(RESCUE_CHECK_PREFIX));
+        let checks: Vec<ContentHash> = checks
+            .map(|t| t.output.ok_or_else(|| StageError::Invalid(format!("{} has no output", t.name))))
+            .collect::<Result<_, _>>()?;
+        let pairs = list.pairs.len() as u64 + proposed.pairs.len() as u64;
+        let memory = MATCH_TASK_BASE + pairs * RESCUE_PAIR_BYTES;
+        Room::of(&inputs.budget, 1).holds(memory, "the choice of the rescue pairs")?;
         let task = PlannedTask {
             name: RESCUE_NAME.into(),
             kind: &RESCUE,
             items: vec![],
             item_specs: vec![],
-            inputs: std::iter::once(list_name).chain(declared).collect(),
+            inputs: [list_name, proposed_name].into_iter().chain(checks).collect(),
             after: vec![],
             after_items: vec![],
             params: BTreeMap::from([
-                (PARTS_PARAM.to_string(), parts.join(" ")),
-                (FEATURES_PARAM.to_string(), named.join(" ")),
                 (PAIR_RESCUE.to_string(), block.rescue.to_string()),
                 (runs::PARAM_MEMORY.to_string(), memory.to_string()),
             ]),
@@ -3955,7 +4245,7 @@ impl MatchPackage {
                 continue;
             }
             let search = read_candidate_header(inputs.store, &header.candidates)?.search;
-            if subset::rank_of(&search).map_err(StageError::Invalid)?.is_none() {
+            if subset::kind_of(&search).map_err(StageError::Invalid)? == subset::Kind::ExactFull {
                 continue;
             }
             let rule = subset::rule_of(&search).map_err(StageError::Invalid)?;
@@ -4326,6 +4616,10 @@ impl StagePackage for MatchPackage {
             self.plan_tracks(inputs, &block)
         } else if names().any(|n| n == RESCUE_NAME) {
             self.plan_rescued(inputs, &block)
+        } else if names().any(|n| n.starts_with(RESCUE_CHECK_PREFIX)) {
+            self.plan_rescue_choice(inputs, &block)
+        } else if names().any(|n| n == RESCUE_PROPOSE_NAME) {
+            self.plan_rescue_checks(inputs, &block)
         } else if searched.is_some() || reverified.is_some() || names().any(|n| n.starts_with("verify-")) {
             match (searched.unwrap_or(0), reverified.unwrap_or(0)) {
                 (0, 0) => self.plan_focal(inputs, &block, 1),

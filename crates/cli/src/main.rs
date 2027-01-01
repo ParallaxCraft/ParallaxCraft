@@ -740,8 +740,8 @@ struct MatchArgs {
     #[arg(long)]
     pair_budget: Option<u64>,
     /// With `similarity` or `combined`: when the matched pairs leave the images in separate
-    /// parts, the most pairs to other parts that one image proposes for a second look (default
-    /// 64; 0 turns it off).
+    /// parts, or in parts joined by weak links alone, the most pairs to other parts that one
+    /// image proposes for a second look (default 64; 0 turns it off).
     #[arg(long)]
     pair_rescue: Option<u64>,
     /// With `combined`: the percent of the budget for the window in capture order (default

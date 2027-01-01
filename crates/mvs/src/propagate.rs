@@ -1789,6 +1789,62 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_wide_neighbour_gives_depth_all_around_a_fisheye() -> Result<(), String> {
+        wide_neighbour(&cpu)
+    }
+
+    /// An outer virtual view of one fisheye of the room matched against the other fisheye alone, read
+    /// through its stereographic view ([`crate::view::WIDE_VIEW`]): the true depth, ahead of the
+    /// photo's image plane and behind it (pxc-irnb).
+    fn wide_neighbour(pass: PassA) -> Result<(), String> {
+        let text = |e: crate::view::ViewError| e.to_string();
+        let scene = crate::testkit::fisheye_room();
+        let p = params(DepthSize::Full);
+        let plan = plan(&scene.scene(4), &p).map_err(|e| e.to_string())?;
+        let level = image_level(plan.size_level);
+        // The view that looks farthest back.
+        let ahead = |v: &DepthView| (crate::view::from_physical(v).inverse() * Vector3::z()).z;
+        let vp = plan
+            .views_of(image_id(0).image)
+            .min_by(|a, b| ahead(&a.view).total_cmp(&ahead(&b.view)).then(a.view.view.cmp(&b.view.view)))
+            .ok_or("no view plan")?;
+        let reference = scene.grey_in(0, &vp.view, level).map_err(text)?;
+        let other = plan.view_of(image_id(1).image).ok_or("no view plan")?;
+        let pose = crate::view::physical_pose(&other.view);
+        let wide = crate::view::neighbour_view(
+            &vp.view,
+            vp.proposal,
+            &plan.volume,
+            &other.camera,
+            pose,
+            level,
+            true,
+        )
+        .map_err(text)?;
+        let grey = scene.grey_in(1, &wide, level).map_err(text)?;
+        let views: Vec<Option<&GreyView>> =
+            vp.neighbours.iter().map(|n| (index_of(n) == 1).then_some(&grey)).collect();
+        let (e, _) = pass(&plan, vp, &reference, &views, &p)?;
+        let truth = scene.truth_estimate_of(&plan, vp, &p).ok_or("no truth map")?;
+        let w = vp.view.width as usize;
+        let (mut seen, mut errs, mut behind) = (0usize, Vec::new(), 0usize);
+        for i in (0..truth.valid.len()).filter(|i| truth.valid[*i]) {
+            seen += 1;
+            if e.valid[i] {
+                errs.push((e.depth[i] - truth.depth[i]).abs() / truth.depth[i]);
+                let ray = crate::view::physical_ray(&vp.view, (i % w) as f64, (i / w) as f64);
+                behind += usize::from(ray.z < 0.0);
+            }
+        }
+        errs.sort_by(f32::total_cmp);
+        let share = errs.len() as f64 / seen as f64;
+        let median = errs.get(errs.len() / 2).copied().unwrap_or(f32::MAX);
+        eprintln!("wide neighbour: share {share:.3} of {seen}, median {median:.4}, {behind} behind");
+        assert!(share > 0.4 && median < 0.03 && behind > 1000);
+        Ok(())
+    }
+
     /// Tier 1 (plans/speed.md §S4 "C5 depth maps"): the truth thresholds of the cases above with
     /// the propagation on the GPU of the node. `Swarm/jobs.py run --gpu -- cargo test -p
     /// parallaxcraft-mvs --features gpu --lib gpu_propagation -- --ignored --nocapture`
@@ -1828,6 +1884,7 @@ mod tests {
         };
         tilted_plane(&gpu)?;
         one_late_neighbour(&gpu)?;
+        wide_neighbour(&gpu)?;
         inside(&gpu)
     }
 

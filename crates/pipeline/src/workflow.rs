@@ -539,10 +539,10 @@ pub const PAIR_LOOP: &str = "pair_loop";
 /// "Limit"), a whole number 1 to [`MAX_PAIR_BUDGET`], default [`DEFAULT_PAIR_BUDGET`].
 pub const PAIR_BUDGET: &str = "pair_budget";
 /// The C2 step parameter of the rescue pass (sparse §5.3 "Rescue pass"): the most pairs between
-/// separate parts that one image proposes, 0 to [`MAX_PAIR_BUDGET`], default
+/// parts of the block that one image proposes, 0 to [`MAX_PAIR_BUDGET`], default
 /// [`DEFAULT_PAIR_RESCUE`]; 0 turns the pass off. With `similarity` and `combined` only: when the
-/// verified pairs leave the images in separate parts, the proposals are compared on a few strong
-/// key points, and the best of them matched and verified.
+/// verified pairs leave the images in separate parts, or in parts joined by weak links alone, the
+/// proposals are compared on a few strong key points, and the best of them matched and verified.
 pub const PAIR_RESCUE: &str = "pair_rescue";
 /// The C2 step parameters of `pair_selection = "combined"` (sparse §5.3 "Limit"), whole numbers
 /// 0 to 100: the percent of [`PAIR_BUDGET`] for the order window and for the nearest positions

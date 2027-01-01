@@ -629,8 +629,8 @@ fn surface_measure(input: &CaseInput<'_>) -> Measured {
         Ok(t) => t,
         Err(e) => return Measured::Failed(format!("the truth: {e}")),
     };
-    if truth.scene.is_none() {
-        return Measured::NotRun("the truth states no analytic scene".into());
+    if truth.scene.is_none() && truth.rendered.is_empty() {
+        return Measured::NotRun("the truth states no analytic scene and no rendered depth".into());
     }
     // The colour cameras name images; their photos are in the run's image list.
     let paths = match image_paths(run) {
@@ -667,7 +667,8 @@ fn surface_measure(input: &CaseInput<'_>) -> Measured {
 
 /// The surface measure of triangles in the evaluation frame (after the one alignment), with the
 /// manifest's rules: the one path of our runs ([`surface_measure`]) and of the reference's stored
-/// meshes (tier 2R).
+/// meshes (tier 2R). On rendered reference depth, points spread evenly over the triangles at the
+/// manifest's density are measured as a cloud ([`cloud_of_points`]).
 pub(crate) fn surface_of_triangles(
     fixture: &Fixture,
     truth: &crate::truth::Truth,
@@ -679,7 +680,12 @@ pub(crate) fn surface_of_triangles(
         return Measured::NotRun("the manifest fixes no geometry rules".into());
     };
     let Some(scene) = &truth.scene else {
-        return Measured::NotRun("the truth states no analytic scene".into());
+        use crate::same_input::measure::{area, even_points};
+        let positions: Vec<[f64; 3]> = tris.iter().flatten().map(|p| (*p).into()).collect();
+        let faces: Vec<[u32; 3]> = (0..tris.len() as u32).map(|k| [3 * k, 3 * k + 1, 3 * k + 2]).collect();
+        let points = even_points(&positions, &faces, (area(&positions, &faces) * g.density).ceil() as usize);
+        let points: Vec<_> = points.into_iter().map(nalgebra::Vector3::from).collect();
+        return cloud_of_points(fixture, truth, &points);
     };
     let rules = Rules {
         volume: [g.volume_min, g.volume_max],

@@ -39,7 +39,7 @@ struct Nb {
     r2: vec4<f32>,
     // fx, fy, skew, cx of the neighbour's image (mip 0).
     k: vec4<f32>,
-    // cy, the texture scale, 0, 0.
+    // cy, the texture scale, 1 for a stereographic view (0: perspective), 0.
     k2: vec4<f32>,
     // The mip count (0: absent), its layer, 0, 0.
     info: vec4<u32>,
@@ -392,11 +392,16 @@ struct Px {
 }
 
 fn project_nb(j: u32, y: vec3<f32>) -> Px {
-    if (!(y.z > 0.0)) {
+    // A wide view is stereographic (view::WIDE_VIEW), the others perspective.
+    var divisor = y.z;
+    if (p.nb[j].k2.z > 0.0) {
+        divisor = 0.5 * (length(y) + y.z);
+    }
+    if (!(divisor > 0.0)) {
         return Px(vec2<f32>(0.0, 0.0), false);
     }
     let k = p.nb[j].k;
-    let iz = 1.0 / y.z;
+    let iz = 1.0 / divisor;
     let px = y.x * iz;
     let py = y.y * iz;
     return Px(vec2<f32>(k.w + k.x * px + k.z * py, p.nb[j].k2.x + k.y * py), true);
@@ -412,13 +417,13 @@ fn cost_nb(pt: ptr<function, Patch>, j: u32, z: f32, n: vec3<f32>, flat: f32) ->
         return -1.0;
     }
     let y0 = to_nb(j, x0);
-    if (!(y0.z > 0.0) || abs(dot(rot_nb(j, n), normalize(y0))) < COS_MAX_INCIDENCE) {
+    let u0 = project_nb(j, y0);
+    if (!u0.ok || abs(dot(rot_nb(j, n), normalize(y0))) < COS_MAX_INCIDENCE) {
         return -1.0;
     }
-    let u0 = project_nb(j, y0);
     let ur = project_nb(j, to_nb(j, (*pt).right * tr));
     let ud = project_nb(j, to_nb(j, (*pt).down * td));
-    if (!(u0.ok && ur.ok && ud.ok)) {
+    if (!(ur.ok && ud.ok)) {
         return -1.0;
     }
     let a = ur.u - u0.u;

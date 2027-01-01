@@ -332,7 +332,7 @@ pub trait SimilarIndex: Sync {
 }
 
 /// The queries of one tile of the exact search: they share each item while it is in the cache.
-const QUERY_TILE: usize = 64;
+pub(crate) const QUERY_TILE: usize = 64;
 /// The items of one tile of the exact search.
 const ITEM_TILE: usize = 64;
 
@@ -354,16 +354,23 @@ fn dots(queries: &[&[i16]], items: &[&[i16]], out: &mut [i32]) {
     }
 }
 
-/// The best `k` of a query's (cosine, image id) list, by cosine descending, then image id, in a
-/// new list of their size. The list of all scores is freed whole: kept, or shrunk in place, for
-/// every query it would hold or fragment N² scores (an earlier version held 9 GB at 40,000
-/// images).
-fn best(mut all: Vec<(f64, ImageId)>, k: usize) -> Vec<(f64, ImageId)> {
-    let rank = |a: &(f64, ImageId), b: &(f64, ImageId)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+/// The order of a query's (cosine, image id) list: by cosine descending, then image id.
+fn rank(a: &(f64, ImageId), b: &(f64, ImageId)) -> std::cmp::Ordering {
+    b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
+}
+
+/// Cuts a query's list to its best `k`, in no order.
+fn cut(all: &mut Vec<(f64, ImageId)>, k: usize) {
     if all.len() > k {
         all.select_nth_unstable_by(k, rank);
         all.truncate(k);
     }
+}
+
+/// The best `k` of a query's (cosine, image id) list, by cosine descending, then image id, in a
+/// new list of their size.
+pub(crate) fn best(mut all: Vec<(f64, ImageId)>, k: usize) -> Vec<(f64, ImageId)> {
+    cut(&mut all, k);
     all.sort_by(rank);
     all.to_vec()
 }
@@ -381,12 +388,18 @@ impl<'a> ExactIndex<'a> {
         Self { items }
     }
 
-    /// The (cosine, image id) of every item for each query of a tile, without the query's own
-    /// image when `skip_own`.
-    fn scores(&self, tile: &[(ImageId, &GlobalDescriptor)], skip_own: bool) -> Vec<Vec<(f64, ImageId)>> {
+    /// The (cosine, image id) of the best `k` items (in no order, with a few more) for each query
+    /// of a tile of at most [`QUERY_TILE`], without the query's own image when `skip_own`. Each
+    /// list is cut as it grows, so a tile never holds the scores of the whole block.
+    pub(crate) fn scores(
+        &self,
+        tile: &[(ImageId, &GlobalDescriptor)],
+        k: usize,
+        skip_own: bool,
+    ) -> Vec<Vec<(f64, ImageId)>> {
         let queries: Vec<&[i16]> = tile.iter().map(|q| q.1.values.as_slice()).collect();
-        let mut all: Vec<Vec<(f64, ImageId)>> = vec![Vec::with_capacity(self.items.len()); tile.len()];
-        let mut out = vec![0i32; QUERY_TILE * ITEM_TILE];
+        let mut all: Vec<Vec<(f64, ImageId)>> = vec![Vec::new(); tile.len()];
+        let mut out = vec![0i32; tile.len() * ITEM_TILE];
         for chunk in self.items.chunks(ITEM_TILE) {
             let items: Vec<&[i16]> = chunk.iter().map(|x| x.1.values.as_slice()).collect();
             let out = &mut out[..queries.len() * items.len()];
@@ -398,6 +411,9 @@ impl<'a> ExactIndex<'a> {
                         scores.push((f64::from(*d) / (q.norm * x.norm), *id));
                     }
                 }
+                if scores.len() >= 2 * k + ITEM_TILE {
+                    cut(scores, k);
+                }
             }
         }
         all
@@ -407,13 +423,13 @@ impl<'a> ExactIndex<'a> {
 impl SimilarIndex for ExactIndex<'_> {
     fn nearest(&self, query: &GlobalDescriptor, k: usize, skip: Option<ImageId>) -> Vec<(f64, ImageId)> {
         let tile = [(skip.unwrap_or(ImageId(0)), query)];
-        best(self.scores(&tile, skip.is_some()).pop().unwrap_or_default(), k)
+        best(self.scores(&tile, k, skip.is_some()).pop().unwrap_or_default(), k)
     }
 
     fn nearest_each(&self, queries: &[(ImageId, &GlobalDescriptor)], k: usize) -> Vec<Vec<(f64, ImageId)>> {
         queries
             .par_chunks(QUERY_TILE)
-            .flat_map_iter(|tile| self.scores(tile, true).into_iter().map(|all| best(all, k)))
+            .flat_map_iter(|tile| self.scores(tile, k, true).into_iter().map(|all| best(all, k)))
             .collect()
     }
 }

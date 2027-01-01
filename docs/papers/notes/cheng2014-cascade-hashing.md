@@ -22,6 +22,8 @@ Fast matching of SIFT descriptors between two images with a three-stage cascade 
 
 The plan calls for an approximate candidate search with a bounded shortlist, "for example cascade hashing or a k-d forest", then exact distances inside the shortlist, the ratio test and the mutual check (§5.4), and T-MATCH-0 chooses between it and the exact blocked search per device class. If cascade hashing is chosen, we write it from this paper. Departures: the shortlist distances are exact integers on the stored 8-bit RootSIFT, the ratio test is integer (25 d1² < 16 d2², for 0.8), the hash projections and tie rules are fixed inputs of the computation key so the result is repeatable.
 
+Built (pxc-psbs, 2026-12-31, `parallaxcraft_match::shortlist`; numbers in sparse §5.4): three changes to the paper. The projections are orthogonal ±1 ones, from two Walsh-Hadamard transforms with fixed signs. Each key point looks in five buckets of a table, those across its weakest key bits, as in Lv et al. 2007 (Multi-probe LSH, VLDB): the recall on `phone-28` rose from 88 % to 98 %. The shortlist only proposes: the locations that pass the ratio test in it are searched exactly, so a missed second neighbour never accepts a wrong match.
+
 ## Pitfalls
 
 - Recall depends on m, L and k; a missed true neighbour is not recovered. Measure recall against the exact search for the verified matches and view-graph links.

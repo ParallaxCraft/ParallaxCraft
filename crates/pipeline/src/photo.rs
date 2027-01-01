@@ -354,7 +354,7 @@ fn view_key(photo: &Pinned<'_>, parts: &[&[u8]]) -> ContentHash {
 /// (pxc-qvx0). Under `mask` (the name of its valid-pixel artifact and one value per photo pixel)
 /// when there is one. The pixels do not depend on the pose, so the key has the
 /// camera, the level, the mask's name and, for any view but the one view of a photo, the view's
-/// intrinsics and its rotation from the physical camera; a hit gets `view` itself. The decoded
+/// intrinsics, projection and rotation from the physical camera; a hit gets `view` itself. The decoded
 /// photo is kept only when `keep_photo` ([`derived`]).
 #[allow(clippy::too_many_arguments)]
 pub fn packed_view(
@@ -375,6 +375,8 @@ pub fn packed_view(
         for v in [view.fx, view.fy, view.skew, view.cx, view.cy].iter().chain(&view.from_physical) {
             view_key.extend_from_slice(&v.to_le_bytes());
         }
+        // The projection these values are of.
+        view_key.push(u8::from(parallaxcraft_mvs::view::is_wide(view)));
     }
     let level_key = level.to_le_bytes();
     let mut parts: Vec<&[u8]> =

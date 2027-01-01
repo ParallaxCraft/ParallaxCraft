@@ -208,8 +208,9 @@ const ITEMS_KIND: &str = "c05.items";
 /// its item manifest (pxc-diy0); 12 since its maps are stored coded (LZ4 after the record filter,
 /// pxc-0j5a); 13 since the plan writes a view plan for each view, which its pass A item, pass B
 /// and filter tasks bind in place of the stage plan (pxc-eegv); 14 since the propagation searches
-/// past the work volume and stores the depths inside it (pxc-sxa3).
-const KIND_VERSION: u32 = 14;
+/// past the work volume and stores the depths inside it (pxc-sxa3); 15 since a neighbour with
+/// virtual views is read through one stereographic view of the photo's own sampling (pxc-irnb).
+const KIND_VERSION: u32 = 15;
 /// The version of the plan task: [`KIND_VERSION`] until 14; 15 since a fisheye's virtual views
 /// follow the lens's sampling at the chosen size within `view::VIEW_SAMPLING_BOUND` both ways
 /// (pxc-wybh). A one-view photo's plan is the same, so its pass A, pass B and filter tasks, which
@@ -226,8 +227,9 @@ const PLAN_KIND_VERSION: u32 = 15;
 /// 10 since a map's tiles store their depths and confidences as residuals to a prediction (schema
 /// version 5, pxc-rdh1); 11 since a map stores the normals of its chosen size alone, at 5 bits a
 /// component (schema version 6, pxc-x90n); 12 since a map stores the confidences of its chosen
-/// size alone (schema version 7, pxc-bg01).
-const FILTER_KIND_VERSION: u32 = 12;
+/// size alone (schema version 7, pxc-bg01); 13 since the footprint summary of a virtual view counts
+/// the photo's pixels, not the view's (pxc-irnb).
+const FILTER_KIND_VERSION: u32 = 13;
 
 /// The run report's counters of C5 (beside the results, never in them; summed over the maps):
 /// the pixels of the views with image data, those with an accepted hypothesis, those with a
@@ -461,9 +463,22 @@ impl StagePlan {
             .views
             .iter()
             .filter(|v| read.contains(&v.image.image))
-            .map(|v| u64::from(v.view.width) * u64::from(v.view.height))
+            .map(|v| self.pixels_of(v))
             .max()
             .unwrap_or(0)
+    }
+
+    /// The most map pixels of a view of `v`'s image that a task reads: the view's own; of an image
+    /// with virtual views, those of its photo at the chosen size, which the view it is matched
+    /// through may have ([`parallaxcraft_mvs::view::neighbour_view`]).
+    fn pixels_of(&self, v: &parallaxcraft_mvs::plan::ViewPlan) -> u64 {
+        let own = v.view.pixels() as u64;
+        if is_photo_view(&v.view) {
+            return own;
+        }
+        let level = self.plan.size_level;
+        let (w, h) = parallaxcraft_mvs::view::level_size(v.camera.width, v.camera.height, level);
+        own.max(u64::from(w) * u64::from(h))
     }
 }
 
@@ -1217,7 +1232,12 @@ fn read_views(
     vp: &parallaxcraft_mvs::plan::ViewPlan,
     level: u32,
 ) -> Result<Vec<(ImageId, Option<DepthView>)>, TaskFailure> {
-    let mut through: Vec<(ImageId, Option<DepthView>)> = vec![(vp.image.image, Some(vp.view))];
+    // A view of the plan has the size of the map; a directed one is made at the image level.
+    let at_image_level = |v: &DepthView| {
+        if level < plan.plan.size_level { parallaxcraft_mvs::propagate::image_view(v) } else { *v }
+    };
+    let mut through: Vec<(ImageId, Option<DepthView>)> =
+        vec![(vp.image.image, Some(at_image_level(&vp.view)))];
     for n in &vp.neighbours {
         let first = plan
             .plan
@@ -1227,7 +1247,7 @@ fn read_views(
         through.push((
             n.image,
             if one {
-                Some(first.view)
+                Some(at_image_level(&first.view))
             } else {
                 parallaxcraft_mvs::view::neighbour_view(
                     &vp.view,
@@ -1236,15 +1256,11 @@ fn read_views(
                     &first.camera,
                     parallaxcraft_mvs::view::physical_pose(&first.view),
                     level,
+                    !plan.method.is_sweep(),
                 )
                 .ok()
             },
         ));
-    }
-    if level < plan.plan.size_level {
-        for v in through.iter_mut().filter_map(|(_, v)| v.as_mut()) {
-            *v = parallaxcraft_mvs::propagate::image_view(v);
-        }
     }
     Ok(through)
 }
@@ -2677,7 +2693,7 @@ impl StagePackage for DepthPackage {
         }
         let (_, plan) = self.stage_plan(inputs)?;
         // The size and the largest view size the GPU memory each task reserves (`map_pixels`).
-        let most = plan.plan.views.iter().map(|v| u64::from(v.view.width) * u64::from(v.view.height)).max();
+        let most = plan.plan.views.iter().map(|v| plan.pixels_of(v)).max();
         let params = BTreeMap::from([
             (PARAM_SIZE.to_string(), plan.size.text().to_string()),
             (PARAM_MAP_PIXELS.to_string(), most.unwrap_or(0).to_string()),

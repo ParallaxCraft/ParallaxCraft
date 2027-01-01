@@ -35,6 +35,8 @@
 //!
 //! Every other link is ordinary, and no link is dropped: [`classify`] gives one class per link.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 /// The stated count of links of a weak cut (Proposal: 2).
 pub const MAX_LINKS: u32 = 2;
 /// The images of a side with redundant support, at least.
@@ -611,4 +613,26 @@ pub fn weak_cuts(images: usize, links: &[Link]) -> Vec<Cut> {
     }
     cuts.sort_by_key(|x| x.edge);
     cuts
+}
+
+/// The parts of the graph of `images` nodes that hold together without its weak links, for the
+/// rescue pass (sparse §5.3): the images joined by the ordinary links alone ([`classify`]), cut
+/// again at each weak cut that these links leave ([`weak_cuts`]). The second look is needed: a link
+/// that closes a long loop crosses the cut too and hides it from the first (gopro-415 at 1/4,
+/// pxc-ixjw). An image with no link is a part. Each part ascending, by its first image.
+pub fn firm_parts(images: usize, links: &[Link], s: &CriticalSettings) -> Vec<Vec<u32>> {
+    let classes = classify(images, links, s);
+    let used: Vec<Link> =
+        links.iter().zip(classes).filter(|(_, c)| !c.is_critical()).map(|(l, _)| *l).collect();
+    let weak: BTreeSet<usize> = weak_cuts(images, &used).into_iter().flat_map(|c| c.crossing).collect();
+    let mut parent: Vec<usize> = (0..images).collect();
+    for (_, l) in used.iter().enumerate().filter(|(i, l)| !weak.contains(i) && valid(images, l)) {
+        let (a, b) = (find(&mut parent, l.a as usize), find(&mut parent, l.b as usize));
+        parent[a.max(b)] = a.min(b);
+    }
+    let mut parts: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    for v in 0..images {
+        parts.entry(find(&mut parent, v)).or_default().push(v as u32);
+    }
+    parts.into_values().collect()
 }

@@ -297,9 +297,13 @@ pub fn image_views(camera: &PhysicalCamera, pose: Pose, level: u32) -> Result<Im
     Ok(ImageViews { views, coverage: Some(coverage) })
 }
 
-/// The view id of a view directed at a reference view's footprint ([`neighbour_view`]): never a
-/// stored map.
+/// The view id of a perspective view directed at a reference view's footprint
+/// ([`neighbour_view`]): never a stored map.
 pub const DIRECTED_VIEW: u32 = u32::MAX;
+/// The view id of a stereographic one: its focal lengths and principal point apply to the
+/// coordinates `(x, y) / stereographic_divisor` of a point ([`parallaxcraft_camera::WideView`]),
+/// so only [`resample`] and the matching cost read it, never [`DepthView::project`].
+pub const WIDE_VIEW: u32 = u32::MAX - 1;
 /// The reference rays per side and the depths per ray that sample a reference view's footprint
 /// for [`neighbour_view`].
 const FOOTPRINT_GRID: (u32, u32, u32) = (16, 12, 8);
@@ -314,15 +318,20 @@ pub fn physical_pose(view: &DepthView) -> Pose {
     Pose { rotation: back * view.pose.rotation, translation: back * view.pose.translation }
 }
 
-/// The perspective view through which a neighbour image that has virtual views is read for the
-/// matching of one reference view (dense §5.10 "Virtual views", the sample read "from the physical
-/// image with the masked resampling"): a view of the neighbour's physical camera directed at the
-/// reference view's footprint (a grid of reference rays at depths over the proposal interval,
-/// else the admissible one), holding all of it that the neighbour's valid region sees, at the
-/// neighbour's sampling at the chosen size ([`parallaxcraft_camera::directed_view`]). So the
-/// neighbour gives one cost per patch, a border of its virtual views never invalidates a sample,
-/// and the matching kernels keep their plane homography (CPU and GPU). Its id is
-/// [`DIRECTED_VIEW`].
+/// The view through which a neighbour image that has virtual views is read for the matching of one
+/// reference view (dense §5.10 "Virtual views"): a view of the neighbour's physical camera
+/// directed at the reference view's footprint ([`footprint`]), holding all of it that the
+/// neighbour's valid region sees, at the neighbour's sampling at the chosen size. So the neighbour
+/// gives one cost per patch, whatever its own virtual views are.
+///
+/// With `wide` (the propagation) it is stereographic ([`parallaxcraft_camera::wide_view`], id
+/// [`WIDE_VIEW`]): the footprint of cameras that face each other across a room, or near a surface,
+/// is wider than any perspective view, and no border of this one takes a sample from a patch. The
+/// matching cost projects three points of a patch and reads its samples by the affine map between
+/// them, which a view that keeps angles gives as well as a perspective one. Without (the sweep,
+/// whose kernel maps planes by homographies) it is perspective
+/// ([`parallaxcraft_camera::directed_view`], id [`DIRECTED_VIEW`]) and a footprint past its
+/// largest angle is cut.
 pub fn neighbour_view(
     reference: &DepthView,
     proposal: Option<[f64; 2]>,
@@ -330,22 +339,87 @@ pub fn neighbour_view(
     camera: &PhysicalCamera,
     pose: Pose,
     level: u32,
+    wide: bool,
 ) -> Result<DepthView, ViewError> {
+    let refused = |e: parallaxcraft_camera::ViewRefusal| ViewError::Calibration(e.to_string());
     let cam = level_model_camera(camera, level)?;
+    let directions = footprint(reference, proposal, volume, &cam, pose)?;
+    if directions.is_empty() {
+        return Err(ViewError::Calibration("the neighbour sees none of the reference view".into()));
+    }
+    let (w, h) = cam.size();
+    let margin = (VIEW_OVERLAP_PX / cam.terms().f).atan().min(MAX_VIEW_OVERLAP);
+    // Never more pixels than the photo has: what a task's memory counts for a neighbour.
+    let max_pixels = u64::from(w) * u64::from(h);
+    if !wide {
+        let image = parallaxcraft_types::ImageId(0);
+        let bound = Some(VIEW_SAMPLING_BOUND);
+        let v = parallaxcraft_camera::directed_view(&cam, image, &directions, 1.0, margin, max_pixels, bound)
+            .map_err(refused)?;
+        return depth_view_of(&v, DIRECTED_VIEW, pose);
+    }
+    let v = parallaxcraft_camera::wide_view(&cam, &directions, margin, max_pixels, VIEW_SAMPLING_BOUND)
+        .map_err(refused)?;
+    let q = UnitQuaternion::from_rotation_matrix(&v.rotation);
+    let view = DepthView {
+        view: WIDE_VIEW,
+        width: v.width,
+        height: v.height,
+        fx: v.f,
+        fy: v.f,
+        skew: 0.0,
+        cx: v.cx,
+        cy: v.cy,
+        pose: Pose { rotation: q * pose.rotation, translation: q * pose.translation },
+        from_physical: [q.w, q.i, q.j, q.k],
+    };
+    view.check().map_err(ViewError::Calibration)?;
+    Ok(view)
+}
+
+/// Whether a view is stereographic ([`WIDE_VIEW`]); every other view is perspective.
+pub fn is_wide(view: &DepthView) -> bool {
+    view.view == WIDE_VIEW
+}
+
+/// The place in a neighbour's view of a point of the view's frame, as the matching cost reads it:
+/// by the view's own projection ([`is_wide`]).
+#[inline]
+pub fn neighbour_pixel(view: &DepthView, y: &Vector3<f64>) -> Option<(f64, f64)> {
+    let divisor = if is_wide(view) { parallaxcraft_camera::stereographic_divisor(y) } else { y.z };
+    if divisor.is_nan() || divisor <= 0.0 {
+        return None;
+    }
+    let iz = 1.0 / divisor;
+    let (px, py) = (y.x * iz, y.y * iz);
+    Some((view.cx + view.fx * px + view.skew * py, view.cy + view.fy * py))
+}
+
+/// The directions, in the frame of a neighbour's physical camera `cam` at `pose`, of a reference
+/// view's footprint that the camera sees: a grid of reference rays ([`FOOTPRINT_GRID`]), those of
+/// the raster's border included, at depths over the proposal interval on the part of each ray
+/// inside the work volume. A ray that leaves the volume before the interval, or enters it after,
+/// gives that end of it; without an interval, a ray gives its whole part.
+fn footprint(
+    reference: &DepthView,
+    proposal: Option<[f64; 2]>,
+    volume: &parallaxcraft_artifact::depth::VolumeBox,
+    cam: &Camera,
+    pose: Pose,
+) -> Result<Vec<Vector3<f64>>, ViewError> {
     let rotation = volume.rotation().map_err(ViewError::Calibration)?;
     let (cols, rows, depths) = FOOTPRINT_GRID;
     let mut directions = Vec::new();
     for gy in 0..rows {
         for gx in 0..cols {
-            let u = (f64::from(gx) + 0.5) / f64::from(cols) * f64::from(reference.width) - 0.5;
-            let w = (f64::from(gy) + 0.5) / f64::from(rows) * f64::from(reference.height) - 0.5;
+            let u = f64::from(gx) / f64::from(cols - 1) * f64::from(reference.width) - 0.5;
+            let w = f64::from(gy) / f64::from(rows - 1) * f64::from(reference.height) - 0.5;
             let d = reference.ray(u, w);
-            let range =
-                crate::plan::admissible(reference, &rotation, volume, &d).map(|(z0, z1)| match proposal {
-                    Some([p0, p1]) if p0.max(z0) < p1.min(z1) => (p0.max(z0), p1.min(z1)),
-                    _ => (z0, z1),
-                });
-            let Some((z0, z1)) = range else { continue };
+            let Some((z0, z1)) = crate::plan::admissible(reference, &rotation, volume, &d) else { continue };
+            let (z0, z1) = match proposal {
+                Some([p0, p1]) if p0 < p1 => (p0.clamp(z0, z1), p1.clamp(z0, z1)),
+                _ => (z0, z1),
+            };
             let near = z0.max(z1 / 100.0);
             for k in 0..depths {
                 // Even in inverse depth from the near to the far end.
@@ -359,22 +433,7 @@ pub fn neighbour_view(
             }
         }
     }
-    if directions.is_empty() {
-        return Err(ViewError::Calibration("the neighbour sees none of the reference view".into()));
-    }
-    let (w, h) = cam.size();
-    let margin = (VIEW_OVERLAP_PX / cam.terms().f).atan().min(MAX_VIEW_OVERLAP);
-    let v = parallaxcraft_camera::directed_view(
-        &cam,
-        parallaxcraft_types::ImageId(0),
-        &directions,
-        1.0,
-        margin,
-        (u64::from(w) * u64::from(h)).max(VIEW_MAX_PIXELS),
-        Some(VIEW_SAMPLING_BOUND),
-    )
-    .map_err(|e| ViewError::Calibration(e.to_string()))?;
-    depth_view_of(&v, DIRECTED_VIEW, pose)
+    Ok(directions)
 }
 
 /// The ray of a pixel of a view in the physical camera frame (z = 1 in the view).
@@ -697,6 +756,7 @@ pub fn resample(
         return Err(ViewError::Image("the reduced image does not match its level size".into()));
     }
     let to_physical = from_physical(view).inverse();
+    let wide = is_wide(view);
     let (vw, vh) = (view.width as usize, view.height as usize);
     let mut out = vec![0.0f32; vw * vh];
     let mut valid = vec![false; vw * vh];
@@ -707,8 +767,9 @@ pub fn resample(
             .enumerate()
             .for_each(|(y, (out, valid))| {
                 for x in 0..vw {
-                    let d = to_physical * view.ray(x as f64, y as f64);
-                    let Projection::InRaster(p) = cam.project(&d) else { continue };
+                    let ray = view.ray(x as f64, y as f64);
+                    let ray = if wide { parallaxcraft_camera::stereographic_ray(ray.x, ray.y) } else { ray };
+                    let Projection::InRaster(p) = cam.project(&(to_physical * ray)) else { continue };
                     if let Some(g) = bilinear(&grey, &mask, w as u32, h as u32, p.x, p.y) {
                         out[x] = g;
                         valid[x] = true;

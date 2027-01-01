@@ -52,7 +52,7 @@
 use nalgebra::{Matrix3, Vector3};
 use parallaxcraft_artifact::depth::{DepthView, MAX_NEIGHBOURS};
 
-use crate::view::{GreyView, reduce};
+use crate::view::{GreyView, neighbour_pixel, reduce};
 
 /// A neighbour is read from the finest mip whose step is at most this many of its pixels.
 pub const MIP_STEP: f64 = 1.5;
@@ -208,12 +208,7 @@ impl<'a> Neighbour<'a> {
 
     #[inline]
     fn project(&self, y: &Vector3<f64>) -> Option<(f64, f64)> {
-        if y.z.is_nan() || y.z <= 0.0 {
-            return None;
-        }
-        let iz = 1.0 / y.z;
-        let (px, py) = (y.x * iz, y.y * iz);
-        Some((self.view.cx + self.view.fx * px + self.view.skew * py, self.view.cy + self.view.fy * py))
+        neighbour_pixel(&self.view, y)
     }
 }
 
@@ -319,10 +314,10 @@ pub fn cost(
         return None;
     }
     let y0 = nb.r * x0 + nb.t;
-    if y0.z.is_nan() || y0.z <= 0.0 || (nb.r * n).dot(&y0.normalize()).abs() < COS_MAX_INCIDENCE {
+    let u0 = nb.project(&y0)?;
+    if (nb.r * n).dot(&y0.normalize()).abs() < COS_MAX_INCIDENCE {
         return None;
     }
-    let u0 = nb.project(&y0)?;
     let ur = nb.project(&(nb.r * (patch.right * tr) + nb.t))?;
     let ud = nb.project(&(nb.r * (patch.down * td) + nb.t))?;
     let (ax, ay) = (ur.0 - u0.0, ur.1 - u0.1);

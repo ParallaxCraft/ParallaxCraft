@@ -443,18 +443,20 @@ pub struct SelectionReport {
     /// list needs their bytes (the rescue pass compares them again).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub descriptors: Vec<ImageDescriptor>,
-    /// The rescue pass, when the verified pairs left separate parts (sparse §5.3 "Rescue pass").
+    /// The rescue pass, when the verified pairs left separate parts or parts on weak links (sparse
+    /// §5.3 "Rescue pass").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rescue: Option<RescueReport>,
 }
 
-/// What the rescue pass did: the pairs it added between the separate parts.
+/// What the rescue pass did: the pairs it added between the parts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RescueReport {
     /// The most proposals of one image.
     pub budget: u32,
-    /// The separate parts before the pass (an image with no verified pair is a part).
+    /// The parts before the pass, without the weak links between them (an image with no verified
+    /// pair is a part).
     #[serde(with = "u64_text")]
     pub parts: u64,
     /// The proposals that the cheap check compared.

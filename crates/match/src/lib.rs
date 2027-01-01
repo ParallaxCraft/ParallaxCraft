@@ -13,7 +13,8 @@
 //! | [`neighbours`] | The neighbour filter of a pair's matches: shared nearest neighbours in both images, no geometric model | Design (pxc-35qk) |
 //! | [`search`] | Exact top-two search on tiles, location minimum, mutual and ratio tests | Lowe 2004 (ratio test); the exact integer form and the tiles are ours (sparse §5.4) |
 //! | [`search_gpu`] | The same search on the GPU: a top two per key point in each direction, merged by location | Design (plans/speed.md §S4) |
-//! | [`rescue`] | The rescue pass: pairs between separate parts of the verified graph, by similarity with a budget of their own and a cheap check on the largest locations | Design (sparse §5.3 "Rescue pass", "Cheap pair check"; pxc-kzxj) |
+//! | [`rescue`] | The rescue pass: pairs between the parts of the verified graph that no link or weak links alone join ([`graph::firm_parts`]), by similarity with a budget of their own and a cheap check on the largest locations | Design (sparse §5.3 "Rescue pass", "Cheap pair check"; pxc-kzxj) |
+//! | [`shortlist`] | Cascade hashing with orthogonal projections and several buckets a table proposes; the exact search of the locations that pass the ratio test decides | Cheng et al. 2014; the probes: Lv et al. 2007; the exact second step is ours (sparse §5.4) |
 //! | [`subset`] | The search policy of a match task (in its key); the strong-subset search of trial T-MATCH-0 (internal) | Design (sparse §5.4 "The default search is chosen by measurement") |
 //! | [`verify`] | Essential matrix, ray homography, rotation; the fundamental matrix of two frame sensors; LO-RANSAC; inlier ladder; GRIC with the degeneracy margin | Nistér 2004; Stewénius et al. 2006; Hartley 1997; Hartley and Zisserman 2004; Chum et al. 2003; Torr 1998 (through `parallaxcraft-geometry`) |
 //! | [`guided`] | The second pass of a verified pair in the band of its model, verified again | Hartley and Zisserman 2004; Shah, Srivastava, Narayanan 2015 (the idea); the band and its screen are ours (sparse §5.4) |
@@ -38,6 +39,7 @@ pub mod rescue;
 pub mod search;
 pub mod search_gpu;
 pub mod select;
+pub mod shortlist;
 pub mod subset;
 pub mod tracks;
 pub mod verify;

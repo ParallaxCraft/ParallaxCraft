@@ -426,7 +426,10 @@ impl crate::taps::Taps for SometimesHeld {
     fn rays(&self) -> &dyn parallaxcraft_visibility::rays::RayService {
         self.taps.rays()
     }
-    fn tables(&self, cameras: &[Camera]) -> Result<Vec<Option<usize>>, parallaxcraft_gpu::GpuError> {
+    fn tables(
+        &self,
+        cameras: &[&crate::colour::PixelRays],
+    ) -> Result<Vec<Option<usize>>, parallaxcraft_gpu::GpuError> {
         self.taps.tables(cameras)
     }
     fn table_size(&self, table: usize) -> (u32, u32) {

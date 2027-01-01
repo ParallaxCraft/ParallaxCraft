@@ -26,7 +26,9 @@ use parallaxcraft_visibility::SurfaceIndex;
 use parallaxcraft_visibility::gpu::GpuRays;
 use parallaxcraft_visibility::rays::{FIRST_WORDS, RayService, Segment};
 
-use crate::colour::{ColourError, ColourParams, ColourSource, Observed, RangeVertices, Rays, observe};
+use crate::colour::{
+    ColourError, ColourParams, ColourSource, Observed, PixelRays, RAY_BLOCK, RangeVertices, Rays, observe,
+};
 use crate::index::HidingIndex;
 use crate::taps::{
     PIXEL_BYTES, PRESENT, RayTable, TapImage, TapVertex, Taps, rotation_rows, texel_bits, vertex_input,
@@ -510,19 +512,20 @@ impl Taps for GpuTaps<'_> {
 
     /// The tables of the cameras whose raster fits the device's texture side, on an index on the
     /// device; each built once, its rows in parallel, and uploaded.
-    fn tables(&self, cameras: &[Camera]) -> Result<Vec<Option<usize>>, GpuError> {
+    fn tables(&self, cameras: &[&PixelRays]) -> Result<Vec<Option<usize>>, GpuError> {
         let runner = self.rays.runner();
         let side = runner.limits().max_texture_dimension_2d;
         let mut out = Vec::with_capacity(cameras.len());
-        for camera in cameras {
-            let (w, h) = camera.size();
+        for pixels in cameras {
+            let (w, h) = pixels.camera().size();
             if !self.rays.on_device() || w == 0 || h == 0 || w > side || h > side {
                 out.push(None);
                 continue;
             }
-            // In bands of rows of at most TABLE_BAND bytes, each made as it is written: the host
-            // never holds the whole table (432 MB for a camera of 27 MP).
-            let band = (TABLE_BAND / (u64::from(w) * PIXEL_BYTES as u64)).clamp(1, u64::from(h)) as u32;
+            // In bands of rows of about TABLE_BAND bytes, whole blocks of the pixels' table, each
+            // made as it is written: the host never holds the device's words of the whole table.
+            let rows = TABLE_BAND / (u64::from(w) * PIXEL_BYTES as u64);
+            let band = (rows.min(u64::from(h)) as u32).next_multiple_of(RAY_BLOCK).max(RAY_BLOCK);
             let rects: Vec<[u32; 5]> =
                 (0..h).step_by(band as usize).map(|y| [0, 0, y, w, band.min(h - y)]).collect();
             let mut sum = 0f32;
@@ -533,7 +536,7 @@ impl Taps for GpuTaps<'_> {
                 &rects,
                 |k| {
                     let [_, _, y, _, rows] = rects[k];
-                    let (bytes, s) = RayTable::rows(camera, y..y + rows);
+                    let (bytes, s) = RayTable::rows(pixels, y..y + rows);
                     sum = sum.max(s);
                     Some(bytes)
                 },
