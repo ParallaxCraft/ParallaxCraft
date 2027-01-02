@@ -14,8 +14,9 @@
 //! come from `parallaxcraft-camera` (`undistorted_pinhole`, `virtual_views`), never from here.
 //! File names: `<label>.<ext>` for the one pinhole of a photo, `<label>_<face>_<tile>.<ext>` for a
 //! virtual view, the label reduced to `[A-Za-z0-9._-]` (other characters become `_`); a name
-//! that two photos would share is refused in the plan. The mask of `<name>.<ext>` is
-//! `<name>.mask.png`: 8-bit grey, [`MASK_VALID`] where the written pixel is valid, 0 elsewhere.
+//! that two photos would share, also in another case, is refused in the plan. The mask of
+//! `<name>.<ext>` is `<name>.mask.png`: 8-bit grey, [`MASK_VALID`] where the written pixel is
+//! valid, 0 elsewhere.
 //!
 //! # Observations
 //!
@@ -370,14 +371,23 @@ pub fn ordered_views(e: &UndistortedExport) -> Vec<(usize, &WrittenView)> {
     e.images.iter().enumerate().flat_map(|(k, i)| i.views.iter().map(move |v| (k, v))).collect()
 }
 
-/// Every output name, sorted; refused when two files would share a name or COLMAP cannot hold
-/// an image name.
+/// Every output name, sorted; refused when two files would share a name (ASCII case folded, as in
+/// [`stems`]: `a.png` and `A.png` are one file on some file systems) or COLMAP cannot hold an
+/// image name.
 pub fn file_names(e: &UndistortedExport) -> Result<Vec<String>, ExportError> {
     let mut names = BTreeSet::new();
+    let mut folded = BTreeMap::new();
     let mut add = |n: &str| {
-        if !names.insert(n.to_string()) {
-            return Err(ExportError::Refused(format!("two written files would have the name {n:?}")));
+        if let Some(other) = folded.insert(n.to_ascii_lowercase(), n.to_string()) {
+            return Err(ExportError::Refused(if other == n {
+                format!("two written files would have the name {n:?}")
+            } else {
+                format!(
+                    "two written files would have the names {other:?} and {n:?}, which differ only in case"
+                )
+            }));
         }
+        names.insert(n.to_string());
         Ok(())
     };
     for (_, v) in ordered_views(e) {
