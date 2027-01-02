@@ -348,7 +348,7 @@ fn calibration(shell: &mut Shell, ui: &mut Ui, view: &ReviewView) {
         s.height,
         t("start values:"),
     ));
-    if let Some(warning) = &s.radial_warning {
+    for warning in [&s.model_warning, &s.radial_warning].into_iter().flatten() {
         let text = egui::RichText::new(shell.tr.t(warning)).color(ui.visuals().warn_fg_color);
         Mark::Warning.line(ui, text);
     }

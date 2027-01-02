@@ -89,6 +89,25 @@ pub const WAIT_SHOWN: std::time::Duration = std::time::Duration::from_secs(30);
 /// Proposal value, not a setting.
 pub const MEMORY_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
+/// The part of [`MEMORY_WAIT_LIMIT`] after which a waiting task whose kind splits is cut to the
+/// memory that is free now (pxc-g952s): one minute, so a short rise of another program's memory
+/// cuts nothing.
+const MEMORY_SPLIT_SHARE: u32 = 15;
+
+/// The longest hold of the grants after a refused one ([`Refused`]).
+const REFUSED_HOLD_MAX: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The worker refused the last grants (`no_fit`) with no other end since: the grants are held for
+/// a moment, twice as long each time, so a worker whose admission sees less than what it reported
+/// free gets no stream of durable grants and refusals (pxc-g952s: the likely cause of a run that
+/// wrote 40 files a second for 30 minutes with its runners idle).
+#[derive(Clone, Debug)]
+struct Refused {
+    times: u32,
+    until: std::time::Instant,
+    detail: String,
+}
+
 /// The most ends that one pass of a run settles together (one record file of their ends).
 const MAX_END_BATCH: usize = 256;
 
@@ -322,6 +341,8 @@ pub struct Coordinator {
     wait_shown_after: std::time::Duration,
     /// [`MEMORY_WAIT_LIMIT`], shorter in tests.
     memory_wait_limit: std::time::Duration,
+    /// The grants that the worker refused since the last other end ([`Refused`]).
+    refused: Option<Refused>,
     /// The measured time of a task on a variant, for the speed rule
     /// ([`JobState::cpu_instead`]); `None`: no CPU variant runs in place of a busy GPU (a
     /// deterministic job, D24, keeps its GPU profile).
@@ -603,6 +624,7 @@ impl Coordinator {
             notices: 0,
             wait_shown_after: WAIT_SHOWN,
             memory_wait_limit: MEMORY_WAIT_LIMIT,
+            refused: None,
             speed_rule: None,
             cpu_in_gpu_steps: true,
             started: std::sync::Mutex::default(),
@@ -1279,6 +1301,7 @@ impl Coordinator {
     ) -> Result<(), CoordError> {
         self.wake(job)?;
         self.rest_others(job);
+        self.refused = None;
         let ran = self.run_loop(job, planner, executor, node, cancel);
         // A job that ends or pauses here waits for nothing any more.
         self.show_waiting(job, None);
@@ -1381,6 +1404,8 @@ impl Coordinator {
                             self.show_waiting(job, Some(what));
                         }
                     }
+                    // A grant after a refusal: still the same wait until an attempt runs.
+                    None if self.refused.is_some() => {}
                     None => {
                         ready_waits = None;
                         self.show_waiting(job, None);
@@ -1397,11 +1422,31 @@ impl Coordinator {
                 }
                 if self.written == written {
                     let (since, said) = waiting.get_or_insert((std::time::Instant::now(), None));
+                    let waited = since.elapsed();
                     // Memory that other programs use may never come back; reservations of other
                     // processes of the workstation end with their tasks (pxc-7x6w).
-                    if since.elapsed() >= self.memory_wait_limit
-                        && executor.held_elsewhere().is_empty()
-                        && let Some(note) = executor.memory_note()
+                    let note = (waited >= self.memory_wait_limit / MEMORY_SPLIT_SHARE
+                        && executor.held_elsewhere().is_empty())
+                    .then(|| {
+                        executor.memory_note().or_else(|| self.refused.as_ref().map(|r| r.detail.clone()))
+                    })
+                    .flatten();
+                    // A task that can be cut runs as parts that fit what is free now (pxc-g952s).
+                    if note.is_some()
+                        && let Some(free) = executor.free()
+                        && let Some(records) = Self::split_to_fit(
+                            self.state(job)?,
+                            planner,
+                            &free,
+                            &executor.budget().unwrap_or(Resources::UNLIMITED),
+                        )
+                    {
+                        self.write(records)?;
+                        waiting = None;
+                        continue;
+                    }
+                    if waited >= self.memory_wait_limit
+                        && let Some(note) = note
                     {
                         let detail = format!(
                             "ready tasks waited {} min for memory with nothing of this job running: {note}; \
@@ -1437,11 +1482,13 @@ impl Coordinator {
                 waiting = None;
                 continue;
             }
-            waiting = None;
-            // A wait not shown yet wakes the loop when it is due.
+            // A wait not shown yet wakes the loop when it is due, and so does the end of a hold.
             let show_at = ready_waits
                 .filter(|_| !self.waiting.contains_key(&job))
-                .map(|since| since + self.wait_shown_after);
+                .map(|since| since + self.wait_shown_after)
+                .into_iter()
+                .chain(self.refused.as_ref().map(|r| r.until).filter(|t| *t > std::time::Instant::now()))
+                .min();
             let finished = match self.wait_or_control(job, executor, cancel, show_at)? {
                 Waited::Finished(f) => f,
                 Waited::Idle => {
@@ -1461,6 +1508,11 @@ impl Coordinator {
                     Waited::Idle | Waited::TimedOut => break,
                 }
             }
+            self.note_refusals(&batch);
+            // Refused grants alone are no progress: the wait goes on.
+            if self.refused.is_none() {
+                waiting = None;
+            }
             // A cancel or a pause that is asked for comes before any more grant.
             let asked = cancel.load(Ordering::Relaxed)
                 || self.pause_request.as_ref().is_some_and(|p| p.load(Ordering::SeqCst));
@@ -1477,6 +1529,9 @@ impl Coordinator {
         executor: &dyn Executor,
         full: &Resources,
     ) -> (Vec<JobRecord>, Option<String>) {
+        if let Some(r) = self.refused.as_ref().filter(|r| std::time::Instant::now() < r.until) {
+            return (Vec::new(), Some(format!("the worker refused the last grant: {}", r.detail)));
+        }
         let free = executor.free().unwrap_or(Resources::UNLIMITED);
         let slots = executor.free_slots();
         // The measured times: the workstation's history (the rule), and where it has none this
@@ -1546,6 +1601,27 @@ impl Coordinator {
                 _ => w,
             });
         (grants, waits_for)
+    }
+
+    /// Keeps the hold of the grants after the ends of `batch` ([`Refused`]): longer when the
+    /// worker only refused, none when any attempt ended otherwise (what is free has changed).
+    fn note_refusals(&mut self, batch: &[parallaxcraft_jobs::Finished]) {
+        let refused = batch.iter().map(|f| match &f.end {
+            AttemptEnd::NoFit { detail } => Some(detail),
+            _ => None,
+        });
+        let Some(details) = refused.collect::<Option<Vec<_>>>() else {
+            self.refused = None;
+            return;
+        };
+        let Some(detail) = details.last() else { return };
+        let times = self.refused.as_ref().map_or(0, |r| r.times);
+        let hold = RESOURCE_POLL.saturating_mul(2u32.saturating_pow(times)).min(REFUSED_HOLD_MAX);
+        self.refused = Some(Refused {
+            times: times.saturating_add(1),
+            until: std::time::Instant::now() + hold,
+            detail: (*detail).clone(),
+        });
     }
 
     /// Gives the worker the tasks of grants that are durable and confirmed; the assignments are
@@ -2002,9 +2078,7 @@ impl Coordinator {
         let JobRecord::Pause { reason: PauseReason::ResourceShortfall, task: Some(id), .. } = &pause else {
             return vec![pause];
         };
-        let Some(task) = state.tasks.get(id).filter(|t| t.spec.splits) else { return vec![pause] };
-        let Some(stage) = state.stage(&task.stage) else { return vec![pause] };
-        let parts = planner.split(state, &stage.spec, &task.spec, full).unwrap_or_default();
+        let parts = Self::parts_for(state, id, planner, full);
         let count = parts.len();
         let records = state.split(id, parts);
         if records.is_empty() {
@@ -2012,6 +2086,54 @@ impl Coordinator {
         }
         tracing::info!(mark = "sched.split", task = id.as_str(), parts = count);
         records
+    }
+
+    /// The parts of the task `id` for a node with the budget `budget` ([`Planner::split`]); none
+    /// where its kind does not split or it is its smallest unit.
+    fn parts_for(state: &JobState, id: &TaskId, planner: &dyn Planner, budget: &Resources) -> Vec<TaskSpec> {
+        let Some(task) = state.tasks.get(id).filter(|t| t.spec.splits) else { return Vec::new() };
+        let Some(stage) = state.stage(&task.stage) else { return Vec::new() };
+        planner.split(state, &stage.spec, &task.spec, budget).unwrap_or_default()
+    }
+
+    /// The records that put its parts in the place of the first ready task that waits for more
+    /// than `free`, what a node with the budget `full` can give now (pxc-g952s: a task planned for
+    /// the whole budget waits for memory that other programs hold, which may never come back).
+    /// On unified memory the parts get the memory beside the GPU memory of the variant that
+    /// waits. `None` when no such task waits, it cannot be cut, or a part would not fit `free`
+    /// either: cutting it would gain nothing, and it waits.
+    fn split_to_fit(
+        state: &JobState,
+        planner: &dyn Planner,
+        free: &Resources,
+        full: &Resources,
+    ) -> Option<Vec<JobRecord>> {
+        let (task, need) = state.splittable_wait(free, full)?;
+        let id = &task.spec.id;
+        let on_gpu = if free.unified { need.gpu_memory_held() } else { 0 };
+        let room = Resources { memory: free.memory.saturating_sub(on_gpu), ..*free };
+        let parts = Self::parts_for(state, id, planner, &room);
+        // A part waits for the first of its variants that fits the node, as its task did.
+        let fits = |p: &TaskSpec| {
+            (0..p.variants)
+                .map(|v| p.resources_on(v, full))
+                .find(|r| r.fits(full))
+                .is_some_and(|r| r.fits(free))
+        };
+        if !parts.iter().all(fits) {
+            return None;
+        }
+        let count = parts.len();
+        let records = state.split(id, parts);
+        if records.is_empty() {
+            return None;
+        }
+        eprintln!(
+            "coordinator: {} waited for memory that other programs use: it runs as {count} smaller tasks",
+            id.as_str()
+        );
+        tracing::info!(mark = "sched.split", task = id.as_str(), parts = count);
+        Some(records)
     }
 
     /// The record of a stage that cannot plan, assemble, or be keyed.

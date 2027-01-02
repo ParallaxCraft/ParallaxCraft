@@ -46,7 +46,8 @@
 //! most photos on one side (`gopro-415`'s scale card) the median sits where they put it, not where
 //! the ground is. Each patch's ray passes its plan offset at the surface with the plan slope of the
 //! camera's ray there ([`NodePatch`]); the point where the rays meet (least squared distances to
-//! the rays, Huber-reweighted) is the place, and a patch's error is its ray's plan
+//! the rays, each weighed by its tilt, [`MEET_TILT`], and Huber-reweighted) is the place, and a
+//! patch's error is its ray's plan
 //! offset from that point at the point's height. That leaves out the part of a photo's error that
 //! comes from the surface's height, which the score's `e · t` already holds, and keeps the
 //! photo's own. A node needs three patches that are not flat, and counts where it is textured, as
@@ -62,17 +63,31 @@
 //! stayed at 4.2 to 5.7 output pixels, against the rays' meeting point it fell from 4.8 to 3.0
 //! (per photo region, at a weight of 1).
 //!
-//! What the term does not see there (pxc-m04ke, the card's region on two C1 to C9 projects of
+//! What the term did not see there (pxc-m04ke, the card's region on two C1 to C9 projects of
 //! `gopro-415` whose cameras agree to 0.04 mm rms at their centres): at the bar's first corners the
 //! best three photos score within 0.02 to 0.2 of about 5.5, so the choice is a near tie that the
-//! measured terms decide, and they move with every input: swapping the cameras or the surface moved
+//! measured terms decide, and they moved with every input: swapping the cameras or the surface moved
 //! it, and so did moving the region by 1.4 cm on the same inputs (the photos of a cell count only
 //! the region's nodes). One of the three, G0020026 (with G0020024 and G0020025 of the same pass),
-//! is 7 to 9 output pixels off at the first corner by the photo alone, where this term measures 1.9
-//! to 2.7 (its patches within 250 photo pixels of the corner, median: 1.8 to 2.1, the right
-//! direction); inferred: the three photos of the pass share the error and pull the rays' meeting
-//! point toward them. Where it takes the first corner the bar is 1.2 to 1.5 % long, against −0.15 %
-//! where G0020181 does.
+//! is 7 to 9 output pixels off at the first corner by the photo alone, where this term measured 1.9
+//! to 2.7. Where it takes the first corner the bar is 1.2 to 1.5 % long, against −0.15 % where
+//! G0020181 does.
+//!
+//! **Tilt** (pxc-zdz3e). The pass does not pull the place; the oblique photos do. At the first
+//! corner about 180 photos see each node, a third of them at plan slopes of 2 to 5 (another flight,
+//! each 2 to 5 mm off by the photo alone there); with every ray weighed alike they set the place
+//! about 3 output pixels from the corners triangulated by the photos that see the bar well, so
+//! G0020181 (0.3 pixels off by itself) measured 3.6 and G0020026 2.5. Against that triangulation,
+//! with the place left free per corner, the term tracks each photo's own error to 1.0 to 1.1
+//! output pixels rms among the 15 best photos of each corner (at 1.15 to 1.25 times the measured
+//! offset): the offsets are nearly right and the place is wrong. The rays' meeting point that the score's photos would take weighs each ray by
+//! its tilt: a near-vertical ray sees the ground as the photos the score can take see it, an
+//! oblique one sees it foreshortened, and its plan offset holds most of a height error. Measured
+//! offline at the card's 7 corners, against the per-photo truth: the correlation of the term with
+//! the error of the photos that compete for a corner rose from 0.14 and 0.19 (the two camera
+//! solutions) to 0.39 and 0.43; weighing the rays of one pass (photos near in capture order) as
+//! one, or leaving a photo's pass out of the point, did not separate the photos (0.05 to 0.23),
+//! nor did a wider search or a sharper consensus (at most 0.28).
 //!
 //! **Score.** The source score is `hypot(e · t, max(r, 1), w · s, v · d)` with `s` the term of the
 //! photo at the sample's photo position, `w` = [`crate::SHARP_WEIGHT`]
@@ -332,6 +347,11 @@ pub const SHIFT_ROUNDS: usize = 2;
 const MEET_HUBER: f64 = 2.0;
 /// The rounds of the reweighted meeting point (ours).
 const MEET_ROUNDS: usize = 6;
+/// The power of a ray's weight in the meeting point, `(1 + |g|²)^-MEET_TILT` for a ray of plan
+/// slope `g`: the squared cosine of its angle from the vertical to that power (ours, pxc-zdz3e: at
+/// `gopro-415`'s scale card 2 left the bar 1.43 % long in one of four runs, 4 none over 0.42 %;
+/// `phone-42-checker` level at both).
+const MEET_TILT: i32 = 4;
 
 /// The grey deviation of a flat patch, 8-bit levels (ours: noise, no edge to place).
 pub const FLAT_GREY: f64 = 2.0;
@@ -442,7 +462,8 @@ fn rays_meet(m: &[Vector2<f64>], g: &[Vector2<f64>]) -> Option<Vec<Vector2<f64>>
     let offsets = |a: &Vector2<f64>, h: f64| -> Vec<Vector2<f64>> {
         m.iter().zip(g).map(|(m, g)| m - g * h - a).collect()
     };
-    let mut w = vec![1.0; m.len()];
+    let tilt: Vec<f64> = g.iter().map(|g| (1.0 + g.norm_squared()).powi(-MEET_TILT)).collect();
+    let mut w = tilt.clone();
     let (mut a, mut h) = (Vector2::zeros(), 0.0);
     for round in 0..MEET_ROUNDS {
         // Normal equations of x = (a, h): the offset o = m - J x with J = [I | g].
@@ -470,8 +491,8 @@ fn rays_meet(m: &[Vector2<f64>], g: &[Vector2<f64>]) -> Option<Vec<Vector2<f64>>
             .map(|(o, g)| (o.transpose() * metric(g) * o)[0].max(0.0).sqrt())
             .collect();
         let scale = (1.4826 * median(&mut d.clone())).max(1e-6);
-        for (wi, di) in w.iter_mut().zip(&d) {
-            *wi = if *di <= MEET_HUBER * scale { 1.0 } else { MEET_HUBER * scale / di };
+        for ((wi, di), t) in w.iter_mut().zip(&d).zip(&tilt) {
+            *wi = t * if *di <= MEET_HUBER * scale { 1.0 } else { MEET_HUBER * scale / di };
         }
     }
     Some(offsets(&a, h))
@@ -702,13 +723,9 @@ mod tests {
     use crate::grid::plan_extent;
     use crate::testkit::{Kit, rotation_q};
 
-    /// Guards the shift measure (pxc-1wfi): views that a surface 4 pixels too low sets off along
-    /// their rays, most of them one way, agree (their rays meet), and the one view with its own
-    /// error of 3 pixels measures that; a median of the views would have taken the many as the
-    /// place and measured the nadir view about 2 pixels off.
-    #[test]
-    fn node_shifts_find_the_view_set_off() {
-        // Value noise: a hash per lattice point every 3 pixels, bilinear between, so no period.
+    /// A patch of value noise (a hash per lattice point every 3 pixels, bilinear between, so no
+    /// period) whose content lies at plan offset `s`.
+    fn noise_view(s: [f64; 2]) -> Vec<u8> {
         let hash = |i: i64, j: i64| {
             // splitmix64 of the lattice point.
             let mut z = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -727,14 +744,32 @@ mod tests {
             40.0 + 170.0 * (a * (1.0 - fy) + b * fy)
         };
         let m = PATCH as usize;
-        let view = |dx: f64, dy: f64| -> Vec<u8> {
-            (0..m * m)
-                .map(|i| tex((i % m) as f64 + dx, (i / m) as f64 + dy).round().clamp(0.0, 255.0) as u8)
-                .collect()
-        };
+        (0..m * m)
+            .map(|i| tex((i % m) as f64 - s[0], (i / m) as f64 - s[1]).round().clamp(0.0, 255.0) as u8)
+            .collect()
+    }
+
+    /// The lengths of [`node_shifts`] of views of rays `(plan slope, own error)` over a surface `h`
+    /// pixels below the point: a view's content lies at `-h g` plus its own error.
+    fn shifts_of(h: f64, rays: &[([f64; 2], [f64; 2])]) -> Vec<f64> {
+        let views: Vec<Vec<u8>> =
+            rays.iter().map(|(g, e)| noise_view([-h * g[0] + e[0], -h * g[1] + e[1]])).collect();
+        let patches: Vec<NodePatch<'_>> = views
+            .iter()
+            .zip(rays)
+            .map(|(v, (g, _))| NodePatch { grey: v, slope: [g[0] as f32, g[1] as f32] })
+            .collect();
+        node_shifts(&patches).into_iter().map(|d| d.map_or(f64::NAN, |d| d[0].hypot(d[1]))).collect()
+    }
+
+    /// Guards the shift measure (pxc-1wfi): views that a surface 4 pixels too low sets off along
+    /// their rays, most of them one way, agree (their rays meet), and the one view with its own
+    /// error of 3 pixels measures that; a median of the views would have taken the many as the
+    /// place and measured the nadir view about 2 pixels off.
+    #[test]
+    fn node_shifts_find_the_view_set_off() {
         // The rays' plan slopes and the views' own errors; the surface is h = 4 pixels below the
         // point, so a view's content lies at -h g + its own error.
-        let h = 4.0;
         let rays: [([f64; 2], [f64; 2]); 7] = [
             ([0.0, 0.0], [0.0, 0.0]),
             ([0.5, 0.0], [0.0, 0.0]),
@@ -744,22 +779,28 @@ mod tests {
             ([-0.3, 0.2], [0.0, 0.0]),
             ([0.0, 0.4], [3.0, 0.0]),
         ];
-        let views: Vec<Vec<u8>> = rays
-            .iter()
-            .map(|(g, e)| {
-                let s = [-h * g[0] + e[0], -h * g[1] + e[1]];
-                view(-s[0], -s[1])
-            })
-            .collect();
-        let patches: Vec<NodePatch<'_>> = views
-            .iter()
-            .zip(&rays)
-            .map(|(v, (g, _))| NodePatch { grey: v, slope: [g[0] as f32, g[1] as f32] })
-            .collect();
-        let d: Vec<f64> =
-            node_shifts(&patches).into_iter().map(|d| d.map_or(f64::NAN, |d| d[0].hypot(d[1]))).collect();
+        let d = shifts_of(4.0, &rays);
         assert!(d[..6].iter().all(|&v| v < 0.6), "{d:?}");
         assert!((d[6] - 3.0).abs() < 0.6, "{d:?}");
+    }
+
+    /// Guards the rays' weights by their tilt (pxc-zdz3e): where most views are oblique and share
+    /// an error of their own (one pass of a camera solution off there), the near-vertical views
+    /// still set the place: they measure no error and the oblique ones theirs. With every ray
+    /// weighed alike the many set the place and the near-vertical views measure 1.3 to 1.7 pixels.
+    #[test]
+    fn oblique_views_with_a_shared_error_do_not_set_the_place() {
+        let mut rays = vec![
+            ([0.0, 0.0], [0.0, 0.0]),
+            ([0.4, 0.1], [0.0, 0.0]),
+            ([-0.3, 0.2], [0.0, 0.0]),
+            ([0.1, -0.4], [0.0, 0.0]),
+        ];
+        rays.extend((0..6).map(|k| ([2.4 + 0.1 * k as f64, 0.05 * k as f64 - 0.1], [1.0, 2.5])));
+        let d = shifts_of(2.0, &rays);
+        assert!(d[..4].iter().all(|&v| v < 0.6), "{d:?}");
+        let own = 1.0f64.hypot(2.5);
+        assert!(d[4..].iter().all(|&v| (v - own).abs() < 1.0), "{d:?}");
     }
 
     /// Guards the field's rules: a photo soft in one half of its frame gets a term there only, the

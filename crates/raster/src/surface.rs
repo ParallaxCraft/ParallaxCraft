@@ -6,9 +6,10 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use nalgebra::{Matrix2, Matrix3, Matrix3x2, Vector2, Vector3};
-use parallaxcraft_camera::{CameraModel, FrameCamera, Projection};
+use parallaxcraft_camera::{Camera as LensCamera, CameraModel, Projection};
 use parallaxcraft_types::Pose;
 use parallaxcraft_visibility::rays::{Facing, FrontHits, OrientedBox, Ray};
+use parallaxcraft_visibility::reach::Reach;
 use parallaxcraft_visibility::{Seen, SurfaceIndex};
 
 use crate::focus::CameraFocus;
@@ -61,21 +62,24 @@ impl Mask {
     }
 }
 
-/// A camera of the orientation that the surface was made from.
+/// A camera of the orientation that the surface was made from, of either camera model: the
+/// frame model, or the fisheye model, whose photos C10 reads along their own rays (the
+/// projection, the valid cone, the depth and the Jacobian of the footprint are the model's).
 #[derive(Clone, Debug)]
 pub struct Camera {
     /// The image id: the tie rule of the score.
     pub image: u64,
     /// Scene (internal frame) to camera.
     pub pose: Pose,
-    pub model: FrameCamera,
+    pub model: LensCamera,
     pub mask: Option<Mask>,
     rotation: Matrix3<f64>,
     centre: Vector3<f64>,
 }
 
 impl Camera {
-    pub fn new(image: u64, pose: Pose, model: FrameCamera, mask: Option<Mask>) -> Self {
+    pub fn new(image: u64, pose: Pose, model: impl Into<LensCamera>, mask: Option<Mask>) -> Self {
+        let model = model.into();
         let rotation = pose.rotation.to_rotation_matrix().into_inner();
         let centre = pose.centre();
         Self { image, pose, model, mask, rotation, centre }
@@ -98,6 +102,27 @@ impl Camera {
             Projection::InRaster(p) => Some(p),
             Projection::OutsideRaster(_) | Projection::NoValidProjection(_) => None,
         }
+    }
+
+    /// The cone test of the valid region ([`parallaxcraft_visibility::reach`]): its angle from the
+    /// optical axis is `atan(r)` of the frame model's radius, and the fisheye model's field angle
+    /// θ itself, which may pass 90°.
+    pub fn valid_cone(&self) -> Reach {
+        Reach::valid(match &self.model {
+            LensCamera::Frame(c) => c.valid_radius().atan(),
+            LensCamera::Fisheye(c) => c.valid_radius(),
+        })
+    }
+
+    /// The depth of a point of the camera frame, the quantity of the photo's focus
+    /// ([`crate::focus`]): z for the frame model, the distance for the fisheye model (whose
+    /// field passes 90°, where z is not positive). `None` when it is not a positive number.
+    pub fn depth(&self, p_camera: &Vector3<f64>) -> Option<f64> {
+        let d = match self.model {
+            LensCamera::Frame(_) => p_camera.z,
+            LensCamera::Fisheye(_) => p_camera.norm(),
+        };
+        (d.is_finite() && d > 0.0).then_some(d)
     }
 
     /// Whether a photo pixel is masked.
@@ -236,7 +261,7 @@ impl<'a> Scene<'a> {
     pub fn focus_factor(&self, c: usize, point: &Vector3<f64>) -> f64 {
         self.focus.map_or(1.0, |f| {
             let cam = &self.cameras[c];
-            f.factor(c, (cam.rotation() * point + cam.pose.translation).z)
+            cam.depth(&(cam.rotation() * point + cam.pose.translation)).map_or(1.0, |z| f.factor(c, z))
         })
     }
 
@@ -388,29 +413,36 @@ impl<'a> Scene<'a> {
     /// the inverse of the smaller singular value of the Jacobian from plan coordinates on the
     /// plane of the top face ([`Scene::plan_tangents`]) to photo pixels, so the length along the
     /// direction in which the photo is coarsest (along the slope when the camera sees the face at
-    /// a grazing angle). The photo pixels are those of the pinhole of the camera's focal length:
-    /// the score ignores the few percent by which the lens distortion changes the scale, and so
-    /// costs a few products per camera. `None` when the camera is behind the face or the point
-    /// is not in front of the camera.
+    /// a grazing angle). For the frame model the photo pixels are those of the pinhole of the
+    /// camera's focal length: the score ignores the few percent by which the lens distortion
+    /// changes the scale, and so costs a few products per camera. The fisheye model's scale
+    /// changes by far more across its field (the image radius grows with the field angle, not its
+    /// tangent), so its Jacobian is the model's own. `None` when the camera is behind the face or
+    /// the point is not in front of the camera (no valid projection, for the fisheye model).
     pub fn plan_pixel(&self, camera: usize, top: &Top, tangents: &Matrix3x2<f64>) -> Option<f64> {
         let cam = &self.cameras[camera];
         if (cam.centre() - top.point).dot(&top.normal) <= 0.0 {
             return None;
         }
         let p = cam.rotation() * top.point + cam.pose.translation;
-        if p.z.is_nan() || p.z <= 0.0 {
-            return None;
-        }
-        // d(pixel)/d(camera point) of the pinhole, f/z · [[1, 0, −x/z], [0, 1, −y/z]].
-        let a = cam.model.terms().f / p.z;
-        let (u, v) = (p.x / p.z, p.y / p.z);
         let rt = cam.rotation() * tangents;
-        let j = Matrix2::new(
-            a * (rt[(0, 0)] - u * rt[(2, 0)]),
-            a * (rt[(0, 1)] - u * rt[(2, 1)]),
-            a * (rt[(1, 0)] - v * rt[(2, 0)]),
-            a * (rt[(1, 1)] - v * rt[(2, 1)]),
-        );
+        let j = match &cam.model {
+            LensCamera::Frame(model) => {
+                if p.z.is_nan() || p.z <= 0.0 {
+                    return None;
+                }
+                // d(pixel)/d(camera point) of the pinhole, f/z · [[1, 0, −x/z], [0, 1, −y/z]].
+                let a = model.terms().f / p.z;
+                let (u, v) = (p.x / p.z, p.y / p.z);
+                Matrix2::new(
+                    a * (rt[(0, 0)] - u * rt[(2, 0)]),
+                    a * (rt[(0, 1)] - u * rt[(2, 1)]),
+                    a * (rt[(1, 0)] - v * rt[(2, 0)]),
+                    a * (rt[(1, 1)] - v * rt[(2, 1)]),
+                )
+            }
+            LensCamera::Fisheye(model) => model.project_with_derivatives(&p)?.d_point * rt,
+        };
         let s = smaller_singular_value(&j);
         (s.is_finite() && s > 0.0).then_some(1.0 / s).filter(|v| v.is_finite())
     }

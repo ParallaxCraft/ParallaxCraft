@@ -35,7 +35,9 @@ use parallaxcraft_types::sensor::{EffectiveTermState, FrameTerm, FrameTermStates
 use parallaxcraft_types::{ChainStatus, Pose};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Built, Ctx, Point, PointKey, Recon, build, outliers, outliers_by_limit_held, reject};
+use crate::model::{
+    Built, Ctx, Point, PointKey, Recon, RefutedGroup, build, outliers, outliers_by_limit_held, reject,
+};
 use crate::{PointRecord, PoseBits, pose_bits, pose_from_bits};
 
 /// The pose of an oriented image.
@@ -545,7 +547,7 @@ fn drop_component(recon: &mut Recon, comp: usize, reason: &str, not_oriented: &m
 }
 
 /// Keeps each component's reference valid; a component with fewer than two images is dropped.
-fn fix_references(recon: &mut Recon, not_oriented: &mut BTreeMap<u32, String>) {
+pub(crate) fn fix_references(recon: &mut Recon, not_oriented: &mut BTreeMap<u32, String>) {
     let m = members(recon);
     for c in 0..recon.references.len() {
         match m.get(&c) {
@@ -560,6 +562,31 @@ fn fix_references(recon: &mut Recon, not_oriented: &mut BTreeMap<u32, String>) {
             None => {}
         }
     }
+}
+
+/// Takes the images that their verified pairs refute ([`Recon::refuted_groups`]) out of the state.
+/// A component that they leave with fewer than the three images of a start block goes too: one
+/// pair alone holds it.
+fn leave_refuted(
+    ctx: &Ctx<'_>,
+    recon: &mut Recon,
+    refuted: Vec<RefutedGroup>,
+    not_oriented: &mut BTreeMap<u32, String>,
+) {
+    let touched: BTreeSet<usize> = refuted.iter().map(|g| g.component).collect();
+    for group in refuted {
+        for &i in &group.images {
+            recon.remove_image(i);
+            not_oriented.insert(i, group.reason());
+        }
+    }
+    for (c, images) in members(recon) {
+        if touched.contains(&c) && images.len() < 3 && !images.iter().any(|i| ctx.held(*i)) {
+            drop_component(recon, c, "refuted_by_pairs (fewer than three images left)", not_oriented);
+        }
+    }
+    recon.prune_points();
+    fix_references(recon, not_oriented);
 }
 
 /// The loss of the points of a round: the loss of the solves, its scale from the active
@@ -1666,6 +1693,27 @@ fn after_solve(
     reject(&mut support, &flat);
     rejected.extend(flat);
     support.prune_short(ctx.params.min_track_length);
+    // The images that their own verified pairs refute leave before the other checks, which would
+    // blame the component for them, and the rest is solved again. Asked after the solve, not
+    // before it: a merged state can start some pixels off, and the solve sets that right.
+    let refuted = support.refuted_groups(ctx, None);
+    if !refuted.is_empty() {
+        if round == p.end_rounds {
+            let what: Vec<String> = refuted
+                .iter()
+                .map(|g| format!("images {:?}: {} of {} pairs", g.images, g.against, g.asked))
+                .collect();
+            let reason = format!("hard_check_failed: refuted_by_pairs: {}", what.join("; "));
+            return w.fail(ctx, reason, ChainStatus::Stalled);
+        }
+        reject(&mut w.recon, &rejected);
+        if keep_out {
+            w.kept_out.extend(rejected.iter().copied());
+        }
+        leave_refuted(ctx, &mut w.recon, refuted, &mut w.not_oriented);
+        w.round += 1;
+        return None;
+    }
     // The hard checks per component.
     // The failed components, each with its reason and the parts it splits into (empty: none).
     let mut failed: Vec<(usize, String, Vec<BTreeSet<u32>>)> = Vec::new();

@@ -13,6 +13,7 @@ use crate::pixel_size::{PixelSize, automatic};
 use crate::product::{CheckError, TileEntry, TileOutcome, check_domain};
 use crate::surface::{Scene, TopSurface};
 use crate::testkit::{Kit, Material, ROOF, pattern, rotation_q};
+use parallaxcraft_types::sensor::CameraModelKind;
 
 /// Four cameras at height 12 over a 10 × 8 floor, looking at points near below them.
 fn above(kit: &mut Kit) {
@@ -142,6 +143,9 @@ fn plan_view_orthomosaic_matches_known_pattern() {
         ("grid: the automatic pixel size finds a narrow surface in a wide extent", automatic_narrow_surface),
         ("grid: the automatic pixel size of oblique photos is their photo pixel", automatic_oblique),
         ("projection: a pattern with no symmetry in the frame Q", projection),
+        ("projection: fisheye photos give the pattern", fisheye_projection),
+        ("projection: a fisheye photo colours a floor past 90° from its axis", fisheye_past_the_side),
+        ("grid: a fisheye photo's pixel follows its lens, not the pinhole", fisheye_plan_pixel),
         ("visibility: a back face hides a surface", back_face_hides),
         ("visibility: the rims of a pit take the photo about them", rims_take_the_photo_about),
         ("states: an overhang shows the top front face", overhang),
@@ -294,6 +298,95 @@ fn projection() {
     ] {
         assert!(e > 2.0 * e0, "{what}: error {e} is not clearly above {e0}");
     }
+}
+
+/// A fisheye camera (no distortion: the image radius is `f · θ`) looking from `centre` at
+/// `target`, f = 24 over 96 × 72 pixels: about 115° from the axis to the sides of the photo.
+fn fisheye(kit: &mut Kit, centre: [f64; 3], target: [f64; 3]) {
+    let c = kit.camera(centre, target);
+    (c.model, c.f) = (CameraModelKind::Fisheye, 24.0);
+}
+
+/// Guards the fisheye model in the orthomosaic (pxc-fehp: C10 refused every fisheye sensor): four
+/// fisheye photos from height 4 give the pattern at the pixel centres, with no shift or mirror,
+/// through the model's projection, valid cone and footprint.
+fn fisheye_projection() {
+    let mut kit = Kit::default();
+    kit.floor(0, 10, 0, 8, 0.0, |_, _| false);
+    for (x, y) in [(2.5, 2.0), (7.5, 2.0), (2.5, 6.0), (7.5, 6.0)] {
+        fisheye(&mut kit, [x, y, 4.0], [x + 0.3, y - 0.2, 0.0]);
+    }
+    let r = run(&kit, 0.25);
+    let observed = r.px.state.iter().filter(|&&s| s == State::Observed as u8).count();
+    assert!(observed as f64 > 0.95 * r.px.state.len() as f64, "{observed} observed");
+    let p = r.grid.pixel;
+    let e0 = r.error(|q| q);
+    assert!(e0 < 0.02, "error at the centres {e0}");
+    for (what, e) in [
+        ("half a pixel along x", r.error(|q| [q[0] + p / 2.0, q[1]])),
+        ("half a pixel along y", r.error(|q| [q[0], q[1] - p / 2.0])),
+        ("mirrored", r.error(|q| [10.0 - q[0], q[1]])),
+    ] {
+        assert!(e > 2.0 * e0, "{what}: error {e} is not clearly above {e0}");
+    }
+}
+
+/// Guards the field past 90° (the frame model's z rule, or a cone of `atan` of the fisheye's
+/// field angle, would leave it out): one fisheye camera at height 3 over x = 8, its axis 30° from
+/// the vertical towards +x, sees the floor at x < 2.8 more than 90° from its axis (to 99° at
+/// x = 0.5), and colours it with the pattern, also where a tile's candidates are cut by the cone.
+fn fisheye_past_the_side() {
+    let mut kit = Kit::default();
+    kit.floor(0, 10, 0, 8, 0.0, |_, _| false);
+    fisheye(&mut kit, [8.0, 4.0, 3.0], [8.0 + 3.0 * 30f64.to_radians().tan(), 4.0, 0.0]);
+    // Tiles of 2 units, so the candidates of a tile are decided by the valid cone.
+    let r = run_tiled(&kit, 0.25, 8);
+    let behind = r.pixels_in(0.5, 3.0, 2.5, 5.0);
+    assert!(behind.len() > 50, "{} pixels", behind.len());
+    let observed: Vec<usize> =
+        behind.iter().copied().filter(|&i| r.px.state[i] == State::Observed as u8).collect();
+    assert_eq!(observed.len(), behind.len(), "past 90°: {:?}", behind.iter().map(|&i| r.state(i)).next());
+    let (mut sum, mut n) = (0.0, 0u32);
+    for &i in &observed {
+        let want = pattern(r.at(i)[0], r.at(i)[1]);
+        for k in 0..3 {
+            sum += (r.px.rgb[3 * i + k] as f64 / 255.0 - want[k]).abs();
+        }
+        n += 3;
+    }
+    let error = sum / f64::from(n);
+    assert!(error < 0.04, "error past 90° {error}");
+}
+
+/// Guards the footprint of the score and of the automatic pixel size by the lens's own Jacobian:
+/// a fisheye camera looking straight down from height h sees a floor point at plan distance d
+/// with `f · h / (h² + d²)` photo pixels per unit along the radius (`θ = atan(d/h)`, image radius
+/// `f · θ`), where the pinhole of the same focal length says `f / h` everywhere (at d = 4, 2.88
+/// against 8).
+fn fisheye_plan_pixel() {
+    let mut kit = Kit::default();
+    kit.floor(0, 10, 0, 8, 0.0, |_, _| false);
+    let (h, f) = (3.0, 24.0);
+    fisheye(&mut kit, [5.0, 4.0, h], [5.0, 4.0, 0.0]);
+    let q = rotation_q();
+    let (index, cameras, _) = kit.render(&q);
+    let volume = Kit::volume(&q, [-1.0, -1.0, -1.0], [13.0, 13.0, 5.0]);
+    let scene = Scene::new(&index, Kit::frame(&q), volume, &cameras);
+    let tangents = scene.plan_tangents([0.0, 0.0]);
+    for d in [0.5f64, 2.0, 4.0] {
+        let top = scene.top_at([5.0 + d, 4.0]).unwrap();
+        let got = scene.plan_pixel(0, &top, &tangents).unwrap();
+        // The coarser direction: the radius (f h/(h² + d²)) or the circle (f θ / d), whichever
+        // has fewer photo pixels per unit.
+        let radial = f * h / (h * h + d * d);
+        let around = f * (d / h).atan() / d;
+        let want = 1.0 / radial.min(around);
+        assert!((got / want - 1.0).abs() < 1e-6, "d = {d}: {got} against {want}");
+    }
+    let extent = plan_extent(&kit.internal_positions(&q), &scene.frame, &volume).unwrap();
+    let size = automatic(&scene, &extent);
+    // The camera's pixel is h/f = 0.125 below it and coarser to the side.
+    assert!(matches!(size, PixelSize::Size { value, .. } if value > 0.12 && value < 0.5), "{size:?}");
 }
 
 /// Guards colour through an occluder: a roof that faces down (a back face from above) is not

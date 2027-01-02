@@ -14,7 +14,9 @@ use rayon::prelude::*;
 use std::arch::x86_64::{__m256d, _CMP_GE_OQ, _CMP_GT_OQ, _CMP_LE_OQ, _CMP_LT_OQ};
 
 use super::{Ballots, Level};
-use crate::params::{SumVote, VoteRadius};
+use crate::params::SumVote;
+#[cfg(target_arch = "x86_64")]
+use crate::params::VoteRadius;
 
 /// The vector unit, where the processor has it.
 #[cfg(target_arch = "x86_64")]
@@ -129,6 +131,7 @@ impl Lanes {
 /// when `z ≥ d − tolerance · r`. A cell holds the largest `d − tolerance · r` of all the pixels
 /// that the points of the cell are tested against, raised by a part in a million, far above the
 /// rounding of either side.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(super) struct Front {
     /// The cells past each border: where a point still touches a pixel of the coarsest level.
     border: usize,

@@ -249,12 +249,8 @@ struct VoteRules {
     saturation: f32,
     fade0: f32,
     fade1: f32,
-    inside_seen: f32,       // deeper inside votes, counted only where a map sees through (fold)
-    inside_backed: f32,     // or where the first bin holds at least this much (0: off)
-    inside_many: f32,       // or where they weigh at least this much together (0: off)
     distance_weight: f32,   // a vote x (footprint / pixel)^this, clamped to [1/8, 8] (0: off)
     footprint: f32,         // the scene's median footprint, model units (0: off)
-    pad0: f32,
 }
 
 @group(0) @binding(11) var<uniform> map: MapView;
@@ -388,17 +384,8 @@ fn vote(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     if (t < -1.0) {
-        if (votes.inside <= 0.0) {
-            return;
-        }
-        // Behind `inside` edges and 1.5 bands: the deeper vote waits in the slot after the bins of
-        // the chunk's cells until `fold`, which counts it where a map sees through the cell.
-        let depth = -(t + 1.5) * band;
-        if (depth > votes.inside * edge) {
-            if (depth <= votes.inside_seen * edge) {
-                let i = BINS * chunk.cells + c;
-                tally[i] = tally[i] + votes.behind_weight * fade;
-            }
+        // No vote behind `inside` edges and 1.5 bands (none behind the band with `inside` 0).
+        if (votes.inside <= 0.0 || -(t + 1.5) * band > votes.inside * edge) {
             return;
         }
     }
@@ -421,23 +408,6 @@ fn vote(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if (abs(t) <= 1.0) {
         count(c, 0u);
-    }
-}
-
-// After every map's votes: the deeper inside votes of a cell into its first bin where a map sees
-// through it, its first bin holds `inside_backed` or they weigh `inside_many` (vote.rs vote_keys).
-@compute @workgroup_size(64)
-fn fold(@builtin(global_invocation_id) id: vec3<u32>) {
-    let c = id.x;
-    if (c >= chunk.cells) {
-        return;
-    }
-    let deep = tally[BINS * chunk.cells + c];
-    let first = tally[BINS * c];
-    let backed = votes.inside_backed > 0.0 && first >= votes.inside_backed;
-    let many = votes.inside_many > 0.0 && deep >= votes.inside_many;
-    if (deep > 0.0 && (((in_band[c] >> 16u) & 255u) > 0u || backed || many)) {
-        add(c, 0u, deep);
     }
 }
 

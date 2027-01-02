@@ -755,6 +755,28 @@ pub struct CalibrationReview {
     /// pattern that the model does not explain (the review's warning).
     #[serde(default)]
     pub radial: RadialProfile,
+    /// The frame model does not project the lens of this sensor: its positions are not to be
+    /// trusted (the limit `camera_model_does_not_fit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfit: Option<UnfitLens>,
+}
+
+/// Why the frame model of a sensor does not project its lens (the rule is
+/// `parallaxcraft_sfm::evidence::unfit_lenses`'s): the rotations of its pairs, each from its own
+/// points, close their triangles under the fisheye model and not under the published calibration.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnfitLens {
+    /// The mean closure weight of the sampled triangles (0 to 1) under the published calibration,
+    /// and under the fisheye model with its best focal length.
+    pub frame_closure: f64,
+    pub fisheye_closure: f64,
+    /// That focal length, pixels.
+    pub fisheye_f: f64,
+    /// The pairs compared, and the median angle between their rotations under the fisheye model
+    /// and the published ones, degrees.
+    pub pairs: u64,
+    pub off_deg: f64,
 }
 
 /// The radial residual profile of a sensor: the support observations in rings of equal width

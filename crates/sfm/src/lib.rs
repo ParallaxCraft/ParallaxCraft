@@ -32,6 +32,9 @@
 //!   few 2D–3D correspondences is posed from a verified pair with an oriented image
 //!   ([`Params::pair_pose`], grow.rs `pair_pose`; the hybrid pose of Camposeco et al. 2018 with
 //!   the relative pose known; pxc-2yf2);
+//! - an image joins, and stays, only while no more of its verified pairs refute its pose than
+//!   agree with it ([`Recon::pair_agrees`], [`Params::pair_agreement_share`]; sparse §5.5 "The
+//!   pairs are asked"; pxc-kqne6);
 //! - the start candidates are tested in the order of their robust matches times the reach of
 //!   their growth forecast ([`Params::start_by_reach`], grow.rs `forecast`), and when the
 //!   growth of a start ends, a new start takes the images that it did not reach, each start a
@@ -426,6 +429,9 @@ pub struct Orientation {
     /// are not kept here).
     pub extension: Option<extend::ExtendRecord>,
     pub groups: Vec<(Vec<usize>, GroupResult)>,
+    /// Per group, the sensors whose frame model does not project their lens
+    /// ([`evidence::unfit_lenses`]).
+    pub unfit: Vec<Vec<evidence::UnfitLens>>,
     /// Images in no verified pair, or of a component that did not start or was not published.
     pub not_oriented: BTreeMap<u32, String>,
 }
@@ -741,6 +747,7 @@ pub fn orient_with_keys(
     };
     let ctx = if keep { Ctx::new(input, params) } else { Ctx::new(input, params).without_base() };
     let mut groups = Vec::new();
+    let mut unfit = Vec::new();
     let mut extension: Option<extend::ExtendRecord> = None;
     for (g, starts) in groups_of {
         let parts: Vec<Recon> = starts.iter().filter_map(|r| r.recon(input)).collect();
@@ -770,6 +777,7 @@ pub fn orient_with_keys(
         for (i, why) in &result.not_oriented {
             not_oriented.insert(*i, why.clone());
         }
+        unfit.push(evidence::unfit_lenses(&ctx, &result, &params.global.evidence, seed));
         groups.push((g, result));
     }
     Ok(Orientation {
@@ -780,6 +788,7 @@ pub fn orient_with_keys(
         links: Joined { record: linked.record, joined: linked.joined.zip(linked.parts) },
         extension,
         groups,
+        unfit,
         not_oriented,
     })
 }

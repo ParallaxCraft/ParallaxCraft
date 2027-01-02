@@ -121,6 +121,20 @@ pub struct Params {
     /// set size of the reference run's).
     #[serde(default = "two")]
     pub pair_pose_min_points: usize,
+    /// A verified pair agrees with the poses of its two images when at least this share of the
+    /// tracks that both see lies within the absolute-pose threshold of its epipolar geometry; an
+    /// image whose pairs disagree more often than they agree gets no pose
+    /// ([`crate::Recon::pairs_refute`]); 0: the pairs are not asked. Measured at 3 px on 768 × 576
+    /// photos (pxc-kqne6): on relief, a statue near one plane, the share is at least 0.82 for 95 of
+    /// 100 pairs of right cameras, on a shoe at least 0.64, and 0.10 in the median of the pairs
+    /// that hold a wrong camera.
+    #[serde(default = "half")]
+    pub pair_agreement_share: f64,
+    /// The most shared tracks of a pair that are read for it, an even sample of them. At the shares
+    /// above, 64 tracks tell a right pair from a wrong one by more than two standard deviations
+    /// (0.06), and the cost of a large set follows its pairs, not its tracks.
+    #[serde(default = "sixty_four")]
+    pub pair_agreement_tracks: usize,
     /// The start candidates are tested in the order of their robust matches times the count of
     /// images that the growth forecast reaches from them (grow.rs `forecast`; plans/fv/sparse.md
     /// §5.5 "Start pair"). Off, in the order of their robust matches alone: with a subset of
@@ -238,6 +252,8 @@ impl Default for Params {
             growth_max_segments: 1000,
             pair_pose: true,
             pair_pose_min_points: 2,
+            pair_agreement_share: half(),
+            pair_agreement_tracks: sixty_four(),
             start_by_reach: true,
             start_again: true,
             uncertainty_ratio_cap: 1000.0,
@@ -411,6 +427,14 @@ fn focal_length_prior() -> f64 {
 
 fn two() -> usize {
     2
+}
+
+fn half() -> f64 {
+    0.5
+}
+
+fn sixty_four() -> usize {
+    64
 }
 
 fn ten() -> usize {

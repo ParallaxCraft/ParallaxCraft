@@ -112,7 +112,7 @@ use parallaxcraft_artifact::orientation::{
     LinkDecisionReview, LinkFit, LinkReview, MergeDecisionReview, NoStartReview, NotOriented,
     ObservationState, OpenLink, PRODUCT_VERSION, PartitionReview, REVIEW_KIND, REVIEW_ROLE, Residuals,
     Review, SensorChangeReview, SolveRecord, StartRecord, SubModelReview, TiePoint, TiePointReduction,
-    TrackObservation, VerifyAgainReview,
+    TrackObservation, UnfitLens, VerifyAgainReview,
 };
 use parallaxcraft_artifact::product::{ItemTally, Limit, LocalEntity, ProductContent, RoleHash};
 use parallaxcraft_artifact::schema::{ANY_SIZE, ChunkSpec, Schema};
@@ -150,7 +150,7 @@ use blocks::{Block, BlockWriter};
 
 /// The version of the three kinds: the method of `parallaxcraft-sfm`, its parameters, and the
 /// checks. Raise it when any of them changes.
-pub const KERNEL_VERSION: u32 = 47;
+pub const KERNEL_VERSION: u32 = 49;
 /// The reservation of a segment of either chain: its poses, points and solves run side by side,
 /// with the same result on any number of threads, so it declares the whole node
 /// ([`Resources::TASK_PARALLEL`]; plans/fv/platform.md §3.10 rule 4). The chains of a block of
@@ -1043,6 +1043,10 @@ pub struct GroupOutcome {
     /// The fewer tie points of the adjustment, when it used them ([`reduce`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tie_points: Option<TiePointReduction>,
+    /// The sensors whose frame model does not project their lens
+    /// ([`parallaxcraft_sfm::evidence::unfit_lenses`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unfit: Vec<parallaxcraft_sfm::evidence::UnfitLens>,
 }
 
 /// The review record of an adjustment with fewer tie points, from its task's parameters and the
@@ -3030,6 +3034,7 @@ impl TaskKind for AdjustTask {
                 extension: None,
                 verified_again: None,
                 tie_points: None,
+                unfit: vec![],
             };
             let state = put_group_outcome(env.store(), env.scope(), outcome)?;
             return put_segment(env.store(), env.scope(), ChainStatus::Stalled, state);
@@ -3128,6 +3133,13 @@ impl TaskKind for AdjustTask {
                         result = again;
                     }
                 }
+                // Every engine ends here, so here the camera model is checked against the lens.
+                let unfit = {
+                    let input = changed.as_ref().unwrap_or(&plan.input);
+                    let ctx = parallaxcraft_sfm::Ctx::new(input, &params);
+                    parallaxcraft_sfm::evidence::unfit_lenses(&ctx, &result, &params.global.evidence, SEED)
+                };
+                env.check_cancel()?;
                 let tie_points = match tie_limit_of(&input.params) {
                     Some(limit) => {
                         for &ti in &deferred {
@@ -3150,6 +3162,7 @@ impl TaskKind for AdjustTask {
                     extension,
                     verified_again,
                     tie_points,
+                    unfit,
                 };
                 let state = put_group_outcome(env.store(), env.scope(), outcome)?;
                 put_segment(env.store(), env.scope(), status, state)
@@ -3632,6 +3645,11 @@ pub fn partition_review(
 /// The limit code of an orientation of the sub-model review mode: no global adjustment.
 pub const NOT_GLOBALLY_ADJUSTED: &str = "not_globally_adjusted";
 
+/// The limit code of an orientation with a sensor whose frame model does not project its lens
+/// ([`parallaxcraft_sfm::evidence::unfit_lenses`], plans/fv/sparse.md §5.1 "Frame or fisheye for
+/// wide lenses").
+pub const CAMERA_MODEL_DOES_NOT_FIT: &str = "camera_model_does_not_fit";
+
 /// The orientation was made in the sub-model review mode ([`NOT_GLOBALLY_ADJUSTED`]): dense
 /// matching refuses it (plans/fv/sparse.md §5.5 "Sub-model review mode (R1)").
 pub fn not_globally_adjusted(
@@ -3878,6 +3896,13 @@ fn build_parts(
                         .collect(),
                     unexplained: s.radial.unexplained,
                 },
+                unfit: o.unfit.iter().find(|u| u.sensor == s.sensor).map(|u| UnfitLens {
+                    frame_closure: u.frame_closure,
+                    fisheye_closure: u.fisheye_closure,
+                    fisheye_f: u.fisheye_f,
+                    pairs: u.pairs as u64,
+                    off_deg: u.off_deg,
+                }),
             });
         }
         if result.failure.is_none() {
@@ -4007,6 +4032,24 @@ fn finish_product(
                 .into(),
         );
     }
+    let unfit: Vec<String> = review
+        .groups
+        .iter()
+        .filter(|g| g.failure.is_none())
+        .flat_map(|g| &g.calibrations)
+        .filter_map(|k| Some((k.sensor, k.unfit?)))
+        .map(|(s, u)| format!("{} (rotations {:.0}° apart)", s.0, u.off_deg))
+        .collect();
+    if !unfit.is_empty() {
+        limit(
+            CAMERA_MODEL_DOES_NOT_FIT,
+            format!(
+                "the frame model does not project the lens of sensor {}, and the camera positions are not to be \
+                 trusted: set the sensor's camera model to fisheye and run again",
+                unfit.join(", ")
+            ),
+        );
+    }
     let extra_free = extra.is_empty();
     limits.extend(extra);
     limits.sort();
@@ -4016,6 +4059,7 @@ fn finish_product(
         && components.len() == 1
         && all_settled
         && all_cover
+        && unfit.is_empty()
         && extra_free
         && plan.params.global_adjustment;
     let mut missing = BTreeMap::new();
@@ -4923,6 +4967,7 @@ mod tests {
             last_global: 2,
             released: false,
             pair_undone: vec![],
+            anew_above: Some(2),
             poses: vec![],
             regions: vec![(0, "3ff0000000000000".into(), "covers".into())],
             revived: vec![(1, "00000000000000ff".into())],

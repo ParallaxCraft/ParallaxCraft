@@ -332,8 +332,9 @@ pub fn read_surface(
 }
 
 /// The cameras of an oriented component, with the photo of each (the one place that knows how
-/// C10 reads the orientation). An image that is not eligible in the image list, or that the user
-/// excluded, is left out.
+/// C10 reads the orientation), of either camera model: a fisheye photo is read along its own rays
+/// (`parallaxcraft_raster::surface::Camera`), never through the frame model. An image that is not
+/// eligible in the image list, or that the user excluded, is left out.
 pub fn read_cameras(
     inventory: &Inventory,
     excluded: &ExcludedImages,
@@ -362,12 +363,11 @@ pub fn read_cameras(
             c.calibrations.iter().find(|s| s.sensor == record.sensor).ok_or_else(|| {
                 format!("orientation_incomplete: no calibration of sensor {}", record.sensor)
             })?;
-        let model = parallaxcraft_camera::Camera::frame_for(
+        let model = parallaxcraft_camera::Camera::new(
             calibration.model,
             record.content.width,
             record.content.height,
             c.terms(k, &calibration.terms),
-            "the orthomosaic",
         )
         .map_err(|e| format!("calibration_invalid: sensor {}: {e}", record.sensor))?;
         cameras.push(Camera::new(id.0, c.poses[k], model, None));

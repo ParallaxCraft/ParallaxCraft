@@ -788,6 +788,178 @@ fn ready_work_that_waits_for_other_programs_memory_pauses_its_job() {
     assert_eq!(state.status(), JobStatus::Ok, "{:?}", state.pause);
 }
 
+/// A task planned for the whole node that can be cut runs as its parts when other programs keep
+/// holding the memory (pxc-g952s: the last C6 tile of a run on a 48 GB Mac waited beside 22 GiB of
+/// other programs, and the same run planned for less memory ended in a minute), each part within
+/// what is free; one whose parts would not fit either is not cut, and its job pauses.
+#[test]
+fn a_waiting_task_is_cut_to_the_memory_that_other_programs_leave() {
+    use parallaxcraft_worker::{MachineMemory, MachineWatch};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = StageHarness::new(tmp.path()).unwrap();
+    h.set_admission(budget(8 * GIB, None));
+    let machine = MachineMemory { total: 16 * GIB, available: 4 * GIB };
+    let machine = MachineWatch::Given(Arc::new(std::sync::Mutex::new(machine)));
+    h.set_machine(machine, std::time::Duration::from_millis(600));
+    let m = (4 * GIB).to_string();
+    let run = |h: &mut StageHarness, least: u64| {
+        let params = [("memory", m.as_str()), ("small", &m), ("split", &least.to_string())];
+        let job = h.start_with_params("t.heavy", &[], None, &params).unwrap();
+        h.finish(job).unwrap()
+    };
+    let state = run(&mut h, GIB);
+    assert_eq!(state.status(), JobStatus::Ok, "{:?}", state.pause);
+    let parts: Vec<_> = state.tasks.values().filter(|t| !t.superseded).collect();
+    // About 3 GiB are free: 4 GiB cut once.
+    assert_eq!(parts.len(), 2);
+    assert!(parts.iter().all(|t| t.commit.is_some() && t.spec.resources[0].memory == 2 * GIB));
+
+    let state = run(&mut h, 3 * GIB);
+    assert_eq!(state.pause.as_ref().map(|p| p.reason), Some(PauseReason::ResourceShortfall));
+    assert!(state.tasks.values().all(|t| !t.superseded), "a task that cannot be cut stays as it is");
+}
+
+/// Plans `task` alone in the first round of a stage, and cuts it in two halves of its memory; keeps
+/// the memory that it was asked to cut it to.
+struct OneTask {
+    task: TaskSpec,
+    room: std::sync::Mutex<Option<u64>>,
+}
+
+impl OneTask {
+    /// `t.work` with the reservation of each variant and its profile.
+    fn new(variants: &[(Resources, &str)]) -> Self {
+        let text = "id = \"work\"\nkind = \"t.work\"\nkind_version = 1\nrequired = true\nsplits = true\n";
+        let mut task: TaskSpec = toml::from_str(text).unwrap();
+        task.variants = u32::try_from(variants.len()).unwrap();
+        (task.resources, task.profiles) = variants.iter().map(|(r, p)| (*r, (*p).to_string())).unzip();
+        Self { task, room: std::sync::Mutex::new(None) }
+    }
+
+    fn named(&self, stage: &parallaxcraft_jobs::StageSpec, name: &str) -> TaskSpec {
+        let id = toml::Value::String(format!("{}/{name}", stage.id)).try_into().unwrap();
+        TaskSpec { id, ..self.task.clone() }
+    }
+}
+
+impl parallaxcraft_coord::Planner for OneTask {
+    fn plan(
+        &self,
+        _job: &JobState,
+        stage: &parallaxcraft_jobs::StageSpec,
+        _items: &parallaxcraft_coord::cache::Bindings,
+    ) -> Result<(Vec<TaskSpec>, bool), parallaxcraft_coord::PlanFailure> {
+        Ok((vec![self.named(stage, "work")], true))
+    }
+
+    fn split(
+        &self,
+        _job: &JobState,
+        stage: &parallaxcraft_jobs::StageSpec,
+        task: &TaskSpec,
+        full: &Resources,
+    ) -> Option<Vec<TaskSpec>> {
+        *self.room.lock().unwrap() = Some(full.memory);
+        let half = |name| TaskSpec {
+            resources: task.resources.iter().map(|r| Resources { memory: r.memory / 2, ..*r }).collect(),
+            ..self.named(stage, name)
+        };
+        Some(vec![half("work-1"), half("work-2")])
+    }
+
+    fn assemble(
+        &self,
+        _job: &JobState,
+        _stage: &parallaxcraft_jobs::StageSpec,
+    ) -> Result<parallaxcraft_coord::StageResult, parallaxcraft_coord::PlanFailure> {
+        Err(parallaxcraft_coord::PlanFailure::Invalid("no task of the test ends".into()))
+    }
+}
+
+/// A worker that reports `free` and refuses every attempt (its admission sees less).
+struct Refuses {
+    budget: Resources,
+    free: Resources,
+    note: Option<String>,
+    asked: std::sync::Mutex<Vec<Assignment>>,
+}
+
+impl Executor for Refuses {
+    fn free_slots(&self) -> usize {
+        1
+    }
+    fn budget(&self) -> Option<Resources> {
+        Some(self.budget)
+    }
+    fn free(&self) -> Option<Resources> {
+        Some(self.free)
+    }
+    fn memory_note(&self) -> Option<String> {
+        self.note.clone()
+    }
+    fn start(&self, assignments: Vec<Assignment>) {
+        self.asked.lock().unwrap().extend(assignments);
+    }
+    fn wait(&self) -> Option<parallaxcraft_jobs::Finished> {
+        let a = self.asked.lock().unwrap().pop()?;
+        let end = AttemptEnd::NoFit { detail: "memory: asks more than is free".into() };
+        Some(parallaxcraft_jobs::Finished { job: a.job, attempt: a.attempt, end, usage: None })
+    }
+    fn wait_for(&self, _timeout: std::time::Duration) -> parallaxcraft_jobs::Waited {
+        self.wait().map_or(parallaxcraft_jobs::Waited::Idle, parallaxcraft_jobs::Waited::Finished)
+    }
+    fn stop(&self, _job: JobId, _attempt: AttemptId) {}
+}
+
+/// Runs a job of `planner` on `executor` until it pauses, its waits for memory `wait` long.
+fn until_paused(planner: &OneTask, executor: &Refuses, wait: std::time::Duration) -> JobState {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = StageHarness::new(tmp.path()).unwrap();
+    h.set_machine(parallaxcraft_worker::MachineWatch::System, wait);
+    let job = heavy(&mut h, GIB, GIB);
+    let state = h.finish_on(job, planner, executor).unwrap();
+    let pause = state.pause.as_ref().expect("the job pauses, it does not go on for ever");
+    assert_eq!(pause.reason, PauseReason::ResourceShortfall);
+    state
+}
+
+/// A worker that keeps refusing what it reported room for gets no stream of grants (pxc-g952s: a
+/// run wrote 40 record files a second for 30 minutes, 98,000 in all; plans/fv/jobs.md §4.7): the
+/// grants come at growing intervals, and the wait ends as any other, with the pause that says what
+/// was refused.
+#[test]
+fn refused_grants_are_held_and_their_job_pauses() {
+    let budget = Resources::cpu(4, 8 * GIB, GIB);
+    let worker = Refuses { budget, free: budget, note: None, asked: Default::default() };
+    let task = OneTask::new(&[(Resources::cpu(1, GIB, 0), "cpu")]);
+    let state = until_paused(&task, &worker, std::time::Duration::from_millis(1000));
+    let pause = state.pause.as_ref().unwrap();
+    assert!(pause.detail.contains("asks more than is free"), "{}", pause.detail);
+    // Holds of 0.1, 0.2, 0.4 and 0.8 s: one second has room for 5 grants.
+    let grants = state.attempts.len();
+    assert!((2..=5).contains(&grants), "{grants} grants");
+}
+
+/// On unified memory the variant that waits is the GPU one, with its GPU memory, though the CPU
+/// variant would fit what other programs leave (pxc-g952s, the numbers of the Mac run): the task
+/// is cut to the memory beside that GPU memory, so its parts run on the GPU.
+#[test]
+fn a_gpu_task_that_waits_on_unified_memory_is_cut_beside_its_gpu_memory() {
+    let budget = Resources::cpu(4, 42 * GIB, GIB).unified_gpu(4, 36 * GIB);
+    let free = budget.minus(&Resources::cpu(0, 18 * GIB, 0));
+    let host = Resources::cpu(1, 18 * GIB, 0);
+    let gpu = Resources { gpu: 1, gpu_lease_memory: 10 * GIB, ..host };
+    assert!(!gpu.fits(&free) && host.fits(&free) && gpu.fits(&budget));
+    let note = Some("other programs use 18 GiB".to_string());
+    let worker = Refuses { budget, free, note, asked: Default::default() };
+    let task = OneTask::new(&[(gpu, "gpu:gpu"), (host, "cpu")]);
+    let state = until_paused(&task, &worker, std::time::Duration::from_millis(600));
+    assert_eq!(*task.room.lock().unwrap(), Some(14 * GIB), "24 GiB free less 10 for the GPU");
+    assert_eq!(state.tasks.values().filter(|t| t.superseded).count(), 1);
+    assert!(!state.attempts.is_empty(), "the parts fit what is free");
+    assert!(state.attempts.values().all(|a| a.variant == 0), "on the GPU");
+}
+
 /// The reservation cases of `worker_stop_at_each_crash_point_is_safe`: a reservation is in
 /// the workstation record before the runner gets the task and stays after a cancel until the
 /// runner reports its end; a grant that does not fit goes back with `no_fit`.

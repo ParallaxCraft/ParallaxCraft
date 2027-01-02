@@ -55,6 +55,7 @@ pub mod absolute;
 pub mod batch;
 mod decomp;
 pub mod essential;
+pub mod evidence;
 pub mod focal;
 pub mod fundamental;
 pub mod gric;

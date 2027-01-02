@@ -192,6 +192,17 @@ impl StageHarness {
         Ok(self.engine.coordinator().job(job)?.clone())
     }
 
+    /// Runs a job with the planner and the executor of the test, not the engine's.
+    pub fn finish_on(
+        &mut self,
+        job: JobId,
+        planner: &dyn parallaxcraft_coord::Planner,
+        executor: &dyn parallaxcraft_jobs::Executor,
+    ) -> Result<JobState, EngineError> {
+        self.engine.coord.run(job, planner, executor, "test", &AtomicBool::new(false))?;
+        Ok(self.engine.coordinator().job(job)?.clone())
+    }
+
     /// Stops this engine and opens the project again, as a new process does (a new epoch).
     pub fn reopen(self) -> Result<Self, EngineError> {
         let path = self.engine.project().path().to_path_buf();

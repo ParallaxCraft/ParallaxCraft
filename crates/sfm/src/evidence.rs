@@ -28,6 +28,9 @@
 //!    terms are free, before any reconstruction. A flat scene closes at every f; there the
 //!    start stays.
 //!
+//! After the last adjustment of every engine the same closure tells whether the frame model
+//! projects the lens at all ([`unfit_lenses`]).
+//!
 //! Deterministic (D24): fixed orders; the pairs are independent items of a parallel map.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,10 +41,11 @@ use parallaxcraft_geometry::batch::RayPairs;
 use parallaxcraft_geometry::homography::{self, SignedMap};
 use parallaxcraft_geometry::observation::{RayObservation, RayPair};
 use parallaxcraft_geometry::{essential, sample};
-use parallaxcraft_types::sensor::{FrameTerm, FrameTerms};
+use parallaxcraft_types::sensor::{CameraModelKind, FrameTerm, FrameTerms};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::end::{GroupResult, SensorResult};
 use crate::input::PairIn;
 use crate::model::Ctx;
 use crate::rotavg::RelativeRotation;
@@ -76,6 +80,17 @@ pub struct EvidenceParams {
     pub calibration_closed: f64,
     /// The triangles that the grid of f and k1 reads; the halving steps after it read all.
     pub calibration_coarse: usize,
+    /// When the frame model of a sensor does not project its lens ([`unfit_lenses`]): the least
+    /// closure of the fisheye model over that of the published calibration, the least closure
+    /// itself, and the least median angle between its pair rotations and the published ones,
+    /// degrees. Over the scenes of the M1 suites, tier 2R and phone-28 with the three engines, the
+    /// wrong results of circular fisheyes give at least 1.23, 0.83 and 4.1°, and 1.07 and 2.3° at
+    /// other matching settings, where few pairs are left and the distortion terms imitate the
+    /// fisheye between them. The 128 right results give a ratio of at most 0.96, so the gain lies
+    /// between; wrong models of ordinary lenses at most 0.42 for the closure.
+    pub unfit_gain: f64,
+    pub unfit_closure: f64,
+    pub unfit_deg: f64,
 }
 
 impl Default for EvidenceParams {
@@ -92,6 +107,9 @@ impl Default for EvidenceParams {
             calibration_gain: 1.5,
             calibration_closed: 0.45,
             calibration_coarse: 40,
+            unfit_gain: 1.02,
+            unfit_closure: 0.6,
+            unfit_deg: 2.0,
         }
     }
 }
@@ -388,25 +406,7 @@ pub fn calibrate(
             let Ok(camera) = start.with_terms(terms) else { return 0.0 };
             let mut trial = cameras.clone();
             trial.insert(s, camera);
-            let used: Vec<usize> =
-                own.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
-            let found: BTreeMap<usize, Vec<UnitQuaternion<f64>>> = used
-                .par_iter()
-                .filter_map(|&k| {
-                    let e = hypotheses(ctx, &trial, list[k], ep, ep.calibration_points)?;
-                    Some((k, e.rotations))
-                })
-                .collect();
-            let of = |t: &[usize; 3]| -> f64 {
-                let (Some(xy), Some(yz), Some(xz)) = (found.get(&t[0]), found.get(&t[1]), found.get(&t[2]))
-                else {
-                    return 0.0;
-                };
-                let mut best = 0.0f64;
-                closures([xy, yz, xz], half_deg, |_, _, _, w| best = best.max(w));
-                best
-            };
-            own.iter().map(of).sum::<f64>() / own.len() as f64
+            mean_closure(&triangle_pairs(ctx, &trial, &list, own, ep), own, half_deg)
         };
         let first = *start.terms();
         let begin = closure(first, &own, ep.closure_deg);
@@ -458,4 +458,145 @@ pub fn calibrate(
         }
     }
     cameras
+}
+
+/// The hypotheses of the pairs of some triangles (`own`, by their indices in `list`) under
+/// `cameras`.
+fn triangle_pairs(
+    ctx: &Ctx<'_>,
+    cameras: &BTreeMap<usize, Camera>,
+    list: &[&PairIn],
+    own: &[[usize; 3]],
+    ep: &EvidenceParams,
+) -> BTreeMap<usize, PairEvidence> {
+    let used: Vec<usize> = own.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
+    used.par_iter()
+        .filter_map(|&k| Some((k, hypotheses(ctx, cameras, list[k], ep, ep.calibration_points)?)))
+        .collect()
+}
+
+/// The mean weight of the best closure of the triangles `own`; one with a pair without evidence
+/// counts zero.
+fn mean_closure(found: &BTreeMap<usize, PairEvidence>, own: &[[usize; 3]], half_deg: f64) -> f64 {
+    let of = |t: &[usize; 3]| -> f64 {
+        let (Some(xy), Some(yz), Some(xz)) = (found.get(&t[0]), found.get(&t[1]), found.get(&t[2])) else {
+            return 0.0;
+        };
+        let mut best = 0.0f64;
+        closures([&xy.rotations, &yz.rotations, &xz.rotations], half_deg, |_, _, _, w| best = best.max(w));
+        best
+    };
+    own.iter().map(of).sum::<f64>() / own.len() as f64
+}
+
+/// A sensor whose published frame calibration does not project its lens: the fisheye model
+/// explains its pairs better and gives other rotations ([`unfit_lenses`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnfitLens {
+    pub sensor: usize,
+    /// The mean closure weight of the sampled triangles under the published frame calibration,
+    /// and under the fisheye model at its best focal length (0 to 1).
+    pub frame_closure: f64,
+    pub fisheye_closure: f64,
+    /// That focal length, pixels.
+    pub fisheye_f: f64,
+    /// The pairs whose rotation under the fisheye model was compared with the published one, and
+    /// the median angle between the two, degrees.
+    pub pairs: usize,
+    pub off_deg: f64,
+}
+
+/// The sensors of an adjusted group whose frame model does not project their lens
+/// (plans/fv/sparse.md §5.1 "Frame or fisheye for wide lenses", bead pxc-ihf6).
+///
+/// The adjustment cannot see it: it bends poses, points and distortion until the residuals are
+/// small, and the synthetic circular fisheyes came out 11° to 94° off with no radial residual
+/// pattern in 5 of 15 components. The pairs can: each rotation comes from its own points, so the
+/// triangles of pairs close only under a model that projects the lens. So, for each sensor with
+/// the frame model, on a sample of the triangles among its own published images: the closure under
+/// the published calibration against that under the equidistant fisheye model with the best focal
+/// length of a search. A lens is unfit when the fisheye model closes them well, and
+/// [`EvidenceParams::unfit_gain`] times better than the published calibration, and its rotations
+/// are not the published ones. The last condition is what makes the model wrong and not only
+/// less exact: a wide lens that the frame model covers with its distortion terms gives the same
+/// rotations under both.
+///
+/// A sensor with no triangle is not judged (pairs that are pure rotations have no hypothesis).
+pub fn unfit_lenses(ctx: &Ctx<'_>, result: &GroupResult, ep: &EvidenceParams, seed: u64) -> Vec<UnfitLens> {
+    let poses: BTreeMap<u32, (usize, UnitQuaternion<f64>)> = result
+        .components
+        .iter()
+        .enumerate()
+        .flat_map(|(c, k)| k.images.iter().map(move |p| (p.image, (c, p.pose.rotation))))
+        .collect();
+    let judge = |s: &SensorResult| -> Option<UnfitLens> {
+        let sensor = ctx.input.sensors.get(s.sensor)?;
+        if sensor.model != CameraModelKind::Frame {
+            return None;
+        }
+        let camera = |model: CameraModelKind, terms: FrameTerms| {
+            let c = Camera::new(model, sensor.width, sensor.height, terms).ok()?;
+            Some(BTreeMap::from([(s.sensor, c)]))
+        };
+        let images: BTreeSet<u32> =
+            poses.keys().copied().filter(|i| ctx.usable_sensor(*i) == Some(s.sensor)).collect();
+        let mut list = pair_list(ctx, &images);
+        list.retain(|p| poses[&p.a].0 == poses[&p.b].0);
+        let edges: Vec<(u32, u32)> = list.iter().map(|p| (p.a.min(p.b), p.a.max(p.b))).collect();
+        let mut own = triangles(&edges);
+        own.sort_by_key(|t| (sample::mix_seed(&[seed, t[0] as u64, t[1] as u64, t[2] as u64]), *t));
+        own.truncate(ep.calibration_coarse);
+        if own.is_empty() {
+            return None;
+        }
+        let half_deg = 3.0 * ep.closure_deg;
+        let published = camera(CameraModelKind::Frame, s.terms)?;
+        let frame_closure = mean_closure(&triangle_pairs(ctx, &published, &list, &own, ep), &own, half_deg);
+        // A closure is at most 1.
+        if ep.unfit_gain * frame_closure > 1.0 {
+            return None;
+        }
+        // The focal length: a grid over the field angle at the image corner from 46° to 200° off
+        // the axis, in steps of 12 % (a narrower lens projects alike under both models; on a
+        // circular fisheye the corner lies outside the picture), then halving steps. The start
+        // principal point: the published one may have moved with the wrong model.
+        let corner = 0.5 * f64::from(sensor.width).hypot(f64::from(sensor.height));
+        type Tried = (f64, f64, BTreeMap<usize, PairEvidence>);
+        let attempt = |f: f64| -> Option<Tried> {
+            let terms = FrameTerms { f, cx: sensor.terms.cx, cy: sensor.terms.cy, ..FrameTerms::default() };
+            let found = triangle_pairs(ctx, &camera(CameraModelKind::Fisheye, terms)?, &list, &own, ep);
+            Some((f, mean_closure(&found, &own, half_deg), found))
+        };
+        let better = |best: Option<Tried>, f: f64| match (best, attempt(f)) {
+            (Some(b), Some(t)) => Some(if t.1 > b.1 { t } else { b }),
+            (b, t) => b.or(t),
+        };
+        let grid = (0..14).map(|k| corner / (0.8 * 1.12f64.powi(k)));
+        let mut best = grid.fold(None, better)?;
+        for step in [0.06, 0.03, 0.015] {
+            let at = best.0;
+            best = [1.0 - step, 1.0 + step].into_iter().map(|s| at * s).fold(Some(best), better)?;
+        }
+        let (fisheye_f, fisheye_closure, found) = best;
+        if fisheye_closure < ep.unfit_closure || fisheye_closure < ep.unfit_gain * frame_closure {
+            return None;
+        }
+        let found: Vec<PairEvidence> = found.into_values().collect();
+        let mut off: Vec<f64> = choose(&found, ep, half_deg)
+            .iter()
+            .map(|e| e.r.angle_to(&(poses[&e.b].1 * poses[&e.a].1.inverse())).to_degrees())
+            .collect();
+        off.sort_by(f64::total_cmp);
+        let off_deg = off.get(off.len() / 2).copied()?;
+        (off_deg >= ep.unfit_deg).then_some(UnfitLens {
+            sensor: s.sensor,
+            frame_closure,
+            fisheye_closure,
+            fisheye_f,
+            pairs: off.len(),
+            off_deg,
+        })
+    };
+    result.sensors.iter().filter_map(judge).collect()
 }

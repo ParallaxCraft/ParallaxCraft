@@ -134,27 +134,30 @@ pub const FRAME_SUFFIX: &str = "-frame";
 pub struct Variant {
     pub profile: Profile,
     pub camera_model: Option<String>,
+    /// The model of the run does not project the lens: C3 must say so
+    /// ([`parallaxcraft_eval::manifest::Outcome::UnfitModel`]).
+    pub unfit: bool,
 }
 
 /// The runs of a scene at a stage. A scene whose fixture states a sensor setup (the fisheye
-/// lenses: the user sets the fisheye model) runs with it; `lens-wide-fisheye` runs also with the
-/// frame model inside the valid region that its fixture fixes (plans/fv/evaluation.md §8.4
-/// Calibration), under the profile `<size>-frame`. The M4 form runs the frame model only: its
-/// limits were studied on that run.
+/// lenses: the user sets the fisheye model) runs with it, and again with the frame model under
+/// the profile `<size>-frame`: `lens-wide-fisheye` inside the valid region that its fixture fixes
+/// (plans/fv/evaluation.md §8.4 Calibration), judged as a reconstruction; the circular fisheyes,
+/// which the frame model cannot project, judged by whether C3 says so (pxc-ihf6). The M4 form
+/// runs the frame model only: its limits were studied on that run.
 pub fn variants(spec: &SceneSpec, stated_model: Option<&str>, stage: Stage) -> Vec<Variant> {
     let base = profile(spec);
-    let frame = |profile: Profile| Variant { profile, camera_model: None };
+    let frame = |profile: Profile, unfit| Variant { profile, camera_model: None, unfit };
     match (stage, stated_model) {
         (Stage::Orientation, Some(model)) => {
-            let mut out = vec![Variant { profile: base.clone(), camera_model: Some(model.to_string()) }];
-            if family(&spec.name) == "lens-wide-fisheye" {
-                let name = format!("{}{FRAME_SUFFIX}", base.name);
-                let note = format!("{}; the frame model, not the stated sensor setup", base.note);
-                out.push(frame(Profile { name, note, ..base }));
-            }
-            out
+            let name = format!("{}{FRAME_SUFFIX}", base.name);
+            let note = format!("{}; the frame model, not the stated sensor setup", base.note);
+            let stated =
+                Variant { profile: base.clone(), camera_model: Some(model.to_string()), unfit: false };
+            let unfit = family(&spec.name) != "lens-wide-fisheye";
+            vec![stated, frame(Profile { name, note, ..base }, unfit)]
         }
-        _ => vec![frame(base)],
+        _ => vec![frame(base, false)],
     }
 }
 
@@ -180,6 +183,8 @@ pub struct Facts {
     pub profile: String,
     /// The stated outcome is a refusal.
     pub refusal: bool,
+    /// The run's camera model does not project the lens ([`Variant::unfit`]).
+    pub unfit_model: bool,
     /// f is observable (not among the stated unobservable terms).
     pub focal_observable: bool,
     /// The fixture has held-out observations.
@@ -243,7 +248,14 @@ fn run_scene(
         manifest.input.camera_model = variant.camera_model.clone();
         let profile = variant.profile;
         let profile_name = profile.name.clone();
-        let rules = manifest.orientation.clone().unwrap_or_default();
+        let mut rules = manifest.orientation.clone().unwrap_or_default();
+        let refusal = rules.outcome == parallaxcraft_eval::manifest::Outcome::Refusal;
+        // A scene that no camera model orients is refused, whatever its lens.
+        let unfit_model = variant.unfit && !refusal;
+        if unfit_model {
+            rules.outcome = parallaxcraft_eval::manifest::Outcome::UnfitModel;
+            manifest.orientation = Some(rules.clone());
+        }
         let run_model = match variant.camera_model.as_deref() {
             Some("fisheye") => parallaxcraft_types::sensor::CameraModelKind::Fisheye,
             Some("frame") | None => parallaxcraft_types::sensor::CameraModelKind::Frame,
@@ -251,7 +263,8 @@ fn run_scene(
         };
         let facts = Facts {
             profile: profile_name.clone(),
-            refusal: rules.outcome == parallaxcraft_eval::manifest::Outcome::Refusal,
+            refusal,
+            unfit_model,
             focal_observable: !rules.unobservable_terms.iter().any(|t| t == "f"),
             heldout: rules.heldout.is_some(),
             camera_model: manifest.camera_model.is_some(),
@@ -291,6 +304,8 @@ fn run_scene(
             Err(_) => None,
         };
         let cases: &[&str] = match options.stage {
+            // A calibration of a model that does not project the lens has nothing to compare.
+            Stage::Orientation if unfit_model => &CASES[..1],
             Stage::Orientation => &CASES,
             Stage::Dense => &DENSE_CASES,
         };
@@ -382,6 +397,13 @@ pub fn propose(
         if f.refusal {
             let source = fixed("Hard cases: the pure-rotation set gives no reconstruction with translation");
             put("orientation", "reconstructions_with_translation", Some(0.0), None, source);
+            out.entry(fam.clone()).or_default().extend(entry);
+            continue;
+        }
+        if f.unfit_model {
+            let source = "plans/fv/sparse.md §5.1 Frame or fisheye for wide lenses: C3 says that the frame model \
+                          does not project the lens";
+            put("orientation", "unfit_model_stated", None, Some(1.0), source.into());
             out.entry(fam.clone()).or_default().extend(entry);
             continue;
         }
@@ -607,6 +629,7 @@ mod tests {
         let facts = |refusal, focal_observable, camera_model, same_model_family| Facts {
             profile: DEFAULT_PROFILE.into(),
             refusal,
+            unfit_model: false,
             focal_observable,
             heldout: true,
             camera_model,
@@ -617,6 +640,10 @@ mod tests {
             ("hard-pure-rotation".to_string(), vec![facts(true, true, true, true)]),
             ("hard-plane-nadir".to_string(), vec![facts(false, false, true, true)]),
             ("corridor".to_string(), vec![facts(false, true, false, true)]),
+            (
+                "fisheye-ring".to_string(),
+                vec![Facts { unfit_model: true, ..facts(false, true, true, false) }],
+            ),
             (
                 "lens-wide-fisheye".to_string(),
                 vec![
@@ -678,6 +705,9 @@ mod tests {
 
         let refusal: Vec<_> = family["hard-pure-rotation"].keys().collect();
         assert_eq!(refusal, ["orientation.reconstructions_with_translation"]);
+        // A model that does not project the lens: only that C3 says so.
+        let unfit: Vec<_> = family["fisheye-ring"].keys().collect();
+        assert_eq!(unfit, ["orientation.unfit_model_stated"]);
 
         let nadir = &family["hard-plane-nadir"];
         assert_eq!(bar("hard-plane-nadir", "orientation.oriented_share_min"), Some((None, Some(0.98))));
@@ -722,6 +752,7 @@ mod tests {
         let facts = |profile: &str| Facts {
             profile: profile.into(),
             refusal: false,
+            unfit_model: false,
             focal_observable: true,
             heldout: true,
             camera_model: true,

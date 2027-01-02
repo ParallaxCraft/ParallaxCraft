@@ -434,6 +434,9 @@ pub enum Outcome {
     Partial,
     /// No 3D reconstruction with translation (a rotation-only result or a refusal).
     Refusal,
+    /// The camera model of the run does not project the lens: an orientation that says so, or a
+    /// refusal (plans/fv/sparse.md §5.1 "Frame or fisheye for wide lenses").
+    UnfitModel,
 }
 
 /// The fixed rules of the orientation measure ([`crate::orientation`]).

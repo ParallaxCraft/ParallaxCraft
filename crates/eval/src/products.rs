@@ -247,13 +247,24 @@ pub struct MapSummary {
     /// The valid samples of its first level, counted, and as the header states them.
     pub valid: u64,
     pub header_valid: u64,
+    /// A virtual view's valid places of the physical image grid, as its header states them
+    /// (none for the one view of a photo, whose pixels are its places).
+    pub places: Option<u64>,
+}
+
+impl MapSummary {
+    /// The valid samples the map adds to its image's item: its places, else its pixels.
+    fn counted(&self) -> u64 {
+        self.places.unwrap_or(self.valid)
+    }
 }
 
 /// The depth product, as the check sees it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DepthSummary {
-    /// The images of the plan, with the outcome of each in the item manifest.
-    pub items: Vec<(u64, ItemState)>,
+    /// The images of the plan, with the outcome of each in the item manifest and the number of
+    /// its maps when it has a result (its virtual views, or 1 for the one view of a photo).
+    pub items: Vec<(u64, ItemState, usize)>,
     pub maps: Vec<MapSummary>,
     /// The oriented images of the model frame's component, and how many the plan left out as
     /// excluded.
@@ -263,12 +274,13 @@ pub struct DepthSummary {
 }
 
 /// C5: one planned item per oriented image of the frame's component (less the excluded ones);
-/// a map for each item with a result, in the product's frame, whose counted valid samples are the
-/// stated ones (more than zero for a map with depth, zero for an empty one), and no map for a
+/// a map for each view of each item with a result (an image with virtual views has one per view),
+/// in the product's frame, whose counted valid samples (summed over the views, in places of the
+/// physical grid) are the stated ones (more than zero for a map with depth, zero for an empty one), and no map for a
 /// missing item. Values: the counts, the size of the first map, and the valid share (valid
 /// samples over the pixels with image data), pooled and of the weakest map.
 pub fn judge_depth(s: &DepthSummary) -> Measured {
-    let planned: BTreeSet<u64> = s.items.iter().map(|(i, _)| *i).collect();
+    let planned: BTreeSet<u64> = s.items.iter().map(|(i, ..)| *i).collect();
     if planned.len() != s.items.len() {
         return Measured::Failed("an image has two items".into());
     }
@@ -280,9 +292,14 @@ pub fn judge_depth(s: &DepthSummary) -> Measured {
             s.oriented.len()
         ));
     }
-    let maps: BTreeMap<u64, &MapSummary> = s.maps.iter().map(|m| (m.image, m)).collect();
-    if maps.len() != s.maps.len() || !maps.keys().all(|i| planned.contains(i)) {
-        return Measured::Failed("a map with no item, or two maps of one image".into());
+    // Per image: its maps and their counted valid samples.
+    let mut maps: BTreeMap<u64, (usize, u64)> = BTreeMap::new();
+    for m in &s.maps {
+        let e = maps.entry(m.image).or_default();
+        (e.0, e.1) = (e.0 + 1, e.1 + m.counted());
+    }
+    if !maps.keys().all(|i| planned.contains(i)) {
+        return Measured::Failed("a map with no item".into());
     }
     for m in &s.maps {
         if !m.header_matches || m.valid != m.header_valid || m.valid > m.mask_pixels {
@@ -292,10 +309,12 @@ pub fn judge_depth(s: &DepthSummary) -> Measured {
             ));
         }
     }
-    for (image, state) in &s.items {
+    for (image, state, views) in &s.items {
         let ok = match (state, maps.get(image)) {
-            (ItemState::Depth { valid }, Some(m)) => *valid > 0 && m.valid == *valid,
-            (ItemState::Empty, Some(m)) => m.valid == 0,
+            (ItemState::Depth { valid }, Some(&(n, counted))) => {
+                n == *views && *valid > 0 && counted == *valid
+            }
+            (ItemState::Empty, Some(&(n, counted))) => n == *views && counted == 0,
             (ItemState::Missing, None) => true,
             _ => false,
         };
@@ -305,7 +324,7 @@ pub fn judge_depth(s: &DepthSummary) -> Measured {
     }
     let share = |m: &MapSummary| if m.mask_pixels == 0 { 0.0 } else { m.valid as f64 / m.mask_pixels as f64 };
     let (valid, pixels) = s.maps.iter().fold((0u64, 0u64), |(v, p), m| (v + m.valid, p + m.mask_pixels));
-    let count = |f: fn(&ItemState) -> bool| s.items.iter().filter(|(_, st)| f(st)).count() as f64;
+    let count = |f: fn(&ItemState) -> bool| s.items.iter().filter(|(_, st, _)| f(st)).count() as f64;
     let first = s.maps.first();
     values([
         ("planned_images", s.items.len() as f64),
@@ -368,6 +387,7 @@ pub fn depth_maps_check(run: &RunOutput, _comparison: &[PathBuf]) -> Measured {
                 mask_pixels: m.view_mask.iter().filter(|v| **v).count() as u64,
                 valid: level.valid.iter().filter(|v| **v).count() as u64,
                 header_valid: m.header.valid,
+                places: m.header.places,
             });
         }
         let items = p
@@ -380,7 +400,7 @@ pub fn depth_maps_check(run: &RunOutput, _comparison: &[PathBuf]) -> Measured {
                     ItemOutcome::Empty { .. } => ItemState::Empty,
                     ItemOutcome::Missing { .. } => ItemState::Missing,
                 };
-                (e.image.image.0, state)
+                (e.image.image.0, state, e.views.len().max(1))
             })
             .collect();
         Ok(DepthSummary {
@@ -1186,17 +1206,29 @@ mod tests {
             mask_pixels: 8,
             valid,
             header_valid: valid,
+            places: None,
         };
+        // Image 5 is a fisheye photo with three virtual views: its item counts their valid places
+        // of the physical grid, 2 + 0 + 3, not their view pixels.
+        let view = |valid: u64, places: u64| MapSummary { places: Some(places), ..map(5, valid) };
         let good = DepthSummary {
-            items: vec![(1, ItemState::Depth { valid: 6 }), (2, ItemState::Empty), (3, ItemState::Missing)],
-            maps: vec![map(1, 6), map(2, 0)],
-            oriented: [1, 2, 3, 4].into(),
+            items: vec![
+                (1, ItemState::Depth { valid: 6 }, 1),
+                (2, ItemState::Empty, 1),
+                (3, ItemState::Missing, 1),
+                (5, ItemState::Depth { valid: 5 }, 3),
+            ],
+            maps: vec![map(1, 6), map(2, 0), view(4, 2), view(0, 0), view(7, 3)],
+            oriented: [1, 2, 3, 4, 5].into(),
             excluded: 1,
             complete: false,
         };
         let v = values_of(judge_depth(&good));
-        assert_eq!((v["maps_with_depth"], v["empty_maps"], v["missing_maps"]), (1.0, 1.0, 1.0));
-        assert_eq!((v["valid_share"], v["valid_share_min"]), (6.0 / 16.0, 0.0));
+        assert_eq!((v["maps_with_depth"], v["empty_maps"], v["missing_maps"]), (2.0, 1.0, 1.0));
+        assert_eq!((v["valid_share"], v["valid_share_min"]), (17.0 / 40.0, 0.0));
+        let mut short = good.clone();
+        short.maps.pop();
+        fails(judge_depth(&short), "does not match its map");
 
         fails(judge_depth(&DepthSummary { excluded: 0, ..good.clone() }), "oriented in the component");
         let mut stray = good.clone();

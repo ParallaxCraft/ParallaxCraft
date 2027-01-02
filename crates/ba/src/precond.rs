@@ -26,15 +26,20 @@
 //! `−S_ii⁻¹ S_is`, in its column of `P` does not help: it is solved with the other cameras
 //! held, and its mean over the clusters costs more than the bare term.)
 //!
-//! Every sum runs in a stated order (D24): a cluster is formed and solved by one task, its points
-//! in point order, and the clusters are added in cluster order; the coarse system sums its points
-//! in chunks of a stated number, the chunks in chunk order. The groups follow from the
-//! observations alone, so a resumed solve finds the same ones; the motions are of the poses of
-//! the linearisation.
+//! Both come from one pass over the points: every block of `S` between two nodes is formed once,
+//! with the row of one of them ([`owns`]), and goes into the clusters that hold both nodes and
+//! into the coarse system (each of them from the points on its own took three times as long).
+//! The diagonal blocks are those of the operator.
+//!
+//! Every sum runs in a stated order (D24): a block of `S` sums its points in point order, in chunks
+//! of a stated number, the chunks in chunk order; a coarse row takes the nodes in batches of a
+//! stated number, in node order; the clusters are added in cluster order. The groups follow from
+//! the observations alone, so a resumed solve finds the same ones; the motions are of the poses
+//! of the linearisation.
 //!
 //! Memory: per cluster its dense factor (a cluster has a bounded number of cameras), per camera
-//! its motions, and the coarse factor, which is sparse like the camera graph of the groups; the
-//! coarse blocks of the points are never held.
+//! its motions, and the coarse factor, which is sparse like the camera graph of the groups. While
+//! it is formed, also the blocks of `S` inside the clusters, and the rows of `S` of one batch.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,23 +62,26 @@ const GROUP: usize = 8;
 const OVERLAP: usize = 4;
 /// The strongest neighbours that a camera keeps in the camera graph.
 const NEIGHBOURS: usize = 32;
-/// The points of one chunk of the coarse system.
+/// The points of a node that are summed together.
+/// Not tunable: it sets the order of the sums and what the threads share, not the method.
 const POINTS: usize = if cfg!(test) { 16 } else { 4096 };
-/// The chunks that are formed before they are added: at most this many coarse systems are held.
-const CHUNKS: usize = 64;
+/// The nodes whose rows of `S` are held at a time.
+/// Not tunable: it sets the order of the sums and the memory of a batch, not the method.
+const BATCH: usize = if cfg!(test) { 8 } else { 256 };
 
-/// A cluster.
+/// A cluster: its nodes, cameras, ascending, then the sensors that are its own, ascending.
 struct Cluster {
-    /// Its nodes: cameras, ascending, then the sensors that are its own, ascending.
     nodes: Vec<usize>,
-    /// The points that its nodes couple to, ascending.
-    points: Vec<u32>,
 }
 
 /// The groups, the clusters and the structure of the coarse system of one layout: they follow
 /// from the observations and the free unknowns, and serve every linearisation of a solve.
 pub(crate) struct Plan {
     clusters: Vec<Cluster>,
+    /// Per node: the nodes that share a cluster with it and whose block with it is in its row
+    /// of `S` ([`owns`]), ascending, each with the start of that block when they follow one
+    /// another.
+    kept: Vec<Vec<(usize, usize)>>,
     /// Per camera node: the groups whose motions move it, ascending, with their weights.
     weights: Vec<Vec<(usize, f64)>>,
     /// Per group: the camera nodes it moves, ascending, with the index in their `weights`.
@@ -84,9 +92,6 @@ pub(crate) struct Plan {
     /// system that is a coarse sensor (`usize::MAX` for the others).
     group_at: Vec<usize>,
     sensor_at: Vec<usize>,
-    /// Per node position of the coarse system: where its row starts when the rows follow one
-    /// another; the length of all of them at the end.
-    row_at: Vec<usize>,
     /// Per reduced unknown that starts a node: the node.
     node_of_offset: Vec<u32>,
 }
@@ -114,6 +119,25 @@ impl Plan {
             Node::Sensor(s) => !(1..=GROUP).contains(&nodes.sensor_cameras[s].len()),
         };
         let clusters = clusters(&graph, &group_of, count, nodes, &is_coarse);
+        let mut shared = vec![BTreeSet::new(); nodes.len()];
+        for c in &clusters {
+            for &n in &c.nodes {
+                shared[n].extend(c.nodes.iter().copied().filter(|&m| owns(nodes, n, m)));
+            }
+        }
+        let kept = shared
+            .into_iter()
+            .enumerate()
+            .map(|(n, set)| {
+                let mut at = 0;
+                let start = |m: usize| {
+                    let start = at;
+                    at += nodes.width[n] * nodes.width[m];
+                    (m, start)
+                };
+                set.into_iter().map(start).collect()
+            })
+            .collect();
         // The coarse system: its nodes, coupled by the distinct sets of them that a point (or a
         // node, by its own blocks) touches.
         let mut coarse: Vec<(usize, usize)> = (0..count).map(|g| (g * MOTIONS, MOTIONS)).collect();
@@ -159,12 +183,9 @@ impl Plan {
         }
         let last: Vec<bool> = (0..coarse.len()).map(|k| k >= count).collect();
         let st = Structure::with_last(&coarse, unknowns, &blocks, &last);
-        let mut row_at = vec![0];
-        for i in 0..st.len() {
-            row_at.push(row_at[i] + st.row_len(i));
-        }
         Self {
             clusters,
+            kept,
             weights,
             support,
             group_at: (0..count).map(|g| st.pos_of_offset[g * MOTIONS]).collect(),
@@ -172,16 +193,18 @@ impl Plan {
                 .iter()
                 .map(|&o| if o == usize::MAX { usize::MAX } else { st.pos_of_offset[o] })
                 .collect(),
-            row_at,
             st,
             node_of_offset,
         }
     }
+}
 
-    /// Where block `(i, c)` of the coarse system starts in the rows that follow one another.
-    fn block_at(&self, i: usize, c: usize) -> Option<usize> {
-        self.st.block(i, c).map(|b| self.row_at[i] + b)
-    }
+/// Whether the block of `S` of two nodes is formed with the row of `n`: of two cameras or two
+/// sensors with the later one, of a camera and a sensor with the camera (the row of a sensor that
+/// every camera shares would hold every point).
+fn owns(nodes: &Nodes, n: usize, m: usize) -> bool {
+    let (camera, other) = (n < nodes.cameras, m < nodes.cameras);
+    if camera == other { m < n } else { camera }
 }
 
 /// The camera graph: per camera node its neighbours by the number of shared points, at most
@@ -349,11 +372,7 @@ fn clusters(
             let sensors: BTreeSet<usize> =
                 members.iter().filter_map(|&c| nodes.sensor_of(c)).filter(|&s| !is_coarse(s)).collect();
             members.extend(sensors);
-            let mut points: Vec<u32> =
-                members.iter().flat_map(|&n| nodes.pairs[n].iter().map(|e| e.0)).collect();
-            points.sort_unstable();
-            points.dedup();
-            Cluster { nodes: members, points }
+            Cluster { nodes: members }
         })
         .collect()
 }
@@ -407,11 +426,19 @@ impl<'a> Preconditioner<'a> {
         problem: &Problem,
         cameras_only: bool,
     ) -> Option<Self> {
-        let local: Option<Vec<Local>> =
-            plan.clusters.par_iter().map(|cluster| cluster_factor(plan, op, cluster, cameras_only)).collect();
-        let local = local?;
         let (movers, dead) = movers(plan, op, problem);
-        let coarse = coarse_system(plan, op, &movers, &dead, cameras_only)?;
+        let (blocks, mut coarse) = blocks_and_coarse(plan, op, &movers, &dead, cameras_only);
+        let local: Option<Vec<Local>> = plan
+            .clusters
+            .par_iter()
+            .map(|cluster| cluster_factor(plan, op, cluster, &blocks, cameras_only))
+            .collect();
+        let local = local?;
+        drop(blocks);
+        let count = if cameras_only { plan.group_at.len() } else { plan.st.len() };
+        if !sparse::factor_prefix(&plan.st, &mut coarse, count) {
+            return None;
+        }
         let bound = local.iter().fold(1.0f64, |m, l| m.max(l.bound));
         let coarse_sensor = !cameras_only && plan.sensor_at.iter().any(|&at| at != usize::MAX);
         let order: usize = plan.st.width.iter().sum();
@@ -498,88 +525,48 @@ fn solve_block(l: &[f64], stride: usize, size: usize, y: &mut [f64]) {
     }
 }
 
-/// `L⁻¹ Eᵀ` of one point and one node (of the reduced or of the coarse system), `L Lᵀ` the
-/// point's damped block: a column per unknown of the node, which is at `at`.
-struct Reduced {
-    at: usize,
-    width: usize,
-    f: [[f64; WIDEST]; 3],
-}
-
-/// `m ← m − AᵀB` of the block that starts at `m[0]`, its rows `stride` apart.
-#[inline]
-fn subtract(m: &mut [f64], stride: usize, a: &Reduced, b: &Reduced) {
-    let w = b.width;
-    let (b0, b1, b2) = (&b.f[0][..w], &b.f[1][..w], &b.f[2][..w]);
-    for r in 0..a.width {
-        let (x, y, z) = (a.f[0][r], a.f[1][r], a.f[2][r]);
-        let row = &mut m[r * stride..r * stride + w];
-        for (((d, p), q), s) in row.iter_mut().zip(b0).zip(b1).zip(b2) {
-            *d -= x * p + y * q + z * s;
-        }
-    }
-}
-
-/// The block of `S` of the nodes of a cluster (with `cameras_only` of its cameras), factored;
+/// The block of `S` of the nodes of a cluster (with `cameras_only` of its cameras), put together
+/// from `blocks` ([`blocks_and_coarse`]) and the diagonal blocks of the operator, and factored;
 /// `None` when it does not factor.
-fn cluster_factor(plan: &Plan, op: &Operator<'_>, cluster: &Cluster, cameras_only: bool) -> Option<Local> {
-    let (nodes, normal, pb) = (op.nodes(), op.normal, &op.layout.point_blocks);
-    let mut at = vec![usize::MAX; nodes.len()];
-    let (mut size, mut cameras) = (0, 0);
+fn cluster_factor(
+    plan: &Plan,
+    op: &Operator<'_>,
+    cluster: &Cluster,
+    blocks: &[Vec<f64>],
+    cameras_only: bool,
+) -> Option<Local> {
+    let nodes = op.nodes();
     // The cameras come first.
-    let taken = if cameras_only { cluster.nodes.partition_point(|&n| n < nodes.cameras) } else { usize::MAX };
-    let members = &cluster.nodes[..taken.min(cluster.nodes.len())];
+    let first = cluster.nodes.partition_point(|&n| n < nodes.cameras);
+    let members = if cameras_only { &cluster.nodes[..first] } else { &cluster.nodes[..] };
+    let mut at = Vec::with_capacity(members.len());
+    let (mut size, mut cameras) = (0, 0);
     for &n in members {
-        at[n] = size;
+        at.push(size);
         size += nodes.width[n];
         if n < nodes.cameras {
             cameras = size;
         }
     }
+    // The lower triangle.
     let mut m = vec![0.0; size * size];
-    let mut seen: Vec<Reduced> = Vec::new();
-    for &p in &cluster.points {
-        let p = p as usize;
-        let Some(factor) = &op.factors[p] else { continue };
-        seen.clear();
-        for b in pb.of(p) {
-            let n = plan.node_of_offset[pb.offset[b] as usize] as usize;
-            if at[n] == usize::MAX {
-                continue;
-            }
-            let width = pb.rows[b] as usize;
-            let mut f = [[0.0; WIDEST]; 3];
-            let e = &normal.e[pb.values_at[b]..pb.values_at[b] + 3 * width];
-            for (row, e) in f.iter_mut().zip(e.chunks_exact(width)) {
-                row[..width].copy_from_slice(e);
-            }
-            factor.lower_columns(&mut f, width);
-            seen.push(Reduced { at: at[n], width, f });
+    for (i, (&n, &row)) in members.iter().zip(&at).enumerate() {
+        let w = nodes.width[n];
+        for (r, d) in op.diagonal[n].chunks_exact(w).enumerate() {
+            m[(row + r) * size + row..][..w].copy_from_slice(d);
         }
-        for a in &seen {
-            for b in seen.iter().filter(|b| b.at <= a.at) {
-                subtract(&mut m[a.at * size + b.at..], size, a, b);
-            }
-        }
-    }
-    // The blocks of U with the damping.
-    for &n in members {
-        let u = nodes.own_block(normal, n);
-        for r in 0..nodes.width[n] {
-            let row = &mut m[(at[n] + r) * size + at[n]..];
-            for (q, d) in row.iter_mut().enumerate().take(r + 1) {
-                *d += u(r, q);
-            }
-            row[r] += op.damp[nodes.offset[n] + r];
-        }
-        let (Node::Camera(j), Some(s)) = (nodes.node[n], nodes.sensor_of(n)) else { continue };
-        if at[s] == usize::MAX {
-            continue;
-        }
-        for r in 0..nodes.width[s] {
-            let row = &mut m[(at[s] + r) * size + at[n]..];
-            for (q, d) in row.iter_mut().enumerate().take(nodes.width[n]) {
-                *d += normal.cam_sensor[j][(q, r)];
+        for (&l, &column) in members[..i].iter().zip(&at) {
+            let columns = nodes.width[l];
+            // The block is in the row of one of the two.
+            let own = owns(nodes, n, l);
+            let (holder, other) = if own { (n, l) } else { (l, n) };
+            let Ok(k) = plan.kept[holder].binary_search_by_key(&other, |e| e.0) else { continue };
+            let block = &blocks[holder][plan.kept[holder][k].1..][..w * columns];
+            for r in 0..w {
+                let d = &mut m[(row + r) * size + column..][..columns];
+                for (q, d) in d.iter_mut().enumerate() {
+                    *d = if own { block[r * columns + q] } else { block[q * w + r] };
+                }
             }
         }
     }
@@ -694,142 +681,242 @@ fn movers(plan: &Plan, op: &Operator<'_>, problem: &Problem) -> (Vec<Vec<Mover>>
     (movers, of_group.into_iter().map(|g| g.1).collect())
 }
 
-/// `−Σ Pᵀ E Vλ⁻¹ Eᵀ P` of the points of one chunk, added to `out` (the rows of the coarse
-/// system, one after another).
-fn coarse_points(
-    plan: &Plan,
-    op: &Operator<'_>,
-    movers: &[Vec<Mover>],
-    points: std::ops::Range<usize>,
-    out: &mut [f64],
-) {
-    let pb = &op.layout.point_blocks;
-    let mut touched: Vec<Reduced> = Vec::new();
-    for p in points {
-        let Some(factor) = &op.factors[p] else { continue };
-        touched.clear();
-        for b in pb.of(p) {
-            let n = plan.node_of_offset[pb.offset[b] as usize] as usize;
-            let rows = pb.rows[b] as usize;
-            let e = &op.normal.e[pb.values_at[b]..pb.values_at[b] + 3 * rows];
-            for mover in &movers[n] {
-                let k = match touched.iter().position(|t| t.at == mover.at) {
-                    Some(k) => k,
-                    None => {
-                        touched.push(Reduced { at: mover.at, width: mover.columns, f: [[0.0; WIDEST]; 3] });
-                        touched.len() - 1
-                    }
-                };
-                for (d, e) in touched[k].f.iter_mut().zip(e.chunks_exact(rows)) {
-                    for (row, v) in mover.m.chunks_exact(mover.columns).zip(e) {
-                        for (d, x) in d.iter_mut().zip(row) {
-                            *d += x * v;
-                        }
-                    }
-                }
-            }
-        }
-        for t in touched.iter_mut() {
-            factor.lower_columns(&mut t.f, t.width);
-        }
-        for a in &touched {
-            for b in touched.iter().filter(|b| b.at <= a.at) {
-                if let Some(at) = plan.block_at(a.at, b.at) {
-                    subtract(&mut out[at..], b.width, a, b);
-                }
-            }
-        }
-    }
-}
-
-/// Adds `Aᵀ U B` to the coarse system (its lower blocks), `A` and `B` what moves two nodes and
-/// `U` their block of the normal matrix; with `both` also its transpose (`U` off the diagonal).
-fn project(
-    plan: &Plan,
-    (a, b): (&[Mover], &[Mover]),
-    (rows, columns): (usize, usize),
-    u: &dyn Fn(usize, usize) -> f64,
-    both: bool,
-    values: &mut [f64],
-) {
-    for y in b {
-        // U B.
-        let mut ub = vec![0.0; rows * y.columns];
-        for (r, d) in ub.chunks_exact_mut(y.columns).enumerate() {
-            for (q, row) in y.m.chunks_exact(y.columns).enumerate().take(columns) {
-                let v = u(r, q);
-                for (d, x) in d.iter_mut().zip(row) {
-                    *d += v * x;
-                }
-            }
-        }
-        for x in a {
-            let below = (y.at <= x.at).then(|| plan.block_at(x.at, y.at)).flatten();
-            let above = (both && x.at <= y.at).then(|| plan.block_at(y.at, x.at)).flatten();
-            for (xr, ur) in x.m.chunks_exact(x.columns).zip(ub.chunks_exact(y.columns)) {
-                for (i, xv) in xr.iter().enumerate() {
-                    for (k, uv) in ur.iter().enumerate() {
-                        if let Some(at) = below {
-                            values[at + i * y.columns + k] += xv * uv;
-                        }
-                        if let Some(at) = above {
-                            values[at + k * x.columns + i] += xv * uv;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// The rows of `Pᵀ S P`, factored (with `cameras_only` those of the groups, which come first);
-/// `None` when it does not factor.
-fn coarse_system(
+/// The blocks of `S` between the nodes of the clusters (per node those of [`Plan::kept`]), and
+/// the rows of `Pᵀ S P`, not factored. With `cameras_only` the nodes are the cameras, and the
+/// coarse rows are those of the groups, the others zero.
+///
+/// With `W_n = Σ S_nm P_m` over the nodes `m` of the row of `n` and half of its diagonal
+/// block, `Pᵀ S P = Σ_n P_nᵀ W_n + W_nᵀ P_n`.
+fn blocks_and_coarse(
     plan: &Plan,
     op: &Operator<'_>,
     movers: &[Vec<Mover>],
     dead: &[[bool; MOTIONS]],
     cameras_only: bool,
-) -> Option<Vec<Vec<f64>>> {
-    let (nodes, normal) = (op.nodes(), op.normal);
-    let length = plan.row_at.last().copied().unwrap_or(0);
-    let mut values = vec![0.0; length];
-    let points = op.points();
-    let chunks = points.div_ceil(POINTS);
-    for first in (0..chunks).step_by(CHUNKS) {
-        let formed: Vec<Vec<f64>> = (first..(first + CHUNKS).min(chunks))
+) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let (nodes, st) = (op.nodes(), &plan.st);
+    let limit = if cameras_only { nodes.cameras } else { nodes.len() };
+    let mut coarse: Vec<Vec<f64>> = (0..st.len()).map(|i| vec![0.0; st.row_len(i)]).collect();
+    let mut blocks = Vec::with_capacity(limit);
+    for first in (0..limit).step_by(BATCH) {
+        let formed: Vec<(Vec<f64>, Blocks)> = (first..(first + BATCH).min(limit))
             .into_par_iter()
-            .map(|c| {
-                let mut out = vec![0.0; length];
-                coarse_points(plan, op, movers, c * POINTS..((c + 1) * POINTS).min(points), &mut out);
-                out
-            })
+            .map_init(
+                || (vec![usize::MAX; nodes.len()], vec![usize::MAX; st.len()]),
+                |(slot, coarse_slot), n| {
+                    let row = system_row(plan, op, n, limit, slot);
+                    (kept_blocks(plan, nodes, n, &row), moved(op, movers, n, &row, coarse_slot))
+                },
+            )
             .collect();
-        for part in formed {
-            for (v, p) in values.iter_mut().zip(part) {
-                *v += p;
+        // Per coarse node: the nodes of the batch that it moves, with the index of its mover, and
+        // those whose W has it, with the start of its block.
+        let mut moves: Vec<Vec<(usize, usize)>> = vec![Vec::new(); st.len()];
+        let mut reached = moves.clone();
+        for (i, (_, w)) in formed.iter().enumerate() {
+            movers[first + i].iter().enumerate().for_each(|(k, m)| moves[m.at].push((i, k)));
+            w.at.iter().for_each(|&(x, at)| reached[x].push((i, at)));
+        }
+        coarse.par_iter_mut().enumerate().for_each(|(x, values)| {
+            let cx = st.width[x];
+            for &(i, k) in &moves[x] {
+                let (mover, w) = (&movers[first + i][k], &formed[i].1);
+                for &(y, at) in w.at.iter().filter(|b| b.0 <= x) {
+                    if let Some(d) = st.block(x, y) {
+                        add_transposed(&mut values[d..], (&mover.m, cx), (&w.values[at..], st.width[y]));
+                    }
+                }
+            }
+            for &(i, at) in &reached[x] {
+                let own = &formed[i].1.values[at..at + nodes.width[first + i] * cx];
+                for mover in movers[first + i].iter().filter(|m| m.at <= x) {
+                    if let Some(d) = st.block(x, mover.at) {
+                        add_transposed(&mut values[d..], (own, cx), (&mover.m, mover.columns));
+                    }
+                }
+            }
+        });
+        blocks.extend(formed.into_iter().map(|f| f.0));
+    }
+    for (&i, dead) in plan.group_at.iter().zip(dead) {
+        let Some(at) = st.block(i, i) else { continue };
+        for (q, _) in dead.iter().enumerate().filter(|d| *d.1) {
+            coarse[i][at + q * MOTIONS + q] = 1.0;
+        }
+    }
+    (blocks, coarse)
+}
+
+/// Blocks that one node has with others (of the reduced or of the coarse system), row-major, a
+/// row per unknown of the node.
+#[derive(Default)]
+struct Blocks {
+    /// The other nodes in the order they were reached, each with the start of its block.
+    at: Vec<(usize, usize)>,
+    values: Vec<f64>,
+}
+
+impl Blocks {
+    /// The start of the block with node `m`, which has `size` values: a new one is zero. `slot`
+    /// has the starts by node, `usize::MAX` for a node that is not reached.
+    fn block(&mut self, slot: &mut [usize], m: usize, size: usize) -> usize {
+        if slot[m] == usize::MAX {
+            slot[m] = self.values.len();
+            self.at.push((m, slot[m]));
+            self.values.resize(slot[m] + size, 0.0);
+        }
+        slot[m]
+    }
+
+    /// Takes the nodes out of `slot` again.
+    fn leave(&self, slot: &mut [usize]) {
+        for &(m, _) in &self.at {
+            slot[m] = usize::MAX;
+        }
+    }
+}
+
+/// The blocks of `S` of node `n` with the nodes before `limit` of its row ([`owns`]): those it
+/// shares a point with, and the sensor of a camera.
+fn system_row(plan: &Plan, op: &Operator<'_>, n: usize, limit: usize, slot: &mut [usize]) -> Blocks {
+    let (nodes, w) = (op.nodes(), op.nodes().width[n]);
+    // The first sensor has no node in its row, and may see every point.
+    let pairs = if n == nodes.cameras { &[][..] } else { &nodes.pairs[n][..] };
+    let (head, rest) = pairs.split_at(POINTS.min(pairs.len()));
+    let mut row = Blocks::default();
+    eliminate(plan, op, (n, head), limit, slot, &mut row);
+    if !rest.is_empty() {
+        let parts: Vec<Blocks> = rest
+            .par_chunks(POINTS)
+            .map_init(
+                || vec![usize::MAX; nodes.len()],
+                |slot, chunk| {
+                    let mut part = Blocks::default();
+                    eliminate(plan, op, (n, chunk), limit, slot, &mut part);
+                    part.leave(slot);
+                    part
+                },
+            )
+            .collect();
+        for part in parts {
+            for &(m, from) in &part.at {
+                let size = w * nodes.width[m];
+                let at = row.block(slot, m, size);
+                for (d, v) in row.values[at..at + size].iter_mut().zip(&part.values[from..]) {
+                    *d += v;
+                }
             }
         }
     }
-    // Pᵀ (U + damping) P: per node its own block, per camera its coupling to its sensor.
-    for n in 0..nodes.len() {
-        let (own, w, o) = (nodes.own_block(normal, n), nodes.width[n], nodes.offset[n]);
-        let damped = |r: usize, q: usize| own(r, q) + if r == q { op.damp[o + r] } else { 0.0 };
-        project(plan, (&movers[n], &movers[n]), (w, w), &damped, false, &mut values);
-        if let (Node::Camera(j), Some(s)) = (nodes.node[n], nodes.sensor_of(n)) {
-            let c = |r: usize, q: usize| normal.cam_sensor[j][(r, q)];
-            project(plan, (&movers[n], &movers[s]), (w, nodes.width[s]), &c, true, &mut values);
+    if let (Node::Camera(j), Some(s)) = (nodes.node[n], nodes.sensor_of(n).filter(|&s| s < limit)) {
+        let (columns, coupled) = (nodes.width[s], &op.normal.cam_sensor[j]);
+        let at = row.block(slot, s, w * columns);
+        for (r, d) in row.values[at..at + w * columns].chunks_exact_mut(columns).enumerate() {
+            for (q, d) in d.iter_mut().enumerate() {
+                *d += coupled[(r, q)];
+            }
         }
     }
-    for (&i, dead) in plan.group_at.iter().zip(dead) {
-        let Some(at) = plan.block_at(i, i) else { continue };
-        for (q, _) in dead.iter().enumerate().filter(|d| *d.1) {
-            values[at + q * MOTIONS + q] = 1.0;
+    row.leave(slot);
+    row
+}
+
+/// `row ← row − Σ E_n Vλ⁻¹ E_mᵀ` over the given (point, block) pairs of node `n`, in point order.
+fn eliminate(
+    plan: &Plan,
+    op: &Operator<'_>,
+    (n, pairs): (usize, &[(u32, u32)]),
+    limit: usize,
+    slot: &mut [usize],
+    row: &mut Blocks,
+) {
+    let (nodes, pb) = (op.nodes(), &op.layout.point_blocks);
+    let w = nodes.width[n];
+    let values = |b: usize| &op.normal.e[pb.values_at[b]..pb.values_at[b] + 3 * pb.rows[b] as usize];
+    for &(p, own) in pairs {
+        let Some(factor) = &op.factors[p as usize] else { continue };
+        // F = E_n Vλ⁻¹, a row per unknown of the node.
+        let e = values(own as usize);
+        let mut f = [[0.0; 3]; WIDEST];
+        for (r, f) in f.iter_mut().enumerate().take(w) {
+            *f = factor.solve(&Vector3::new(e[r], e[w + r], e[2 * w + r])).into();
+        }
+        for b in pb.of(p as usize) {
+            let m = plan.node_of_offset[pb.offset[b] as usize] as usize;
+            if m >= limit || !owns(nodes, n, m) {
+                continue;
+            }
+            let columns = nodes.width[m];
+            let at = row.block(slot, m, w * columns);
+            let block = &mut row.values[at..at + w * columns];
+            // The width of a camera's pose, known to the compiler.
+            if columns == 6 {
+                subtract(block, &f, values(b), 6);
+            } else {
+                subtract(block, &f, values(b), columns);
+            }
         }
     }
-    let mut rows: Vec<Vec<f64>> = plan.row_at.windows(2).map(|w| values[w[0]..w[1]].to_vec()).collect();
-    let count = if cameras_only { plan.group_at.len() } else { plan.st.len() };
-    sparse::factor_prefix(&plan.st, &mut rows, count).then_some(rows)
+}
+
+/// `block ← block − F Eᵀ` of a block with `columns` columns; `e` holds `E` by coordinate of the
+/// point.
+#[inline(always)]
+fn subtract(block: &mut [f64], f: &[[f64; 3]; WIDEST], e: &[f64], columns: usize) {
+    let (x, y, z) = (&e[..columns], &e[columns..2 * columns], &e[2 * columns..3 * columns]);
+    for (row, f) in block.chunks_exact_mut(columns).zip(f) {
+        for (((d, x), y), z) in row.iter_mut().zip(x).zip(y).zip(z) {
+            *d -= f[0] * x + f[1] * y + f[2] * z;
+        }
+    }
+}
+
+/// The blocks of a row of `S` that the clusters need ([`Plan::kept`]), zero where the two nodes
+/// share nothing.
+fn kept_blocks(plan: &Plan, nodes: &Nodes, n: usize, row: &Blocks) -> Vec<f64> {
+    let (kept, w) = (&plan.kept[n], nodes.width[n]);
+    let mut out = vec![0.0; kept.last().map_or(0, |&(m, at)| at + w * nodes.width[m])];
+    for &(m, from) in &row.at {
+        if let Ok(k) = kept.binary_search_by_key(&m, |e| e.0) {
+            let size = w * nodes.width[m];
+            out[kept[k].1..kept[k].1 + size].copy_from_slice(&row.values[from..from + size]);
+        }
+    }
+    out
+}
+
+/// `W_n` ([`blocks_and_coarse`]): a block per coarse node that moves `n` or a node of its row.
+fn moved(op: &Operator<'_>, movers: &[Vec<Mover>], n: usize, row: &Blocks, slot: &mut [usize]) -> Blocks {
+    let (nodes, w) = (op.nodes(), op.nodes().width[n]);
+    let half: Vec<f64> = op.diagonal[n].iter().map(|v| 0.5 * v).collect();
+    let mut out = Blocks::default();
+    for (m, s) in std::iter::once((n, &half[..])).chain(row.at.iter().map(|&(m, at)| (m, &row.values[at..])))
+    {
+        for mover in &movers[m] {
+            let at = out.block(slot, mover.at, w * mover.columns);
+            let rows = out.values[at..at + w * mover.columns].chunks_exact_mut(mover.columns);
+            for (d, s) in rows.zip(s.chunks_exact(nodes.width[m])) {
+                for (row, v) in mover.m.chunks_exact(mover.columns).zip(s) {
+                    for (d, x) in d.iter_mut().zip(row) {
+                        *d += x * v;
+                    }
+                }
+            }
+        }
+    }
+    out.leave(slot);
+    out
+}
+
+/// `block ← block + Aᵀ B` of two matrices with the same rows, each with its columns.
+fn add_transposed(block: &mut [f64], (a, ca): (&[f64], usize), (b, cb): (&[f64], usize)) {
+    for (a, b) in a.chunks_exact(ca).zip(b.chunks_exact(cb)) {
+        for (row, x) in block.chunks_exact_mut(cb).zip(a) {
+            for (d, y) in row.iter_mut().zip(b) {
+                *d += x * y;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

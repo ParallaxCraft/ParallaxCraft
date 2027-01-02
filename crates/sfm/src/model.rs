@@ -1,18 +1,21 @@
 //! The reconstruction state and the steps that growth and the end sequence share: rays,
 //! points, filters, pose validity, and the adjustment problem built from the state.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use nalgebra::{Matrix3, UnitQuaternion, Vector2, Vector3};
 use parallaxcraft_ba::lm::residuals;
 use parallaxcraft_ba::{CameraBlock, Loss, LossKind, Observation, Problem, SensorBlock};
 use parallaxcraft_camera::{Camera, CameraModel};
+use parallaxcraft_geometry::essential;
+use parallaxcraft_geometry::observation::{RayObservation, RayPair, skew};
 use parallaxcraft_geometry::triangulation::{SceneRay, best_pair, midpoint, triangulation_angle};
 use parallaxcraft_types::Pose;
 use parallaxcraft_types::sensor::{FrameTerm, FrameTerms, TermState};
 use rayon::prelude::*;
 
-use crate::input::{SensorStart, SfmInput};
+use crate::input::{PairIn, SensorStart, SfmInput, SupportKind};
 use crate::params::Params;
 
 /// A triangulated track.
@@ -364,6 +367,121 @@ impl Recon {
     /// order of `images` (each tested on its own, on the threads of the task).
     pub fn invalid_poses(&self, ctx: &Ctx<'_>, images: &[u32]) -> Vec<(u32, &'static str)> {
         images.par_iter().filter_map(|&i| self.pose_valid(ctx, i).err().map(|e| (i, e))).collect()
+    }
+
+    /// Whether a verified pair agrees with the poses `a` and `b` of its two images: at least
+    /// [`Params::pair_agreement_share`] of the tracks that both images see lies within the
+    /// absolute-pose threshold of the epipolar geometry of the two poses. It asks every shared
+    /// track, also those with no point or with the observation rejected: a wrong pose keeps the
+    /// few that fit it and rejects the rest, so the points of the state cannot show it. `None`: a
+    /// pair that says nothing (a pure rotation, fewer shared tracks than N_min, one centre).
+    pub fn pair_agrees(&self, ctx: &Ctx<'_>, pair: &PairIn, a: &Pose, b: &Pose) -> Option<bool> {
+        let p = ctx.params;
+        if pair.kind == SupportKind::Rotation || pair.a == pair.b || p.pair_agreement_share <= 0.0 {
+            return None;
+        }
+        let (ca, cb) = (self.camera_of(ctx, pair.a)?, self.camera_of(ctx, pair.b)?);
+        let size = |image: &u32| {
+            let s = ctx.input.sensors.get(*ctx.image_sensor.get(image)?)?;
+            Some(0.5 * (f64::from(s.width) + f64::from(s.height)))
+        };
+        let tau = p.pose_threshold_share * 0.5 * (size(&pair.a)? + size(&pair.b)?);
+        let rotation = b.rotation * a.rotation.inverse();
+        let t = (b.translation - rotation * a.translation).try_normalize(0.0)?;
+        let e = skew(&t) * rotation.to_rotation_matrix().into_inner();
+        let observe = |camera: &Camera, px: &Vector2<f64>| {
+            let ray = camera_ray(camera, px)?;
+            RayObservation::new(ray, &camera.project_with_derivatives(&ray)?.d_point)
+        };
+        let both: Vec<usize> = ctx
+            .image_obs
+            .get(&pair.a)?
+            .iter()
+            .map(|(ti, _)| *ti)
+            .filter(|ti| ctx.track_obs[*ti].contains_key(&pair.b))
+            .collect();
+        let read = both.len().min(p.pair_agreement_tracks.max(p.min_pose_inliers));
+        let (mut shared, mut near) = (0usize, 0usize);
+        for ti in (0..read).map(|k| both[k * both.len() / read]) {
+            let Some(pb) = ctx.pixel(ti, pair.b) else { continue };
+            let Some(pa) = ctx.pixel(ti, pair.a) else { continue };
+            let (Some(a), Some(b)) = (observe(&ca, &pa), observe(&cb, &pb)) else { continue };
+            shared += 1;
+            near += usize::from(essential::epipolar_error(&e, &RayPair { a, b }).is_some_and(|d| d <= tau));
+        }
+        (shared >= p.min_pose_inliers).then_some(near as f64 >= p.pair_agreement_share * shared as f64)
+    }
+
+    /// The sensors whose calibration growth trusts enough to ask the pairs: those with
+    /// [`Params::k2_from_images`] oriented images. With fewer the focal length can still be far
+    /// off, and then it bends every pose: on a development set of a shoe (pxc-kqne6) the block of
+    /// three had an f 50 % too long, its pairs refuted ten of ten right images, and the set came
+    /// out in two parts.
+    pub fn trusted_sensors(&self, ctx: &Ctx<'_>) -> BTreeSet<usize> {
+        let mut oriented: BTreeMap<usize, usize> = BTreeMap::new();
+        for s in self.poses.keys().filter_map(|i| ctx.image_sensor.get(i)) {
+            *oriented.entry(*s).or_default() += 1;
+        }
+        oriented.into_iter().filter(|(_, n)| *n >= ctx.params.k2_from_images).map(|(s, _)| s).collect()
+    }
+
+    /// The verified pairs that refute a pose of `image`, which has none in the state yet, and
+    /// those asked (its pairs with the oriented images that say something), when more refute it
+    /// than agree. Growth has one component.
+    pub fn pairs_refute(
+        &self,
+        ctx: &Ctx<'_>,
+        pairs: &[&PairIn],
+        image: u32,
+        pose: &Pose,
+    ) -> Option<(usize, usize)> {
+        let asked: Vec<bool> = pairs
+            .iter()
+            .filter_map(|pair| {
+                if pair.a == image {
+                    self.pair_agrees(ctx, pair, pose, self.poses.get(&pair.b)?)
+                } else {
+                    self.pair_agrees(ctx, pair, self.poses.get(&pair.a)?, pose)
+                }
+            })
+            .collect();
+        let against = asked.iter().filter(|agrees| !**agrees).count();
+        (2 * against > asked.len()).then_some((against, asked.len()))
+    }
+
+    /// The groups of images whose poses are refuted by their verified pairs with the rest of their
+    /// component ([`opposed_groups`]), one image or more each: wrong images agree with each other
+    /// when one of them brought the others in, so votes counted for each image alone leave them
+    /// (pxc-kqne6: five wrong cameras of a bowl). Kept cameras stay. With `sensors` only the pairs
+    /// between images of these sensors are asked.
+    pub fn refuted_groups(&self, ctx: &Ctx<'_>, sensors: Option<&BTreeSet<usize>>) -> Vec<RefutedGroup> {
+        let of =
+            |image: &u32| sensors.is_none_or(|t| ctx.image_sensor.get(image).is_some_and(|s| t.contains(s)));
+        let asked: Vec<(usize, (u32, u32, bool))> = ctx
+            .input
+            .pairs
+            .par_iter()
+            .filter_map(|pair| {
+                let component = self.component_of.get(&pair.a)?;
+                if component != self.component_of.get(&pair.b)? || !of(&pair.a) || !of(&pair.b) {
+                    return None;
+                }
+                let agrees =
+                    self.pair_agrees(ctx, pair, self.poses.get(&pair.a)?, self.poses.get(&pair.b)?)?;
+                Some((*component, (pair.a, pair.b, agrees)))
+            })
+            .collect();
+        let refuted: BTreeSet<usize> = asked.iter().filter(|(_, v)| !v.2).map(|(c, _)| *c).collect();
+        let mut out = Vec::new();
+        for component in refuted {
+            let votes: Vec<_> = asked.iter().filter(|(c, _)| *c == component).map(|(_, v)| *v).collect();
+            out.extend(
+                opposed_groups(&votes, |i| ctx.held(i))
+                    .into_iter()
+                    .map(|(images, against, asked)| RefutedGroup { component, images, against, asked }),
+            );
+        }
+        out
     }
 
     /// Triangulates a track from its observations in the oriented images of one component, but
@@ -757,6 +875,140 @@ impl Recon {
     }
 }
 
+/// Images of one component that their verified pairs with the rest of it refute
+/// ([`Recon::refuted_groups`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefutedGroup {
+    pub component: usize,
+    pub images: BTreeSet<u32>,
+    /// The pairs with the rest of the component that refute the group, and those asked.
+    pub against: usize,
+    pub asked: usize,
+}
+
+impl RefutedGroup {
+    /// The reason of an image that leaves with the group.
+    pub fn reason(&self) -> String {
+        format!("refuted_by_pairs ({} of {})", self.against, self.asked)
+    }
+}
+
+/// The groups of images that stand against the rest by the votes of their pairs (image, image,
+/// whether the pair agrees with the two poses), each with the pairs to the rest that refute it
+/// and those asked. Every image starts as a group; the two groups with the largest surplus of
+/// agreeing pairs over refuting ones between them join, until no two have a surplus. The largest
+/// group (the one of the `held` images, when there are any) is the rest, and takes the groups
+/// that its own pairs do not refute: no vote says nothing. Greedy joining of this kind is the usual
+/// answer to correlation clustering (Bansal, Blum, Chawla 2004), whose exact form is NP-hard.
+/// Ties go to the lower images, so the result does not depend on the order of the votes.
+fn opposed_groups(
+    votes: &[(u32, u32, bool)],
+    held: impl Fn(u32) -> bool,
+) -> Vec<(BTreeSet<u32>, usize, usize)> {
+    let mut all = VoteGroups::default();
+    for &(a, b, agrees) in votes {
+        for (i, j) in [(a, b), (b, a)] {
+            all.images.entry(i).or_default().insert(i);
+            let n = all.between.entry(i).or_default().entry(j).or_default();
+            *(if agrees { &mut n.0 } else { &mut n.1 }) += 1;
+        }
+    }
+    let kept: Vec<u32> = all.images.keys().copied().filter(|i| held(*i)).collect();
+    for i in kept.iter().skip(1) {
+        all.join(kept[0], *i);
+    }
+    let mut queue: BinaryHeap<(i64, Reverse<u32>, Reverse<u32>)> = BinaryHeap::new();
+    for &a in all.images.keys() {
+        queue.extend(
+            all.surpluses(a).filter(|(c, s)| *c > a && *s > 0).map(|(c, s)| (s, Reverse(a), Reverse(c))),
+        );
+    }
+    while let Some((s, Reverse(a), Reverse(b))) = queue.pop() {
+        // An entry from before one of the two groups changed: the join pushed the new one.
+        if all.surplus(a, b) != Some(s) {
+            continue;
+        }
+        all.join(a, b);
+        queue.extend(
+            all.surpluses(a).filter(|(_, s)| *s > 0).map(|(c, s)| (s, Reverse(a.min(c)), Reverse(a.max(c)))),
+        );
+    }
+    let Some(mut rest) = all
+        .images
+        .iter()
+        .max_by_key(|(i, g)| (kept.first().is_some_and(|k| g.contains(k)), g.len(), Reverse(**i)))
+        .map(|(i, _)| *i)
+    else {
+        return Vec::new();
+    };
+    while let Some(other) = all
+        .images
+        .keys()
+        .copied()
+        .filter(|i| *i != rest)
+        .map(|i| (all.surplus(rest, i).unwrap_or(0), Reverse(i)))
+        .max()
+        .filter(|(s, _)| *s >= 0)
+        .map(|(_, Reverse(i))| i)
+    {
+        all.join(rest, other);
+        rest = rest.min(other);
+    }
+    let votes_of_rest = all.between.remove(&rest).unwrap_or_default();
+    all.images.remove(&rest);
+    all.images
+        .into_iter()
+        .map(|(i, images)| {
+            let (with, against) = votes_of_rest.get(&i).copied().unwrap_or_default();
+            (images, against, with + against)
+        })
+        .collect()
+}
+
+/// The state of [`opposed_groups`]: groups of images, each under its lowest image, and the
+/// agreeing and refuting pairs between two groups, kept in both directions.
+#[derive(Default)]
+struct VoteGroups {
+    images: BTreeMap<u32, BTreeSet<u32>>,
+    between: BTreeMap<u32, BTreeMap<u32, (usize, usize)>>,
+}
+
+impl VoteGroups {
+    /// The agreeing pairs of `a` with each group it has pairs with, less the refuting ones.
+    fn surpluses(&self, a: u32) -> impl Iterator<Item = (u32, i64)> + '_ {
+        self.between
+            .get(&a)
+            .into_iter()
+            .flatten()
+            .map(|(c, (with, against))| (*c, *with as i64 - *against as i64))
+    }
+
+    /// The same for the groups `a` and `b`; `None` without a pair between them.
+    fn surplus(&self, a: u32, b: u32) -> Option<i64> {
+        self.between.get(&a)?.get(&b).map(|(with, against)| *with as i64 - *against as i64)
+    }
+
+    /// Joins the groups `a` and `b` under the lower of the two.
+    fn join(&mut self, a: u32, b: u32) {
+        let (a, b) = (a.min(b), a.max(b));
+        if let Some(moved) = self.images.remove(&b) {
+            self.images.entry(a).or_default().extend(moved);
+        }
+        for (c, n) in self.between.remove(&b).unwrap_or_default() {
+            if let Some(m) = self.between.get_mut(&c) {
+                m.remove(&b);
+            }
+            if c == a {
+                continue;
+            }
+            for (i, j) in [(a, c), (c, a)] {
+                let sum = self.between.entry(i).or_default().entry(j).or_default();
+                *sum = (sum.0 + n.0, sum.1 + n.1);
+            }
+        }
+    }
+}
+
 /// Marks the pairs of `third` whose two images are both of `active`, the images of a point that
 /// three or more see. By the pairs of the point or by those of `third`, whichever are fewer, so
 /// a long track costs no square of its length.
@@ -1101,4 +1353,38 @@ pub fn fingerprint(values: impl IntoIterator<Item = u64>) -> u64 {
         }
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::opposed_groups;
+    use std::collections::BTreeSet;
+
+    /// The votes of ten images: 0-6 agree with each other, and so do 7-9, which one wrong image
+    /// brought in. Images `i` and `i + 1` of the two groups refute each other.
+    fn votes() -> Vec<(u32, u32, bool)> {
+        let inside = |lo: u32, hi: u32| (lo..hi).flat_map(move |a| (a + 1..hi).map(move |b| (a, b, true)));
+        inside(0, 7).chain(inside(7, 10)).chain([(5, 7, false), (6, 8, false), (4, 9, false)]).collect()
+    }
+
+    /// Wrong images that agree with each other leave together: each of 7-9 has two pairs that
+    /// agree and one that refutes it, so its own count would keep it.
+    #[test]
+    fn wrong_images_that_agree_with_each_other_leave_together() {
+        let out = opposed_groups(&votes(), |_| false);
+        assert_eq!(out, vec![(BTreeSet::from([7, 8, 9]), 3, 3)]);
+        // Kept cameras are the rest, however few they are.
+        let out = opposed_groups(&votes(), |i| i == 8);
+        assert_eq!(out, vec![((0..7).collect(), 3, 3)]);
+    }
+
+    /// Two groups without more refuting pairs than agreeing ones between them are one.
+    #[test]
+    fn a_tie_or_no_vote_refutes_nothing() {
+        let mut even = votes();
+        even.extend([(0, 7, true), (1, 8, true), (2, 9, true)]);
+        assert!(opposed_groups(&even, |_| false).is_empty());
+        let apart: Vec<_> = votes().into_iter().filter(|v| v.2).collect();
+        assert!(opposed_groups(&apart, |_| false).is_empty());
+    }
 }

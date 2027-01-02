@@ -38,10 +38,12 @@
 //!    hides the peak; thinning keeps the cap and the slope, and bounds the work of a fit.
 //! 6. The best candidate of a model: around the highest score, the neighbours within the tie
 //!    share of it count as equal (RANSAC moves an inlier count by one or two), and the middle
-//!    of that run is the best (the lower of two), so a flat top gives its centre. The best over
-//!    the models gives the model (a tie keeps the model listed first), and the other model's
-//!    best is reported. The caller tests only the recorded model when the user or a full start
-//!    calibration set it.
+//!    of that run is the best (the lower of two), so a flat top gives its centre. The model: the
+//!    highest score over the pairs that score under every tested model (the same
+//!    correspondences; a tie keeps the model listed first), and the model listed first stays
+//!    unless the other's peak lies wholly where the two models differ by more than the threshold
+//!    of the fits ([`model_gap`]); the other model's best is reported. The caller tests only the
+//!    recorded model when the user or a full start calibration set it.
 //! 7. The result: no pair scored for any candidate: "no focal length". A candidate within the
 //!    margin of the highest score that is not in its peak (the run of neighbouring candidates
 //!    within the margin), or a peak wider than the stated width: "focal length not determined",
@@ -62,13 +64,21 @@
 //!    bend the rays of a few planar pairs until they look general). The model listed first stays
 //!    unless the other is better by the margin: with its k1 a fisheye model follows a common frame
 //!    lens closely.
+//! 9. Beside a plane: when fewer pairs scored than stated ([`FocalSettings::min_pairs`]) and step 8
+//!    gives no start, steps 1 to 7 run once more, and a pair whose best fit is a plane or a rotation
+//!    scores when the matches that this fit leaves over are evidence for the essential matrix on
+//!    their own ([`verify`], step 4). An object on a flat ground has most matches on the ground and
+//!    some beside it: too few for the margin of step 4, and the only ones that fix f. When more
+//!    pairs score than before, the best candidate is the start, never a determined one: the state
+//!    is "focal length not determined" (pxc-ssdwl).
 //!
 //! Bounded work: per model at most the coarse grid (13 with the stated values), its growth
 //! (frame: 3 below and 1 above; fisheye: 9 below and 2 above, of which one direction runs), and
 //! the refinement (8): at most 24 frame and 30 fisheye candidates, so at most 54 × K = 1,080
 //! essential-matrix fits and 2 × K = 40 full verifications for K = 20 and both models, each
 //! bounded by the sample caps of verification. [`FocalResult::fits`] counts them. The planar step
-//! adds at most one adjustment per candidate, of at most 2 × K views. The fits of a
+//! adds at most one adjustment per candidate, of at most 2 × K views, and step 9 the work of steps
+//! 1 to 7 once more. The fits of a
 //! batch (a coarse grid, its checks, a growth step, the refinement) run in parallel and are
 //! collected in order, so the result does not depend on the threads.
 
@@ -85,8 +95,10 @@ use crate::verify::{self, View};
 /// The kernel id of the CPU focal-start search (plans/fv/platform.md §3.6).
 pub const KERNEL_ID: &str = "c2.focal.fov";
 /// Its version: raised when the search, its candidates, or its stated values change.
-/// 2 (pxc-yu7y): planar pairs give a start together (step 8).
-pub const KERNEL_VERSION: u32 = 2;
+/// 2 (pxc-yu7y): planar pairs give a start together (step 8). 3 (pxc-ssdwl): a start from the
+/// matches beside a plane (step 9). 4 (pxc-iaim): the models are compared on their shared pairs,
+/// and the first stays unless the other wins where they differ.
+pub const KERNEL_VERSION: u32 = 4;
 
 /// The stated count K of pairs of a sensor (Proposal: 20).
 pub const PAIRS: usize = 20;
@@ -119,6 +131,10 @@ pub struct FocalSettings {
     pub verify: verify::Settings,
     /// The sample caps of E, H and R in the support check of a pair.
     pub check_caps: [u32; 3],
+    /// Step 9: the matches beside a plane or a rotation are evidence for an essential matrix when
+    /// fewer than 10 to this power such sets are expected from wrong matches
+    /// ([`verify::Settings::false_alarms`]).
+    pub beside: f64,
     /// The views, the widest peak (degrees), the cost above the lowest within which a candidate
     /// belongs to the peak (in variances of the noise, and at least `margin` of the lowest cost),
     /// the share of the pairs' own inliers, and the distance of the view centres ÷ the distance
@@ -164,9 +180,13 @@ impl Default for FocalSettings {
                 ladder_levels: 1,
                 perspective: false,
                 degenerate_share: 0.0,
+                // A pair of few matches measures no focal length, however sure it is.
+                min_inliers: 15,
+                false_alarms: None,
                 ..verify::Settings::default()
             },
             check_caps: [5000, 500, 200],
+            beside: -3.0,
             plane_views: 4,
             plane_width: 20.0,
             plane_tolerance: 25.0,
@@ -322,6 +342,84 @@ fn peak(list: &[Candidate], tie: f64) -> Option<Peak> {
     Some(Peak { top, lo, hi, best: lo + (hi - lo) / 2 })
 }
 
+/// Where the two models differ: the largest distance, pixels, between the image point of a ray
+/// under the fisheye candidate of diagonal field `alpha` (degrees; reference radius `radius`)
+/// and under the frame calibration of the same principal point that comes nearest to it, over
+/// the rays of the image. With f_e = r_d ÷ X (X = α/2) and a frame f = k · f_e, the distance of
+/// the ray at θ is f_e · |k tan θ − θ|: 0 at the centre, a dip to its least at cos²θ = k, then a
+/// rise to the rim; the nearest k makes the dip as deep as the rim is high (Chebyshev). Past 180°
+/// the frame model has no calibration: infinite.
+pub fn model_gap(alpha: f64, radius: f64) -> f64 {
+    let x = alpha.to_radians() / 2.0;
+    if !(x > 0.0 && x < std::f64::consts::FRAC_PI_2) {
+        return f64::INFINITY;
+    }
+    let rim = |k: f64| k * x.tan() - x;
+    let dip = |k: f64| {
+        let t = k.sqrt().acos().min(x);
+        t - k * t.tan()
+    };
+    // The rim rises and the dip falls with k: at x ÷ tan x the rim is 0, at 1 the dip is.
+    let (mut lo, mut hi) = (x / x.tan(), 1.0);
+    for _ in 0..60 {
+        let k = (lo + hi) / 2.0;
+        if rim(k) < dip(k) {
+            lo = k;
+        } else {
+            hi = k;
+        }
+    }
+    radius / x * rim((lo + hi) / 2.0)
+}
+
+/// The model of the start: the index of the sequence that gives it, and whether the model listed
+/// first takes that sequence's field of view (step 6 across the models). `shared` holds the
+/// highest score of each model over the pairs that score under every model; `threshold` is the
+/// pixel threshold of the fits.
+///
+/// 1. The models are compared on the same correspondences: by their highest scores over the
+///    shared pairs when there are any, else by their own. A pair that scores under one model
+///    only is no evidence between them: the wrong model bends the rays of a plane until an
+///    essential matrix fits more of them than the homography does under the right model.
+/// 2. The model listed first stays unless the other wins where the two differ: every candidate of
+///    the other's peak (within the margin of its highest score) must lie where the nearest
+///    calibration of the first model is more than the threshold away ([`model_gap`]). A peak that
+///    reaches a field of view where the two models give the same image points within the
+///    threshold does not tell them apart: the first model keeps its own best, or, with no score
+///    of its own, takes the other's field of view.
+fn choose_model(
+    models: &[CameraModelKind],
+    sequences: &[Vec<Candidate>],
+    shared: &[Option<u64>],
+    radius: f64,
+    threshold: f64,
+    s: &FocalSettings,
+) -> Option<(usize, bool)> {
+    let peaks: Vec<Option<Peak>> = sequences.iter().map(|q| peak(q, s.tie)).collect();
+    let by_shared = shared.iter().any(Option::is_some);
+    let key = |k: usize| match (by_shared, &peaks[k]) {
+        (true, _) => shared[k].unwrap_or(0),
+        (false, p) => p.as_ref().map_or(0, |p| sequences[k][p.top].score),
+    };
+    let mut chosen: Option<usize> = None;
+    for k in (0..sequences.len()).filter(|&k| peaks[k].is_some()) {
+        if chosen.is_none_or(|c| key(k) > key(c)) {
+            chosen = Some(k);
+        }
+    }
+    let k = chosen?;
+    let Some(p) = peaks[k].as_ref().filter(|_| k > 0) else { return Some((k, false)) };
+    let list = &sequences[k];
+    let (lo, _) = run_around(list, p.top, (1.0 - s.margin) * list[p.top].score as f64);
+    if model_gap(list[lo].fov_deg, radius) > threshold {
+        Some((k, false))
+    } else if peaks[0].is_some() {
+        Some((0, false))
+    } else {
+        Some((k, in_domain(models[0], list[p.best].fov_deg)))
+    }
+}
+
 /// The view of one image of a pair: the candidate camera on the searched sensor (of `size`).
 fn view<'v>(side: Side<'v>, candidate: &'v Camera, points: &'v [KeyPoint], size: (u32, u32)) -> View<'v> {
     match side {
@@ -442,7 +540,14 @@ impl Scorer<'_> {
     }
 
     /// The full verification of each pair with inliers on the grid, at its own best candidate.
-    fn checks(&mut self, model: CameraModelKind, rows: &[Row]) -> Vec<Option<(SupportKind, u32)>> {
+    /// With `beside`, a plane or a rotation gives way to the essential matrix when the matches it leaves
+    /// over are evidence for it on their own ([`verify`], step 4), whatever their share.
+    fn checks(
+        &mut self,
+        model: CameraModelKind,
+        rows: &[Row],
+        beside: bool,
+    ) -> Vec<Option<(SupportKind, u32)>> {
         let at: Vec<Option<f64>> = (0..self.pairs.len())
             .map(|j| {
                 let own = best_by(rows, |r| u64::from(r.inliers[j].unwrap_or(0)))?;
@@ -450,7 +555,11 @@ impl Scorer<'_> {
             })
             .collect();
         let [e, h, r] = self.s.check_caps;
-        let full = verify::Settings { caps: [e, h, r, 0], ..self.s.verify };
+        let mut full = verify::Settings { caps: [e, h, r, 0], ..self.s.verify };
+        if beside {
+            full.false_alarms = Some(self.s.beside);
+            full.ladder_above = usize::MAX;
+        }
         let this = &*self;
         let checks: Vec<Option<(SupportKind, u32)>> = at
             .par_iter()
@@ -478,7 +587,12 @@ impl Scorer<'_> {
 
     /// The growth and refinement of a model's grid with its active pairs: the scored sequence,
     /// ordered by α.
-    fn finish(&mut self, model: CameraModelKind, mut rows: Vec<Row>, active: &[bool]) -> Vec<Candidate> {
+    fn finish(
+        &mut self,
+        model: CameraModelKind,
+        mut rows: Vec<Row>,
+        active: &[bool],
+    ) -> (Vec<Candidate>, Vec<Row>) {
         let s = *self.s;
         let score = |this: &Self, rows: &[Row]| -> Vec<Candidate> {
             rows.iter().map(|r| this.candidate(model, r, active)).collect()
@@ -518,7 +632,7 @@ impl Scorer<'_> {
             rows.extend(more);
             rows.sort_by(|p, q| p.alpha.total_cmp(&q.alpha));
         }
-        score(self, &rows)
+        (score(self, &rows), rows)
     }
 }
 
@@ -712,7 +826,7 @@ fn lowest(rows: &[PlaneRow]) -> Option<usize> {
 
 /// Runs the search of one sensor (plans/fv/sparse.md §5.1 "Start values", rule (3)).
 pub fn search(input: &FocalSearch<'_>, s: &FocalSettings) -> FocalResult {
-    let (mut result, mut scorer, models, planar) = search_pairs(input, s);
+    let (mut result, mut scorer, models, planar) = search_pairs(input, s, false);
     let scoring = result.start.map_or(0, |c| c.pairs) as usize;
     let outnumbered = planar.len() > scoring;
     if planar.is_empty() || (result.state == FocalState::Start && !outnumbered) {
@@ -727,12 +841,24 @@ pub fn search(input: &FocalSearch<'_>, s: &FocalSettings) -> FocalResult {
             result.reason = String::new();
             result.candidates = p.candidates;
         }
-        Err(why) if result.start.is_some() && outnumbered => {
-            result.state = FocalState::NotDetermined;
-            result.reason =
-                format!("mostly_planar: {} of {} pairs; {why}", planar.len(), planar.len() + scoring);
+        Err(why) => {
+            if result.start.is_some() && outnumbered {
+                result.state = FocalState::NotDetermined;
+                result.reason =
+                    format!("mostly_planar: {} of {} pairs; {why}", planar.len(), planar.len() + scoring);
+            } else {
+                result.reason = format!("{}; {why}", result.reason);
+            }
+            // Step 9: too few pairs scored and the plane fixes no f: the pairs with matches beside it.
+            if scoring < s.min_pairs as usize {
+                let (beside, again, ..) = search_pairs(input, s, true);
+                scorer.fits += again.fits;
+                if beside.start.is_some_and(|c| c.pairs as usize > scoring) {
+                    let reason = format!("beside_a_plane: {}; {why}", beside.reason);
+                    result = FocalResult { state: FocalState::NotDetermined, reason, ..beside };
+                }
+            }
         }
-        Err(why) => result.reason = format!("{}; {why}", result.reason),
     }
     result.fits = scorer.fits;
     result
@@ -743,6 +869,7 @@ pub fn search(input: &FocalSearch<'_>, s: &FocalSettings) -> FocalResult {
 fn search_pairs<'a>(
     input: &'a FocalSearch<'a>,
     s: &'a FocalSettings,
+    beside: bool,
 ) -> (FocalResult, Scorer<'a>, Vec<CameraModelKind>, Vec<usize>) {
     let (w, h) = (f64::from(input.width), f64::from(input.height));
     let (radius, centre, target) = match input.circle {
@@ -778,7 +905,7 @@ fn search_pairs<'a>(
     }
     let grids: Vec<Vec<Row>> = models.iter().map(|&m| scorer.coarse(m)).collect();
     let checks: Vec<Vec<Option<(SupportKind, u32)>>> =
-        models.iter().zip(&grids).map(|(&m, rows)| scorer.checks(m, rows)).collect();
+        models.iter().zip(&grids).map(|(&m, rows)| scorer.checks(m, rows, beside)).collect();
     // The best fit of each pair over the models decides whether it scores at all.
     let mut active = vec![vec![false; n]; models.len()];
     let mut planar = Vec::new();
@@ -806,17 +933,24 @@ fn search_pairs<'a>(
             }
         }
     }
-    let sequences: Vec<Vec<Candidate>> =
+    let finished: Vec<(Vec<Candidate>, Vec<Row>)> =
         models.iter().zip(grids).zip(&active).map(|((&m, rows), a)| scorer.finish(m, rows, a)).collect();
+    // The models are compared on the same correspondences: the pairs that score under each.
+    let common: Vec<bool> = (0..n).map(|j| active.iter().all(|a| a[j])).collect();
+    let shared: Vec<Option<u64>> = models
+        .iter()
+        .zip(&finished)
+        .map(|(&m, (_, rows))| {
+            let list: Vec<Candidate> = rows.iter().map(|r| scorer.candidate(m, r, &common)).collect();
+            peak(&list, s.tie).map(|p| list[p.top].score)
+        })
+        .collect();
+    let sequences: Vec<Vec<Candidate>> = finished.into_iter().map(|f| f.0).collect();
     let candidates: Vec<Candidate> = sequences.iter().flatten().copied().collect();
     let peaks: Vec<Option<Peak>> = sequences.iter().map(|q| peak(q, s.tie)).collect();
-    let mut chosen: Option<usize> = None;
-    for (k, p) in peaks.iter().enumerate() {
-        let score = |k: usize| peaks[k].as_ref().map_or(0, |p| sequences[k][p.top].score);
-        if p.is_some() && chosen.is_none_or(|c| score(k) > score(c)) {
-            chosen = Some(k);
-        }
-    }
+    let threshold = s.verify.widest * (w + h) / 2.0;
+    let choice = choose_model(&models, &sequences, &shared, radius, threshold, s);
+    let (chosen, adopted) = (choice.map(|c| c.0), choice.and_then(|c| c.1.then_some(models[0])));
     let mut result = FocalResult {
         state: FocalState::NoFocalLength,
         start: None,
@@ -852,12 +986,86 @@ fn search_pairs<'a>(
     } else {
         (FocalState::Start, String::new())
     };
-    result.start = Some(start);
-    result.terms = Some(scorer.terms(start.f));
     result.other = peaks
         .iter()
         .enumerate()
         .filter(|(k, _)| *k != m)
         .find_map(|(k, q)| q.as_ref().map(|q| sequences[k][q.best]));
+    let start = match adopted {
+        Some(first) => {
+            result.other = Some(start);
+            Candidate { model: first, f: scorer.focal(first, start.fov_deg), ..start }
+        }
+        None => start,
+    };
+    result.start = Some(start);
+    result.terms = Some(scorer.terms(start.f));
     (result, scorer, models, planar)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sequence of one model: (field of view, score) in α order; f and pairs do not matter.
+    fn list(model: CameraModelKind, scores: &[(f64, u64)]) -> Vec<Candidate> {
+        scores.iter().map(|&(fov_deg, score)| Candidate { model, fov_deg, f: 1.0, score, pairs: 9 }).collect()
+    }
+
+    /// The choice between the models on the numbers of photos of an ordinary lens without Exif
+    /// (768 × 576, the threshold of the fits 2.69 px; pxc-iaim), and of a fisheye.
+    #[test]
+    fn the_first_model_stays_unless_the_other_wins_where_they_differ() {
+        use CameraModelKind::{Fisheye, Frame};
+        let (s, radius, models) = (FocalSettings::default(), 480.0, [Frame, Fisheye]);
+        let threshold = s.verify.widest * (768.0 + 576.0) / 2.0;
+        let choose = |frame: &[(f64, u64)], fisheye: &[(f64, u64)], shared: [Option<u64>; 2]| {
+            choose_model(
+                &models,
+                &[list(Frame, frame), list(Fisheye, fisheye)],
+                &shared,
+                radius,
+                threshold,
+                &s,
+            )
+        };
+        let flat: Vec<(f64, u64)> = (1..=22)
+            .map(|k| (f64::from(k) * 10.0, if k <= 10 { 9351 } else { 9351 - 400 * (k as u64 - 10) }))
+            .collect();
+        let frame = [(40.0, 6000), (60.0, 6600), (80.0, 6875), (100.0, 6300), (120.0, 5500), (160.0, 4000)];
+        // The village set: the fisheye scores more, over a peak down to 10°, where the models
+        // give the same image points: the frame model keeps its own best.
+        assert_eq!(choose(&frame, &flat, [None, None]), Some((0, false)));
+        // No pair scores under the frame model: it takes the fisheye's field of view.
+        assert_eq!(choose(&[(40.0, 0), (160.0, 0)], &flat, [None, None]), Some((1, true)));
+        // The hat set: the fisheye scores more over pairs of its own, the frame model more over
+        // the pairs that score under both.
+        let hat = [(70.0, 4654), (80.0, 4708), (82.0, 4721), (90.0, 4701), (100.0, 4618), (120.0, 4214)];
+        let frame = [(60.0, 2670), (68.0, 2711), (72.0, 2712), (80.0, 2632), (100.0, 2262)];
+        assert_eq!(choose(&frame, &hat, [Some(2712), Some(2636)]), Some((0, false)));
+        // A fisheye peak past the frame model's reach stays.
+        let wide = [(150.0, 700), (170.0, 880), (180.0, 1000), (190.0, 870), (220.0, 600)];
+        let frame = [(100.0, 600), (140.0, 750), (160.0, 800), (170.0, 790)];
+        assert_eq!(choose(&frame, &wide, [Some(800), Some(1000)]), Some((1, false)));
+    }
+
+    /// The gap is the Chebyshev distance: no frame calibration comes closer, and it grows with
+    /// the field of view.
+    #[test]
+    fn model_gap_is_the_nearest_frame_calibration() {
+        let (alpha, radius) = (60.0_f64, 480.0);
+        let gap = model_gap(alpha, radius);
+        let x = alpha.to_radians() / 2.0;
+        let fe = radius / x;
+        let worst = |k: f64| {
+            (0..=1000)
+                .map(|i| x * f64::from(i) / 1000.0)
+                .map(|t| fe * (k * t.tan() - t).abs())
+                .fold(0.0, f64::max)
+        };
+        let nearest =
+            (0..=2000).map(|i| 0.8 + 0.2 * f64::from(i) / 2000.0).map(worst).fold(f64::INFINITY, f64::min);
+        assert!((gap - nearest).abs() < 0.05, "{gap} {nearest}");
+        assert!(model_gap(20.0, radius) < model_gap(40.0, radius) && model_gap(180.0, radius).is_infinite());
+    }
 }

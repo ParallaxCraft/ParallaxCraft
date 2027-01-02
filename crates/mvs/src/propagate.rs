@@ -588,6 +588,7 @@ impl Work<'_> {
     }
 
     /// The pixels of the work's rows.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn pixels(&self) -> usize {
         (self.rows.1 - self.rows.0) as usize * self.width() as usize
     }

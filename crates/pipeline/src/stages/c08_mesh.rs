@@ -208,8 +208,9 @@ pub const USABLE_VERTICES: &str = "vertices";
 /// (pxc-ygvv), 11 since `surface.cpu_octree/4`: a field counts the maps that agree with each leaf
 /// and that see through it, a part marks its agreed vertices (pxc-g952), 12 since
 /// `surface.cpu_octree/5`: the dual cells' interior test and inner vertices, and the views of a
-/// fisheye or very wide photo read as one image (pxc-gn4q).
-pub const KIND_VERSION: u32 = 12;
+/// fisheye or very wide photo read as one image (pxc-gn4q), 13 since `surface.cpu_octree/6`: the
+/// trimming joins two large parts (pxc-j88gn).
+pub const KIND_VERSION: u32 = 13;
 /// The cells along one side of a tile.
 pub const TILE_CELLS: u64 = 128;
 /// The tiles along one side of a block: one `c08.integrate` and one `c08.extract` task per

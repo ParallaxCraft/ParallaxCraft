@@ -101,9 +101,9 @@ impl CameraFocus {
     }
 }
 
-/// The depth (camera z) of the first surface hit of the ray through the centre of each cell of
-/// `side` pixels of camera `c`'s photo (`columns × rows`, row by row), when the ray meets the
-/// surface.
+/// The depth ([`crate::surface::Camera::depth`]: camera z, the distance for a fisheye) of the
+/// first surface hit of the ray through the centre of each cell of `side` pixels of camera `c`'s
+/// photo (`columns × rows`, row by row), when the ray meets the surface.
 pub fn cell_depths(scene: &Scene<'_>, c: usize, side: u32, columns: u32, rows: u32) -> Vec<Option<f64>> {
     let cam = &scene.cameras[c];
     let (w, h) = cam.model.size();
@@ -117,8 +117,7 @@ pub fn cell_depths(scene: &Scene<'_>, c: usize, side: u32, columns: u32, rows: u
             let dir = rt * ray.direction.into_inner();
             let origin = cam.centre() + rt * ray.origin;
             let hit = scene.index.first_hit(&origin, &dir, 0.0, f64::INFINITY)?;
-            let z = (cam.rotation() * (origin + dir * hit.t) + cam.pose.translation).z;
-            (z.is_finite() && z > 0.0).then_some(z)
+            cam.depth(&(cam.rotation() * (origin + dir * hit.t) + cam.pose.translation))
         })
         .collect()
 }

@@ -225,18 +225,6 @@ impl Chol3 {
         let x0 = (y.x - l10 * x1 - l20 * x2) / l00;
         Vector3::new(x0, x1, x2)
     }
-
-    /// `L⁻¹ b` of the first `w` columns of `b` in place (`b[k][q]`: entry `k` of column `q`).
-    #[inline]
-    pub(crate) fn lower_columns(&self, b: &mut [[f64; 13]; 3], w: usize) {
-        let [l00, l10, l11, l20, l21, l22] = self.0;
-        let [b0, b1, b2] = b;
-        for ((x, y), z) in b0.iter_mut().zip(b1).zip(b2).take(w) {
-            *x /= l00;
-            *y = (*y - l10 * *x) / l11;
-            *z = (*z - l20 * *x - l21 * *y) / l22;
-        }
-    }
 }
 
 /// In-place Cholesky of a row-major `w × w` block (lower triangle); `false` when it is not

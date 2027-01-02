@@ -1616,7 +1616,9 @@ fn refused(run: &RunOutput) -> bool {
 /// C3 on a fixture with camera truth (plans/fv/evaluation.md §8.4 "Orientation"; the M1 form of
 /// the C3 gate): the measure of [`orientation`] on the run's C3 product. A case whose stated
 /// outcome is a refusal gives only `components` and `reconstructions_with_translation` (a
-/// refused or failed C3 step is such a result: nothing published). Any other failed run fails.
+/// refused or failed C3 step is such a result: nothing published). A case whose camera model
+/// does not project the lens gives only `components` and `unfit_model_stated` (1: the product
+/// says so, or nothing is published). Any other failed run fails.
 fn orientation_measure(input: &CaseInput<'_>) -> Measured {
     match input.run {
         Some(run) => orientation_truth(input.fixture, run),
@@ -1640,13 +1642,29 @@ pub fn orientation_truth(fixture: &Fixture, run: &RunOutput) -> Measured {
             ("refused".to_string(), 1.0),
         ]));
     }
+    let unfit = t.rules.outcome == Outcome::UnfitModel;
+    if refused(run) && unfit {
+        return Measured::Values(BTreeMap::from([
+            ("components".to_string(), 0.0),
+            ("unfit_model_stated".to_string(), 1.0),
+        ]));
+    }
     if let Some(f) = run.failure() {
         return Measured::Failed(format!("the run failed: {f}"));
     }
-    let result = match oriented(run) {
-        Ok(o) => result_components(&o),
+    let oriented = match oriented(run) {
+        Ok(o) => o,
         Err(m) => return m,
     };
+    if unfit {
+        let published = oriented.review.groups.iter().filter(|g| g.failure.is_none());
+        let stated = published.flat_map(|g| &g.calibrations).all(|k| k.unfit.is_some()) && !oriented.complete;
+        return Measured::Values(BTreeMap::from([
+            ("components".to_string(), oriented.components.len() as f64),
+            ("unfit_model_stated".to_string(), f64::from(u8::from(stated))),
+        ]));
+    }
+    let result = result_components(&oriented);
     let input = orientation::Input {
         truth: &t.truth,
         expected: &t.expected,

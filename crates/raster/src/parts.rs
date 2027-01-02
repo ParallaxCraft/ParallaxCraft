@@ -38,7 +38,7 @@ use parallaxcraft_visibility::reach::{Bound, Reach};
 use rayon::prelude::*;
 
 use crate::grid::{Grid, Rect};
-use crate::surface::Scene;
+use crate::surface::{Camera, Scene};
 
 /// The side of the squares of pixels whose points are bounded together, and the height of their
 /// layers, on a raster of at most [`SQUARES`] of them; it doubles until they are no more, so the
@@ -310,8 +310,7 @@ pub fn tile_chunks(scene: &Scene<'_>, grid: &Grid, chunks: &Chunks, tiles: &[Rec
         by_square.entry(square).or_default().push((facing, points));
     }
     // The chunks that the segments to each square's points can meet.
-    let valid: Vec<Reach> =
-        scene.cameras.iter().map(|c| Reach::valid(c.model.valid_radius().atan())).collect();
+    let valid: Vec<Reach> = scene.cameras.iter().map(Camera::valid_cone).collect();
     let met: BTreeMap<(u32, u32), ChunkSet> = by_square
         .into_par_iter()
         .map(|(square, boxes)| {

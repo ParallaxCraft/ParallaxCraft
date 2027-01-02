@@ -252,6 +252,39 @@ fn a_plane_in_several_views_gives_the_focal_length() {
     );
 }
 
+/// An object on a flat ground (pxc-ssdwl): every pair is a plane by the model selection, three views
+/// of the ground fix no f, and the few matches beside the ground give a start near the lens, stated
+/// as not determined. The ground alone gives none.
+#[test]
+fn matches_beside_a_plane_give_a_start_when_no_pair_scores() {
+    let lens = Camera::new(CameraModelKind::Frame, W, H, FrameTerms::pinhole(RD / 35f64.to_radians().tan()))
+        .unwrap();
+    let poses = general_motion(3, 0.12);
+    let mut s = scene(&lens, &poses, 160, Points::Plane(6.0), &THREE);
+    let ground = run(&s, &all(&s), &FRAME, &FocalSettings::default());
+    assert_eq!(ground.start, None, "{}", ground.reason);
+
+    let object = scene(&lens, &poses, 40, Points::Distance(3.0, 5.0), &THREE);
+    let first: Vec<u32> = s.points.iter().map(|p| p.len() as u32).collect();
+    for (points, more) in s.points.iter_mut().zip(object.points) {
+        points.extend(more);
+    }
+    for (((i, j), matches), (_, more)) in s.pairs.iter_mut().zip(object.pairs) {
+        matches.extend(more.into_iter().map(|m| CandidateMatch {
+            location_a: m.location_a + first[*i],
+            location_b: m.location_b + first[*j],
+            feature_a: m.feature_a + first[*i],
+            feature_b: m.feature_b + first[*j],
+            ..m
+        }));
+    }
+    let found = run(&s, &all(&s), &FRAME, &FocalSettings::default());
+    assert!(found.reason.starts_with("beside_a_plane"), "{}", found.reason);
+    assert_eq!(found.state, FocalState::NotDetermined);
+    let start = found.start.unwrap();
+    assert!((start.fov_deg - 70.0).abs() <= 15.0, "{start:?}");
+}
+
 /// Scenes that do not determine f never give a determined start, with both models tested: a
 /// pure forward walk (any f fits a translation along the axis) and a planar scene (a homography
 /// between the rays of every f) give "not determined" or "no focal length"; a pure rotation

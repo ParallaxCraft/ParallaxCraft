@@ -920,6 +920,12 @@ fn to_retire(mut keeping: Vec<(bool, u64, u64)>, need: u64, room: impl Fn(u64) -
     retired
 }
 
+/// The system memory that attempts ask for together on a node with the budget `full`, as admission
+/// counts it: on unified memory with their GPU memory ([`Resources::memory_from`]).
+fn memory_asked<'a>(asked: impl Iterator<Item = &'a Resources>, full: &Resources) -> u64 {
+    asked.map(|r| r.memory_from(full)).fold(0, u64::saturating_add)
+}
+
 /// The idle runners to retire for the device memory they keep ([`Worker::reclaim_kept_gpu`]): of
 /// `keeping`, each `(false, device bytes kept, id)`, the one that keeps the most first, until
 /// `asked` (the GPU attempts of a pass, summed) fits `free` (the budget less the reservations)
@@ -1253,7 +1259,9 @@ impl Worker {
     /// that keep the most are retired first, then a chosen runner that keeps memory (the warm
     /// device runner: its attempt goes to a fresh runner, which compiles its pipelines again)
     /// until they fit. Nothing is freed while they fit: a warm runner stays warm.
-    /// `fresh`: the memory of the attempts that go to new runners. Gives the attempts whose
+    /// `fresh`: the memory of the attempts that go to new runners, with their GPU memory on unified
+    /// memory, as admission counts it ([`Resources::memory_from`]; without it the kept memory stayed,
+    /// admission refused the attempt, and the coordinator granted it again at once, pxc-g952s). Gives the attempts whose
     /// runner was retired: they go to new runners.
     fn reclaim_kept(
         &self,
@@ -1281,10 +1289,10 @@ impl Worker {
         let room = |freed: u64| {
             LiveMemory::of(now.machine, now.ours.saturating_add(freed), now.own)
                 .limit(&full)
+                .minus(&used)
                 .memory
-                .saturating_sub(used.memory)
         };
-        let need = ready.iter().map(|(a, ..)| a.resources.memory).fold(fresh, u64::saturating_add);
+        let need = memory_asked(ready.iter().map(|(a, ..)| &a.resources), &full).saturating_add(fresh);
         let mut moved = Vec::new();
         for id in to_retire(keeping, need, room) {
             let Some(r) = runners.iter_mut().find(|r| r.id == id) else { continue };
@@ -1602,7 +1610,8 @@ impl Worker {
                     .map(|r| (r.id, r.vouch.identity()));
                 chosen.extend(found.map(|(id, _)| id));
                 // Kept runners give way when the memory is needed (platform §3.6).
-                Self::free_idle_runners(&mut runners, &chosen, a.resources.memory);
+                let need = a.resources.memory_from(&self.admission.budget);
+                Self::free_idle_runners(&mut runners, &chosen, need);
                 match found {
                     Some((id, holder)) => ready.push((a, holder, id)),
                     None => without.push(a),
@@ -1616,7 +1625,8 @@ impl Worker {
                     r.input = None;
                 }
             }
-            let fresh = without.iter().map(|a| a.resources.memory).fold(0u64, u64::saturating_add);
+            // As admission counts them: on unified memory with their GPU memory (pxc-g952s).
+            let fresh = memory_asked(without.iter().map(|a| &a.resources), &self.admission.budget);
             without.extend(self.reclaim_kept(&mut runners, &looked, &mut ready, fresh));
             self.reclaim_kept_gpu(&mut runners, &ready, &without);
         }
@@ -2433,7 +2443,19 @@ mod tests {
         assert_eq!(to_retire(keeping.clone(), gib(6), room), [3]);
         assert_eq!(to_retire(keeping.clone(), gib(7), room), [3, 2]);
         assert_eq!(to_retire(keeping.clone(), gib(9), room), [3, 2, 1], "the chosen one last");
-        assert_eq!(to_retire(keeping, gib(20), room), [3, 2, 1], "all it can, then admission refuses");
+        assert_eq!(
+            to_retire(keeping.clone(), gib(20), room),
+            [3, 2, 1],
+            "all it can, then admission refuses"
+        );
+
+        // On unified memory an attempt's GPU memory is in the same pool (pxc-g952s: left out here,
+        // the warm runner stayed, admission refused the attempt, and it was granted again at once).
+        let task = Resources::cpu(4, gib(3), 0).with_gpu(1, gib(3));
+        let own = Resources::cpu(8, gib(40), 0);
+        let asked = |full: &Resources| memory_asked([&task].into_iter(), full);
+        assert!(to_retire(keeping.clone(), asked(&own.with_gpu(4, gib(12))), room).is_empty());
+        assert_eq!(to_retire(keeping, asked(&own.unified_gpu(4, gib(12))), room), [3]);
     }
 
     /// Device memory that idle runners keep (a kind's device index, pxc-lvzp) counts against the

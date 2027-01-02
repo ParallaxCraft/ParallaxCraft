@@ -1092,6 +1092,9 @@ fn try_start(
             return fail(recon, &format!("start image {i}: {e}"));
         }
     }
+    if let Some(group) = recon.refuted_groups(ctx, None).first() {
+        return fail(recon, &format!("start images {:?}: {}", group.images, group.reason()));
+    }
     let (points, angle) = match (median_angle(ctx, &recon), held.flatten()) {
         ((n, deg), Some((hn, hdeg))) => (n.min(hn), deg.min(hdeg)),
         (free, None) => free,
@@ -1972,7 +1975,8 @@ fn region_of((sensor, radius, end): &RegionRecord) -> Result<Region, String> {
 /// the identity of the inputs of its last try (hexadecimal) and its count of tries; the count
 /// of oriented images at the last global adjustment; whether the last step was the
 /// calibration release; the images whose pair-anchored pose the pose-validity rule undid
-/// (never made again); the poses of the record by their bits; the valid region of each
+/// (never made again); the size from which the tries start anew (`anew_above`, when images were
+/// refuted); the poses of the record by their bits; the valid region of each
 /// calibration copy ([`RegionRecord`]); and the last revival of points
 /// ([`Revival`]): each oriented image then with its identity (hexadecimal), and the tracks
 /// (track index, component) whose triangulation failed then.
@@ -1983,6 +1987,8 @@ pub struct GrowthState {
     pub last_global: usize,
     pub released: bool,
     pub pair_undone: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anew_above: Option<usize>,
     pub poses: Vec<(u32, PoseBits)>,
     pub regions: Vec<RegionRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2001,6 +2007,9 @@ struct Growth {
     last_global: usize,
     released: bool,
     pair_undone: BTreeSet<u32>,
+    /// The tries start anew at the end of growth when the model has more images than this; `None`:
+    /// no image was refuted ([`tries_anew`]).
+    anew_above: Option<usize>,
     revival: Revival,
     /// Growth of a merged model ([`grow_left`]): only the new images and their neighbours are
     /// adjusted, and there is no calibration release (its last resort comes at once).
@@ -2021,6 +2030,7 @@ impl Growth {
             last_global: grown(ctx, recon),
             released: false,
             pair_undone: BTreeSet::new(),
+            anew_above: None,
             revival: Revival::default(),
             local: false,
         }
@@ -2038,6 +2048,7 @@ impl Growth {
             last_global: self.last_global,
             released: self.released,
             pair_undone: self.pair_undone.iter().copied().collect(),
+            anew_above: self.anew_above,
             revived: self.revival.seen.iter().map(|(i, f)| (*i, format!("{f:016x}"))).collect(),
             refused: self.revival.refused.iter().map(|&(t, c)| (t as u32, c as u32)).collect(),
         }
@@ -2069,6 +2080,7 @@ impl Growth {
             last_global: state.last_global,
             released: state.released,
             pair_undone: state.pair_undone.iter().copied().collect(),
+            anew_above: state.anew_above,
             revival: Revival { seen, refused },
             local: false,
         })
@@ -2157,6 +2169,14 @@ fn grow_step(
             }
         }
     }
+    // A pose that the image's own verified pairs refute is no pose, and no spent try: it is asked
+    // again when the calibration has moved.
+    let mut refused = refuse_refuted(ctx, recon, &mut found, reasons);
+    for f in &refused {
+        if let Some(w) = g.waiting.get_mut(&f.0) {
+            w.tries = w.tries.saturating_sub(1);
+        }
+    }
     let mut by_pair = BTreeSet::new();
     if found.is_empty() && g.released && p.pair_pose {
         // Growth by absolute pose has stalled after the release: the last resort is the
@@ -2191,9 +2211,27 @@ fn grow_step(
             }
         }
     }
+    if !by_pair.is_empty() {
+        refused.extend(refuse_refuted(ctx, recon, &mut found, reasons));
+    }
+    if found.is_empty() && g.released && !refused.is_empty() {
+        // Growth would end here. While its calibration has few images it can still be far off,
+        // and then it bends right poses until their pairs refute them: they join, and are asked
+        // again after the adjustments ([`drop_refuted`]).
+        let trusted = recon.trusted_sensors(ctx);
+        refused.retain(|f| ctx.image_sensor.get(&f.0).is_some_and(|s| !trusted.contains(s)));
+        found = refused;
+        // Such a join is a spent try: an image that the pairs refute each time after it joined
+        // runs out of them, and growth ends.
+        for f in &found {
+            if let Some(w) = g.waiting.get_mut(&f.0) {
+                w.tries += 1;
+            }
+        }
+    }
     if found.is_empty() {
         if g.released {
-            return true;
+            return !tries_anew(recon, g, reasons);
         }
         // The last calibration release: all saved-free terms, then a retry pass.
         g.released = true;
@@ -2202,6 +2240,7 @@ fn grow_step(
         }
         let terms = staged_terms(ctx, recon, true, prior);
         growth_adjust(ctx, recon, &terms);
+        drop_refuted(ctx, recon, g, reasons);
         g.last_global = grown(ctx, recon);
         return false;
     }
@@ -2243,10 +2282,98 @@ fn grow_step(
     if !g.local && grown(ctx, recon) as f64 >= (1.0 + p.global_growth_share) * g.last_global as f64 {
         let terms = staged_terms(ctx, recon, g.released, prior);
         growth_adjust(ctx, recon, &terms);
+        drop_refuted(ctx, recon, g, reasons);
         g.last_global = grown(ctx, recon);
     }
     g.released = false;
     false
+}
+
+/// Takes out of `found` (image, pose, inliers) the poses that the image's own verified pairs
+/// with the oriented images refute ([`Recon::pairs_refute`]), and returns them. The
+/// correspondences that such a pose fits are few of those that the image shares with its
+/// neighbours (near a plane its mirrored solution fits them), and each image that joins on it
+/// brings more: on relief (pxc-kqne6) 4 of 11 copies of a set held up to 19 wrong cameras of 46.
+fn refuse_refuted(
+    ctx: &Ctx<'_>,
+    recon: &Recon,
+    found: &mut Vec<(u32, Pose, usize)>,
+    reasons: &mut BTreeMap<u32, String>,
+) -> Vec<(u32, Pose, usize)> {
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let mut pairs_of: BTreeMap<u32, Vec<&PairIn>> = found.iter().map(|f| (f.0, Vec::new())).collect();
+    for pair in &ctx.input.pairs {
+        for i in [pair.a, pair.b] {
+            if let Some(list) = pairs_of.get_mut(&i) {
+                list.push(pair);
+            }
+        }
+    }
+    let verdicts: Vec<Option<(usize, usize)>> = found
+        .par_iter()
+        .map(|(i, pose, _)| recon.pairs_refute(ctx, pairs_of.get(i).map_or(&[], Vec::as_slice), *i, pose))
+        .collect();
+    let (mut agreed, mut refused) = (Vec::new(), Vec::new());
+    for (f, verdict) in found.drain(..).zip(verdicts) {
+        match verdict {
+            Some((against, asked)) => {
+                reasons.insert(f.0, format!("refuted_by_pairs ({against} of {asked})"));
+                refused.push(f);
+            }
+            None => agreed.push(f),
+        }
+    }
+    *found = agreed;
+    refused
+}
+
+/// Where growth would end, when images left it because their pairs refuted them
+/// ([`drop_refuted`]): the images that still wait get all their tries again, on the model without
+/// the wrong images and with its calibration settled. Again only when the model has more images
+/// than at the last time, so growth ends. Gives whether there is something to try. On a shoe of 66
+/// photos growth ended at 60 with six right images out of tries; all six join this way.
+fn tries_anew(recon: &Recon, g: &mut Growth, reasons: &mut BTreeMap<u32, String>) -> bool {
+    if g.anew_above.is_none_or(|n| recon.poses.len() <= n) {
+        return false;
+    }
+    g.anew_above = Some(recon.poses.len());
+    let mut any = false;
+    for (i, w) in g.waiting.iter_mut().filter(|(i, _)| !recon.poses.contains_key(i)) {
+        *w = Waiting { last: None, tries: 0 };
+        // The reason of a spent image would stand before that of its new tries.
+        if reasons.get(i).is_some_and(|r| r.starts_with("retry_limit")) {
+            reasons.remove(i);
+        }
+        any = true;
+    }
+    g.released &= !any;
+    any
+}
+
+/// After an adjustment that frees the calibration: the images whose verified pairs refute their
+/// poses ([`Recon::refuted_groups`]) lose them and wait again. An image that joined while the
+/// focal length was still far off could not be judged then, and one wrong image brings others in.
+/// Each new try counts, so an image that stays wrong leaves growth at its last try; a pose from a
+/// pair is not made again. Many of the tries before this were made against the points of the wrong
+/// images, so they start anew once when growth would end ([`tries_anew`]).
+fn drop_refuted(ctx: &Ctx<'_>, recon: &mut Recon, g: &mut Growth, reasons: &mut BTreeMap<u32, String>) {
+    let refuted = recon.refuted_groups(ctx, Some(&recon.trusted_sensors(ctx)));
+    if refuted.is_empty() {
+        return;
+    }
+    for group in refuted {
+        for &i in &group.images {
+            recon.remove_image(i);
+            reasons.insert(i, group.reason());
+            g.pair_undone.insert(i);
+            g.waiting.entry(i).or_insert(Waiting { last: None, tries: 0 });
+        }
+    }
+    g.anew_above.get_or_insert(0);
+    recon.prune_points();
+    crate::end::fix_references(recon, reasons);
 }
 
 /// The growth of a merged model on `left`, the images that no sub-model posed (plans/fv/sparse.md

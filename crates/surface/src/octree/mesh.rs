@@ -40,12 +40,23 @@
 //! vertices) is removed: a sheet or a blob the regulariser drew in coarse cells from a few samples
 //! (pxc-ty6p). Relative to the largest part, as the support of a whole surface follows the scene:
 //! the largest part never goes.
+//!
+//! **Joins** (pxc-j88gn). Thin overlap at the edge of an aerial block leaves coarse cells without a
+//! sample between two well-measured pieces of the ground, and the threshold cuts the block in two.
+//! A lower threshold everywhere keeps those cells, and the lids and skirts of the same levels with
+//! them. What tells them apart is what they connect: a lid or a skirt ends on one part, a join on
+//! two. So of what the threshold of `trim_join` keeps and that of `trim_softness` cuts, each
+//! connected patch that touches two large parts of the trimmed surface (`trim_join_share`) stays.
+//! A surface with one large part is trimmed as without this.
+
+use std::collections::{HashMap, HashSet};
 
 use nalgebra::Vector3;
 use rayon::prelude::*;
 
 use super::OctreeParams;
 use super::tree::{Grid, level_of};
+use super::trim::Components;
 use crate::extract::{CORNERS, EDGES, dedupe, loops, stitch, triangulate, tunnel};
 use crate::{Cancelled, SurfaceError};
 
@@ -652,25 +663,35 @@ pub fn trim_kept(
     let q = quantile_place(lows.len() as u64, params) as usize;
     let lowest = f64::from(*lows.select_nth_unstable_by(q, f32::total_cmp).1);
     drop(lows);
-    let threshold = level_threshold(lowest, params);
-    // The vertex graph along the triangle sides.
-    let corners = Corners::new(n, triangles)?;
-    let nbrs = |a: usize| corners.neighbours(a, triangles);
-    let ok: Vec<bool> = levels.iter().zip(agreed).map(|(l, a)| *a && f64::from(*l) >= threshold).collect();
-    let mut kept: Vec<bool> = supported.iter().zip(&ok).map(|(s, ok)| *s && *ok).collect();
-    let mut stack: Vec<u32> = (0..n as u32).filter(|i| kept[*i as usize]).collect();
-    while let Some(a) = stack.pop() {
-        for b in nbrs(a as usize) {
-            if !kept[b] && ok[b] {
-                kept[b] = true;
-                stack.push(b as u32);
+    // What stays at a level threshold, and the weak parts taken out of it.
+    let at = |threshold: f64| -> Result<(Vec<bool>, Parts), SurfaceError> {
+        // The vertex graph along the triangle sides.
+        let corners = Corners::new(n, triangles)?;
+        let nbrs = |a: usize| corners.neighbours(a, triangles);
+        let ok: Vec<bool> =
+            levels.iter().zip(agreed).map(|(l, a)| *a && f64::from(*l) >= threshold).collect();
+        let mut kept: Vec<bool> = supported.iter().zip(&ok).map(|(s, ok)| *s && *ok).collect();
+        let mut stack: Vec<u32> = (0..n as u32).filter(|i| kept[*i as usize]).collect();
+        while let Some(a) = stack.pop() {
+            for b in nbrs(a as usize) {
+                if !kept[b] && ok[b] {
+                    kept[b] = true;
+                    stack.push(b as u32);
+                }
             }
         }
+        drop(ok);
+        let mut kept = rings(kept, triangles, &corners, params);
+        drop(corners);
+        let parts = drop_weak_parts(supported, triangles, &mut kept, params);
+        Ok((kept, parts))
+    };
+    let threshold = level_threshold(lowest, params.trim_softness);
+    let (mut kept, Parts { weak: weak_parts, large }) = at(threshold)?;
+    if let Some(part) = large.filter(|_| params.trim_join > params.trim_softness) {
+        let wide = at(level_threshold(lowest, params.trim_join))?.0;
+        join_large(&mut kept, &wide, &part, triangles);
     }
-    drop(ok);
-    let mut kept = rings(kept, triangles, &corners, params);
-    drop(corners);
-    let weak_parts = drop_weak_parts(supported, triangles, &mut kept, params.trim_part_support);
     let (mut used, mut faces_after) = (vec![false; n], 0);
     for t in triangles.iter().filter(|t| t.iter().all(|v| kept[*v as usize])) {
         faces_after += 1;
@@ -689,8 +710,45 @@ pub(super) fn quantile_place(supported: u64, params: &OctreeParams) -> u64 {
 }
 
 /// The level below which no vertex stays, from the lowest level of the supported vertices.
-pub(super) fn level_threshold(lowest: f64, params: &OctreeParams) -> f64 {
-    (lowest - 0.1) * (1.0 - params.trim_softness)
+pub(super) fn level_threshold(lowest: f64, softness: f64) -> f64 {
+    (lowest - 0.1) * (1.0 - softness)
+}
+
+/// The part of a vertex in no large part ([`Parts::large`]).
+const NO_PART: u32 = u32::MAX;
+
+/// The parts that [`drop_weak_parts`] found.
+#[derive(Default)]
+struct Parts {
+    /// The weak parts taken out.
+    weak: u64,
+    /// With two large parts or more: for each vertex the one it is in, or [`NO_PART`]. A part that
+    /// stays is large from `trim_join_share` of the vertices of the largest.
+    large: Option<Vec<u32>>,
+}
+
+/// Adds to `kept` each patch of the surface `wide` outside it (vertices connected along the
+/// triangle sides) that touches two large parts of it or more (`part`: [`Parts::large`]).
+fn join_large(kept: &mut [bool], wide: &[bool], part: &[u32], triangles: &[[u32; 3]]) {
+    let sides = || triangles.iter().flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]);
+    let cut: Vec<bool> = wide.iter().zip(&*kept).map(|(w, k)| *w && !*k).collect();
+    let mut c = Components::new(kept.len());
+    for (a, b) in sides().filter(|(a, b)| cut[*a as usize] && cut[*b as usize]) {
+        c.join(a, b);
+    }
+    let patch = c.labels();
+    // The first large part that each patch touches, and the patches that touch another too.
+    let mut first: HashMap<u32, u32> = HashMap::new();
+    let mut joins: HashSet<u32> = HashSet::new();
+    for (a, b) in sides().flat_map(|(a, b)| [(a, b), (b, a)]) {
+        let (p, q) = (patch[a as usize], part[b as usize]);
+        if cut[a as usize] && q != NO_PART && *first.entry(p).or_insert(q) != q {
+            joins.insert(p);
+        }
+    }
+    for (v, k) in kept.iter_mut().enumerate() {
+        *k |= cut[v] && joins.contains(&patch[v]);
+    }
 }
 
 /// The rings of the trimming (see the module) over the vertex graph of `triangles` with its
@@ -743,11 +801,13 @@ pub(super) fn rings(
 /// The parts of what the spread and the rings keep (connected along the kept triangles) whose
 /// supported share of vertices is below `share` times that of the part with the most vertices
 /// (of two as large, the one with more supported vertices: one choice in any order of the
-/// vertices, pxc-hxps): each is taken out of `kept`. Returns how many there were.
-fn drop_weak_parts(supported: &[bool], triangles: &[[u32; 3]], kept: &mut [bool], share: f64) -> u64 {
-    if share <= 0.0 {
-        return 0;
-    }
+/// vertices, pxc-hxps): each is taken out of `kept`. Returns what it found.
+fn drop_weak_parts(
+    supported: &[bool],
+    triangles: &[[u32; 3]],
+    kept: &mut [bool],
+    params: &OctreeParams,
+) -> Parts {
     let n = kept.len();
     let mut parent: Vec<u32> = (0..n as u32).collect();
     fn root(p: &mut [u32], mut x: u32) -> u32 {
@@ -779,9 +839,9 @@ fn drop_weak_parts(supported: &[bool], triangles: &[[u32; 3]], kept: &mut [bool]
         count[r][1] += u32::from(supported[i]);
     }
     let Some(largest) = count.iter().filter(|c| c[0] > 0).max_by_key(|c| (c[0], c[1])).copied() else {
-        return 0;
+        return Parts::default();
     };
-    let floor = share * f64::from(largest[1]) / f64::from(largest[0]);
+    let floor = params.trim_part_support * f64::from(largest[1]) / f64::from(largest[0]);
     let weak = |c: [u32; 2]| c[0] > 0 && f64::from(c[1]) < floor * f64::from(c[0]);
     let parts = count.iter().filter(|c| weak(**c)).count() as u64;
     if parts > 0 {
@@ -791,7 +851,16 @@ fn drop_weak_parts(supported: &[bool], triangles: &[[u32; 3]], kept: &mut [bool]
             }
         }
     }
-    parts
+    let least = params.trim_join_share * f64::from(largest[0]);
+    let large = |c: [u32; 2]| c[0] > 0 && !weak(c) && f64::from(c[0]) >= least;
+    if count.iter().filter(|c| large(**c)).count() < 2 {
+        return Parts { weak: parts, large: None };
+    }
+    let part = (0..n).map(|i| {
+        let r = root(&mut parent, i as u32);
+        if used[i] && large(count[r as usize]) { r } else { NO_PART }
+    });
+    Parts { weak: parts, large: Some(part.collect()) }
 }
 
 /// One part of a surface in blocks as the trimming in parts reads it ([`trim_parts`]): its
@@ -1002,6 +1071,31 @@ pub(crate) mod tests {
         let t = trim(&mut d, &OctreeParams::default()).unwrap();
         assert_eq!(parts(&d), 1);
         assert_eq!(t.faces_after, faces, "{t:?}");
+    }
+
+    /// A strip of coarse cells wider than the rings close cuts a surface in two (a corner of an
+    /// aerial block, pxc-j88gn): the lower threshold of the joins keeps it between two large parts,
+    /// and only there: a skirt of the same level along the far side stays out, and so does the
+    /// strip beside a small part.
+    #[test]
+    fn a_coarse_strip_joins_two_large_parts_and_a_skirt_stays_out() {
+        let trimmed = |w: u32, trim_join: f64| {
+            let mut d = sheet(w, 12, 20);
+            for v in &mut d.vertices {
+                let skirt = v.at[0] >= f64::from(w) - 10.0;
+                (v.level, v.supported) = match v.level {
+                    l if l < 12.0 || skirt => (10.0, false),
+                    l => (l, true),
+                };
+            }
+            let params = OctreeParams { trim_join, trim_join_share: 0.3, ..OctreeParams::default() };
+            trim(&mut d, &params).unwrap();
+            let end = d.vertices.iter().map(|v| v.at[0]).fold(0.0, f64::max);
+            (parts(&d), end < f64::from(w) - 5.0)
+        };
+        assert_eq!(trimmed(100, 0.0), (2, true));
+        assert_eq!(trimmed(100, 0.2), (1, true), "joined, without the skirt");
+        assert_eq!(trimmed(84, 0.2), (2, true), "a part of 12 columns beside one of 42");
     }
 
     /// A lid over a hole (gopro-415, pxc-g952: sample cubes of one map's wide coarse band over

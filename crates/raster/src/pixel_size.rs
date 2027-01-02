@@ -35,7 +35,7 @@ fn observation(scene: &Scene<'_>, camera: usize, top: &Top) -> Option<(f64, f64)
     let p_cam = cam.rotation() * top.point + cam.pose.translation;
     let terms = cam.model.terms();
     let focal = ((terms.f + terms.b1) * terms.f).sqrt();
-    let footprint = p_cam.z / focal;
+    let footprint = cam.depth(&p_cam)? / focal;
     let d = cam.model.project_with_derivatives(&p_cam)?;
     // The plane under the plan axes: the model normal gives dz/dx and dz/dy.
     let nm = scene.frame.to_model(&top.normal);

@@ -276,6 +276,9 @@ pub struct SensorReview {
     /// The warning of a radial residual pattern that the model does not explain; none: no
     /// pattern found, or no profile stored.
     pub radial_warning: Option<String>,
+    /// The warning that the camera model does not project the lens, with what to change; none:
+    /// nothing found.
+    pub model_warning: Option<String>,
     /// The distortion of the terms over the image: on a grid of `distortion_columns` ×
     /// `distortion_rows` ideal pixel positions (cell centres), the displacement (pixels) from
     /// the same model with no distortion terms to the full model; none outside the valid region.

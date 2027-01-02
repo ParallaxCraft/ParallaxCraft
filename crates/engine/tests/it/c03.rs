@@ -198,7 +198,7 @@ fn review_snapshot(h: &mut StageHarness) -> ContentHash {
     use parallaxcraft_artifact::orientation::{
         COMPONENT_KIND, Calibration, CalibrationReview, Camera, Component, ComponentReview, CovarianceRecord,
         GroupReview, NotOriented, REVIEW_KIND, RadialBin, RadialProfile, ResidualGrid, Residuals, Review,
-        SolveRecord, TiePoint,
+        SolveRecord, TiePoint, UnfitLens,
     };
     use parallaxcraft_artifact::product::{ItemTally, ProductContent, RoleHash};
     use parallaxcraft_pipeline::stage::{Names, put_json};
@@ -353,6 +353,13 @@ fn review_snapshot(h: &mut StageHarness) -> ContentHash {
                     }],
                     unexplained: true,
                 },
+                unfit: Some(UnfitLens {
+                    frame_closure: 0.2,
+                    fisheye_closure: 0.8,
+                    fisheye_f: 101.0,
+                    pairs: 55,
+                    off_deg: 14.8,
+                }),
             }],
             tie_points: None,
         }],
@@ -430,6 +437,11 @@ fn orientation_review_queries_read_the_stored_records() {
         s.radial_warning.as_deref().is_some_and(|w| w.contains("radial pattern")),
         "{:?}",
         s.radial_warning
+    );
+    assert!(
+        s.model_warning.as_deref().is_some_and(|w| w.contains("fisheye") && w.contains("15°")),
+        "{:?}",
+        s.model_warning
     );
     assert_eq!(s.position_sigma_px, None, "not stored: not available, never 0");
     // The distortion of k1 −0.05 pulls the corners in: the profile ends below zero.

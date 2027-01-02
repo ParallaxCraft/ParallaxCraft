@@ -510,6 +510,14 @@ fn sensor(
             })
             .collect(),
         radial_warning,
+        model_warning: r.unfit.map(|u| {
+            format!(
+                "The frame model does not project this lens: the fisheye model (f {:.0} px) explains {} image pairs \
+                 better, and turns them {:.0}° from the published cameras. Do not trust the camera positions: set \
+                 the camera model of the sensor to fisheye and run again.",
+                u.fisheye_f, u.pairs, u.off_deg
+            )
+        }),
         distortion_columns,
         distortion_rows,
         distortion,

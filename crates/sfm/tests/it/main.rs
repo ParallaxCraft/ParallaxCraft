@@ -181,6 +181,27 @@ fn synthetic_scenes_meet_orientation_targets() {
     assert!(centre < 0.01 && rotation < 0.5, "fisheye room: centre {centre}, rotation {rotation}°");
     assert!((f - 250.0).abs() < 2.5, "fisheye room: f {f}");
 
+    // A frame model that does not project the lens (sparse §5.1 "Frame or fisheye for wide
+    // lenses", pxc-ihf6): circular fisheyes were published 11° to 94° off with small residuals.
+    // The room's result read with the sensor at the frame model: with its turns bent by a third,
+    // as such a result has them, the lens is named, with the right focal length; with the right
+    // rotations it is not (a wide lens that the frame model follows); nor is the frame lens above.
+    assert!(cut.unfit.iter().all(Vec::is_empty), "a frame lens: {:?}", cut.unfit);
+    let mut framed = input;
+    framed.sensors[0].model = CameraModelKind::Frame;
+    let params = Params::default();
+    let ctx = Ctx::new(&framed, &params);
+    let unfit = |g: &_| parallaxcraft_sfm::evidence::unfit_lenses(&ctx, g, &params.global.evidence, 7);
+    let mut bent = g.clone();
+    for p in &mut bent.components[0].images {
+        p.pose.rotation = UnitQuaternion::from_scaled_axis(p.pose.rotation.scaled_axis() * 0.67);
+    }
+    assert_eq!(unfit(g), vec![], "right rotations");
+    let found = unfit(&bent);
+    eprintln!("fisheye room under the frame model: {found:?}");
+    assert_eq!(found.len(), 1);
+    assert!((found[0].fisheye_f - 250.0).abs() < 7.5 && found[0].off_deg > 5.0, "{found:?}");
+
     // Images with no focal length are oriented through P4Pf (sparse §5.5 "Images with no
     // calibration start"): photos 9 and 10 of a second camera with no focal length (f 560 at
     // 640 × 480) are in no verified pair. Their candidate matches to the tracks of the ring, a
@@ -1653,6 +1674,81 @@ fn an_image_with_bunched_points_is_oriented_from_its_pair() {
     let est: Vec<(u32, Pose)> = c.images.iter().map(|p| (p.image, p.pose)).collect();
     let (centre, rotation) = fitted_errors(&s.poses, &est);
     assert!(centre < 0.01 && rotation < 0.5, "a wrong pose: centre {centre}, rotation {rotation}°");
+}
+
+/// An image whose few 3D points fit a wrong pose, while most of its matches are two-view tracks
+/// that no point of the block holds, gets no pose: its own verified pairs refute it (pxc-kqne6: a
+/// statue near one plane published 53 wrong cameras that way). Image 12 sees 30 points as image
+/// 3 sees them and the rest from where it stands. With the pairs not asked it is published, far
+/// from its place.
+#[test]
+fn an_image_that_its_pairs_refute_gets_no_pose() {
+    let s = Scene::ring(12, 400, 12);
+    let mut tracks = s.tracks();
+    let mut two_view = Vec::new();
+    let mut wrong = 0;
+    for (k, t) in tracks.iter_mut().enumerate() {
+        let neighbours = (9..=11).filter(|i| t.obs.iter().any(|o| o.image == *i)).count();
+        if wrong < 30
+            && neighbours == 3
+            && let Some(px) = s.project(2, &s.points[t.id as usize - 1])
+            && let Some(o) = t.obs.iter_mut().find(|o| o.image == 12)
+        {
+            wrong += 1;
+            o.pixel = [px.x, px.y];
+            t.obs.retain(|o| o.image >= 9);
+            continue;
+        }
+        let near = 9 + (k % 3) as u32;
+        let pair: Vec<ObsIn> = t.obs.iter().filter(|o| o.image == near || o.image == 12).cloned().collect();
+        t.obs.retain(|o| o.image != 12);
+        if pair.len() == 2 {
+            t.obs.retain(|o| o.image != near);
+            two_view.push(parallaxcraft_sfm::TrackIn {
+                id: 10_000 + t.id,
+                selected: true,
+                obs: pair,
+                stationary: false,
+            });
+        }
+    }
+    assert_eq!(wrong, 30, "the scene has too few points that image 3 sees too");
+    tracks.extend(two_view);
+    tracks.retain(|t| t.obs.len() >= 2);
+    let input = s.input_with(tracks);
+    let published = |params: &Params| {
+        let o = orient(&input, params, 7);
+        let c = &o.groups[0].1.components[0];
+        let est: Vec<(u32, Pose)> = c.images.iter().map(|p| (p.image, p.pose)).collect();
+        (est, o.not_oriented.get(&12).cloned())
+    };
+    let (unasked, _) = published(&Params { pair_agreement_share: 0.0, ..Params::default() });
+    let at = |i: u32| unasked.iter().find(|p| p.0 == i).map(|p| p.1.centre());
+    let (last, third, before) = (at(12), at(3), at(11));
+    assert!(
+        last.zip(third).zip(before).is_some_and(|((l, t), b)| (l - t).norm() < (l - b).norm()),
+        "the scene no longer places image 12 at image 3"
+    );
+    let (est, why) = published(&Params::default());
+    assert!(why.as_ref().is_some_and(|r| r.contains("refuted_by_pairs")), "image 12: {why:?}");
+    assert_eq!(est.len(), 11, "the right images stay");
+    let (centre, rotation) = fitted_errors(&s.poses, &est);
+    assert!(centre < 0.01 && rotation < 0.5, "centre {centre}, rotation {rotation}°");
+}
+
+/// A start focal length half again too long bends the first poses until their own pairs refute
+/// them: growth goes on all the same, and the set comes out whole (a shoe of 66 photos came out
+/// in two parts while the pairs were asked without that rule, pxc-kqne6).
+#[test]
+fn a_far_start_focal_length_does_not_refute_right_images() {
+    let mut s = Scene::ring(12, 400, 12);
+    s.start.f = 1.5 * s.truth.f;
+    let o = orient(&s.input_with(s.tracks()), &Params::default(), 7);
+    assert!(o.not_oriented.is_empty(), "not oriented: {:?}", o.not_oriented);
+    let c = &o.groups[0].1.components[0];
+    let est: Vec<(u32, Pose)> = c.images.iter().map(|p| (p.image, p.pose)).collect();
+    let (centre, rotation) = fitted_errors(&s.poses, &est);
+    assert!(est.len() == 12 && centre < 0.01 && rotation < 0.5, "centre {centre}, rotation {rotation}°");
 }
 
 /// A pair-anchored pose that the pose-validity rule undoes is not made again: image 7 has a

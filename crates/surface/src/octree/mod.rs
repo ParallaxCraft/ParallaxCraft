@@ -9,9 +9,7 @@
 //!    work volume: small near the samples, large in the empty space around them.
 //! 2. **Histograms** ([`vote`]). Every map votes in every leaf it sees: free space in front of
 //!    its surface, a signed distance in a band of `sigma` sample radii around it, and behind it
-//!    the inside bin for a few cells (`inside`), and deeper (`inside_seen`) in a cell that a map
-//!    sees through, that nearer inside votes back (`inside_backed`) or where many maps cast them
-//!    (`inside_many`).
+//!    the inside bin for a few cells (`inside`).
 //! 3. **Solve** ([`solve`]). TGV-L1 by a preconditioned primal-dual iteration, coarse to fine:
 //!    the tree cut at every `level_step`-th level from `coarsest` to the deepest, each cut started
 //!    from the one before (the first from 0), `iterations` steps each. A coarse cell that is not
@@ -55,8 +53,8 @@ use tree::{Grid, ancestor};
 /// The id and version of the method: raise it when what it computes changes (4: the maps agreeing
 /// with each leaf and seeing through it, pxc-g952; 5: the interior test and the inner vertices of
 /// the dual cells, and the views of a fisheye or very wide photo counted as one image by the owner
-/// rule, pxc-gn4q).
-pub const OCTREE_KERNEL: &str = "surface.cpu_octree/5";
+/// rule, pxc-gn4q; 6: the trimming joins two large parts, pxc-j88gn).
+pub const OCTREE_KERNEL: &str = "surface.cpu_octree/6";
 
 /// The finest cell the octree can make in a work volume: its largest side over `2^max_depth`.
 pub fn finest_cell(volume: &VolumeBox, params: &OctreeParams) -> f64 {
@@ -159,20 +157,6 @@ pub struct OctreeParams {
     /// Behind the band a map votes inside (the first bin, `behind_weight`) down to this many cell
     /// edges and 1.5 bands behind its surface; 0: no vote behind the band.
     pub inside: f64,
-    /// In a cell that a map sees through (its surface lies further behind: it votes free space
-    /// there) the maps vote inside down to this many cell edges and 1.5 bands when that is more
-    /// than `inside`: contested space, where maps whose depths spread behind the surface carve it
-    /// back. Elsewhere the deeper votes would only grow the inside into space no map voted on.
-    pub inside_seen: f64,
-    /// The deeper inside votes count also in a cell whose first bin already holds at least this
-    /// much (inside votes of maps whose surface lies within `inside` edges in front of it): the
-    /// inside that near votes back, not space that only the far side of a surface reaches. 0: only
-    /// where a map sees through.
-    pub inside_backed: f64,
-    /// The deeper inside votes count also in a cell where they weigh at least this much together
-    /// (many maps put the cell well behind their surface, each `behind_weight`): the inside of a
-    /// surface seen from many sides, not the space beyond a far side that few maps reach. 0: off.
-    pub inside_many: f64,
     /// How a map votes in a cell: 0, the pixel at most the cell's edge from the nearest-depth
     /// pyramid, the band in sample radii at level 0 and pixels above; 1, the reference rule
     /// ([`vote`]: a weight-averaged pyramid read bilinear with its pixel a quarter to a half of
@@ -193,8 +177,7 @@ pub struct OctreeParams {
     /// [1/8, 8], with p its pixel at the cell (the distance over the focal length), k its precision
     /// factor (how many more of its pixels it errs than the median map, from the maps' agreement:
     /// [`precision`], pxc-9nb9) and F the scene's median footprint ([`OctreeParams::footprint`]): a
-    /// map that measures the place more precisely counts more. Its deeper inside votes, which
-    /// `inside_many` counts as maps, keep their weight. 0: every map alike.
+    /// map that measures the place more precisely counts more. 0: every map alike.
     pub distance_weight: f64,
     /// The precision factor of [`OctreeParams::distance_weight`] follows each map's depth: its
     /// slope over its pixel from the factors of its near and far halves ([`precision::factors`],
@@ -217,6 +200,11 @@ pub struct OctreeParams {
     pub level_step: u32,
     pub coarsest: u32,
     pub trim_softness: f64,
+    /// The softness of the lower threshold whose surface joins two large parts of the trimmed one
+    /// ([`mesh`], "Joins"); none is joined when it is `trim_softness` or less.
+    pub trim_join: f64,
+    /// The vertices of a large part, at least, as a share of the largest part's.
+    pub trim_join_share: f64,
     /// The quantile of the supported vertices' levels that the trimming threshold starts from.
     pub trim_quantile: f64,
     /// The kept vertices grow by this many edge rings, shrink by twice as many and grow again:
@@ -329,56 +317,13 @@ impl Default for OctreeParams {
             // Without inside votes phone-28 splits (largest part 0.74, accuracy 0.963); with the
             // rest, 2 edges give 50.59 / 0.965, 3 50.91 / 0.966, 3.5 51.23 / 0.966; 4.4 (the
             // reference's 8 R) fills the foot of the T-SURF-1 box from the cameras behind it.
+            // No deeper votes (pxc-4x1i7): where a map sees through the cell, or where many maps put it
+            // behind their surface, they gained agreement with the reference mesh on gopro-415 but lose
+            // against truth. On blendedmvs-dev 98 % of the cells seen through are empty by the rendered
+            // depth, and 20 % of the others with 4 to 8 such votes; surface accuracy / completeness with
+            // both rules 0.9879 / 0.9707, without 0.9901 / 0.9731, only where every map that sees the
+            // cell puts it behind its surface 0.9884 / 0.9726.
             inside: 3.5,
-            // pxc-j862: deeper inside votes everywhere (inside 8) gain gopro-415 but cost phone-28:
-            // on both they move coarse surface (leaf levels 8-12, mostly no map agrees) forward. On
-            // gopro-415 that surface lies behind the reference mesh (maps that spread in depth carve
-            // it back), on phone-28 it lies where no map voted and goes past it. Counted only in cells
-            // that a map sees through (contested), they keep part of the gain and nearly none of the
-            // loss. Measured (area / accuracy / completeness within 2 cells by area, near-fixed
-            // accuracy): phone-28 C8 alone, the reference's maps 47.51 / 0.8959 / 0.7446 / 0.9148 ->
-            // 47.64 / 0.8942 / 0.7454 / 0.9144 (inside 8: 47.54 / 0.8890 / 0.7397 / 0.9101; 8 and 12
-            // edges the same as 16, 32 0.8934 / 0.7461); our maps 50.24 / 0.7952 / 0.7013 / 0.8370 ->
-            // 50.22 / 0.7963 / 0.7018 / 0.8384 (inside 8: 0.7895 / 0.7000). gopro-415 our maps, whole
-            // C8 at 185c30da with the rule and the trimming at 0.1 replayed: 1125.6 / 0.5655 / 0.5124
-            // -> 1121.8 / 0.5762 / 0.5203 (8 edges 0.5729 / 0.5182, 32 0.5715 / 0.5165; inside 8
-            // everywhere 0.5846 / 0.5239). Checker board area RMS 0.3698 -> 0.3694 mm (8 edges);
-            // T-SURF-1 the same as without on every case. Capping the reach in bands instead (any
-            // cap from 3 to 12 bands at inside 8) does not keep phone-28.
-            inside_seen: 16.0,
-            // pxc-ybwq: the deeper votes in cells no map sees through, labelled by the reference mesh
-            // (inside its solid = right), at 2-5 levels above the finest and within 2 edges of it:
-            // where a nearer inside vote is in the first bin they are mostly right (phone-28 97 % of
-            // the area, gopro-415 87 %), elsewhere phone-28's are the wrong ones (space beyond the
-            // far side that no map sees). Any such vote (0.01) keeps 78 % of phone-28's right area
-            // and 14 % of its wrong, 90 % / 72 % on gopro-415; 2 keeps 62 % / 3 % and 83 % / 59 %.
-            // Measured (area / accuracy / completeness within 2 cells by area): gopro-415 our maps,
-            // whole C8 at 185c30da with the rule, trimming 0.1 replayed, 1121.8 / 0.5762 / 0.5204
-            // -> 1109.2 / 0.5829 / 0.5207 (2: 1113.2 / 0.5809 / 0.5205; 4: 1116.2 / 0.5792 / 0.5206;
-            // inside 8 everywhere 0.5846 / 0.5239); phone-28 C8 alone, the reference's maps 47.64 /
-            // 0.8942 / 0.7454 -> 47.66 / 0.8937 / 0.7455 (2: 0.8936 / 0.7454, 4: 0.8940 / 0.7454),
-            // our maps 50.34 / 0.7956 / 0.7024 -> 50.33 / 0.7958 / 0.7023 (4: 0.7951 / 0.7024).
-            // Checker (GPU) board area RMS 0.3697 -> 0.3693 mm; board truth, all 41 maps, ours
-            // within 2 cells 0.8897 / 0.9007 -> 0.8899 / 0.9006. T-SURF-1 passes every case; the
-            // box at offset 0 is a little rougher (RMS 0.27 / 0.29 / 0.27 -> 0.33 / 0.33 / 0.32
-            // cells; 4 keeps it at 0.27 / 0.31 / 0.27 but keeps less than half of gopro-415's gain).
-            // pxc-ljw9: off since `inside_many` counts nearly all it gained (gopro-415 with both
-            // 0.5906 / 0.5230, `inside_many` alone 0.5898 / 0.5231) and the box foot is back.
-            inside_backed: 0.0,
-            // pxc-ljw9: the deeper votes that neither rule counts, labelled by the reference mesh at
-            // 2-5 levels above the finest and within 2 edges of it: their number of voting maps
-            // separates the sets (8 or more keep 89 % of gopro-415's area behind its completeness
-            // gain and 3 % of phone-28's wrong area: the space beyond a far side few maps reach).
-            // Measured (area / accuracy / completeness within 2 cells by area): gopro-415 our maps,
-            // whole C8 at 185c30da with the rule, trimming 0.1 replayed, 1109.2 / 0.5829 / 0.5207
-            // (`inside_backed` 0.01) -> 1102.0 / 0.5898 / 0.5231 (`inside_backed` 0; with it 0.01
-            // 1100.3 / 0.5906 / 0.5230, 6: 0.5891 / 0.5224, 8: 0.5878 / 0.5221, 12: 0.5861 /
-            // 0.5212; inside 8 everywhere 0.5846 / 0.5238); phone-28 C8 alone, the reference's maps
-            // 47.66 / 0.8937 / 0.7455 -> 47.67 / 0.8937 / 0.7454 (with `inside_backed` 0.01: 3:
-            // 0.8942 / 0.7452; 2: 0.8901 / 0.7435, the space beyond the far side fills), our maps
-            // 50.33 / 0.7958 / 0.7023 -> 50.34 / 0.7954 / 0.7024 (2: 0.7921 / 0.7019). T-SURF-1:
-            // the box at offset 0 back to RMS 0.271 cells (0.328 with `inside_backed` 0.01).
-            inside_many: 4.0,
             vote_radius: 1.1,
             vote_rule: 1,
             own_votes: true,
@@ -444,6 +389,18 @@ impl Default for OctreeParams {
             // globe area -2.1 %, its RMS 0.677 -> 0.651 mm. 0.15 keeps phone-28 the same and takes
             // only 33 of gopro-415's far area (vertex levels are half steps).
             trim_softness: 0.1,
+            // Measured (pxc-j88gn): the trimming replayed on stored surfaces, largest part of the
+            // faces without joins / with / at softness 0.2 everywhere, and the area the last two
+            // add: weedon (36 aerial photos) 0.977 / 0.999 / 0.999, 3.4 % and 6.8 %; an aerial
+            // block of 20 photos with thin overlap 0.956 / 0.989 / 0.990, 15 % and 33 %;
+            // gopro-415, by area, 0.898 / 0.930 / 0.918, 31 and 148 of 1265, inside the
+            // reference's region 0 and 16. Eleven other aerial blocks and objects, three with
+            // truth, stay as they are (0.2 everywhere adds 5 to 20 % of area). The share: 0.01
+            // misses the thin block and gopro-415's part, 0.005 half of the block (0.974) and
+            // gopro-415's part, 0.003 joins 0.984 of the block; 0.001 (0.990) adds 0.2 to 2 % of
+            // area on three of the eleven.
+            trim_join: 0.2,
+            trim_join_share: 0.002,
             trim_quantile: 0.01,
             // Measured: phone-28, C8 on the reference run's depth maps (pxc-p0iv): without rings
             // the level threshold cut a thin strip of coarse cells that joined two halves of the
@@ -541,6 +498,8 @@ impl OctreeParams {
             return Err("the depth quantile of method D is not in (0, 1]".into());
         }
         if !(0.0..1.0).contains(&self.trim_softness)
+            || !(0.0..1.0).contains(&self.trim_join)
+            || !(0.0..=1.0).contains(&self.trim_join_share)
             || !(0.0..=1.0).contains(&self.trim_quantile)
             || !(0.0..=1.0).contains(&self.trim_part_support)
             || !(0.0..=1.0).contains(&self.agree_share)
@@ -550,9 +509,6 @@ impl OctreeParams {
         let free = [
             self.front_until,
             self.inside,
-            self.inside_seen,
-            self.inside_backed,
-            self.inside_many,
             self.distance_weight,
             self.footprint,
             f64::from(self.normalise),
@@ -607,9 +563,6 @@ impl OctreeParams {
                 "own_votes" => p.own_votes = v.parse().map_err(|e| bad(&e))?,
                 "start_zero" => p.start_zero = v.parse().map_err(|e| bad(&e))?,
                 "inside" => p.inside = v.parse().map_err(|e| bad(&e))?,
-                "inside_seen" => p.inside_seen = v.parse().map_err(|e| bad(&e))?,
-                "inside_backed" => p.inside_backed = v.parse().map_err(|e| bad(&e))?,
-                "inside_many" => p.inside_many = v.parse().map_err(|e| bad(&e))?,
                 "normalise" => p.normalise = v.parse().map_err(|e| bad(&e))?,
                 "trim_rings" => p.trim_rings = v.parse().map_err(|e| bad(&e))?,
                 "trim_open_border" => p.trim_open_border = v.parse().map_err(|e| bad(&e))?,
@@ -622,6 +575,8 @@ impl OctreeParams {
                 "level_step" => p.level_step = v.parse().map_err(|e| bad(&e))?,
                 "coarsest" => p.coarsest = v.parse().map_err(|e| bad(&e))?,
                 "trim_softness" => p.trim_softness = v.parse().map_err(|e| bad(&e))?,
+                "trim_join" => p.trim_join = v.parse().map_err(|e| bad(&e))?,
+                "trim_join_share" => p.trim_join_share = v.parse().map_err(|e| bad(&e))?,
                 "trim_quantile" => p.trim_quantile = v.parse().map_err(|e| bad(&e))?,
                 "speck_volume" => p.speck_volume = v.parse().map_err(|e| bad(&e))?,
                 "speck_reach" => p.speck_reach = v.parse().map_err(|e| bad(&e))?,
@@ -655,19 +610,11 @@ impl OctreeParams {
         m.insert("octree.level_step".into(), self.level_step.to_string());
         m.insert("octree.coarsest".into(), self.coarsest.to_string());
         m.insert("octree.trim_softness".into(), num(self.trim_softness));
+        m.insert("octree.trim_join".into(), num(self.trim_join));
+        m.insert("octree.trim_join_share".into(), num(self.trim_join_share));
         m.insert("octree.trim_quantile".into(), num(self.trim_quantile));
         m.insert("octree.front_until".into(), num(self.front_until));
         m.insert("octree.inside".into(), num(self.inside));
-        // Absent: no deeper inside votes in contested cells.
-        if self.inside_seen > self.inside {
-            m.insert("octree.inside_seen".into(), num(self.inside_seen));
-            if self.inside_backed > 0.0 {
-                m.insert("octree.inside_backed".into(), num(self.inside_backed));
-            }
-            if self.inside_many > 0.0 {
-                m.insert("octree.inside_many".into(), num(self.inside_many));
-            }
-        }
         // Absent: every map's vote alike.
         if self.distance_weight > 0.0 {
             m.insert("octree.distance_weight".into(), num(self.distance_weight));

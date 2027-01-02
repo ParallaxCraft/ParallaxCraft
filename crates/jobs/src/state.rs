@@ -2297,6 +2297,22 @@ impl JobState {
         out
     }
 
+    /// The first ready task whose kind splits that waits for more than `free` holds though it fits
+    /// the node's budget `full`, with what its next attempt asks for: the variant that a grant
+    /// pass would give it ([`JobState::fitting_variant`]), also where a later variant would fit
+    /// `free` (on unified memory a GPU variant waits for its GPU memory too).
+    pub fn splittable_wait(&self, free: &Resources, full: &Resources) -> Option<(&TaskState, Resources)> {
+        if self.cancelled || self.ended || self.pause.is_some() {
+            return None;
+        }
+        self.grant_order()
+            .into_iter()
+            .flat_map(|stage| self.open_tasks(stage))
+            .filter(|t| t.spec.splits && self.runnable(t))
+            .filter_map(|t| Some((t, self.resources_of_attempt(t, self.fitting_variant(t, full)?, full))))
+            .find(|(_, need)| !(Resources { cpu: least_cpu(need, full.cpu), ..*need }).fits(free))
+    }
+
     /// What the first ready task that `grants` (this pass's grants within `free` and `slots`)
     /// left out waits for, in words: a GPU slot, GPU memory, memory, scratch space, CPU cores,
     /// or a free slot (plans/fv/jobs.md §4.7 "Waiting is shown"). Only a task of a stage with

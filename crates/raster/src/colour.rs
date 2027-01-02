@@ -36,7 +36,7 @@ use parallaxcraft_camera::CameraModel as _;
 use parallaxcraft_gpu::GpuError;
 use parallaxcraft_visibility::Seen;
 use parallaxcraft_visibility::rays::{RayService, Segment, Target};
-use parallaxcraft_visibility::reach::{Bound, Reach};
+use parallaxcraft_visibility::reach::Bound;
 use rayon::prelude::*;
 
 use crate::blend::Second;
@@ -627,8 +627,11 @@ pub(crate) fn candidates(scene: &Scene<'_>, grid: &Grid, rect: &Rect, tops: &[Op
     (0..scene.cameras.len())
         .filter(|&c| {
             let cam = &scene.cameras[c];
-            let valid = Reach::valid(cam.model.valid_radius().atan());
-            !bound.outside(&(cam.rotation() * centre + cam.pose.translation), &cam.pose.translation, &valid)
+            !bound.outside(
+                &(cam.rotation() * centre + cam.pose.translation),
+                &cam.pose.translation,
+                &cam.valid_cone(),
+            )
         })
         .collect()
 }

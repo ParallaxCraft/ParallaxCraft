@@ -36,11 +36,18 @@
 //!    the margin. When F gives the general support, the model is the essential matrix on rays
 //!    (the start calibrations) fitted to F's inliers at θ*, and the pose comes from it: F
 //!    proves consistent matches, not a pose (sparse §5.5), and `K_bᵀ F K_a` on the nearest
-//!    essential matrix is a start hypothesis of that fit only (pxc-d2hb).
+//!    essential matrix is a start hypothesis of that fit only (pxc-d2hb). The margin grows with
+//!    √n, so on a pair of few matches it hides the matches off a plane or a rotation: with
+//!    [`Settings::false_alarms`] set, a pair without the ladder takes the more general model when
+//!    the matches that the simpler one leaves over are evidence for it on their own
+//!    ([`stands_beside`], pxc-202wj).
 //! 5. The pair is verified with at least 15 inliers of the chosen model at θ*, else it is
-//!    unresolved with its reason. A sample cap reached before the confidence marks it weakly
-//!    verified. The relative-pose hypotheses: the cheirality-checked pose of E (on its inliers
-//!    at θ*); every physically admissible pose of a plane; none for a rotation.
+//!    unresolved with its reason. With [`Settings::false_alarms`] set (off by default; the
+//!    focal-start search uses it, [`crate::focal`] step 9), as good a fit by wrong matches alone
+//!    must be unlikely too: at most 10 to that power of them are expected ([`evidence`], the
+//!    chance of one wrong match measured on the pair). A sample cap reached before the confidence
+//!    marks it weakly verified. The relative-pose hypotheses: the cheirality-checked pose of E
+//!    (on its inliers at θ*); every physically admissible pose of a plane; none for a rotation.
 //! 6. The kept inliers: the chosen model's at the wider threshold `max(θ*, keep · θ₀)`
 //!    ([`Settings::keep`]). θ* is the threshold at which the model fits best, not a bound on a
 //!    true match: the start calibration leaves lens distortion out, so true matches near the
@@ -64,6 +71,7 @@ use parallaxcraft_camera::Camera;
 use parallaxcraft_camera::CameraModel;
 use parallaxcraft_geometry::batch::RayPairs;
 use parallaxcraft_geometry::essential::{self, RelativePose};
+use parallaxcraft_geometry::evidence;
 use parallaxcraft_geometry::fundamental;
 use parallaxcraft_geometry::gric::{self, ModelDimensions};
 use parallaxcraft_geometry::homography::{self, SignedMap};
@@ -103,7 +111,15 @@ pub struct Settings {
     pub ladder_levels: u32,
     /// The ladder is used only above this inlier count at θ₀.
     pub ladder_above: usize,
+    /// The fewest inliers of a verified pair, whatever its evidence.
     pub min_inliers: usize,
+    /// The fewest inliers of a pair that only a rotation joins. It has no pose, so nothing later
+    /// tests it, and a still background behind a turning object gives many small ones, which are
+    /// structure and no chance.
+    pub min_rotation_inliers: usize,
+    /// log₁₀ of the most false alarms ([`evidence`]) of a verified pair; `None`, the default,
+    /// verifies by the counts alone.
+    pub false_alarms: Option<f64>,
     pub confidence: f64,
     /// Sample caps of E, H, R, and F.
     pub caps: [u32; 4],
@@ -178,6 +194,8 @@ impl Default for Settings {
             ladder_levels: 10,
             ladder_above: 64,
             min_inliers: 15,
+            min_rotation_inliers: 15,
+            false_alarms: None,
             confidence: 0.999,
             caps: [5000, 5000, 1000, 5000],
             lo_rounds: 4,
@@ -428,6 +446,58 @@ fn errors(data: &Data<'_>, kind: usize, model: &Model) -> Vec<Option<f64>> {
         .collect()
 }
 
+/// The wrong matches tried for the chance that one agrees with a model, at least (fewer when the
+/// pair has no more).
+const TRIED: usize = 1000;
+
+/// What fixes a model of each kind.
+const SAMPLES: [evidence::Sample; 4] =
+    [evidence::ESSENTIAL, evidence::HOMOGRAPHY, evidence::ROTATION, evidence::FUNDAMENTAL];
+
+/// The chance that a wrong match of the pair agrees with `model` at `theta`.
+fn chance(data: &Data<'_>, model: &Model, theta: f64) -> f64 {
+    let wrong: Vec<(usize, usize)> = evidence::shifted(data.rays.len(), TRIED).collect();
+    let hits = match (model, data.pixels) {
+        (Model::Fundamental(_), None) => return 1.0,
+        (Model::Fundamental(f), Some(p)) => {
+            let pairs: Vec<PixelPair> =
+                wrong.iter().map(|&(i, j)| PixelPair { a: p[i].a, b: p[j].b }).collect();
+            ransac::inliers(&FundamentalProblem(&pairs), f, theta).len()
+        }
+        (model, _) => {
+            let pairs: Vec<RayPair> =
+                wrong.iter().map(|&(i, j)| RayPair { a: data.rays[i].a, b: data.rays[j].b }).collect();
+            let pairs = RayPairs::from(pairs);
+            match model {
+                Model::Essential(e) => ransac::inliers(&EssentialProblem(&pairs), e, theta).len(),
+                Model::Map(m) => ransac::inliers(&PlaneProblem(&pairs), m, theta).len(),
+                Model::Fundamental(_) => 0,
+            }
+        }
+    };
+    evidence::chance(hits, wrong.len())
+}
+
+/// Whether the fit `k` stands on its own matches beside the more degenerate fit `c`: on those that
+/// `c` leaves over. A general model through a plane, or a plane through a rotation, holds all
+/// matches of the simpler one whatever they are, and a few more by its free parameters: two
+/// matches fix what an essential or a fundamental matrix adds to a plane or a rotation, three
+/// what a plane adds to a rotation.
+fn stands_beside(
+    data: &Data<'_>,
+    fits: &[Option<Fit>; 4],
+    k: usize,
+    c: usize,
+    theta: f64,
+    limit: f64,
+) -> bool {
+    let (Some(fit), Some(simple)) = (&fits[k], &fits[c]) else { return false };
+    let more = fit.inliers.iter().filter(|i| simple.inliers.binary_search(i).is_err()).count();
+    let left = data.rays.len() - simple.inliers.len();
+    let sample = evidence::Sample { size: if k == 1 { 3 } else { 2 }, ..SAMPLES[k] };
+    evidence::log10_false_alarms(left, more, chance(data, &fit.model, theta), sample) <= limit
+}
+
 fn run<P: Problem>(
     problem: &P,
     settings: &ransac::Settings,
@@ -642,18 +712,27 @@ fn sampled(data: &Data<'_>, theta0: f64, seed: u64, s: &Settings) -> [Option<Fit
         max_samples: cap,
         lo_rounds: s.lo_rounds,
     };
-    let essential = run(&EssentialProblem(pairs), &at(s.caps[0]), mix_seed(&[seed, 0]), Model::Essential);
+    // A fit below the fewest inliers that can be evidence verifies nothing: no samples for it.
+    let worth = |k: usize| match s.false_alarms {
+        Some(limit) => {
+            let least = evidence::least_inliers(pairs.len(), TRIED, limit, SAMPLES[k]).max(s.min_inliers);
+            let share = least as f64 / pairs.len().max(1) as f64;
+            s.caps[k].min(ransac::needed_samples(share, SAMPLES[k].size, s.confidence))
+        }
+        None => s.caps[k],
+    };
+    let essential = run(&EssentialProblem(pairs), &at(worth(0)), mix_seed(&[seed, 0]), Model::Essential);
     let fundamental = match data.pixels {
-        Some(p) => run(&FundamentalProblem(p), &at(s.caps[3]), mix_seed(&[seed, 3]), Model::Fundamental),
+        Some(p) => run(&FundamentalProblem(p), &at(worth(3)), mix_seed(&[seed, 3]), Model::Fundamental),
         None => None,
     };
     let general = [&essential, &fundamental].iter().filter_map(|f| f.as_ref()).map(|f| f.inliers.len()).max();
     let tied = |k: usize, size: usize| match general {
         Some(m) if s.degenerate_share > 0.0 && !pairs.is_empty() => {
             let share = s.degenerate_share * m as f64 / pairs.len() as f64;
-            s.caps[k].min(ransac::needed_samples(share, size, s.confidence))
+            worth(k).min(ransac::needed_samples(share, size, s.confidence))
         }
-        _ => s.caps[k],
+        _ => worth(k),
     };
     let plane = run(&PlaneProblem(pairs), &at(tied(1, 4)), mix_seed(&[seed, 1]), Model::Map);
     let rotation = run(&RotationProblem(pairs), &at(tied(2, 2)), mix_seed(&[seed, 2]), Model::Map);
@@ -793,10 +872,26 @@ fn verify_with(
         Some(gric::Support::Rotation) => 2,
         None => return unresolved("no_model", usable),
     };
+    // The margin of GRIC grows with √n, so on a pair of few matches it hides the matches off a
+    // plane or a rotation: there their own evidence decides.
+    let mut chosen = chosen;
+    if let Some(limit) = s.false_alarms.filter(|_| widest <= s.ladder_above) {
+        if chosen == 2 && stands_beside(&data, &fits, 1, 2, theta, limit) {
+            chosen = 1;
+        }
+        if matches!(chosen, 1 | 2) && stands_beside(&data, &fits, general, chosen, theta, limit) {
+            chosen = general;
+        }
+    }
     let Some(fit) = fits[chosen].take() else {
         return unresolved("no_model", usable);
     };
-    if fit.inliers.len() < s.min_inliers {
+    let least = if chosen == 2 { s.min_inliers.max(s.min_rotation_inliers) } else { s.min_inliers };
+    let by_chance = |limit: f64| {
+        let p = chance(&data, &fit.model, theta);
+        evidence::log10_false_alarms(pairs.len(), fit.inliers.len(), p, SAMPLES[chosen]) > limit
+    };
+    if fit.inliers.len() < least || s.false_alarms.is_some_and(by_chance) {
         return unresolved("too_few_inliers", usable);
     }
     let mut fundamental_model = None;
@@ -906,6 +1001,47 @@ mod tests {
             rays_only.inliers.len(),
             with_f.inliers.len()
         );
+    }
+
+    /// Small photos of an object on a plain ground (pxc-202wj): 12 true matches are a pair although
+    /// they are few, and 150 wrong ones that crowd on a tenth of the image's width are none,
+    /// although more than 15 of them always agree with some model.
+    #[test]
+    fn a_pair_is_judged_by_its_evidence_not_by_a_count() {
+        let turn = nalgebra::Rotation3::from_axis_angle(&nalgebra::Vector3::y_axis(), 0.3);
+        let (a, b) = testscene::moved(150, 0, 5, turn, nalgebra::Vector3::new(-3.0, 0.3, 0.5));
+        let matched = |pairs: &mut dyn Iterator<Item = (u32, u32)>| -> Vec<CandidateMatch> {
+            pairs
+                .map(|(i, j)| CandidateMatch {
+                    location_a: i,
+                    location_b: j,
+                    feature_a: i,
+                    feature_b: j,
+                    d1: 0,
+                    d2_a: 1,
+                    d2_b: 1,
+                })
+                .collect()
+        };
+        let start = camera(&testscene::start(testscene::F)).unwrap();
+        // Few samples: the 12 matches need no more, and the wrong ones agree in any.
+        let s = Settings { caps: [100; 4], min_inliers: 8, false_alarms: Some(-3.0), ..Settings::default() };
+        let few = matched(&mut (0..12).map(|k| (k, k)));
+        let wrong = matched(&mut (0..150).map(|k| (k, (k + 70) % 150)));
+        let (mut small_a, mut small_b) = (a.clone(), b.clone());
+        for k in small_a.keypoints.iter_mut().chain(&mut small_b.keypoints) {
+            (k.x, k.y) = (800.0 + 0.1 * (k.x - 800.0), 600.0 + 0.1 * (k.y - 600.0));
+        }
+        for seed in 1..=4 {
+            let v = verify(&few, &testscene::view(&start, &a), &testscene::view(&start, &b), seed, &s);
+            assert!(matches!(v.outcome, VerifyOutcome::Verified { .. }), "seed {seed}: {:?}", v.outcome);
+            let (va, vb) = (testscene::view(&start, &small_a), testscene::view(&start, &small_b));
+            let v = verify(&wrong, &va, &vb, seed, &s);
+            assert!(!matches!(v.outcome, VerifyOutcome::Verified { .. }), "seed {seed}: {:?}", v.outcome);
+            let counted = Settings { min_inliers: 15, false_alarms: None, ..s };
+            let v = verify(&wrong, &va, &vb, seed, &counted);
+            assert!(matches!(v.outcome, VerifyOutcome::Verified { .. }), "seed {seed}: no trap");
+        }
     }
 
     /// The essential matrix of a pair with a narrow field of view (f = 2.5 × width, as long phone

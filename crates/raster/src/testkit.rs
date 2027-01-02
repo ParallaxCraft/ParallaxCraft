@@ -6,8 +6,9 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use nalgebra::{Matrix3, Rotation3, UnitQuaternion, Vector2, Vector3};
-use parallaxcraft_camera::{CameraModel, FrameCamera};
+use parallaxcraft_camera::{Camera as LensCamera, CameraModel};
 use parallaxcraft_types::Pose;
+use parallaxcraft_types::sensor::CameraModelKind;
 use parallaxcraft_types::sensor::FrameTerms;
 use parallaxcraft_visibility::SurfaceIndex;
 
@@ -63,6 +64,9 @@ pub struct KitCamera {
     /// A model rectangle (x0, y0, x1, y1) of the plane z = 0: a photo pixel whose ray meets
     /// that plane inside it is masked (also where the floor has a hole).
     pub mask: Option<[f64; 4]>,
+    /// The camera model: the frame model (the default) or the fisheye model with no distortion
+    /// (equidistant: the image radius is `f · θ`).
+    pub model: CameraModelKind,
 }
 
 impl Kit {
@@ -135,7 +139,14 @@ impl Kit {
 
     /// A camera looking from `centre` at `target`.
     pub fn camera(&mut self, centre: [f64; 3], target: [f64; 3]) -> &mut KitCamera {
-        self.cameras.push(KitCamera { centre, target, f: 80.0, size: (96, 72), mask: None });
+        self.cameras.push(KitCamera {
+            centre,
+            target,
+            f: 80.0,
+            size: (96, 72),
+            mask: None,
+            model: CameraModelKind::Frame,
+        });
         self.cameras.last_mut().unwrap()
     }
 
@@ -165,8 +176,8 @@ impl Kit {
     }
 
     /// The camera model of a kit camera.
-    pub fn model(c: &KitCamera) -> FrameCamera {
-        FrameCamera::new(c.size.0, c.size.1, FrameTerms::pinhole(c.f)).unwrap()
+    pub fn model(c: &KitCamera) -> LensCamera {
+        LensCamera::new(c.model, c.size.0, c.size.1, FrameTerms::pinhole(c.f)).unwrap()
     }
 
     /// The work volume: the model box `lo..hi` in the internal frame.
@@ -192,7 +203,8 @@ impl Kit {
             let mut masked = vec![false; (w * h) as usize];
             for v in 0..h {
                 for u in 0..w {
-                    let ray = model.back_project(&Vector2::new(u as f64, v as f64)).unwrap();
+                    // A fisheye pixel outside the valid region (a corner past its field) stays black.
+                    let Ok(ray) = model.back_project(&Vector2::new(u as f64, v as f64)) else { continue };
                     let dir = pose.direction_to_scene(&ray.direction).into_inner();
                     let origin = pose.centre();
                     let i = (v * w + u) as usize;

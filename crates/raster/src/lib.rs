@@ -336,8 +336,9 @@ mod tests;
 /// visibility test (the rim rule, pxc-p4wm). 20: the photo that most pixels about the rim selected,
 /// whatever its rank, over rims of 5 pixels and a window of 8 (pxc-4d5j). 21: with the default seams
 /// and the blend each photo's light is taken to the light its ground has in the photos ([`light`],
-/// pxc-za3l8).
-pub const KERNEL_VERSION: u32 = 21;
+/// pxc-za3l8). 22: the rays of that meeting point weigh less the more oblique they are ([`sharp`],
+/// pxc-zdz3e).
+pub const KERNEL_VERSION: u32 = 22;
 /// The height error of the surface that the source score weighs against the resolution of the
 /// photo, in output pixels (ours; measured on `phone-42-checker`: in pxc-dce2 at 4 or less the
 /// board's pieces no longer line up across seams, at 16 the globe's text smears again; in pxc-mzeu,

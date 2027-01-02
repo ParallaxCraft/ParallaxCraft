@@ -23,7 +23,8 @@
 //!    the vertices of weak components taken out (pass 5), with the counts of what stays.
 //!
 //! Each pass reads every part once (pass 4 also the other parts around a group, once or, rarely,
-//! twice).
+//! twice). With two large parts or more, the five passes run again at the lower threshold and two
+//! more make the joins ([`join_groups`]): the patches are connections once more.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
@@ -75,10 +76,10 @@ impl Table {
 }
 
 /// Union by smaller root: the root of a component is its least vertex, in any order of unions.
-struct Components(Vec<u32>);
+pub(super) struct Components(Vec<u32>);
 
 impl Components {
-    fn new(n: usize) -> Self {
+    pub(super) fn new(n: usize) -> Self {
         Self((0..n as u32).collect())
     }
 
@@ -91,7 +92,7 @@ impl Components {
         x
     }
 
-    fn join(&mut self, a: u32, b: u32) {
+    pub(super) fn join(&mut self, a: u32, b: u32) {
         let (a, b) = (self.find(a), self.find(b));
         if a != b {
             let (lo, hi) = (a.min(b), a.max(b));
@@ -100,7 +101,7 @@ impl Components {
     }
 
     /// The label of every vertex: its component's least vertex.
-    fn labels(mut self) -> Vec<u32> {
+    pub(super) fn labels(mut self) -> Vec<u32> {
         for x in 0..self.0.len() as u32 {
             let r = self.find(x);
             self.0[x as usize] = r;
@@ -207,6 +208,174 @@ pub fn trim_groups<S: PartSource>(
     groups: &[Range<usize>],
     params: &OctreeParams,
 ) -> Result<(Vec<Vec<bool>>, Trim), S::Error> {
+    let mut found = trim_at(source, groups, params, params.trim_softness)?;
+    if let Some(parts) = found.parts.take().filter(|p| p.large > 1 && params.trim_join > params.trim_softness)
+    {
+        let wide = trim_at(source, groups, params, params.trim_join)?.flags;
+        join_groups(source, groups, &mut found, &wide, &parts)?;
+    }
+    let marks = found.flags.into_iter().map(|f| f.into_iter().map(|b| b & KEPT != 0).collect()).collect();
+    Ok((marks, found.trim))
+}
+
+/// What the trimming at one softness found ([`trim_at`]).
+struct Found {
+    /// The bits of every vertex of every part.
+    flags: Vec<Vec<u8>>,
+    trim: Trim,
+    /// The identities in two groups or more, by group.
+    shared: Vec<Vec<u128>>,
+    /// The parts of the surface after the rings; none without a supported vertex.
+    parts: Option<SurfaceParts>,
+}
+
+/// The parts (connected along the kept triangles) of a surface in groups: those that cross a
+/// group's border joined, with their vertices and supported vertices.
+struct SurfaceParts {
+    merged: Merged,
+    totals: BTreeMap<u32, [u64; 2]>,
+    /// A part with a smaller share of supported vertices is weak (none: no part is).
+    floor: Option<f64>,
+    /// The vertices of a large part, at least.
+    least: f64,
+    /// The large parts.
+    large: u64,
+}
+
+impl SurfaceParts {
+    fn is_weak(&self, c: [u64; 2]) -> bool {
+        self.floor.is_some_and(|f| c[0] > 0 && (c[1] as f64) < f * c[0] as f64)
+    }
+
+    fn is_large(&self, c: [u64; 2]) -> bool {
+        c[0] > 0 && !self.is_weak(c) && c[0] as f64 >= self.least
+    }
+
+    /// The name of the part that is the component `label` of `group` with the counts `own` there,
+    /// and the counts of the whole part.
+    fn part(&self, group: u32, label: u32, own: Option<&[u64; 2]>) -> ((u32, u32), [u64; 2]) {
+        match self.merged.root(group, label) {
+            Some(r) => ((u32::MAX, r), self.totals.get(&r).copied().unwrap_or_default()),
+            None => ((group, label), own.copied().unwrap_or_default()),
+        }
+    }
+}
+
+/// The components of the triangles of a group with every vertex in `ringed`: which vertices such a
+/// triangle uses, each vertex's label, and per label its vertices and supported vertices that are
+/// in this group alone.
+fn part_components(group: &Group, ringed: &[bool]) -> (Vec<bool>, Vec<u32>, HashMap<u32, [u64; 2]>) {
+    let j = &group.joined;
+    let mut used = vec![false; ringed.len()];
+    let mut c = Components::new(ringed.len());
+    for t in j.triangles.iter().filter(|t| t.iter().all(|v| ringed[*v as usize])) {
+        for v in t {
+            used[*v as usize] = true;
+        }
+        c.join(t[0], t[1]);
+        c.join(t[0], t[2]);
+    }
+    let labels = c.labels();
+    let mut count: HashMap<u32, [u64; 2]> = HashMap::new();
+    for v in (0..ringed.len()).filter(|v| used[*v] && !group.shared[*v]) {
+        let e = count.entry(labels[v]).or_default();
+        e[0] += 1;
+        e[1] += u64::from(j.supported[v]);
+    }
+    (used, labels, count)
+}
+
+/// Adds to the surface `found` (its parts: `parts`) each patch of the surface `wide` outside it that
+/// touches two large parts (the joins of [`super::mesh`]): per group the patches and the large
+/// parts they touch, the patches joined across the groups by the shared vertices; then the bits and
+/// the counts of what stays.
+fn join_groups<S: PartSource>(
+    source: &S,
+    groups: &[Range<usize>],
+    found: &mut Found,
+    wide: &[Vec<u8>],
+    parts: &SurfaceParts,
+) -> Result<(), S::Error> {
+    let patches = |group: &Group, flags: &[Vec<u8>], r: &Range<usize>| {
+        let kept = group_bits(&group.joined, flags, KEPT);
+        let wide = group_bits(&group.joined, &wide[r.clone()], KEPT);
+        let cut: Vec<bool> = wide.iter().zip(&kept).map(|(w, k)| *w && !*k).collect();
+        let labels =
+            components(cut.len(), &group.joined.triangles, |a, b| cut[a as usize] && cut[b as usize]);
+        (kept, cut, labels)
+    };
+    let mut joins: Vec<(u128, u32, u32)> = Vec::new();
+    let mut touches: BTreeSet<(u32, u32, (u32, u32))> = BTreeSet::new();
+    for (g, r) in groups.iter().enumerate() {
+        let at = g as u32;
+        let group = read_group(source, r.clone(), &found.shared[g])?;
+        let (_, cut, patch) = patches(&group, &found.flags[r.clone()], r);
+        let ringed = group_bits(&group.joined, &found.flags[r.clone()], RINGED);
+        let (used, labels, count) = part_components(&group, &ringed);
+        for t in &group.joined.triangles {
+            for (a, b) in
+                [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])].into_iter().flat_map(|(a, b)| [(a, b), (b, a)])
+            {
+                if cut[a as usize] && used[b as usize] {
+                    let l = labels[b as usize];
+                    let (name, whole) = parts.part(at, l, count.get(&l));
+                    if parts.is_large(whole) {
+                        touches.insert((at, patch[a as usize], name));
+                    }
+                }
+            }
+        }
+        for id in &found.shared[g] {
+            let v = group.joined.vertex(*id).map_or(0, |v| v as usize);
+            if cut[v] {
+                joins.push((*id, at, patch[v]));
+            }
+        }
+    }
+    joins.par_sort_unstable();
+    let merged = Merged::of(&joins);
+    drop(joins);
+    let name = |g: u32, l: u32| merged.root(g, l).map_or((g, l), |r| (u32::MAX, r));
+    let mut of: BTreeMap<(u32, u32), BTreeSet<(u32, u32)>> = BTreeMap::new();
+    for (g, l, part) in touches {
+        of.entry(name(g, l)).or_default().insert(part);
+    }
+    of.retain(|_, parts| parts.len() > 1);
+    let (mut faces, mut vertices, mut shared) = (0u64, 0u64, BTreeSet::new());
+    for (g, r) in groups.iter().enumerate() {
+        let group = read_group(source, r.clone(), &found.shared[g])?;
+        let (mut kept, cut, patch) = patches(&group, &found.flags[r.clone()], r);
+        for v in (0..cut.len()).filter(|v| cut[*v]) {
+            kept[v] = of.contains_key(&name(g as u32, patch[v]));
+        }
+        let mut stays = vec![false; kept.len()];
+        for t in group.joined.triangles.iter().filter(|t| t.iter().all(|v| kept[*v as usize])) {
+            faces += 1;
+            for v in t {
+                stays[*v as usize] = true;
+            }
+        }
+        for v in (0..stays.len()).filter(|v| stays[*v]) {
+            if group.shared[v] {
+                shared.insert(group.joined.ids[v]);
+            } else {
+                vertices += 1;
+            }
+        }
+        set_bits(&group.joined, &mut found.flags[r.clone()], KEPT, &kept);
+    }
+    found.trim.faces_after = faces;
+    found.trim.vertices_after = vertices + shared.len() as u64;
+    Ok(())
+}
+
+/// The trimming by groups ([`trim_groups`]) at one softness, without the joins.
+fn trim_at<S: PartSource>(
+    source: &S,
+    groups: &[Range<usize>],
+    params: &OctreeParams,
+    softness: f64,
+) -> Result<Found, S::Error> {
     let n = source.parts();
     let mut group_of = vec![u32::MAX; n];
     let mut next = 0;
@@ -270,8 +439,8 @@ pub fn trim_groups<S: PartSource>(
     let supported: u64 = counts.values().sum();
     if supported == 0 {
         let faces_before = (0..n).map(|p| source.faces(p)).sum::<Result<u64, _>>()?;
-        let marks = flags.iter().map(|f| vec![false; f.len()]).collect();
-        return Ok((marks, Trim { faces_before, ..Trim::default() }));
+        let trim = Trim { faces_before, ..Trim::default() };
+        return Ok(Found { flags, trim, shared: Vec::new(), parts: None });
     }
     let q = quantile_place(supported, params);
     let mut below = 0;
@@ -283,7 +452,7 @@ pub fn trim_groups<S: PartSource>(
             break;
         }
     }
-    let threshold = level_threshold(lowest, params);
+    let threshold = level_threshold(lowest, softness);
     // The identities in two groups or more, by group.
     let mut shared: Vec<Vec<u128>> = vec![Vec::new(); groups.len()];
     for run in table.0.chunk_by(|a, b| a.0 == b.0) {
@@ -351,28 +520,6 @@ pub fn trim_groups<S: PartSource>(
     // Pass 4: the rings per group with the triangles around it, then the components of the kept
     // triangles, joined across the groups.
     let depth = 4 * params.trim_rings;
-    let weak_components = |group: &Group, ringed: &[bool]| {
-        let j = &group.joined;
-        let kept = |t: &[u32; 3]| t.iter().all(|v| ringed[*v as usize]);
-        let mut used = vec![false; ringed.len()];
-        let mut c = Components::new(ringed.len());
-        for t in j.triangles.iter().filter(|t| kept(t)) {
-            for v in t {
-                used[*v as usize] = true;
-            }
-            c.join(t[0], t[1]);
-            c.join(t[0], t[2]);
-        }
-        let labels = c.labels();
-        // Per label, its vertices and supported vertices in this group alone.
-        let mut count: HashMap<u32, [u64; 2]> = HashMap::new();
-        for v in (0..ringed.len()).filter(|v| used[*v] && !group.shared[*v]) {
-            let e = count.entry(labels[v]).or_default();
-            e[0] += 1;
-            e[1] += u64::from(j.supported[v]);
-        }
-        (used, labels, count)
-    };
     let mut joins: Vec<(u128, u32, u32)> = Vec::new();
     let mut shared_supported: HashMap<u128, bool> = HashMap::new();
     let mut counts_of: HashMap<(u32, u32), [u64; 2]> = HashMap::new();
@@ -422,7 +569,7 @@ pub fn trim_groups<S: PartSource>(
         }
         let ringed = reached;
         set_bits(&group.joined, &mut flags[parts.clone()], RINGED, &ringed);
-        let (used, labels, count) = weak_components(&group, &ringed);
+        let (used, labels, count) = part_components(&group, &ringed);
         let mut touching = BTreeSet::new();
         for id in &shared[g] {
             let v = group.joined.vertex(*id).map_or(0, |v| v as usize);
@@ -471,28 +618,29 @@ pub fn trim_groups<S: PartSource>(
         Some(l) if share > 0.0 => Some(share * l[1] as f64 / l[0] as f64),
         _ => None,
     };
-    let weak = |c: [u64; 2]| floor.is_some_and(|f| c[0] > 0 && (c[1] as f64) < f * c[0] as f64);
-    let weak_roots: BTreeSet<u32> = totals.iter().filter(|(_, c)| weak(**c)).map(|(r, _)| *r).collect();
+    let least = params.trim_join_share * largest.map_or(0, |l| l[0]) as f64;
+    let mut found = SurfaceParts { merged, totals, floor, least, large: 0 };
+    let weak_roots: BTreeSet<u32> =
+        found.totals.iter().filter(|(_, c)| found.is_weak(**c)).map(|(r, _)| *r).collect();
+    found.large = found.totals.values().filter(|c| found.is_large(**c)).count() as u64;
     let mut weak_parts = weak_roots.len() as u64;
     let mut vertices_after = shared_root.iter().filter(|(_, r)| !weak_roots.contains(r)).count() as u64;
     // A shared vertex that a kept triangle of any group uses goes with its joined component.
     let shared_gone = |id: u128| {
         shared_root.binary_search_by_key(&id, |e| e.0).is_ok_and(|k| weak_roots.contains(&shared_root[k].1))
     };
-    drop((totals, counts_of));
+    drop(counts_of);
 
     // Pass 5: the weak components out, and the counts of what stays.
     let mut faces_after = 0u64;
     for (g, parts) in groups.iter().enumerate() {
         let group = read_group(source, parts.clone(), &shared[g])?;
         let ringed = group_bits(&group.joined, &flags[parts.clone()], RINGED);
-        let (used, labels, count) = weak_components(&group, &ringed);
-        let gone = |l: u32| match merged.root(g as u32, l) {
-            Some(r) => weak_roots.contains(&r),
-            None => weak(count.get(&l).copied().unwrap_or_default()),
-        };
-        weak_parts +=
-            count.iter().filter(|(l, c)| merged.root(g as u32, **l).is_none() && weak(**c)).count() as u64;
+        let (used, labels, count) = part_components(&group, &ringed);
+        let gone = |l: u32| found.is_weak(found.part(g as u32, l, count.get(&l)).1);
+        let own = || count.iter().filter(|(l, _)| found.merged.root(g as u32, **l).is_none());
+        weak_parts += own().filter(|(_, c)| found.is_weak(**c)).count() as u64;
+        let large = own().filter(|(_, c)| found.is_large(**c)).count() as u64;
         let ids = &group.joined.ids;
         let kept: Vec<bool> = (0..ringed.len())
             .map(|v| {
@@ -509,10 +657,11 @@ pub fn trim_groups<S: PartSource>(
         }
         vertices_after += (0..kept.len()).filter(|v| stays[*v] && !group.shared[*v]).count() as u64;
         set_bits(&group.joined, &mut flags[parts.clone()], KEPT, &kept);
+        found.large += large;
     }
     let faces_before = (0..n).map(|p| source.faces(p)).sum::<Result<u64, _>>()?;
-    let marks = flags.into_iter().map(|f| f.into_iter().map(|b| b & KEPT != 0).collect()).collect();
-    Ok((marks, Trim { threshold, lowest, faces_before, faces_after, vertices_after, weak_parts }))
+    let trim = Trim { threshold, lowest, faces_before, faces_after, vertices_after, weak_parts };
+    Ok(Found { flags, trim, shared, parts: Some(found) })
 }
 
 /// The triangles of a part around a group: those with a vertex within `depth - 1` sides of the
@@ -657,7 +806,10 @@ mod tests {
             OctreeParams::default(),
             OctreeParams { trim_open_border: true, trim_rings: 2, ..OctreeParams::default() },
             OctreeParams { trim_rings: 0, trim_part_support: 0.0, ..OctreeParams::default() },
+            // The same with the coarse belt back: it joins the two parts.
+            OctreeParams { trim_rings: 0, trim_part_support: 0.0, trim_join: 0.9, ..OctreeParams::default() },
         ];
+        let mut faces = Vec::new();
         for (k, params) in variants.iter().enumerate() {
             let (marks, whole) = crate::octree::mesh::trim_parts(all.0.clone(), params).unwrap();
             assert!(whole.faces_after > 1000 && whole.faces_after < whole.faces_before, "{whole:?}");
@@ -667,7 +819,9 @@ mod tests {
                 assert_eq!(trim, whole, "{sizes:?} {params:?}");
                 assert!(by_groups == marks, "the marks of {sizes:?} {params:?}");
             }
+            faces.push(whole.faces_after);
         }
+        assert!(faces[3] > faces[2] + 500, "the joined belt: {faces:?}");
     }
 
     #[test]
