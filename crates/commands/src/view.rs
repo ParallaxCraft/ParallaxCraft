@@ -55,12 +55,14 @@ pub struct ShownProduct {
     pub frame: String,
 }
 
-/// What the points of a dense cloud are coloured by (app subplan §6.6 "Display modes"). A mode
-/// whose data the shown cloud does not have is not taken: the view says why.
+/// What the shown points are coloured by (app subplan §6.6 "Display modes"). A mode whose data no
+/// shown product has is not taken: the view says why. Tie points take `colour` alone, and keep it
+/// beside a dense cloud in another mode; their quality values colour them in the review.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PointColour {
-    /// The colour of each point (a cloud made with colours).
+    /// The colour of each point (a cloud made with colours; tie points, the mean of their
+    /// observations in the photos).
     #[default]
     Colour,
     /// The support count of each point, the confidence of the cloud.

@@ -18,6 +18,7 @@ gpu = ["dep:parallaxcraft-gpu", "parallaxcraft-gpu/device", "dep:wgpu"]
 [dependencies]
 craft-image-codecs.workspace = true
 craft-jpeg.workspace = true
+craft-tiff = { git = "https://github.com/storytold/craft-libs", rev = "6ed339bcb8d39c588227073c6c4901ff0d227b34" }  # the craft-libs rev of the workspace
 # The sharpness kernels compiled for AVX2 where the processor has it (plans/fv/platform.md §3.10 rule 3).
 pulp.workspace = true
 nalgebra.workspace = true

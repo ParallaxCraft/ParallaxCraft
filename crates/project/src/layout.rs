@@ -128,9 +128,10 @@ impl Stream {
         matches!(self, Stream::Requests | Stream::Cleanup | Stream::Job { .. })
     }
 
+    /// The streams of one job.
     #[cfg(feature = "native")]
-    pub(crate) fn of_job(job: u64) -> impl Iterator<Item = Stream> {
-        JobPart::ALL.into_iter().map(move |part| Stream::Job { job, part })
+    pub fn of_job(job: u64) -> [Stream; 3] {
+        JobPart::ALL.map(|part| Stream::Job { job, part })
     }
 }
 

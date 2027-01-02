@@ -12,13 +12,14 @@ pub mod forecast;
 pub mod history;
 pub mod sizes;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use parallaxcraft_commands::estimate::{
     Amount, EstimateReport, RunTime, StepEstimate, StepPlan, StorageEstimate, TaskClassEstimate,
 };
 use parallaxcraft_coord::speed::{KindUse, kind_class};
+use parallaxcraft_coord::{CoordError, Coordinator, JobHead, StageHead};
 use parallaxcraft_jobs::{CPU_PROFILE, JobState, StageOutcome, StageState, TaskId, TaskState};
 use parallaxcraft_types::{DeclaredStorage, Resources};
 
@@ -31,9 +32,9 @@ pub(crate) struct Context<'a> {
     /// The steps of the request, for their parameters and export destinations.
     pub steps: &'a [parallaxcraft_pipeline::workflow::JobStep],
     /// The job whose request is planned again (`job.again`).
-    pub earlier: Option<&'a JobState>,
-    /// The other jobs of the project, newest first (the ranges of unplanned steps).
-    pub jobs: Vec<&'a JobState>,
+    pub earlier: Option<JobHead>,
+    /// The steps of the other jobs that the unplanned steps take their ranges from.
+    pub earlier_steps: Vec<EarlierStep>,
     /// The full budget of the node, its GPU included.
     pub full: Resources,
     /// Runner processes: the slots, and the runners that are kept warm now.
@@ -270,19 +271,56 @@ fn waits_for(state: &JobState, stage: &StageState) -> Option<String> {
     stage.spec.after.iter().find(|a| state.stage(a).is_none_or(|s| s.end.is_none())).cloned()
 }
 
+/// A planned step of an earlier job, of a stage package that a step not planned yet has too.
+pub(crate) struct EarlierStep {
+    kind: String,
+    tasks: u64,
+    /// Its time (ms) and bytes, priced from the speed history as its tasks would run now;
+    /// `None`: a class of it is not measured.
+    price: Option<(u64, u64)>,
+}
+
+/// Whether a step is planned only after an earlier one has its result.
+fn unplanned(stage: &StageState) -> bool {
+    stage.reuse.is_none() && stage.generation == 0 && stage.end.is_none()
+}
+
+/// The steps of the other jobs that the unplanned steps of `state` take their ranges from. The
+/// jobs that have one are read one at a time ([`Coordinator::visit`]).
+pub(crate) fn earlier_steps(
+    coord: &Coordinator,
+    state: &JobState,
+    history: &SpeedHistory,
+    device: Option<&str>,
+    full: &Resources,
+) -> Result<Vec<EarlierStep>, CoordError> {
+    let kinds: BTreeSet<&str> =
+        state.stages.iter().filter(|s| unplanned(s)).map(|s| s.spec.kind.as_str()).collect();
+    let has_one = |s: &StageHead| s.generation > 0 && s.complete && kinds.contains(s.spec.kind.as_str());
+    let jobs: Vec<_> =
+        coord.jobs().filter(|j| j.job != state.job && j.stages.iter().any(has_one)).map(|j| j.job).collect();
+    let mut steps = Vec::new();
+    for job in jobs {
+        coord.visit(job, |j| {
+            for s in &j.stages {
+                if s.generation > 0 && s.complete && kinds.contains(s.spec.kind.as_str()) {
+                    let tasks: Vec<&TaskState> = j.active_tasks(s).collect();
+                    steps.push(EarlierStep {
+                        kind: s.spec.kind.clone(),
+                        tasks: tasks.len() as u64,
+                        price: priced(history, j, device, full, &tasks).ok(),
+                    });
+                }
+            }
+        })?;
+    }
+    Ok(steps)
+}
+
 /// The task counts of steps of the same stage package in earlier jobs (a range for a step
 /// that is planned only after an earlier one).
 fn earlier_counts(c: &Context<'_>, kind: &str) -> Option<(u64, u64)> {
-    let counts: Vec<u64> = c
-        .jobs
-        .iter()
-        .flat_map(|j| {
-            j.stages
-                .iter()
-                .filter(|s| s.spec.kind == kind && s.generation > 0 && s.complete)
-                .map(|s| j.active_tasks(s).count() as u64)
-        })
-        .collect();
+    let counts: Vec<u64> = c.earlier_steps.iter().filter(|s| s.kind == kind).map(|s| s.tasks).collect();
     Some((*counts.iter().min()?, *counts.iter().max()?))
 }
 
@@ -290,26 +328,15 @@ fn earlier_counts(c: &Context<'_>, kind: &str) -> Option<(u64, u64)> {
 /// as the tasks it planned would run now: the least and the most (time, then bytes); `None`
 /// when no earlier step of the kind has every class measured.
 fn earlier_prices(c: &Context<'_>, kind: &str) -> Option<((u64, u64), (u64, u64))> {
-    let prices: Vec<(u64, u64)> = c
-        .jobs
-        .iter()
-        .flat_map(|j| {
-            j.stages.iter().filter(|s| s.spec.kind == kind && s.generation > 0 && s.complete).filter_map(
-                |s| {
-                    let tasks: Vec<&TaskState> = j.active_tasks(s).collect();
-                    priced(&c.history, j, c.device.as_deref(), &c.full, &tasks).ok()
-                },
-            )
-        })
-        .collect();
-    let (ms, bytes): (Vec<u64>, Vec<u64>) = prices.into_iter().unzip();
+    let (ms, bytes): (Vec<u64>, Vec<u64>) =
+        c.earlier_steps.iter().filter(|s| s.kind == kind).filter_map(|s| s.price).unzip();
     Some(((*ms.iter().min()?, *ms.iter().max()?), (*bytes.iter().min()?, *bytes.iter().max()?)))
 }
 
 /// What changed for a step since the same step of the earlier job: the steps it reads that
 /// computed again, or its key (its settings, parameters or kinds).
 fn changed(c: &Context<'_>, stage: &StageState) -> Vec<String> {
-    let Some(old) = c.earlier.and_then(|e| e.stage(&stage.spec.id)) else { return Vec::new() };
+    let Some(old) = c.earlier.as_ref().and_then(|e| e.stage(&stage.spec.id)) else { return Vec::new() };
     let mut out = Vec::new();
     for read in &stage.spec.after {
         let now = c.state.stage(read);

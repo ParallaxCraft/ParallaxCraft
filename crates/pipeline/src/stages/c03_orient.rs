@@ -4852,7 +4852,7 @@ mod tests {
             .env(LINKS_WORK, tmp.path())
             .env("RAYON_NUM_THREADS", "16")
             // As a runner has them (`parallaxcraft-worker`, `RUNNER_TUNABLES`).
-            .env("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1:glibc.malloc.mmap_threshold=8388608")
+            .env("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1:glibc.malloc.mmap_threshold=4194304")
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&ran.stdout);

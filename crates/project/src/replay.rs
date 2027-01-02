@@ -20,6 +20,8 @@
 use std::collections::BTreeMap;
 #[cfg(feature = "native")]
 use std::io::{self, Read};
+#[cfg(feature = "native")]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "native")]
 use cap_std::fs::Dir;
@@ -31,7 +33,7 @@ use serde::Deserialize;
 
 use crate::layout::Stream;
 #[cfg(feature = "native")]
-use crate::layout::{JOBS, LEASES, MARKS, RUN, parse_record_file_name};
+use crate::layout::{JOBS, LEASES, MARKS, RUN, parse_record_file_name, record_file_name};
 #[cfg(feature = "native")]
 use crate::{ProjectError, record};
 
@@ -82,6 +84,9 @@ pub struct EpochState {
     pub accepted_through: u64,
     /// The highest durable mark (0: none).
     pub marked_through: u64,
+    /// The last record that is confirmed: covered by a mark or by the line of a later lease, or
+    /// of an epoch that is read with gaps.
+    pub confirmed_through: u64,
     /// A later lease closes the epoch.
     pub closed: bool,
 }
@@ -106,14 +111,204 @@ impl Replay {
     }
 }
 
+/// The listing of the recovery set: the accepted record files of each stream by their names, with
+/// the order, the gaps, the lines and the marks checked, and no body read. What rebuilds its
+/// state from the records reads them from here a stream at a time ([`crate::Project::read_log`]),
+/// so the records of a project are never in memory together (pxc-79nw: as tables they take five
+/// times their files, and the coordinator of a project with 23 interrupted jobs held 1.1 GiB).
+#[cfg(feature = "native")]
+#[derive(Clone, Debug, Default)]
+pub struct Log {
+    pub epochs: BTreeMap<u64, EpochState>,
+    /// The record files of each stream that has one, in the project-wide order.
+    streams: BTreeMap<Stream, Vec<LogFile>>,
+}
+
+/// One record file of a [`Log`].
+#[cfg(feature = "native")]
+#[derive(Clone, Copy, Debug)]
+struct LogFile {
+    epoch: u64,
+    first: u64,
+    count: u64,
+    stream: Stream,
+}
+
+#[cfg(feature = "native")]
+impl LogFile {
+    fn path(&self) -> String {
+        format!("{}/{}", self.stream.folder(), record_file_name(self.epoch, self.first, self.count))
+    }
+
+    /// The items of the file, checked against its name.
+    fn read<T: serde::de::DeserializeOwned>(&self, folder: &Dir) -> Result<Vec<T>, ProjectError> {
+        let path = self.path();
+        let body = read_body(folder, &path)?;
+        let batch: Batch<T> = toml::from_str(&body).map_err(|e| {
+            // Records of another format are not damage: only text that is no record file is.
+            match toml::from_str::<Batch<toml::Table>>(&body) {
+                Ok(_) => ProjectError::Record(format!("{path}: {e}")),
+                Err(e) => storage_error(format!("{path}: {e}")),
+            }
+        })?;
+        let named = (self.epoch.to_string(), self.first.to_string(), self.count.to_string());
+        if (&batch.epoch, &batch.first, &batch.count) != (&named.0, &named.1, &named.2)
+            || batch.items.len() as u64 != self.count
+        {
+            return Err(storage_error(format!("{path} does not agree with its name")));
+        }
+        Ok(batch.items)
+    }
+}
+
+#[cfg(feature = "native")]
+impl Log {
+    /// The newest epoch.
+    pub fn last_epoch(&self) -> u64 {
+        self.epochs.keys().next_back().copied().unwrap_or(0)
+    }
+
+    /// The end of the accepted prefix: the last accepted record, if any.
+    pub fn end(&self) -> Option<(u64, u64)> {
+        self.streams.values().filter_map(|files| files.last()).map(|f| (f.epoch, f.first + f.count - 1)).max()
+    }
+
+    /// The streams that have records.
+    pub fn streams(&self) -> impl Iterator<Item = Stream> + '_ {
+        self.streams.keys().copied()
+    }
+
+    /// The files of `streams` in the project-wide order.
+    fn files_of(&self, streams: &[Stream]) -> Vec<LogFile> {
+        let mut files: Vec<LogFile> =
+            streams.iter().filter_map(|s| self.streams.get(s)).flatten().copied().collect();
+        files.sort_by_key(|f| (f.epoch, f.first));
+        files
+    }
+
+    /// The records of `streams` from `folder`, in the project-wide order, each given to `visit`
+    /// with its stream. The files are read and typed side by side, [`READ_TOGETHER`] at a time.
+    pub(crate) fn read<T, E>(
+        &self,
+        folder: &Dir,
+        streams: &[Stream],
+        visit: &mut dyn FnMut(Stream, T) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        T: serde::de::DeserializeOwned + Send,
+        E: From<ProjectError>,
+    {
+        for files in self.files_of(streams).chunks(READ_TOGETHER) {
+            let read = typed(folder, files);
+            for (file, items) in files.iter().zip(read) {
+                for item in items? {
+                    visit(file.stream, item)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The records of `streams` from `folder` as the recovery set holds them.
+    pub(crate) fn replay(&self, folder: &Dir, streams: &[Stream]) -> Result<Replay, ProjectError> {
+        let files = self.files_of(streams);
+        let read = typed::<toml::Table>(folder, &files);
+        let mut out = Replay { entries: Vec::new(), epochs: self.epochs.clone() };
+        for (file, items) in files.iter().zip(read) {
+            let through = self.epochs.get(&file.epoch).map_or(0, |e| e.confirmed_through);
+            for (seq, item) in (file.first..).zip(items?) {
+                out.entries.push(Entry {
+                    epoch: file.epoch,
+                    seq,
+                    stream: file.stream,
+                    item,
+                    confirmed: seq <= through,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Checks every body against its header (length and hash), side by side; no body is kept.
+    fn check_bodies(&self, folder: &Dir) -> Result<(), ProjectError> {
+        let all: Vec<Stream> = self.streams().collect();
+        let files = self.files_of(&all);
+        let checked: Vec<Result<(), ProjectError>> =
+            on_record_threads(|| files.par_iter().map(|f| read_body(folder, &f.path()).map(drop)).collect());
+        checked.into_iter().collect()
+    }
+}
+
+/// The items of `files`, read and typed side by side on the record threads, in the order of
+/// `files`. Each thread starts with the file of its rank by size, the first thread with the
+/// largest: the memory a thread frees stays in its own heap, so a large file (the plan of a
+/// stage) that went to any free thread left every heap as large after a few jobs (pxc-79nw: 12
+/// interrupted jobs of gopro-415 kept 760 MiB for 88 MiB of state).
+#[cfg(feature = "native")]
+fn typed<T: serde::de::DeserializeOwned + Send>(
+    folder: &Dir,
+    files: &[LogFile],
+) -> Vec<Result<Vec<T>, ProjectError>> {
+    // A file that cannot be asked for its size is read last, and the read says why.
+    let size = |f: &LogFile| folder.metadata(f.path()).map_or(0, |m| m.len());
+    let mut by_size: Vec<(u64, usize)> = files.iter().enumerate().map(|(i, f)| (size(f), i)).collect();
+    by_size.sort_by_key(|&(bytes, i)| (std::cmp::Reverse(bytes), i));
+    let mut read: Vec<(usize, Result<Vec<T>, ProjectError>)> = on_record_threads(|| {
+        let next = AtomicUsize::new(rayon::current_num_threads());
+        let of_thread = rayon::broadcast(|thread| {
+            let mut rank = thread.index();
+            let mut out = Vec::new();
+            while let Some(&(_, i)) = by_size.get(rank) {
+                out.push((i, files[i].read(folder)));
+                rank = next.fetch_add(1, Ordering::Relaxed);
+            }
+            out
+        });
+        of_thread.into_iter().flatten().collect()
+    });
+    read.sort_by_key(|(i, _)| *i);
+    read.into_iter().map(|(_, items)| items).collect()
+}
+
+/// The record files that [`Log::read`] holds typed at a time.
+#[cfg(feature = "native")]
+const READ_TOGETHER: usize = 64;
+
+/// Runs `pass` again while its finding of damage changes ([`replay`] says why).
+#[cfg(feature = "native")]
+fn settled<R>(mut pass: impl FnMut() -> Result<R, ProjectError>) -> Result<R, ProjectError> {
+    let mut last: Option<String> = None;
+    for _ in 1..PASSES {
+        match pass() {
+            Err(ProjectError::Damaged(what)) if last.as_deref() != Some(what.as_str()) => last = Some(what),
+            done => return done,
+        }
+    }
+    pass()
+}
+
+/// The listing of the recovery set. `check`: every body is checked too (a writer that opens:
+/// nothing is written after damage), `run_gone`: as for [`replay_run_gone`].
+#[cfg(feature = "native")]
+pub(crate) fn log(folder: &Dir, run_gone: bool, check: bool) -> Result<Log, ProjectError> {
+    settled(|| {
+        let (log, finding) = list(folder, run_gone, !check, &mut |_| {})?;
+        if check {
+            // A damaged body before the finding of the names is reported first.
+            log.check_bodies(folder)?;
+        }
+        finding.map_or(Ok(log), Err)
+    })
+}
+
 #[cfg(feature = "native")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Batch {
+struct Batch<T> {
     epoch: String,
     first: String,
     count: String,
-    items: Vec<toml::Table>,
+    items: Vec<T>,
 }
 
 #[cfg(feature = "native")]
@@ -213,7 +408,7 @@ pub(crate) fn replay(folder: &Dir) -> Result<Replay, ProjectError> {
 /// makes it again).
 #[cfg(feature = "native")]
 pub(crate) fn replay_run_gone(folder: &Dir, run_gone: bool) -> Result<Replay, ProjectError> {
-    replay_with(folder, run_gone, None, &mut |_| {})
+    replay_with(folder, run_gone, &mut |_| {})
 }
 
 /// The records of the streams that `wanted` takes, alone, for a reader (pxc-pxo4). The accepted
@@ -223,8 +418,12 @@ pub(crate) fn replay_run_gone(folder: &Dir, run_gone: bool) -> Result<Replay, Pr
 /// the bodies of the wanted streams are read, and of the durable marks the highest of each
 /// epoch; damage in a body it does not read is the whole replay's to find (a writer's open).
 #[cfg(feature = "native")]
-pub(crate) fn replay_streams(folder: &Dir, wanted: &dyn Fn(&Stream) -> bool) -> Result<Replay, ProjectError> {
-    replay_with(folder, !folder.is_dir(RUN), Some(wanted), &mut |_| {})
+pub(crate) fn replay_streams(folder: &Dir, streams: &[Stream]) -> Result<Replay, ProjectError> {
+    settled(|| {
+        let (log, finding) = list(folder, !folder.is_dir(RUN), true, &mut |_| {})?;
+        let replay = log.replay(folder, streams)?;
+        finding.map_or(Ok(replay), Err)
+    })
 }
 
 /// [`replay`], calling `listed` after each record folder is listed (a test publishes there).
@@ -232,17 +431,14 @@ pub(crate) fn replay_streams(folder: &Dir, wanted: &dyn Fn(&Stream) -> bool) -> 
 fn replay_with(
     folder: &Dir,
     run_gone: bool,
-    wanted: Option<&dyn Fn(&Stream) -> bool>,
     listed: &mut dyn FnMut(&Stream),
 ) -> Result<Replay, ProjectError> {
-    let mut last: Option<String> = None;
-    for _ in 1..PASSES {
-        match replay_pass(folder, run_gone, wanted, listed) {
-            Err(ProjectError::Damaged(what)) if last.as_deref() != Some(what.as_str()) => last = Some(what),
-            done => return done,
-        }
-    }
-    replay_pass(folder, run_gone, wanted, listed)
+    settled(|| {
+        let (log, finding) = list(folder, run_gone, false, listed)?;
+        let all: Vec<Stream> = log.streams().collect();
+        let replay = log.replay(folder, &all)?;
+        finding.map_or(Ok(replay), Err)
+    })
 }
 
 /// Runs `work` on the threads that read and type the records of a replay side by side
@@ -271,14 +467,18 @@ pub fn on_record_threads<R: Send>(work: impl FnOnce() -> R + Send) -> R {
 #[cfg(feature = "native")]
 const RECORD_THREADS: usize = 8;
 
-/// One pass of [`replay_with`]; `wanted`: the streams whose bodies are read (none: all).
+/// Lists the record folders once: the accepted files, and the first finding of their names. The
+/// names decide the order, the accepted prefix of each epoch and what is confirmed; the files
+/// before the finding are in the listing, so a reader reports a damaged body before it first, as
+/// a read in order does. `highest_marks`: only the highest mark of each epoch is read (a lower
+/// one confirms less).
 #[cfg(feature = "native")]
-fn replay_pass(
+fn list(
     folder: &Dir,
     run_gone: bool,
-    wanted: Option<&dyn Fn(&Stream) -> bool>,
+    highest_marks: bool,
     listed: &mut dyn FnMut(&Stream),
-) -> Result<Replay, ProjectError> {
+) -> Result<(Log, Option<ProjectError>), ProjectError> {
     let leases = leases(folder)?;
     let mut marks: BTreeMap<u64, u64> = BTreeMap::new();
     let mut mark_names: Vec<(u64, u64, String)> = file_names(folder, MARKS)?
@@ -288,8 +488,7 @@ fn replay_pass(
             _ => None,
         })
         .collect();
-    if wanted.is_some() {
-        // A reader needs the highest mark of each epoch: a lower one confirms less.
+    if highest_marks {
         mark_names.sort_by_key(|(epoch, through, _)| (*epoch, std::cmp::Reverse(*through)));
         mark_names.dedup_by_key(|(epoch, _, _)| *epoch);
     }
@@ -311,17 +510,11 @@ fn replay_pass(
             streams.extend(Stream::of_job(job));
         }
     }
-    // (epoch) -> [(first, count, stream, file name)]
-    let mut files: BTreeMap<u64, Vec<(u64, u64, Stream, String)>> = BTreeMap::new();
+    let mut files: BTreeMap<u64, Vec<LogFile>> = BTreeMap::new();
     for stream in &streams {
         for name in file_names(folder, &stream.folder())? {
             if let Some((epoch, first, count)) = parse_record_file_name(&name) {
-                files.entry(epoch).or_default().push((
-                    first,
-                    count,
-                    *stream,
-                    format!("{}/{name}", stream.folder()),
-                ));
+                files.entry(epoch).or_default().push(LogFile { epoch, first, count, stream: *stream });
             }
         }
         listed(stream);
@@ -334,15 +527,7 @@ fn replay_pass(
         leases.iter().rev().find(|(_, l)| l.run_reset).map_or(0, |(e, _)| *e)
     };
 
-    // The names decide the order, the accepted prefix of each epoch and what is confirmed: the
-    // files to read, in the project-wide order, and the first finding of the names with the
-    // number of reads before it. The bodies are read and parsed side by side (pxc-44s2: a
-    // continued job on fullframe-2047 read 950 MB of records three times on one core, 117 s
-    // before its first task); a damaged body before that finding is reported first, as a read
-    // in order reports it.
-    let mut out = Replay::default();
-    let mut reads: Vec<(u64, u64, u64, Stream, String)> = Vec::new();
-    let mut confirmed_through: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut out = Log::default();
     let mut finding: Option<ProjectError> = None;
     'epochs: for (&epoch, lease) in &leases {
         let gaps = epoch < gaps_below;
@@ -353,9 +538,10 @@ fn replay_pass(
             _ => 0,
         });
         let mut ranges = files.remove(&epoch).unwrap_or_default();
-        ranges.sort_by_key(|r| r.0);
+        ranges.sort_by_key(|f| f.first);
         let mut expected = 1u64;
-        for (first, count, stream, path) in ranges {
+        for file in ranges {
+            let LogFile { first, count, stream, .. } = file;
             if let Some(end) = line_end
                 && first > end
             {
@@ -364,9 +550,9 @@ fn replay_pass(
             }
             if first < expected || (first > expected && !gaps) {
                 finding = Some(storage_error(if first < expected {
-                    format!("{path} overlaps the record before it")
+                    format!("{} overlaps the record before it", file.path())
                 } else {
-                    format!("record {epoch}-{expected} is missing before {path}")
+                    format!("record {epoch}-{expected} is missing before {}", file.path())
                 }));
                 break 'epochs;
             }
@@ -374,14 +560,12 @@ fn replay_pass(
             if let Some(end) = line_end
                 && last > end
             {
-                finding = Some(storage_error(format!("{path} crosses the accepted line {epoch}-{end}")));
+                finding =
+                    Some(storage_error(format!("{} crosses the accepted line {epoch}-{end}", file.path())));
                 break 'epochs;
             }
             expected = last + 1;
-            if wanted.is_some_and(|wanted| !wanted(&stream)) {
-                continue;
-            }
-            reads.push((epoch, first, count, stream, path));
+            out.streams.entry(stream).or_default().push(file);
         }
         let marked_through = marks.get(&epoch).copied().unwrap_or(0);
         let accepted_through = match line_end {
@@ -401,11 +585,16 @@ fn replay_pass(
             )));
             break;
         }
-        let through = if line_end.is_some() || gaps { accepted_through } else { marked_through };
-        confirmed_through.insert(epoch, through);
+        let confirmed_through = if line_end.is_some() || gaps { accepted_through } else { marked_through };
         out.epochs.insert(
             epoch,
-            EpochState { lease: lease.clone(), accepted_through, marked_through, closed: line_end.is_some() },
+            EpochState {
+                lease: lease.clone(),
+                accepted_through,
+                marked_through,
+                confirmed_through,
+                closed: line_end.is_some(),
+            },
         );
     }
     if finding.is_none()
@@ -413,40 +602,12 @@ fn replay_pass(
     {
         finding = Some(storage_error(format!("records of epoch {epoch} have no lease")));
     }
-    let batches: Vec<Result<Batch, ProjectError>> = on_record_threads(|| {
-        reads
-            .par_iter()
-            .map(|(epoch, first, count, _, path)| {
-                let batch: Batch = toml::from_str(&read_body(folder, path)?)
-                    .map_err(|e| storage_error(format!("{path}: {e}")))?;
-                let named = (epoch.to_string(), first.to_string(), count.to_string());
-                if (&batch.epoch, &batch.first, &batch.count) != (&named.0, &named.1, &named.2)
-                    || batch.items.len() as u64 != *count
-                {
-                    return Err(storage_error(format!("{path} does not agree with its name")));
-                }
-                Ok(batch)
-            })
-            .collect()
-    });
-    for ((epoch, first, _, stream, _), batch) in reads.into_iter().zip(batches) {
-        let through = confirmed_through.get(&epoch).copied().unwrap_or(0);
-        for (i, item) in batch?.items.into_iter().enumerate() {
-            let seq = first + i as u64;
-            out.entries.push(Entry { epoch, seq, stream, item, confirmed: seq <= through });
-        }
-    }
-    if let Some(finding) = finding {
-        return Err(finding);
-    }
-    out.entries.sort_by_key(|e| (e.epoch, e.seq));
-    Ok(out)
+    Ok((out, finding))
 }
 
 #[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
-    use crate::layout::record_file_name;
 
     fn record_bytes(epoch: u64, first: u64) -> Vec<u8> {
         let text =
@@ -489,7 +650,7 @@ mod tests {
         drop(crate::Project::create(tmp.path(), "P", "local", &request).unwrap());
         let folder = Dir::open_ambient_dir(tmp.path().join("P.files"), cap_std::ambient_authority()).unwrap();
         let (mut published, mut passes) = (false, 0);
-        let replay = replay_with(&folder, false, None, &mut |stream| {
+        let replay = replay_with(&folder, false, &mut |stream| {
             if *stream == Stream::Requests {
                 passes += 1;
             }

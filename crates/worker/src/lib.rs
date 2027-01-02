@@ -2128,17 +2128,16 @@ const GLIBC_TUNABLES: &str = "GLIBC_TUNABLES";
 const RUNNER_TUNABLES: [(&str, &str); 2] =
     [("glibc.malloc.hugetlb", "1"), ("glibc.malloc.mmap_threshold", MMAP_THRESHOLD)];
 
-/// The fixed mmap threshold of the runners, in bytes ([`RUNNER_TUNABLES`]): 8 MiB. phone-28 C8
-/// alone at a 5 GiB node, peaks with glibc's own rule against this one: octree 4.1-4.2 GiB to
-/// 3.5-3.7, select 1.9-2.0 to 1.8-1.9, the GPU colour task (in the warm device runner, after
-/// the octree) 1.8 to 1.5, the same CPU seconds. A lower threshold maps every depth-map buffer
-/// (12 MB at 1/2 size) afresh at each read, ~500 page faults and the pages zeroed each time:
-/// at 4 MiB C6 fuse took 25 % longer (150 s against 120), at 8 MiB the same (118 s) with its
-/// peak 3.1 to 2.0 GiB and C6 prepare 4.2 to 3.6. A higher one leaves those buffers in the
-/// arenas from the first, and C6 prepare peaked above glibc's own rule (4.9 GiB at 16 MiB)
-/// (pxc-d3x2).
+/// The fixed mmap threshold of the runners, in bytes ([`RUNNER_TUNABLES`]): 4 MiB. Too high leaves
+/// freed buffers in the arenas, out of the reservation: C6 prepare of gopro-415 at a 4 GiB node
+/// (the task of most rounds, 32) peaked at 1.10 of its declared memory on the CPU and 1.06 on the
+/// GPU at 8 MiB, 1.05 and 0.97 at 4 MiB, in the same time; with glibc's own rule C8's octree held
+/// 0.5 GiB more than at 8 MiB (pxc-d3x2). Too low maps and zeroes buffers afresh at each use: at
+/// 1 MiB (1.03 and 0.93 there) phone-28 C1 to C13 took 27 % more page faults and 7 % more CPU, at
+/// 4 MiB the same as at 8 (pxc-tjnz). A kind that makes large buffers again and again keeps them
+/// for the next use, as the re-filter's grids do, not for the allocator to hold.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-const MMAP_THRESHOLD: &str = "8388608";
+const MMAP_THRESHOLD: &str = "4194304";
 
 /// The `GLIBC_TUNABLES` of a runner: the worker's own (`inherited`) with each of
 /// [`RUNNER_TUNABLES`] they do not set added (a user's own choice is kept, so

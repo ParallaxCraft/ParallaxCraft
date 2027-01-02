@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use parallaxcraft_artifact::orientation::{COMPONENT_ROLE, Component};
+use parallaxcraft_commands::review::{PhotoColours, TiePointColour};
 use parallaxcraft_commands::{OrientedCamera, Query, QueryResult, Status};
 use parallaxcraft_pipeline::info::C03;
 use parallaxcraft_pipeline::stages::c03_orient::read_component;
@@ -19,6 +20,7 @@ use parallaxcraft_types::ContentHash;
 
 use crate::EngineError;
 use crate::decoded::LastDecoded;
+use crate::tie_colours::{self, Colours};
 
 /// The orientation being read, decoded once for its pages and review queries (pxc-583k).
 static ORIENTATION: LastDecoded<Vec<Component>> = LastDecoded::new();
@@ -167,11 +169,22 @@ fn run(node: &str, query: Query) -> Result<QueryResult, EngineError> {
     };
     let range =
         colouring.as_ref().map(|c| crate::review::range(c.min.as_deref(), c.max.as_deref())).transpose()?;
+    let photo = colouring.as_ref().is_some_and(|c| c.value == TiePointColour::PHOTO);
+    if photo && range != Some((None, None)) {
+        return Err(EngineError::Refused("min, max: a colour in the photos has no range".into()));
+    }
     let opened = Opened::open(node, &project, &orientation)?;
     let c = opened.component(component)?;
+    // The cameras' page asks too, so the colours are made while the points are read.
+    let photo = photo.then(|| tie_colours::of(&project, node, &opened, c));
     let total = c.points.len() as u64;
     let mut r = QueryResult::new("orientation.points", Status::Ok);
     r.component = Some(c.id.0);
+    r.photo_colours = photo.as_ref().map(|p| match p {
+        Colours::Ready(_) => PhotoColours::Ready,
+        Colours::Making => PhotoColours::Making,
+        Colours::Failed(why) => PhotoColours::NotAvailable(why.clone()),
+    });
     let Some(start) = from else {
         // The first page: the cameras; the tie points follow from index 0.
         r.cameras = cameras(c);
@@ -183,13 +196,12 @@ fn run(node: &str, query: Query) -> Result<QueryResult, EngineError> {
     }
     let end = start.saturating_add(limit).min(total);
     let page = &c.points[start as usize..end as usize];
-    match (&colouring, range) {
-        (Some(colouring), Some(range)) => {
-            let all: Vec<Option<f64>> =
-                c.points.iter().map(|p| crate::review::point_value(p, colouring.value)).collect();
+    match (colouring.map(|c| c.value), range) {
+        (Some(TiePointColour::Value(by)), Some(range)) => {
+            let all: Vec<Option<f64>> = c.points.iter().map(|p| crate::review::point_value(p, by)).collect();
             r.colour_scale = crate::review::scale(&all);
             for (k, p) in page.iter().enumerate() {
-                let value = crate::review::point_value(p, colouring.value);
+                let value = crate::review::point_value(p, by);
                 if crate::review::in_range(value, range) {
                     r.tie_points.push(p.x);
                     r.tie_point_ids.push(start + k as u64);
@@ -197,7 +209,12 @@ fn run(node: &str, query: Query) -> Result<QueryResult, EngineError> {
                 }
             }
         }
-        _ => r.tie_points = page.iter().map(|p| p.x).collect(),
+        _ => {
+            r.tie_points = page.iter().map(|p| p.x).collect();
+            if let Some(Colours::Ready(colours)) = &photo {
+                r.tie_point_colours = colours[start as usize..end as usize].to_vec();
+            }
+        }
     }
     r.next = (end < total).then(|| end.to_string());
     Ok(r)

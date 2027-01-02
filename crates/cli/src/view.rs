@@ -99,7 +99,8 @@ pub enum ViewCli {
         #[command(flatten)]
         from: Start,
     },
-    /// Colour the points of the shown dense clouds by colour, confidence or height, and draw the
+    /// Colour the points of the shown dense clouds by colour, confidence or height (tie points are
+    /// in their colours in the photos, `colour`), and draw the
     /// faces of the shown surfaces plain, shaded or wire (`--surface`); at least one of the two.
     Mode {
         project: PathBuf,

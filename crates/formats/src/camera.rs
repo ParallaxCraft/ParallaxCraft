@@ -54,8 +54,9 @@
 //!   the order of their ids (checked against the id range of COLMAP, never truncated); the
 //!   camera JSON gives the map. Each observation in `images.txt` belongs to a written point, and
 //!   each track entry is the index of its observation. Each image has its observation line, also
-//!   when it is empty. A point's colour is 0 0 0 (the orientation has no colour) and its error is
-//!   the mean reprojection error in pixels by the written COLMAP model.
+//!   when it is empty. A point's colour is the one the request gives it ([`ExportPoint::colour`],
+//!   its colour in the photos) and its error is the mean reprojection error in pixels by the
+//!   written COLMAP model.
 //! - Names: the photo path relative to the image root that the request states (the root is in
 //!   the result, never in a file: it can hold a user name, D24), or the image label when the
 //!   request names images by label. A name that the line cannot hold (white space, outside the
@@ -230,6 +231,8 @@ pub struct ExportPoint {
     pub track: u32,
     /// In the internal frame.
     pub x: [f64; 3],
+    /// Its colour in the photos, encoded 8-bit RGB (the COLMAP point colour).
+    pub colour: [u8; 3],
     pub observations: Vec<Observation>,
 }
 
@@ -442,7 +445,7 @@ pub fn colmap_model(e: &CameraExport) -> Result<Result<Reconstruction, String>, 
             track.push(craft_colmap::TrackElement { image_id, point2d_idx });
         }
         let xyz = e.transform.position(p.x);
-        model.points3d.push(craft_colmap::Point3D { id, xyz, rgb: [0, 0, 0], error: 0.0, track });
+        model.points3d.push(craft_colmap::Point3D { id, xyz, rgb: p.colour, error: 0.0, track });
     }
     // The error of each point: the mean reprojection error by the written model.
     let cameras: BTreeMap<u32, &craft_colmap::Camera> = model.cameras.iter().map(|c| (c.id, c)).collect();
@@ -1139,7 +1142,13 @@ pub fn check_camera_set(
         let mut cursor: BTreeMap<ImageId, usize> = BTreeMap::new();
         let mut points = e.points.iter().collect::<Vec<_>>();
         points.sort_by_key(|p| p.track);
-        for p in points {
+        for (p, written) in points.into_iter().zip(&model.points3d) {
+            if written.rgb != p.colour {
+                return fail(format!(
+                    "COLMAP point {} has the colour {:?}, track {} {:?}",
+                    written.id, written.rgb, p.track, p.colour
+                ));
+            }
             for o in &p.observations {
                 let name = images.get(&o.image).and_then(|i| i.colmap_name.as_ref().ok());
                 let Some(ci) = name.and_then(|n| by_name.get(n.as_str()).copied()) else {

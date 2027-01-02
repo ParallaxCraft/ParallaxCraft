@@ -147,7 +147,8 @@ fn scene_of(sensors: [(CameraModelKind, FrameTerms); 2]) -> Scene {
             observations.push(Observation { image: i.image, pixel: [p.x, p.y] });
             known.push((i.image, *x, [p.x, p.y]));
         }
-        export_points.push(ExportPoint { track: 40 - k as u32, x: *x, observations });
+        let colour = [10 + k as u8, 100, 255 - k as u8];
+        export_points.push(ExportPoint { track: 40 - k as u32, x: *x, colour, observations });
     }
     let export = CameraExport {
         component: LocalId(2),
@@ -314,6 +315,19 @@ fn camera_json_projects_known_point_to_known_pixel() {
     want.sort_by_key(|w| w.0);
     let want: Vec<[f64; 2]> = want.iter().map(|w| [w.1[0] + 0.5, w.1[1] + 0.5]).collect();
     assert_eq!(obs, &want);
+    // Each point has the colour of its own track (the scene gives them in falling track order),
+    // and the check sees another one.
+    let mut by_track: Vec<&ExportPoint> = e.points.iter().collect();
+    by_track.sort_by_key(|p| p.track);
+    let written: Vec<Vec<u8>> = text(&files, "points3D.txt")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.split(' ').skip(4).take(3).map(|v| v.parse().unwrap()).collect())
+        .collect();
+    assert_eq!(written, by_track.iter().map(|p| p.colour.to_vec()).collect::<Vec<_>>());
+    let mut other = e.clone();
+    other.points[2].colour[1] += 1;
+    assert!(check_camera_set(&files, &other, &p).is_err(), "a wrong point colour fails the check");
     assert_eq!(colmap_images.len(), 4, "the photo that is not oriented has no COLMAP image");
 }
 

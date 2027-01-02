@@ -64,6 +64,8 @@ use parallaxcraft_store::LocalFolder;
 use parallaxcraft_types::ContentHash;
 
 pub use layout::{JobPart, Stream};
+#[cfg(feature = "native")]
+pub use replay::Log;
 pub use replay::{Entry, EpochState, Lease, Line, Replay};
 pub use revision::{HeadRecord, Revision};
 #[cfg(feature = "native")]
@@ -254,8 +256,8 @@ pub struct Project {
     read_only: Option<ReadOnlyReason>,
     /// A dry project ([`Project::open_dry`]): its writes, held in memory.
     overlay: Option<Mutex<Overlay>>,
-    /// The recovery set that the writer's open read, until [`Project::take_open_replay`] gives it.
-    open_replay: Mutex<Option<Replay>>,
+    /// The listing that the writer's open checked, until [`Project::take_open_log`] gives it.
+    open_log: Mutex<Option<Log>>,
 }
 
 #[cfg(feature = "native")]
@@ -579,15 +581,13 @@ impl Project {
         }
         let writer =
             Writer::new(folder.try_clone().map_err(ProjectError::storage("open the project folder"))?, node);
-        let replay = replay::replay_run_gone(&folder, run_reset)?;
+        let log = replay::log(&folder, run_reset, true)?;
         // The accepted prefix is durable before the new lease.
-        for stream_folder in
-            replay.entries.iter().map(|e| e.stream.folder()).collect::<std::collections::BTreeSet<_>>()
-        {
-            writer.sync_chain(&stream_folder)?;
+        for stream in log.streams() {
+            writer.sync_chain(&stream.folder())?;
         }
-        let epoch = replay.last_epoch() + 1;
-        let line = replay.end().map(|(epoch, seq)| Line { epoch, seq });
+        let epoch = log.last_epoch() + 1;
+        let line = log.end().map(|(epoch, seq)| Line { epoch, seq });
         match Self::write_lease(&writer, &Lease { epoch, node: node.to_string(), line, run_reset }) {
             Ok(()) => {}
             Err(ProjectError::NameUsed(_)) => return read_only(ReadOnlyReason::EpochTaken),
@@ -601,20 +601,22 @@ impl Project {
         let project =
             Self::assemble(&paths, head, folder, node, Some((lock, Sequencer::new(epoch, 1))), None)?;
         // The index by kind is derived: made again from the current revision at each open.
-        if let Ok((_, revision)) = project.current_revision(&replay) {
+        let heads = log.replay(project.writer.folder(), &[Stream::Heads])?;
+        if let Ok((_, revision)) = project.current_revision(&heads) {
             project.index_products(&revision);
         }
-        *project.open_replay.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(replay);
+        *project.open_log.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(log);
         Ok(project)
     }
 
-    /// The recovery set as the writer's open read it, once: for the first reader that rebuilds
-    /// its state from the records (the coordinator), so a large project is not read twice at
-    /// each open (pxc-44s2: 950 MB of records). Its records are those a replay gives right after
-    /// the open, which writes none; its confirmations and epochs are those of before the open's
-    /// lease. `None` after the first call, and for a read-only, dry or new project.
-    pub fn take_open_replay(&self) -> Option<Replay> {
-        self.open_replay.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    /// The listing of the recovery set as the writer's open checked it, once: for the first
+    /// reader that rebuilds its state from the records (the coordinator). The open checks the
+    /// bytes of every body and keeps none; the records are parsed once, by that reader. They are
+    /// those of right after the open, which writes none; the confirmations and epochs are those
+    /// of before the open's lease. `None` after the first call, and for a read-only, dry or new
+    /// project.
+    pub fn take_open_log(&self) -> Option<Log> {
+        self.open_log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
 
     fn assemble(
@@ -642,7 +644,7 @@ impl Project {
                 .map(|(lock, sequencer)| Authority { _lock: lock, sequencer: Mutex::new(sequencer) }),
             read_only,
             overlay: None,
-            open_replay: Mutex::new(None),
+            open_log: Mutex::new(None),
         })
     }
 
@@ -996,10 +998,41 @@ impl Project {
     /// reads the heads, not the whole log). A dry project adds its own records of `streams`
     /// (pxc-44s2: it read the whole log for each, four times in the estimate before a run).
     pub fn replay_of(&self, streams: &[Stream]) -> Result<Replay, ProjectError> {
-        let wanted = |s: &Stream| streams.contains(s);
-        let mut replay = replay::replay_streams(self.writer.folder(), &wanted)?;
-        self.add_dry_records(&mut replay, &wanted);
+        let mut replay = replay::replay_streams(self.writer.folder(), streams)?;
+        self.add_dry_records(&mut replay, &|s| streams.contains(s));
         Ok(replay)
+    }
+
+    /// The listing of the recovery set ([`Log`]): its order is checked from the names, and no
+    /// record body is read.
+    pub fn log(&self) -> Result<Log, ProjectError> {
+        let folder = self.writer.folder();
+        replay::log(folder, !folder.is_dir(RUN), false)
+    }
+
+    /// The records of `streams` that `log` lists, in the project-wide order, each typed from the
+    /// text of its file and given to `visit`; a few files are in memory at a time, never the
+    /// whole stream. A dry project gives its own records of `streams` after them.
+    pub fn read_log<T, E>(
+        &self,
+        log: &Log,
+        streams: &[Stream],
+        visit: &mut dyn FnMut(Stream, T) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        T: serde::de::DeserializeOwned + Send,
+        E: From<ProjectError>,
+    {
+        log.read(self.writer.folder(), streams, visit)?;
+        let own: Vec<(Stream, toml::Table)> = self.overlay().map_or_else(Vec::new, |o| {
+            o.records.iter().filter(|(s, _)| streams.contains(s)).cloned().collect()
+        });
+        for (stream, item) in own {
+            let record =
+                toml::Value::Table(item).try_into().map_err(|e| ProjectError::Record(e.to_string()))?;
+            visit(stream, record)?;
+        }
+        Ok(())
     }
 
     /// The records of a dry project ([`Project::open_dry`]) of the streams `wanted` takes, after

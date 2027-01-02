@@ -42,20 +42,19 @@
 //!    2.0). A round counts [`FIRST_REACH`] times the edges its need would take at one collapse
 //!    each, never fewer than the round before (refused cheap edges stay), and when the round
 //!    before fell short of half its need, as many times more as its need was of what it removed
-//!    (2 to [`SHORT_GROWTH`]). With no
-//!    more faces needed than tiles with a share, the round runs the tiles in turn.
-//!    When [`SEQUENTIAL_NEED`] faces or fewer are left over, or when a round that counted every
-//!    edge collapsed none, the next rounds run the tiles one after another in their fixed order,
-//!    on the surface the tiles before them left, each with its share and what the tiles before it
-//!    could not remove, so the round ends at the budget. A tile removes at most one face more than
-//!    its goal (a collapse removes two).
-//! 3. **"None left."** Only when the tiles of three rounds in a row, in turn and with every edge
-//!    counted, apply no collapse,
-//!    the ordered scans run on the whole current surface, with the quadrics carried from the
-//!    tiles: they make the collapses that no tile could (an edge on the rims of all three cuts),
-//!    or prove by a scan that applies none that no permitted collapse is left (plans/fv/dense.md
-//!    §5.12: then the step ends `budget_not_reached`). This is the only state of the whole
-//!    surface, and only on that path.
+//!    (2 to [`SHORT_GROWTH`]). What the tiles leave of the need is shared out again inside the
+//!    round, on the same cut, among the tiles that still have cheap edges, until the need is met
+//!    or none has ([`quota_pass`]): a cut and the costs of every edge are passes over the whole
+//!    surface, and a round of them for the last few faces cost as much as the round that removed
+//!    nearly all (pxc-24vl). So a further round comes only when the cheap edges of a cut run out:
+//!    they are refused, or lie on its rims. A round removes at most one face more than its need
+//!    (a collapse removes two).
+//! 3. **"None left."** Only when three rounds in a row, each with every edge counted and every
+//!    tile run, apply no collapse, the ordered scans run on the whole current surface, with the
+//!    quadrics carried from the tiles: they make the collapses that no tile could (an edge on the
+//!    rims of all three cuts), or prove by a scan that applies none that no permitted collapse is
+//!    left (plans/fv/dense.md §5.12: then the step ends `budget_not_reached`). This is the only
+//!    state of the whole surface, and only on that path.
 //!
 //! The memory of the method is the vertices and faces of the source with their quadrics, about
 //! 80 bytes a face, and the tiles in flight: no longer the state, queue and index of a last pass
@@ -63,8 +62,8 @@
 //!
 //! The result is the same for any number of threads: the tiles come from a total order of the
 //! faces, each is one ordered pass, the shares come from a total order of the edges (the cost,
-//! then the vertex indices), the tiles in turn run in a fixed order, and the last pass is one
-//! ordered pass.
+//! then the vertex indices), the changes of the tiles of a quota round are taken in a fixed
+//! order, and the last pass is one ordered pass.
 
 use rayon::prelude::*;
 
@@ -98,10 +97,6 @@ const AIM: f64 = 0.85;
 /// The least yield a pass counts with (ours): a pass that removed little does not make the next
 /// one count many times the edges it needs.
 const MIN_YIELD: f64 = 0.2;
-/// A quota round runs its tiles in sequence when this many faces or fewer are over the budget
-/// (ours): a round of a cut and the costs of every edge for a handful of collapses costs more
-/// than the tiles in turn, which end at the need.
-const SEQUENTIAL_NEED: u64 = 64;
 /// A quota round counts at least this many times the cheapest edges that its need would take at
 /// one collapse each (ours): a collapse raises the costs of its neighbours, so a tile meets its
 /// share only with more edges under its limit than the collapses it makes (about 0.3 collapses
@@ -116,8 +111,11 @@ const SHORT_GROWTH: u64 = 16;
 /// costs a pass over the whole surface, so the last rounds, of a few faces each, would otherwise
 /// take several rounds to find edges that collapse.
 const MIN_COUNTED: u64 = 4096;
-/// The tile passes end when the faces over the tiles' count are at most this share of it (ours).
-const DONE_SHARE: f64 = 0.02;
+/// The tile passes end when the faces over the tiles' count are at most this share of it (ours,
+/// pxc-24vl): a quota round removes them with the reserve in one pass over the surface. Against a
+/// share of 0.02, with the same distances from the source to the result: one tile pass fewer on
+/// `gopro-415` to 1/1.24 (CPU 129 to 104 s), three fewer to a tenth.
+const DONE_SHARE: f64 = 0.1;
 /// ... or when a pass removed less than this share of them (ours).
 const STALL_SHARE: f64 = 0.05;
 /// A tile keeps at least this share of its part of the budget, in proportion to its faces: a
@@ -218,13 +216,11 @@ pub(crate) fn decimate_tiled_with(
             }
             let aim = if pass == 0 { 1.0 } else { AIM };
             let edges = ((over as f64 * aim / (2.0 * yield_)) as u64).max(1);
-            let goal = Goal::Cost {
-                limit: cost_limit(&s, edges),
-                floor: FLOOR_SHARE * budget as f64 / faces as f64,
-                rim_times: RIM_TIMES,
-            };
+            let limit = tracing::info_span!("decimate.limit").in_scope(|| cost_limit(&s, edges));
+            let goal =
+                Goal::Cost { limit, floor: FLOOR_SHARE * budget as f64 / faces as f64, rim_times: RIM_TIMES };
             let split = PASS_SPLITS[pass % PASS_SPLITS.len()];
-            let done = tracing::info_span!("decimate.tiles", pass).in_scope(|| {
+            let done = tracing::info_span!("decimate.tiles", pass, over).in_scope(|| {
                 tile_pass(&mut s, split, tile_faces, margin, None, None, goal, volume, cancelled)
             })?;
             passes += 1;
@@ -237,20 +233,16 @@ pub(crate) fn decimate_tiled_with(
         }
     }
     // The quota rounds to the budget (the module document, 2).
-    let mut sequential = false;
     // The cheapest edges a round counts: never fewer than the round before (the refused cheap
     // edges stay).
     let mut counted = MIN_COUNTED;
     let mut idle = 0;
     while faces > budget && idle < PASS_SPLITS.len() {
         let need = faces - budget;
-        sequential |= need <= SEQUENTIAL_NEED;
         let split = PASS_SPLITS[passes % PASS_SPLITS.len()];
         counted = counted.max(need.div_ceil(2).saturating_mul(FIRST_REACH));
-        let (done, unlimited) = tracing::info_span!("decimate.quota", pass = passes, sequential, counted)
-            .in_scope(|| {
-                quota_pass(&mut s, split, tile_faces, margin, need, counted, sequential, volume, cancelled)
-            })?;
+        let (done, unlimited) = tracing::info_span!("decimate.quota", pass = passes, need, counted)
+            .in_scope(|| quota_pass(&mut s, split, tile_faces, margin, need, counted, volume, cancelled))?;
         passes += 1;
         faces -= done.removed;
         report.collapses += done.collapses;
@@ -262,9 +254,8 @@ pub(crate) fn decimate_tiled_with(
         if done.removed > 0 {
             idle = 0;
         } else if unlimited {
-            // Every edge counted and none collapsed: the tiles in turn, with what each could not.
-            idle += usize::from(sequential);
-            sequential = true;
+            // Every edge counted, and no tile of this cut can collapse any.
+            idle += 1;
         }
     }
     if faces <= budget {

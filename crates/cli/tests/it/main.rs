@@ -3,7 +3,7 @@
 //! that have landed run for real); and the `#[ignore]`d phone-28 runs of the C beads (tier 1).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod c02;
@@ -225,6 +225,46 @@ fn stub_run_from_the_example_file() {
     assert_eq!((code, r["status"].as_str()), (0, Some("ok")), "{r:#}");
     for name in names(&cameras) {
         assert_eq!(fs::read(cameras.join(&name)).unwrap(), fs::read(again.join(&name)).unwrap(), "{name}");
+    }
+    // The COLMAP points have the colours of the tie point export (pxc-o83tz), in both modes: a
+    // tie point has one colour in the whole app. The undistorted model holds a part of the points.
+    let ties = tmp.path().join("exports/ties");
+    let (code, r) = cli(&[
+        "points",
+        "export",
+        project,
+        ties.to_str().unwrap(),
+        "--source",
+        "tie_points",
+        "--format",
+        "text",
+    ]);
+    assert_eq!(code, 0, "{r:#}");
+    let views = tmp.path().join("exports/views");
+    let (code, r) =
+        cli(&["cameras", "export", project, views.to_str().unwrap(), "--mode", "undistorted_images"]);
+    assert_eq!(code, 0, "{r:#}");
+    // Position and colour of each line, from column `at` on.
+    let coloured = |file: PathBuf, at: usize| -> Vec<([f64; 3], [f64; 3])> {
+        let text = fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        text.lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+            .map(|l| {
+                let v: Vec<f64> = l.split_whitespace().map(|w| w.parse().unwrap()).collect();
+                (std::array::from_fn(|k| v[at + k]), std::array::from_fn(|k| v[at + 3 + k]))
+            })
+            .collect()
+    };
+    let want = coloured(ties.join("points.txt"), 0);
+    assert!(want.iter().any(|p| p.1 != want[0].1), "the photos have colours");
+    for (dir, all) in [(&cameras, true), (&views, false)] {
+        let got = coloured(dir.join("points3D.txt"), 1);
+        assert!(!got.is_empty() && (!all || got.len() == want.len()), "{}", dir.display());
+        for (x, colour) in &got {
+            let near = |p: &&([f64; 3], [f64; 3])| p.0.iter().zip(x).all(|(a, b)| (a - b).abs() < 1e-6);
+            let point = want.iter().find(near).unwrap_or_else(|| panic!("no tie point at {x:?}"));
+            assert_eq!(*colour, point.1, "{}: {x:?}", dir.display());
+        }
     }
     // A missing choice is refused before the run.
     let (_, r) = cli(&[

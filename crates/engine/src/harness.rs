@@ -189,11 +189,7 @@ impl StageHarness {
     /// Runs a job until it ends or pauses, and gives its state.
     pub fn finish(&mut self, job: JobId) -> Result<JobState, EngineError> {
         self.engine.run_job(job, &AtomicBool::new(false))?;
-        self.engine
-            .coordinator()
-            .job(job)
-            .cloned()
-            .ok_or_else(|| EngineError::Refused("the job is gone".into()))
+        Ok(self.engine.coordinator().job(job)?.clone())
     }
 
     /// Stops this engine and opens the project again, as a new process does (a new epoch).
@@ -435,5 +431,5 @@ pub fn run_pinned(
     };
     let job = engine.start_job(&request, FailurePolicy::Stop)?;
     engine.run_job(job, &AtomicBool::new(false))?;
-    engine.coordinator().job(job).cloned().ok_or_else(|| EngineError::Refused("the job is gone".into()))
+    Ok(engine.coordinator().job(job)?.clone())
 }

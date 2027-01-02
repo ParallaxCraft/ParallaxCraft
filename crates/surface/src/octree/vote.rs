@@ -267,7 +267,30 @@ impl DepthImage {
     }
 }
 
-/// The cube key of every in-volume sample of one map: `(key, image)` pairs.
+/// The cubes of one map's samples. Neighbouring samples mostly lie in the same cube (its edge is
+/// one to two sample radii, twice that on a plane), so each cube is held once, not once a sample
+/// (pxc-q3eb: 0.45 cubes a sample on gopro-415).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MapCubes {
+    /// The physical image of the map ([`DepthImage::image`]).
+    pub image: u32,
+    /// The distinct cube keys, sorted.
+    pub keys: Vec<u64>,
+    /// The samples that made them.
+    pub samples: u64,
+    /// The deepest level of the cubes (0: none).
+    pub deepest: u32,
+}
+
+impl MapCubes {
+    /// The `(key, image)` pairs.
+    pub fn pairs(self) -> impl Iterator<Item = (u64, u32)> {
+        let image = self.image;
+        self.keys.into_iter().map(move |k| (k, image))
+    }
+}
+
+/// The distinct cubes of the in-volume samples of one map: `(key, image)` pairs.
 pub fn cubes(
     map: &DepthImage,
     image: u32,
@@ -276,12 +299,11 @@ pub fn cubes(
     root: f64,
     extent: [u32; 3],
     params: &OctreeParams,
-) -> Vec<(u64, u32)> {
-    cubes_where(map, image, lattice, depth, root, extent, params, &|_| true).0
+) -> impl Iterator<Item = (u64, u32)> + use<> {
+    cubes_where(map, image, lattice, depth, root, extent, params, &|_| true).pairs()
 }
 
-/// [`cubes`] of the samples whose finest cell (coordinates at `depth`) passes `keep`, and the
-/// deepest level of those cubes (0: none).
+/// [`cubes`] of the samples whose finest cell (coordinates at `depth`) passes `keep`.
 #[allow(clippy::too_many_arguments)]
 pub fn cubes_where(
     map: &DepthImage,
@@ -292,9 +314,8 @@ pub fn cubes_where(
     extent: [u32; 3],
     params: &OctreeParams,
     keep: &(dyn Fn([u32; 3]) -> bool + Sync),
-) -> (Vec<(u64, u32)>, u32) {
-    let mut out = Vec::new();
-    let mut deepest = 0;
+) -> MapCubes {
+    let (mut keys, mut samples, mut deepest) = (Vec::new(), 0u64, 0);
     let scale = f64::from(1u32 << depth);
     for i in (0..map.depth.len()).filter(|i| map.depth[*i] > 0.0 && map.owns_pixel(*i)) {
         let g = lattice.to_lattice(&map.point(i));
@@ -308,9 +329,17 @@ pub fn cubes_where(
         let l = cube_level(map.cube_edge(i, params), root, depth);
         deepest = deepest.max(l);
         let s = depth - l;
-        out.push((key(l, fine.map(|v| v >> s)), image));
+        samples += 1;
+        // The next pixel is mostly in the same cube: fewer keys to sort.
+        let k = key(l, fine.map(|v| v >> s));
+        if keys.last() != Some(&k) {
+            keys.push(k);
+        }
     }
-    (out, deepest)
+    keys.sort_unstable();
+    keys.dedup();
+    keys.shrink_to_fit();
+    MapCubes { image, keys, samples, deepest }
 }
 
 /// The level of a cube whose edge is at most `edge` (model units) under a root of `root`.

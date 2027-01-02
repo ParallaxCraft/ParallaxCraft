@@ -61,12 +61,8 @@ fn in_domain(k: u64, depth: u32, extent: [u32; 3]) -> bool {
     (0..3).all(|a| c[a] < extent[a])
 }
 
-/// The leaves of the balanced octree over the sample cubes (sorted keys), and whether each lies
-/// in a sample cube (the cube itself or one of its ancestors). Every node with children has all
-/// eight; a node is split when any cube lies below it, and when a neighbour (by face, edge or
-/// corner) of one of its children has children (the 2:1 balance), and when it is one of `split`
-/// (sorted keys: a block of method D keeps no leaf coarser than itself). Only leaves in the domain
-/// are kept.
+/// The leaves of the balanced octree over the sample cubes ([`leaf_keys`]), sorted, and whether each
+/// lies in a sample cube (the cube itself or one of its ancestors).
 pub fn leaves(
     cubes: &[u64],
     depth: u32,
@@ -74,6 +70,28 @@ pub fn leaves(
     split: &[u64],
     cancel: &dyn Fn() -> bool,
 ) -> Result<(Vec<u64>, Vec<bool>), Cancelled> {
+    let mut out = leaf_keys(cubes, depth, extent, split, cancel)?;
+    out.par_sort_unstable();
+    let made = Index::new(cubes);
+    let supported = out
+        .par_iter()
+        .map(|k| (0..=level_of(*k)).rev().any(|l| made.get(cubes, ancestor(*k, l)).is_some()))
+        .collect();
+    Ok((out, supported))
+}
+
+/// The leaves of the balanced octree over the sample cubes (sorted keys), in no order. Every node
+/// with children has all eight; a node is split when any cube lies below it, and when a neighbour
+/// (by face, edge or corner) of one of its children has children (the 2:1 balance), and when it is
+/// one of `split` (sorted keys: a block of method D keeps no leaf coarser than itself). Only leaves
+/// in the domain are kept.
+pub fn leaf_keys(
+    cubes: &[u64],
+    depth: u32,
+    extent: [u32; 3],
+    split: &[u64],
+    cancel: &dyn Fn() -> bool,
+) -> Result<Vec<u64>, Cancelled> {
     // The nodes with children of one level at a time, from the finest up: the parents of its cubes,
     // and for the balance the parents of the nodes with children one level down and of their 26
     // neighbours. Those neighbours have two parents on an axis: the node's own, and the one on
@@ -119,13 +137,7 @@ pub fn leaves(
     if below.is_empty() && cubes.contains(&root) {
         out.push(root);
     }
-    out.par_sort_unstable();
-    let made = Index::new(cubes);
-    let supported = out
-        .par_iter()
-        .map(|k| (0..=level_of(*k)).rev().any(|l| made.get(cubes, ancestor(*k, l)).is_some()))
-        .collect();
-    Ok((out, supported))
+    Ok(out)
 }
 
 /// No cell in an [`Index`] slot.

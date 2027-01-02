@@ -42,7 +42,9 @@ fn query_cost_bench() {
     let shared = std::sync::Arc::new(Project::open(&project, OpenMode::ReadOnly, "local").unwrap());
     line(
         "coordinator.load",
-        median_ms(rounds, || drop(parallaxcraft_coord::Coordinator::load(shared.clone()).unwrap())),
+        median_ms(rounds, || {
+            drop(parallaxcraft_coord::Coordinator::load(shared.clone(), |_| Vec::new()).unwrap());
+        }),
     );
 
     let products = client.query(Query::ProductsList { project: project.clone() });

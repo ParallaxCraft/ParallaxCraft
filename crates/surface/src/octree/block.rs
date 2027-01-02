@@ -38,7 +38,7 @@ use rayon::prelude::*;
 
 use super::mesh::{self, Dual};
 use super::tree::{self, Grid, ancestor, coords_of, corner, key, level_of};
-use super::vote::{self, DepthImage};
+use super::vote::{self, DepthImage, MapCubes};
 use super::{OctreeParams, kept_cubes, level_counts, root_side};
 use crate::{Cancelled, SurfaceError};
 
@@ -220,28 +220,22 @@ impl CubeFrame {
         (self.owned.0.map(|v| v as f64), self.owned.1.map(|v| v as f64))
     }
 
-    /// The `(key, image)` pairs of the samples of one map that lie in the block, and the deepest
-    /// level they ask for (0: none). `image` is the map's number among the maps; the pairs carry
-    /// its physical image's ([`DepthImage::image`]).
-    pub fn map_cubes(&self, map: &DepthImage, image: u32, params: &OctreeParams) -> (Vec<(u64, u32)>, u32) {
+    /// The cubes of the samples of one map that lie in the block. `image` is the map's number among
+    /// the maps; the cubes carry its physical image's ([`DepthImage::image`]).
+    pub fn map_cubes(&self, map: &DepthImage, image: u32, params: &OctreeParams) -> MapCubes {
         let (lo, hi) = self.owned;
         let inside = |c: [u32; 3]| (0..3).all(|a| u64::from(c[a]) >= lo[a] && u64::from(c[a]) < hi[a]);
         let image = map.image(image);
         vote::cubes_where(map, image, &self.lattice, self.depth, self.root, self.extent, params, &inside)
     }
 
-    /// The block's cubes from the pairs and deepest levels of its maps ([`CubeFrame::map_cubes`]).
-    pub fn finish(&self, made: Vec<(Vec<(u64, u32)>, u32)>, params: &OctreeParams) -> BlockCubes {
+    /// The block's cubes from those of its maps ([`CubeFrame::map_cubes`]).
+    pub fn finish(&self, made: Vec<MapCubes>, params: &OctreeParams) -> BlockCubes {
         let (node, level) = (self.node, level_of(self.node));
-        let deepest = made.iter().map(|m| m.1).max().unwrap_or(0);
-        let samples = made.iter().map(|m| m.0.len() as u64).sum();
-        let mut pairs: Vec<(u64, u32)> = made.into_iter().flat_map(|m| m.0).collect();
-        pairs.par_sort_unstable();
-        pairs.dedup();
-        let split = pairs.partition_point(|(k, _)| level_of(*k) < level);
-        let shared = pairs[..split].to_vec();
-        let (kept, cubes) = kept_cubes(&pairs[split..], params.min_cameras);
-        drop(pairs);
+        let deepest = made.iter().map(|m| m.deepest).max().unwrap_or(0);
+        let samples = made.iter().map(|m| m.samples).sum();
+        let (shared, kept, cubes) = counted(&made, level, params.min_cameras, PART_KEYS);
+        drop(made);
         let mut cells = vec![0u64; 1 << (3 * SUB_LEVELS)];
         for k in &kept {
             cells[sub_cell_of(node, *k)] += 1;
@@ -279,7 +273,8 @@ impl CubeFrame {
         let split = Region::with_padding(node, depth, 0).split;
         let lifted = super::lifted(kept.to_vec(), depth);
         let mut out = vec![0u64; 1 << (3 * SUB_LEVELS)];
-        let Ok((leaves, _)) = tree::leaves(&lifted, depth, extent, &split, &|| false) else {
+        // Only counted: no sort, and not which of them a cube holds (pxc-q3eb).
+        let Ok(leaves) = tree::leaf_keys(&lifted, depth, extent, &split, &|| false) else {
             return out;
         };
         for k in leaves {
@@ -289,6 +284,61 @@ impl CubeFrame {
         }
         out
     }
+}
+
+/// The cubes of the maps that one part of [`counted`] gathers, about: 4 MiB of pairs a thread.
+const PART_KEYS: usize = 1 << 18;
+
+/// The cubes of a block of `level` from those of its maps: the `(key, image)` pairs of the coarser
+/// ones, sorted; the keys at its level or finer that at least `min_cameras` images made, sorted;
+/// and the count of the distinct ones of these. Counted in parts of the key range of about `part`
+/// cubes, so beside the maps' keys only the parts in work hold pairs (pxc-q3eb: the pairs of all
+/// the maps at once were most of a cubes task's memory).
+fn counted(made: &[MapCubes], level: u32, min_cameras: u32, part: usize) -> (Vec<(u64, u32)>, Vec<u64>, u64) {
+    let total: usize = made.iter().map(|m| m.keys.len()).sum();
+    let parts = total.div_ceil(part.max(1)).max(1);
+    // The first key of each part: even steps through every n-th key of the maps, sorted.
+    let step = (part / 1024).max(1);
+    let mut picked: Vec<u64> = made.iter().flat_map(|m| m.keys.iter().step_by(step).copied()).collect();
+    picked.par_sort_unstable();
+    let mut firsts: Vec<u64> =
+        (1..parts).filter_map(|p| picked.get(p * picked.len() / parts).copied()).collect();
+    firsts.dedup();
+    drop(picked);
+    let counts: Vec<_> = (0..=firsts.len())
+        .into_par_iter()
+        .map(|p| {
+            // All the pairs of a key are in one part.
+            let of_map: Vec<&[u64]> = made
+                .iter()
+                .map(|m| {
+                    let from = p.checked_sub(1).map_or(0, |q| m.keys.partition_point(|k| *k < firsts[q]));
+                    let to = firsts.get(p).map_or(m.keys.len(), |f| m.keys.partition_point(|k| k < f));
+                    &m.keys[from..to]
+                })
+                .collect();
+            let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(of_map.iter().map(|k| k.len()).sum());
+            for (m, keys) in made.iter().zip(of_map) {
+                pairs.extend(keys.iter().map(|k| (*k, m.image)));
+            }
+            pairs.sort_unstable();
+            // The maps of one physical image can make the same cube.
+            pairs.dedup();
+            let split = pairs.partition_point(|(k, _)| level_of(*k) < level);
+            let (kept, cubes) = kept_cubes(&pairs[split..], min_cameras);
+            pairs.truncate(split);
+            pairs.shrink_to_fit();
+            (pairs, kept, cubes)
+        })
+        .collect();
+    let (mut shared, mut cubes) = (Vec::new(), 0);
+    let mut kept = Vec::with_capacity(counts.iter().map(|c| c.1.len()).sum());
+    for (s, k, n) in counts {
+        shared.extend(s);
+        kept.extend(k);
+        cubes += n;
+    }
+    (shared, kept, cubes)
 }
 
 /// The cubes of the samples that lie in block `node`, from the maps that see it (`maps`: the
@@ -511,4 +561,43 @@ pub fn sub_cells(node: u64) -> impl Iterator<Item = u64> {
     (0..side * side * side).map(move |i| {
         key(level, [origin[0] + i % side, origin[1] + (i / side) % side, origin[2] + i / (side * side)])
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Counting the cubes part by part gives what one sort of all the pairs gives: no cube is cut
+    /// between two parts, and the maps of one physical image count once.
+    #[test]
+    fn cubes_counted_in_parts_are_those_of_one_sort() {
+        let mut state = 7u64;
+        let mut next = |n: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        // 12 maps of 9 images; levels 2 to 5 in a few places, so that most cubes have many maps.
+        let made: Vec<MapCubes> = (0..12u32)
+            .map(|i| {
+                let mut keys: Vec<u64> = (0..400)
+                    .map(|_| {
+                        let l = 2 + next(4) as u32;
+                        key(l, [0; 3].map(|_: u32| next(4) as u32))
+                    })
+                    .collect();
+                keys.sort_unstable();
+                keys.dedup();
+                MapCubes { image: i % 9, samples: 400, deepest: 5, keys }
+            })
+            .collect();
+        let mut pairs: Vec<(u64, u32)> = made.iter().cloned().flat_map(MapCubes::pairs).collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        let split = pairs.partition_point(|(k, _)| level_of(*k) < 3);
+        let (kept, cubes) = kept_cubes(&pairs[split..], 8);
+        assert!(split > 0 && !kept.is_empty() && (kept.len() as u64) < cubes, "the case has every kind");
+        for part in [1, 7, 100, 1 << 20] {
+            assert_eq!(counted(&made, 3, 8, part), (pairs[..split].to_vec(), kept.clone(), cubes), "{part}");
+        }
+    }
 }

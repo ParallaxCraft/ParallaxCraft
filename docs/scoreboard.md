@@ -438,6 +438,37 @@ of the 4.3 lies outside the new box. A scene whose ground runs to the horizon lo
 with `most`: 13 points of the valid share of `synthetic-ring24` (the C5 section above). The result
 says how many tie points lie outside the box.
 
+**A wider rim since pxc-clf2k.** The box now widens the range of its points by 40 % on each side
+along X and Y, no longer 25 %: the old one ended inside a side wall of `gopro-415`, so the wall had
+no depth at its foot and hung loose from the surface. The v0.2.5 run's cameras, C4, C5 and C8 again
+(2027-01-01; units of the reference):
+
+| `gopro-415` | 25 % | 40 % | Reference |
+| --- | --- | --- | --- |
+| missing points of the wall with a depth in one map or more | 0 % | 48.0 % | 40.9 % |
+| depth maps: coverage against the reference | 66.9 % | 70.4 % | 70.9 % |
+| depth maps: far share, median error (cells) | 21.5 %, 0.97 | 21.5 %, 0.97 | 26.0 %, 1.22 |
+| the wall's area that belongs to the largest part | 19 % | 98 % | |
+| inside the reference's region: area | 1,102 | 1,203 | 1,236 |
+| inside it: open border | 384 | 346 | 260 |
+| inside it: largest part by area | 0.951 | 0.944 | 0.950 |
+| whole mesh: area | 1,265 | 1,755 | 1,236 |
+| whole mesh: open border | 679 | 992 | 260 |
+| whole mesh: largest part by area | 0.898 | 0.808 | 0.950 |
+| whole mesh: area within 2 cells of the reference's surface | 46.6 % | 35.0 % | |
+| the reference's area within 2 cells of ours | 47.1 % | 48.9 % | |
+
+The whole mesh gets worse by its shape and its accuracy, because the box now also holds surroundings
+that the reference's region leaves out: 552 units² of surface there (163 before), rough and in loose parts.
+It follows what the photos saw: of the well-seen tie points that only the new box holds, 75 % have
+surface within 0.12 units (2 % before), 10 cells off it at the median against 2.3 inside the region.
+
+The other sets, 25 to 40 %: `blendedmvs-dev` (truth) surface F 0.9764 to 0.9792, false depth 1.12 %
+both; tie points on the surface 97.4 to 97.9 % on `phone-28` and 96.9 to 98.1 % on
+`phone-42-checker`, with a finer orthomosaic pixel on both. The five held-out sets, run once on the
+final rule, show no clear loss: village (truth) surface F 0.781 to 0.782, carving 0.109 to 0.111. The
+observed share of an orthomosaic falls where the frame round the scene gets larger.
+
 The board of `phone-42-checker` does not move (C4 to C8 again with `all` on the project of the
 second set's run of 2026-12-09, 20:20 UTC, before the changes after pxc-dl14): depth error median 0.359 mm both ways, valid share on the board 45.1 % (`all`) and 45.0 %
 (`most`), cloud RMS from the board 0.310 and 0.308 mm, surface RMS 0.412 and 0.420 mm, globe surface

@@ -28,9 +28,10 @@
 //! The image list (C1: the photo paths, labels, Exif orientations, pinned content hashes), the
 //! orientation (C3), and the model frame (C4), which must belong to this orientation and
 //! component. The observations of the tie points come from the matches (C2) that the
-//! orientation names as its input. The task's parameters hold everything that changes the
-//! bytes: the destination (the camera JSON paths are relative to it), the image root, the mode,
-//! the shift, and the component.
+//! orientation names as its input, their colours from the feature sets of its cameras
+//! ([`super::tie_colours`], the same colours as in the point export and the 3D view). The task's
+//! parameters hold everything that changes the bytes: the destination (the camera JSON
+//! paths are relative to it), the image root, the mode, the shift, and the component.
 //!
 //! # Photo hash check
 //!
@@ -91,6 +92,7 @@ use super::export_set::{
     declared_memory, export_failure, export_task, model_frame_transform, product_header, put_outcome, usable,
     wrong_input,
 };
+use super::tie_colours::tie_point_colours;
 use crate::info::{
     C12 as INFO, CAMERA_FORMAT, CAMERA_NAMES, FORMAT_COLMAP, FORMAT_XML, MODE_ORIGINAL, MODE_UNDISTORTED,
     NAMES_FILE, NAMES_LABEL, StageInfo,
@@ -100,8 +102,9 @@ use crate::task::{KindInfo, TaskEnv, TaskFailure, TaskInput, TaskKind};
 
 /// The version of the kinds of this stage: the method and checks of `parallaxcraft-formats`
 /// (`camera`, with its format profile) and of this adapter (4: the outputs of the undistorted
-/// mode declare the artifacts they name, pxc-tqf8).
-pub const KERNEL_VERSION: u32 = 4;
+/// mode declare the artifacts they name, pxc-tqf8; 5: the tie points have their photo colours,
+/// pxc-o83tz).
+pub const KERNEL_VERSION: u32 = 5;
 
 /// The largest photo that the hash check reads.
 const MAX_PHOTO_BYTES: u64 = 1 << 31;
@@ -246,43 +249,53 @@ fn photo_file(root: &str, path: &str) -> String {
     format!("{}/{}", root.trim_end_matches(['/', '\\']), path)
 }
 
-/// The writer input from the bound products (a pure function of its inputs).
-#[allow(clippy::too_many_arguments)]
-pub fn build_export(
-    inventory: &Inventory,
+/// The component that the export writes, or the reason of the refusal.
+fn chosen_component<'a>(
     orientation: &ContentHash,
-    content: &ProductContent,
-    components: &[Component],
-    review: &Review,
+    components: &'a [Component],
     state: &ModelFrameState,
-    tracks: &Tracks,
     request: &Request,
-) -> Result<PlanOutcome, TaskFailure> {
-    let refuse = |reason: String| Ok(PlanOutcome::Refused { reason });
+) -> Result<&'a Component, String> {
     let component = match (request.component, components) {
-        (Some(id), _) => match components.iter().find(|c| c.id.0 == id) {
-            Some(c) => c,
-            None => return refuse(format!("unknown_component: the orientation has no component {id}")),
-        },
-        (None, []) => return refuse("no_valid_solution: the orientation has no component".into()),
+        (Some(id), _) => components
+            .iter()
+            .find(|c| c.id.0 == id)
+            .ok_or_else(|| format!("unknown_component: the orientation has no component {id}"))?,
+        (None, []) => return Err("no_valid_solution: the orientation has no component".into()),
         // None named: the component of the model frame (the largest by default, or the one the
         // user set it for); the others are reported by the model frame, not a stop.
-        (None, several) => match several.iter().find(|c| c.id.0 == state.component) {
-            Some(c) => c,
-            None => {
-                return refuse(format!(
-                    "the model frame belongs to component {}, which this orientation does not have: set the model frame of this orientation first",
-                    state.component
-                ));
-            }
-        },
+        (None, several) => several.iter().find(|c| c.id.0 == state.component).ok_or_else(|| {
+            format!(
+                "the model frame belongs to component {}, which this orientation does not have: set the model frame of this orientation first",
+                state.component
+            )
+        })?,
     };
     if state.orientation != *orientation || state.component != component.id.0 {
-        return refuse(format!(
+        return Err(format!(
             "the model frame belongs to component {} of orientation {}, not to component {} of {orientation}: set the model frame of this orientation first",
             state.component, state.orientation, component.id.0
         ));
     }
+    Ok(component)
+}
+
+/// The writer input from the bound products (a pure function of its inputs). `component`: the one
+/// of `components` to write; `colours`: of its tie points, in their order, when the request
+/// writes them.
+#[allow(clippy::too_many_arguments)]
+fn build_export(
+    inventory: &Inventory,
+    content: &ProductContent,
+    components: &[Component],
+    component: &Component,
+    review: &Review,
+    state: &ModelFrameState,
+    tracks: &Tracks,
+    colours: &[[u8; 3]],
+    request: &Request,
+) -> Result<PlanOutcome, TaskFailure> {
+    let refuse = |reason: String| Ok(PlanOutcome::Refused { reason });
     // Q of the file: the rotation that maps the internal frame of the component to the model
     // frame (the Q trap of `model_frame_transform`). The shift comes last: `d = t − shift`, with
     // the frame translation `t = 0` in the model frame.
@@ -373,10 +386,20 @@ pub fn build_export(
             k.image
         )));
     }
-    let mut points = Vec::with_capacity(component.points.len());
-    for p in component.points.iter().filter(|_| request.tie_points) {
-        let obs = point_observations(p, tracks.get(&p.track).map_or(&[][..], |o| &o[..]))?;
-        points.push(ExportPoint { track: p.track, x: p.x, observations: obs });
+    let mut points = Vec::new();
+    if request.tie_points {
+        if colours.len() != component.points.len() {
+            return Err(wrong_input(format!(
+                "{} colours for {} tie points",
+                colours.len(),
+                component.points.len()
+            )));
+        }
+        points.reserve_exact(component.points.len());
+        for (p, &colour) in component.points.iter().zip(colours) {
+            let obs = point_observations(p, tracks.get(&p.track).map_or(&[][..], |o| &o[..]))?;
+            points.push(ExportPoint { track: p.track, x: p.x, colour, observations: obs });
+        }
     }
     let export = CameraExport {
         component: component.id,
@@ -516,9 +539,28 @@ fn writer_input(
         .ok_or_else(|| wrong_input(format!("the orientation {orientation} names no matches")))?;
     env.check_cancel()?;
     let _build = tracing::info_span!("plan").entered();
-    let tracks = if request.tie_points { read_tracks(store, &matches)? } else { Tracks::new() };
-    let outcome =
-        build_export(&inventory, orientation, &content, &components, &review, &state, &tracks, &request)?;
+    let component = match chosen_component(orientation, &components, &state, &request) {
+        Ok(c) => c,
+        Err(reason) => return Ok((request, inventory, PlanOutcome::Refused { reason })),
+    };
+    // The colours before the tracks: what they read is gone when the tracks are held.
+    let (colours, tracks) = if request.tie_points {
+        let colours = tie_point_colours(store, component, || env.check_cancel())?;
+        (colours, read_tracks(store, &matches)?)
+    } else {
+        (Vec::new(), Tracks::new())
+    };
+    let outcome = build_export(
+        &inventory,
+        &content,
+        &components,
+        component,
+        &review,
+        &state,
+        &tracks,
+        &colours,
+        &request,
+    )?;
     Ok((request, inventory, outcome))
 }
 

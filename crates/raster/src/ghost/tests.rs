@@ -111,16 +111,16 @@ impl World {
     }
 
     /// The windows of every cell of the raster.
-    fn cells(&self, grid: &Grid, level: u32) -> Cells {
-        let (w, h) = lattice((grid.width, grid.height), level);
-        colour_cells(&self.scene(), grid, level, Rect { x0: 0, y0: 0, w, h }, |c| self.photo(c)).unwrap()
+    fn cells(&self, grid: &Grid, s: &Settings) -> Cells {
+        let (w, h) = lattice((grid.width, grid.height), s.level);
+        colour_cells(&self.scene(), grid, s, Rect { x0: 0, y0: 0, w, h }, |c| self.photo(c)).unwrap()
     }
 
     /// The raster judged whole, coloured with the masks (or none) and blended.
     fn run(&self, pixel: f64, s: Option<&Settings>) -> Run {
         let grid = self.grid(pixel);
         let judged = s.map(|s| {
-            let cells = self.cells(&grid, s.level);
+            let cells = self.cells(&grid, s);
             judge(&cells, lattice((grid.width, grid.height), s.level), s, cells.rect)
         });
         let masks = judged.as_ref().zip(s).map(|(j, s)| Masks::whole(s.level, j));
@@ -404,7 +404,7 @@ fn tile_split() {
     let s = Settings { band_levels: 2, ..tiny() };
     let grid = w.grid(PIXEL);
     let n = lattice((grid.width, grid.height), s.level);
-    let cells = w.cells(&grid, s.level);
+    let cells = w.cells(&grid, &s);
     let whole = judge(&cells, n, &s, cells.rect);
     assert!(whole.counts(whole.rect).values().any(|c| c.rejected > 0), "nothing rejected");
     let halo = s.halo();
@@ -413,7 +413,7 @@ fn tile_split() {
     for ty in 0..n.1.div_ceil(t) {
         for tx in 0..n.0.div_ceil(t) {
             let target = Rect { x0: tx * t, y0: ty * t, w: t.min(n.0 - tx * t), h: t.min(n.1 - ty * t) };
-            let part = colour_cells(&w.scene(), &grid, s.level, target, |c| w.photo(c)).unwrap();
+            let part = colour_cells(&w.scene(), &grid, &s, target, |c| w.photo(c)).unwrap();
             let mut crop = Cells::empty(target);
             crop.blit(&cells);
             assert_eq!(part, crop, "cells of {tx}, {ty}");

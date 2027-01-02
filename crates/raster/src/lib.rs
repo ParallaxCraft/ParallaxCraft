@@ -184,7 +184,10 @@
 //! of the second sources are mixed by a masked Laplacian pyramid in linear light of
 //! [`BLEND_LEVELS`] levels above the raster (dense §5.14a, DP-093): low frequencies across a wide
 //! band about each seam, fine ones across a narrow one, so a step of exposure between photos is
-//! spread and the detail stays sharp. Before the blend the default seams move off the edges of the
+//! spread and the detail stays sharp. Before it, with the default seams, the colours of both
+//! sources are taken to the light that the photos of the place agree on, by a smooth gain per photo
+//! ([`light`]): a lamp's shadow in one photo, its exposure and its fall-off do not stay as patches.
+//! Then the default seams move off the edges of the
 //! images' data (the ramp of dense §5.14a "Default seams", DP-090; [`blend::ramp`]): a seam where
 //! one image's data ends (a frame edge, a mask, a hole the surface hides) moves [`blend::RAMP`]
 //! pixels into that image's region, where the image across has data, so the blend has both images
@@ -298,6 +301,7 @@ pub mod ghost;
 pub mod gpu;
 pub mod grid;
 pub mod levels;
+pub mod light;
 pub mod parts;
 pub mod pixel_size;
 pub mod product;
@@ -330,8 +334,10 @@ mod tests;
 /// takes each photo's measured plan error against the point where the rays of the photos of its
 /// ground meet ([`sharp`], pxc-1wfi). 19: the rims of a pit take the photo about them with no
 /// visibility test (the rim rule, pxc-p4wm). 20: the photo that most pixels about the rim selected,
-/// whatever its rank, over rims of 5 pixels and a window of 8 (pxc-4d5j).
-pub const KERNEL_VERSION: u32 = 20;
+/// whatever its rank, over rims of 5 pixels and a window of 8 (pxc-4d5j). 21: with the default seams
+/// and the blend each photo's light is taken to the light its ground has in the photos ([`light`],
+/// pxc-za3l8).
+pub const KERNEL_VERSION: u32 = 21;
 /// The height error of the surface that the source score weighs against the resolution of the
 /// photo, in output pixels (ours; measured on `phone-42-checker`: in pxc-dce2 at 4 or less the
 /// board's pieces no longer line up across seams, at 16 the globe's text smears again; in pxc-mzeu,

@@ -134,7 +134,16 @@ fn far_points_do_not_stretch_the_box_and_nothing_else_is_cut() {
     // An even block, also a round one: nothing is cut.
     let round: Vec<_> =
         grid([41, 41, 2], [0.1, 0.1, 0.1]).into_iter().filter(|p| p.xy().norm() < 2.0).collect();
-    for block in [&ground, &round] {
+    // Nor one whose points thin out to its edges with the square of the distance to them, as the
+    // overlap of the photos falls off (pxc-clf2k: a wall at the edge of gopro-415 was cut).
+    let thin = |i: u32| {
+        let side = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+        side * (1.0 - ((f64::from(i / 2) + 0.5) / 200.0).cbrt())
+    };
+    let thinned: Vec<_> = (0..400)
+        .flat_map(|i| (0..8).map(move |j| Vector3::new(thin(i), 0.1 * (f64::from(j) - 3.5), 0.0)))
+        .collect();
+    for block in [&ground, &round, &thinned] {
         let v = work_volume(block, &cams, &reference).expect("a box");
         assert_eq!(v.points_outside(&arrays(block)), 0);
     }

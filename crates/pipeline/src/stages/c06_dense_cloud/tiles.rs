@@ -179,29 +179,32 @@ pub struct FuseShape {
     pub gpu: Option<GpuSizes>,
 }
 
-// The memory of a fuse task, by step, fitted on 34 gopro-415 tiles replayed each alone in a fresh
-// runner at nodes of 12 GiB (4 to 7 threads), 37.2 GiB (15 to 20) and a 117 GiB node's sizes
-// (32 threads), with the runner's high-water mark at the end of each step (pxc-g5f7, kit
-// /data/pxc-bench/g5f7-kit; pxc-ora2, kit /data/pxc-bench/ora2-kit): the runner's peak is that of
-// its largest step, not their sum. A step holds what it makes of the samples it reads, and the maps it reads at once, each over
-// the tile's footprint in its image (consecutive images in the fusion's order, a wave of a map a
-// thread). Per step: bytes a sample read, the maps, photos or views it holds, and what the
-// least-squares fit missed at most on those tiles. The groups a sample (0.14 to 1.52 on those
-// tiles) are not known before the fusion; they follow the cubes with samples (4.5 to 9.3 groups a
-// cube, more where a cube holds more samples), which the census estimates (pxc-ora2,
-// [`CubeSketch`]): a step holds bytes a sample read and bytes a cube.
+// The memory of a fuse task, by step, from tiles replayed each alone in a fresh runner with the
+// runner's high-water mark at the end of each step (pxc-g5f7, pxc-ora2, pxc-jsl4): the runner's
+// peak is that of its largest step, not their sum. A step holds what it makes of the samples it
+// reads, and the maps it reads at once, each over the tile's footprint in its image (consecutive
+// images in the fusion's order, a wave of a map a thread). Per step: bytes a sample read, and the
+// maps, photos or views it holds. The groups a sample (0.14 to 1.63 on those tiles) are not known
+// before the fusion; they follow the cubes with samples (4.5 to 9.3 groups a cube, more where a
+// cube holds more samples), which the census estimates (pxc-ora2, [`CubeSketch`]): a step holds
+// bytes a sample read and bytes a cube.
 
 /// The steps of the fusion whose peaks the declaration follows: gathering the samples, grouping
 /// them, the support vote (the GPU's batches of maps), the colour (its batches of photos), and the
 /// refine of the points.
 pub const FUSE_STEPS: usize = 5;
 /// The bytes of a step for each sample read and for each cube with samples it reads (its groups
-/// and points), fitted on the census estimates of 34 replayed tiles (pxc-ora2, kit
-/// /data/pxc-bench/ora2-kit, fit8.py).
-pub const STEP_BYTES_PER_SAMPLE: [u64; FUSE_STEPS] = [31, 48, 83, 42, 24];
-pub const STEP_BYTES_PER_CUBE: [u64; FUSE_STEPS] = [32, 388, 372, 565, 192];
-/// What each step holds whatever the samples beside the maps and photos: the most the fit missed.
-pub const STEP_SLACK: [u64; FUSE_STEPS] = [448 << 20, 704 << 20, 1600 << 20, 2 << 30, 1536 << 20];
+/// and points), the same on the GPU and the CPU, which make the same of them. Beside the map and
+/// photo terms below and the base of every task, the least that hold each step of each tile with a
+/// twentieth to spare, rounded up: 87 replays of 11 tiles of phone-28 and gopro-415 (4.4 to
+/// 98.5 M samples, 1.1 to 13.5 M cubes), on both, with the threads and GPU sizes of nodes of 8, 12,
+/// 20, 37.2 and 117 GiB (pxc-jsl4, kit /data/pxc-bench/kit-jsl4, fit2.py and check.py). No step is
+/// past 0.95 of its own bytes, and a task takes 0.51 to 0.95 of its largest.
+pub const STEP_BYTES_PER_SAMPLE: [u64; FUSE_STEPS] = [54, 48, 36, 61, 27];
+pub const STEP_BYTES_PER_CUBE: [u64; FUSE_STEPS] = [0, 418, 448, 658, 471];
+/// What the GPU support holds whatever the tile, beside its batches and the task's base (the same
+/// replays).
+pub const SUPPORT_GPU_BYTES: u64 = 896 << 20;
 /// The gathering holds a wave of maps, a map a thread, for each pixel of its footprint; the
 /// grouping what the allocator keeps of them.
 pub const GATHER_MAP_BYTES_PER_PIXEL: u64 = 66;
@@ -213,11 +216,8 @@ pub const SUPPORT_MAP_BYTES_PER_PIXEL: u64 = 52;
 /// until it holds a batch's bytes (pxc-fftv): the batches that run, the one being formed, the wave
 /// being read and the staging of a batch, whatever the tile's footprints. Bytes held for each
 /// byte of a batch; and, for each pixel of a wave of footprints (a map a thread), a map as its
-/// reader reads and packs it. Fitted on 15 gopro-415 tiles (6.7 to 25.8 M samples) replayed with
-/// the GPU sizes and threads of nodes of 8, 12, 37.2 and 117 GiB, the step's high-water mark
-/// against `5·batch + 48·wave` with the per-sample and per-cube bytes above: at most 0.89 of it
-/// (pxc-q6n9, kit /data/pxc-bench/q6n9-kit; the former `52·(2·max(T, L) + L)` footprints were 0.45
-/// to 1.40 on them: past its declaration where a 117 GiB node's batches outgrew the footprints).
+/// reader reads and packs it (pxc-q6n9: batches, not footprints, because a 117 GiB node's batches
+/// outgrow the footprints).
 pub const SUPPORT_GPU_BATCHES: u64 = 5;
 pub const SUPPORT_GPU_READ_BYTES_PER_PIXEL: u64 = 48;
 /// The colour holds its photo batches: host bytes `PHOTO_HOST_NUM / PHOTO_HOST_DEN` of the
@@ -243,7 +243,9 @@ impl FuseShape {
         let wave = consecutive(footprints, threads);
         let (support, colour) = match self.gpu {
             Some(g) => (
-                SUPPORT_GPU_BATCHES * g.batch_bytes + SUPPORT_GPU_READ_BYTES_PER_PIXEL * wave,
+                SUPPORT_GPU_BYTES
+                    + SUPPORT_GPU_BATCHES * g.batch_bytes
+                    + SUPPORT_GPU_READ_BYTES_PER_PIXEL * wave,
                 g.photo_bytes * PHOTO_HOST_NUM / PHOTO_HOST_DEN,
             ),
             // The CPU kernel holds a wave of maps, and a photo a thread.
@@ -253,9 +255,7 @@ impl FuseShape {
             ),
         };
         let refine = REFINE_MAP_BYTES_PER_PIXEL * wave + SEEN_BYTES_PER_PIXEL * threads * self.view_pixels;
-        let held =
-            [GATHER_MAP_BYTES_PER_PIXEL * wave, GROUP_MAP_BYTES_PER_PIXEL * wave, support, colour, refine];
-        std::array::from_fn(|k| held[k] + STEP_SLACK[k])
+        [GATHER_MAP_BYTES_PER_PIXEL * wave, GROUP_MAP_BYTES_PER_PIXEL * wave, support, colour, refine]
     }
 }
 

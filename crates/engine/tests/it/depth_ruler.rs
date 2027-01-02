@@ -718,7 +718,10 @@ fn depth_ruler_phone28() {
         let p = engine.project();
         let (_, revision) = p.current_revision(&p.replay().unwrap()).unwrap();
         let header = revision.block(1).unwrap().current_product("depth_maps", "block").unwrap().header;
-        let job = engine.coordinator().jobs().filter(|j| super::published(j, "c05") == Some(header)).last();
+        let coord = engine.coordinator();
+        let made = |id| coord.visit(id, |j| super::published(j, "c05") == Some(header)).unwrap();
+        let job = coord.jobs().rev().map(|j| j.job).find(|id| made(*id));
+        let job = job.map(|id| coord.job(id).unwrap());
         println!("ours: depth product {header} of {project} (job with counters: {})", job.is_some());
         report("ours", &our_maps(p.store(), &header, job, None), &reference, &out, pictures);
         ran = true;

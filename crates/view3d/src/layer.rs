@@ -32,7 +32,8 @@ pub struct Geometry {
     /// The items of its product that the vertices draw, by which the view selects them
     /// ([`crate::select`]); [`Items::None`] for geometry with no items (a work volume box).
     pub items: Items,
-    /// The values its points can be coloured by (a dense cloud's), one per vertex.
+    /// The values its points can be coloured by (a dense cloud's, and the colours of tie points
+    /// in the photos), one per vertex.
     pub values: Option<PointValues>,
     /// The unit normal of each vertex of a batch of faces, as signed bytes (`x`, `y`, `z` × 127,
     /// `w` 0), for the shaded mode of a surface ([`Geometry::with_normals`]); empty: none (the
@@ -100,9 +101,10 @@ impl Geometry {
 /// "Display modes"), one per vertex.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PointValues {
-    /// The colour of each point; none for a cloud made without colours.
+    /// The colour of each point; none for a cloud made without colours, and for tie points whose
+    /// colours are not there yet.
     pub colours: Option<Vec<[u8; 3]>>,
-    /// The support count of each point (its confidence).
+    /// The support count of each point (its confidence); empty for tie points.
     pub support: Vec<u8>,
 }
 
@@ -220,6 +222,21 @@ impl Items {
     }
 }
 
+/// Why no shown layer can colour its points by `by`; none when one can: the others then keep the
+/// colours they have.
+pub fn point_mode_refusal(layers: &[Box<dyn Layer>], by: PointColour) -> Option<String> {
+    let mut why = None;
+    for (mode, refused) in layers.iter().flat_map(|l| l.point_modes()) {
+        if mode == by {
+            why.get_or_insert(refused?);
+        }
+    }
+    Some(why.unwrap_or_else(|| match by {
+        PointColour::Colour => "no dense cloud or tie points are shown in the 3D view".into(),
+        _ => "no dense cloud is shown in the 3D view".into(),
+    }))
+}
+
 /// A viewer layer: the drawn form of one product. A stage package implements it for its
 /// product kind; the GUI makes it from the product row and the reader.
 pub trait Layer: Send {
@@ -267,6 +284,17 @@ pub trait Layer: Send {
     fn colour_key(&self) -> u64 {
         0
     }
+
+    /// The tie points it holds without their colours in the photos, which the engine was still
+    /// making when they were read: the index of the first of a page and the count. None: every
+    /// colour is there, or cannot be had.
+    fn colours_wanted(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Takes the answer for the colours wanted from tie point `first`
+    /// ([`crate::products::colours_query`]); one still being made is asked for again.
+    fn take_colours(&mut self, _first: u64, _result: &parallaxcraft_commands::QueryResult) {}
 
     /// The legend of the scale its points are coloured by, when it is a scale.
     fn legend(&self) -> Option<Legend> {

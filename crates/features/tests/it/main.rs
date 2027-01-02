@@ -113,12 +113,15 @@ fn on_valid_pixels(set: &FeatureSet, mask: &ValidMask) -> bool {
 ///   invalid, and at the reduced detection size 1/2 with the local contrast option and a limit
 ///   (the mask acts before the limit, which is filled from valid key points);
 /// - (d) no kept key point's centre is on an excluded pixel;
-/// - (e) an all-valid mask gives the plain result, and the masked key points whose support is
-///   wholly valid are the plain run's, bit for bit (the masked path keeps the arithmetic).
+/// - (e) an all-valid mask gives the plain result, and the masked key points that nothing joins to
+///   an excluded pixel are the plain run's, bit for bit (the masked path keeps the arithmetic);
+/// - (f) a mask takes only the key points within the margin: most plain ones just past it are
+///   found again (pxc-0ky2: a fisheye lost the last 9° of its field beside the image circle).
 ///
-/// Guards: background in the model.
+/// Guards: background in the model; photos that overlap only near an image circle left apart.
 #[test]
 fn masked_pixels_never_give_observations() {
+    const BESIDE: f64 = 0.7;
     // (b) A smooth area (exactly 0.5) on the left, texture on the right; the excluded rectangle
     // in the smooth area holds strong texture. At the default size 1/2.
     let size = DetectionSize::Half;
@@ -184,11 +187,13 @@ fn masked_pixels_never_give_observations() {
     assert_eq!(c, d, "1/2 size, local contrast, a limit");
     assert_eq!(c.header.method, method_with(size, true, true));
 
-    // (e) The masked key points with a wholly valid support are plain ones, bit for bit.
+    // (e) The masked key points that no filter or descriptor window joins to the disc (30 σ: the
+    // blurs of a level reach 14 σ, the window 11 σ) are plain ones, bit for bit.
     let plain = extract(&image, HASH, HASH, ALL, DetectionSize::Full, &|| false).unwrap();
+    let to_disc = |k: &KeyPoint| (k.x - 128.0).hypot(k.y - 128.0) - 36.0;
     let mut clean = 0;
-    for ((k, descriptor), u) in a.keypoints.iter().zip(&a.descriptors).zip(&a_unrounded) {
-        if u.invalid_support > 0.0 {
+    for (k, descriptor) in a.keypoints.iter().zip(&a.descriptors) {
+        if to_disc(k) < 30.0 * k.sigma {
             continue;
         }
         clean += 1;
@@ -200,6 +205,14 @@ fn masked_pixels_never_give_observations() {
         assert!(plain.keypoints.iter().zip(&plain.descriptors).any(same), "{k:?} is not a plain key point");
     }
     assert!(clean > 0);
+
+    // (f) The plain key points beside the disc, past the margin, are found again.
+    let beside = |k: &KeyPoint| (4.0 * k.sigma + 2.0..24.0).contains(&to_disc(k));
+    let mut ring = plain.clone();
+    ring.keypoints.retain(beside);
+    let share = repeated(&ring, &a, |k| (k.x, k.y, k.sigma, None), 0.5);
+    eprintln!("beside the mask: {} plain key points, {:.1} % found", ring.keypoints.len(), 100.0 * share);
+    assert!(ring.keypoints.len() > 20 && share >= BESIDE, "{share}");
 
     // A mask of another size is refused.
     let wrong = ValidMask::all_valid(h as u32, w as u32 + 1);
@@ -393,4 +406,29 @@ fn coverage_counts_the_valid_cells_only() {
     assert!(c.covered == 2 * g as u32 && c.low(), "{c:?}");
     let c = coverage(&points, w as u32, h as u32, None);
     assert_eq!((c.cells, c.covered), ((g * g) as u32, 3 * g as u32 + 1));
+}
+
+/// PNG and TIFF input: the grey image of detection scales by the stated bit depth, not by the
+/// sample type (plans/fv/sparse.md §5.2 row "Grey image"). 12-bit data in 16-bit samples, with the
+/// depth stated, gives the grey image of the same scene held in 16 full-range bits.
+#[test]
+fn the_grey_image_scales_by_the_stated_bit_depth() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    use parallaxcraft_image::{DecodeLimits, DecodeSettings, decode, decode_with};
+    let (w, h) = (24u32, 16u32);
+    let twelve: Vec<u16> = (0..w * h).map(|i| ((i * 97) % 4096) as u16).collect();
+    let image = Image::from_u16(w, h, ChannelLayout::Gray, &twelve).unwrap();
+    let bytes = craft_image_codecs::encode(&image, Format::Tiff, &EncodeOptions::default()).unwrap();
+    let limits = DecodeLimits::default();
+    let by_type = parallaxcraft_features::grey::grey(&decode(&bytes, &limits).unwrap()).unwrap();
+    let stated = DecodeSettings { bit_depth: Some(12) };
+    let by_depth =
+        parallaxcraft_features::grey::grey(&decode_with(&bytes, &limits, &stated).unwrap()).unwrap();
+    // Scaled by the sample type, 12-bit data spans 0..1/16 of the range; by the stated depth, all of it.
+    let max = |g: &parallaxcraft_features::grey::GreyImage| g.data.iter().copied().fold(0.0f32, f32::max);
+    assert!(max(&by_type) < 0.07, "{}", max(&by_type));
+    assert!((max(&by_depth) - 1.0).abs() < 0.01, "{}", max(&by_depth));
+    for (v, g) in twelve.iter().zip(&by_depth.data) {
+        assert!((f32::from(*v) / 4095.0 - g).abs() < 1e-4);
+    }
 }

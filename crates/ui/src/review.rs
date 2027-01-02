@@ -78,7 +78,8 @@ pub struct ReviewState {
     pub max: String,
     pub quality: Option<QualityView>,
     pub quality_problem: Option<String>,
-    /// The colouring of the tie points of the 3D view; none: one colour.
+    /// The colouring of the tie points of the 3D view by a value; none: their colours in the
+    /// photos.
     pub colouring: Option<PointColouring>,
     pub(crate) generation: u64,
     pub(crate) camera_generation: u64,
@@ -751,7 +752,7 @@ fn tie_points(shell: &mut Shell, ui: &mut Ui) {
             shell.colour_tie_points(true);
         }
         let plain =
-            ui.add_enabled(shell.review.colouring.is_some(), egui::Button::new(shell.tr.t("One colour")));
+            ui.add_enabled(shell.review.colouring.is_some(), egui::Button::new(shell.tr.t("Photo colours")));
         if plain.clicked() {
             shell.colour_tie_points(false);
         }

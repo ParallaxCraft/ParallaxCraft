@@ -4800,6 +4800,7 @@ dependencies = [
 name = "parallaxcraft-engine"
 version = "0.2.5"
 dependencies = [
+ "craft-image-codecs",
  "craft-jpeg",
  "craft-settings",
  "craft-tiff",
@@ -4854,6 +4855,7 @@ dependencies = [
  "parallaxcraft-formats",
  "parallaxcraft-frame",
  "parallaxcraft-gpu",
+ "parallaxcraft-image",
  "parallaxcraft-jobs",
  "parallaxcraft-match",
  "parallaxcraft-meshproc",
@@ -4861,10 +4863,12 @@ dependencies = [
  "parallaxcraft-pipeline",
  "parallaxcraft-pointcloud",
  "parallaxcraft-project",
+ "parallaxcraft-raster",
  "parallaxcraft-sfm",
  "parallaxcraft-store",
  "parallaxcraft-surface",
  "parallaxcraft-types",
+ "parallaxcraft-visibility",
  "ply-rs",
  "png",
  "rayon",
@@ -4882,6 +4886,7 @@ dependencies = [
 name = "parallaxcraft-features"
 version = "0.2.5"
 dependencies = [
+ "craft-image-codecs",
  "parallaxcraft-artifact",
  "parallaxcraft-gpu",
  "parallaxcraft-image",
@@ -4984,6 +4989,7 @@ version = "0.2.5"
 dependencies = [
  "craft-image-codecs",
  "craft-jpeg",
+ "craft-tiff",
  "nalgebra",
  "parallaxcraft-camera",
  "parallaxcraft-gpu",
@@ -5151,6 +5157,7 @@ dependencies = [
  "parallaxcraft-gpu",
  "parallaxcraft-types",
  "parallaxcraft-visibility",
+ "pulp",
  "rayon",
  "serde",
  "serde_json",

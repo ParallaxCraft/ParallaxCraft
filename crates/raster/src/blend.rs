@@ -28,7 +28,7 @@
 //!   an estimate ([`pairs`]: the gain of one photo over the other, low-passed over the pixels where
 //!   both are sources), the colour of that source at that gain, with a colour weight `O_i` of
 //!   [`PAST_COLOUR_WEIGHT`] ([`PAST_COLOUR_FAINT`] past a seam that a side does not cover,
-//!   [`past_a_seam`]); its difference to the mosaic `D_i`: its colour less the selected
+//!   `past_a_seam` of [`images`]); its difference to the mosaic `D_i`: its colour less the selected
 //!   colour (none where it is the selected image);
 //! - its masked Gaussian pyramid on the common lattice: sample `k` of level `l + 1` sits at sample
 //!   `2k` of level `l` (pixel `2^(l+1) k` of the raster), and a level is the binomial kernel
@@ -152,21 +152,27 @@
 //! and that many pixels around it (or the raster's border) gives that rectangle the colours of
 //! the whole raster blended at once, bit for bit: the result does not depend on the split. Only
 //! the pairs read the whole window; the pyramids work on the pixels within [`pyramid_reach`] of
-//! the rectangle (pxc-3a6d: over all of it they took 14 % more time).
-
-use std::collections::BTreeMap;
+//! the rectangle (pxc-3a6d: over all of it they took 14 % more time), each image's only on the
+//! cells of 8 × 8 samples it holds ([`cells`], pxc-7z5e: 2.3 to 2.6 times as fast as on the box about
+//! them, the same bytes).
 
 use rayon::prelude::*;
 
 use crate::grid::{NO_SOURCE, Pixels, Rect, State, linear_to_srgb, srgb_to_linear};
-use crate::pyramid::{KERNEL, Plane, expand_sum, reduce_sum_onto};
+use crate::pyramid::{Plane, expand_sum, reduce_sum_onto};
 
+mod cells;
+mod images;
 mod pairs;
 mod ramp;
+mod soft;
 mod specks;
 
+use cells::{Level, WITH_COLOUR, WITHOUT_COLOUR, add_image, reduce, spread_seam};
+use images::{Holders, Window};
 use pairs::Pairs;
 pub use ramp::{RAMP, ramp, ramp_reach};
+use soft::selection_weights;
 pub use specks::{SPECK, VOTE, specks, specks_reach};
 
 /// The pixels around a rectangle whose input its blend with `levels` levels above level 0 reads:
@@ -299,39 +305,6 @@ fn grown_window(p: &Plane, n: (u32, u32)) -> (u32, u32, u32, u32) {
     (x0, y0, x1 - x0, y1 - y0)
 }
 
-/// One level of an image's pyramid: its weighted colour with its colour weight and its weighted
-/// difference to the mosaic (linear light; the colour only up to the level above the
-/// [`MIXED_TOP`]), its validity weight and its seam weight, on one window.
-struct ImageLevel {
-    /// The weighted colour and its weight (1 where the image is a source, [`PAST_COLOUR_WEIGHT`]
-    /// or [`PAST_COLOUR_FAINT`] past its validity).
-    colour: Option<([Plane; 3], Plane)>,
-    diff: [Plane; 3],
-    valid: Plane,
-    seam: Plane,
-}
-
-impl ImageLevel {
-    /// Level `l` (above 0): every plane summed by the kernel at every sample of the level above
-    /// that the kernel meets (so a window's values do not depend on how far the window reaches).
-    fn reduce(&self, n: (u32, u32), l: u32) -> ImageLevel {
-        let (x0, y0, w, h) = grown_window(&self.valid, n);
-        let r = |p: &Plane| reduce_sum_onto(p, x0, y0, w, h);
-        let colour =
-            self.colour.as_ref().filter(|_| l <= MIXED_TOP + 1).map(|(c, own)| (c.each_ref().map(r), r(own)));
-        ImageLevel { colour, diff: self.diff.each_ref().map(r), valid: r(&self.valid), seam: r(&self.seam) }
-    }
-
-    /// The weighted colour on a fine level, else the weighted difference to the mosaic, and the
-    /// weight they are summed with.
-    fn values(&self, fine: bool) -> (&[Plane; 3], &Plane) {
-        match (&self.colour, fine) {
-            (Some((c, own)), true) => (c, own),
-            _ => (&self.diff, &self.valid),
-        }
-    }
-}
-
 /// One mixed level: the seam-weighted bands of the images and their summed seam weights, and
 /// the support of the level: the observed pixels summed as the validities are, on the level and
 /// expanded from the level above.
@@ -342,230 +315,6 @@ struct Mixed {
     expanded: Option<Plane>,
     /// The selected colours of the observed pixels summed as `observed` (the mosaic's pyramid).
     mosaic: [Plane; 3],
-}
-
-/// The box `[x0, y0, x1, y1)` of each image's valid pixels in the window (window pixels), for the
-/// images with a seam weight above zero in it (the selected image of a pixel, or its second source
-/// where the selection's weight is below 1: [`selection_weights`]), in ascending id. An image with
-/// none has no weight on any level of the window, and leaving it out does not change a value.
-fn image_boxes(window: &Rect, px: &Pixels, second: &Second, selection: &[f32]) -> Vec<(u32, [usize; 4])> {
-    let w = window.w as usize;
-    let mut boxes: BTreeMap<u32, ([usize; 4], bool)> = BTreeMap::new();
-    for (p, &state) in px.state.iter().enumerate() {
-        if state != State::Observed as u8 {
-            continue;
-        }
-        let (x, y) = (p % w, p / w);
-        for (id, weighted) in [(px.source[p], true), (second.source[p], selection[p] < 1.0)] {
-            if id == NO_SOURCE {
-                continue;
-            }
-            let e = boxes.entry(id).or_insert(([x, y, x + 1, y + 1], false));
-            e.0 = [e.0[0].min(x), e.0[1].min(y), e.0[2].max(x + 1), e.0[3].max(y + 1)];
-            e.1 |= weighted;
-        }
-    }
-    boxes.into_iter().filter(|(_, (_, weighted))| *weighted).map(|(id, (b, _))| (id, b)).collect()
-}
-
-/// The selected image's seam weight at level 0 of each pixel of the window (row order): where the
-/// pixel has a second source, the ramp ([`held`]) of the share of the observed pixels under the
-/// kernel [`SOFT_KERNEL`]² about it where the selected image is a source (its colours past its
-/// validity do not count: [`pairs`]; where the pixels selected as other images mostly hold it as
-/// their second source, [`ACROSS_LOW`], 1 less the excess of the second source's share where it is
-/// a source over that share), times the share of the observed pixels selected as it among
-/// those selected as it or as the second source under the same kernel (the soft seam: within
-/// [`SOFT`] pixels of a seam between the two the pixel takes some of the second's finest band); below
-/// the bound, next to a pixel selected as another image that holds it as second source, of what that
-/// gives up the second source takes only the part [`ACROSS_GAP`] passes; 1 elsewhere. The rest of
-/// the pixel's seam weight is its second source's.
-fn selection_weights(window: &Rect, px: &Pixels, second: &Second) -> Vec<f32> {
-    let (w, h) = (window.w as usize, window.h as usize);
-    let observed = |p: usize| px.state[p] == State::Observed as u8;
-    let selected = |p: usize| if observed(p) { px.source[p] } else { NO_SOURCE };
-    let mut out = vec![1.0f32; w * h];
-    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        // The rows of the soft seam's square about the row: the last pixel of the run of one
-        // selected image from each pixel.
-        let rows = y.saturating_sub(SOFT)..(y + SOFT + 1).min(h);
-        let runs: Vec<Vec<u32>> = rows
-            .clone()
-            .map(|r| {
-                let mut end = vec![0u32; w];
-                for x in (0..w).rev() {
-                    let same = x + 1 < w && selected(r * w + x + 1) == selected(r * w + x);
-                    end[x] = if same { end[x + 1] } else { x as u32 };
-                }
-                end
-            })
-            .collect();
-        for (x, o) in row.iter_mut().enumerate() {
-            let p = y * w + x;
-            if !observed(p) || second.source[p] == NO_SOURCE {
-                continue;
-            }
-            let a = px.source[p];
-            // The square selected as `a` alone (each of its rows one run): shares of 1.
-            let (x0, x1) = (x.saturating_sub(SOFT), (x + SOFT).min(w - 1));
-            let alone =
-                rows.clone().zip(&runs).all(|(r, end)| selected(r * w + x0) == a && end[x0] as usize >= x1);
-            if alone {
-                *o = held(1.0);
-                continue;
-            }
-            let b = second.source[p];
-            // Sums of whole numbers below 2^32 ([`SOFT_KERNEL`]): exact in any order. `all`: the
-            // observed pixels; `kept` and `kept_b`: those where `a`, `b` is a source; `sa`, `sb`:
-            // those selected as `a`, as `b` and not `a`; `ab`: those selected as `a` with `b` as
-            // their second source.
-            let (mut sa, mut sb, mut kept, mut kept_b, mut all) = (0u32, 0u32, 0u32, 0u32, 0u32);
-            let mut ab = 0u32;
-            for (j, ky) in SOFT_KERNEL.iter().enumerate() {
-                let Some(yy) = (y + j).checked_sub(SOFT).filter(|&v| v < h) else { continue };
-                for (i, kx) in SOFT_KERNEL.iter().enumerate() {
-                    let Some(xx) = (x + i).checked_sub(SOFT).filter(|&v| v < w) else { continue };
-                    let q = yy * w + xx;
-                    let k = ky * kx * u32::from(observed(q));
-                    let (s, t) = (px.source[q], second.source[q]);
-                    let (sel_a, sel_b) = (u32::from(s == a), u32::from(s == b));
-                    all += k;
-                    sa += k * sel_a;
-                    sb += k * sel_b * (1 - sel_a);
-                    kept += k * (sel_a | u32::from(t == a));
-                    kept_b += k * (sel_b | u32::from(t == b));
-                    ab += k * sel_a * u32::from(t == b);
-                }
-            }
-            // `sa`, `kept` and `all` hold the pixel itself, so the shares are defined.
-            let share = (f64::from(kept) / f64::from(all)) as f32;
-            let share_b = (f64::from(kept_b) / f64::from(all)) as f32;
-            // Where the pixels selected as other images (`all - sa`) mostly hold `a` as their second
-            // source (`kept - sa`: a seam held from the far side), `a` gives its finest band to `b`
-            // only as far as `b`'s sources hold more of the kernel.
-            let (others, held_across) = (all - sa, kept - sa);
-            let across = if others == 0 { 1.0 } else { (f64::from(held_across) / f64::from(others)) as f32 };
-            let share = if across >= ACROSS_LOW { 1.0 - (share_b - share).max(0.0) } else { share };
-            let weight = held(share) * (f64::from(sa) / f64::from(sa + sb)) as f32;
-            // Below that bound, at a pixel next to one selected as another image that holds `a` as its
-            // second source, `b` takes what `a` gives up only as far as `b` is a source of the pixels
-            // selected as other images no less than they hold `a` ([`ACROSS_GAP`]); the rest stays
-            // `a`'s. (`others` is above zero below the bound.)
-            let next_to_held = [(0, 1), (0, -1), (1, 0), (-1, 0)].iter().any(|&(dy, dx)| {
-                let (Some(yy), Some(xx)) = (y.checked_add_signed(dy), x.checked_add_signed(dx)) else {
-                    return false;
-                };
-                let q = yy * w + xx;
-                yy < h && xx < w && observed(q) && px.source[q] != a && second.source[q] == a
-            });
-            *o = if across < ACROSS_LOW && next_to_held {
-                let present_b = (f64::from(kept_b - ab) / f64::from(others)) as f32;
-                let excess = (across - present_b - ACROSS_SLACK).max(0.0);
-                let passed = (1.0 - excess / (ACROSS_GAP - ACROSS_SLACK)).clamp(0.0, 1.0);
-                1.0 - (1.0 - weight) * passed
-            } else {
-                weight
-            };
-        }
-    });
-    out
-}
-
-/// Level 0 of image `id` in the window, whose valid pixels lie in the box `[x0, y0, x1, y1)`,
-/// with the selected images' seam weights `selection` ([`selection_weights`]): where it is a
-/// source, its colour; past its validity, where the pairs give it one ([`pairs`]), that colour,
-/// with a validity weight of 1, no seam weight and a colour weight of [`PAST_COLOUR_WEIGHT`], or
-/// [`PAST_COLOUR_FAINT`] where it is past a seam that a side does not cover ([`past_a_seam`] with
-/// `near`; none where the ghosting filter cut samples, and there they keep their weight).
-#[allow(clippy::too_many_arguments)]
-fn image_level(
-    window: &Rect,
-    px: &Pixels,
-    second: &Second,
-    selection: &[f32],
-    pairs: &Pairs,
-    id: u32,
-    [x0, y0, x1, y1]: [usize; 4],
-    near: Option<&Near>,
-) -> ImageLevel {
-    let (w, h) = (window.w as usize, window.h as usize);
-    // Its colours past its validity: at the observed pixels with two sources, of which it is
-    // neither, within the reach of the estimates about its valid pixels.
-    let partners = pairs.partners(id);
-    let past: Vec<(u32, u32, [f32; 3], f32)> = if partners.is_empty() {
-        Vec::new()
-    } else {
-        let r = pairs.reach();
-        let (fx0, fx1) = (x0.saturating_sub(r), (x1 + r).min(w));
-        let active = pairs.active(partners, window);
-        let active = &active;
-        (y0.saturating_sub(r)..(y1 + r).min(h))
-            .into_par_iter()
-            .flat_map_iter(|y| {
-                let mut row = pairs.row(window, y);
-                active.runs(window, y, fx0, fx1).into_iter().flat_map(|(a, b)| a..b).filter_map(move |x| {
-                    let p = y * w + x;
-                    let (s, t) = (px.source[p], second.source[p]);
-                    if px.state[p] != State::Observed as u8 || t == NO_SOURCE || s == id || t == id {
-                        return None;
-                    }
-                    let c = pairs.fill(partners, window, px, second, x, &mut row)?;
-                    let weight = if near.is_some_and(|n| past_a_seam(window, px, second, id, n, x, y)) {
-                        PAST_COLOUR_FAINT
-                    } else {
-                        PAST_COLOUR_WEIGHT
-                    };
-                    Some((x as u32, y as u32, c.map(|v| v as f32), weight))
-                })
-            })
-            .collect()
-    };
-    let [x0, y0, x1, y1] = past.iter().fold([x0, y0, x1, y1], |b, &(x, y, ..)| {
-        let (x, y) = (x as usize, y as usize);
-        [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)]
-    });
-    let (pw, ph) = ((x1 - x0) as u32, (y1 - y0) as u32);
-    let (gx, gy) = (window.x0 + x0 as u32, window.y0 + y0 as u32);
-    let zero = || Plane::zeros(gx, gy, pw, ph);
-    let (mut colour, mut own) = ([zero(), zero(), zero()], zero()); // the colour and its weight
-    let mut out = ImageLevel { colour: None, diff: [zero(), zero(), zero()], valid: zero(), seam: zero() };
-    for r in 0..ph as usize {
-        for c in 0..pw as usize {
-            let p = (y0 + r) * w + x0 + c;
-            if px.state[p] != State::Observed as u8 {
-                continue;
-            }
-            let q = r * pw as usize + c;
-            // The image's colour: the selected one where it is the selected image, the second
-            // source's where it is the second source.
-            let (rgb, seam) = if px.source[p] == id {
-                (&px.rgb, selection[p])
-            } else if second.source[p] == id {
-                (&second.rgb, 1.0 - selection[p])
-            } else {
-                continue;
-            };
-            for k in 0..3 {
-                let c = srgb_to_linear(rgb[3 * p + k]);
-                colour[k].v[q] = c as f32;
-                out.diff[k].v[q] = (c - srgb_to_linear(px.rgb[3 * p + k])) as f32;
-            }
-            out.seam.v[q] = seam;
-            out.valid.v[q] = 1.0;
-            own.v[q] = 1.0;
-        }
-    }
-    for &(x, y, c, weight) in &past {
-        let (x, y) = (x as usize, y as usize);
-        let (p, q) = (y * w + x, (y - y0) * pw as usize + x - x0);
-        for k in 0..3 {
-            colour[k].v[q] = weight * c[k];
-            out.diff[k].v[q] = (f64::from(c[k]) - srgb_to_linear(px.rgb[3 * p + k])) as f32;
-        }
-        own.v[q] = weight;
-        out.valid.v[q] = 1.0;
-    }
-    out.colour = Some((colour, own));
-    out
 }
 
 /// The share of the observed pixels under the kernel that an image's validity holds at and below
@@ -592,7 +341,7 @@ const FADE_LOW: f32 = 0.99;
 const PAST_COLOUR_WEIGHT: f32 = 0.6;
 
 /// The weight of an image's colours past its validity in its colours of the fine levels where it
-/// is past a seam that a side does not cover ([`past_a_seam`]): there they stand for the image
+/// is past a seam that a side does not cover (`past_a_seam` of [`images`]): there they stand for the image
 /// only where none of its own colours reach, and its own colours carry its bands past the seam.
 /// The colours past validity are the other photo's content at the image's gain, so at a seam
 /// between photos that differ in content (an occlusion edge, a relief edge seen from two sides)
@@ -625,125 +374,13 @@ const PAST_COLOUR_FAINT: f32 = 1.0e-4;
 
 /// The radius of the square about a pixel past an image's validity whose pixels selected as the
 /// image and as the photo selected at the pixel tell whether it is past a seam that a side does
-/// not cover ([`past_a_seam`]). Ours, pxc-mfly (with [`PAST_COLOUR_FAINT`], the image's side
+/// not cover (`past_a_seam` of [`images`]). Ours, pxc-mfly (with [`PAST_COLOUR_FAINT`], the image's side
 /// alone): the judge's seam step 0.0546 and 0.0600 with 4, 0.0593 and 0.0631 with 4 where none of
 /// the image's pixels holds the photo there, 0.0606 and 0.0667 with 7 at that rule (the step with
 /// 2 at it 0.0611 and 0.0651); pxc-k566 (with the photo's side, its radius): 0.0468 and 0.0550 with
 /// 4, with 2 0.0463 and 0.0556 but x|x 0.0195 and 0.0364 (0.0175 and 0.0352), with 6 0.0479 and
 /// 0.0556.
 const PAST_NEAR: usize = 4;
-
-/// The side of the cells of [`Near`].
-const NEAR_CELL: usize = 8;
-
-/// The pairs of a selected image and its second source at the observed pixels of each cell of
-/// [`NEAR_CELL`]² pixels of the window (`selected << 32 | second`, ascending per cell), from one pass
-/// over the window. About a pixel past an image's validity whose square of [`PAST_NEAR`] meets no
-/// cell with the pair of the photo selected at the pixel and the image, no pixel selected as that
-/// photo holds the image, and the pixel is past a seam: most colours past validity are such.
-struct Near {
-    size: (usize, usize),
-    columns: usize,
-    /// Per cell in row order, where its pairs start in `pairs` (one more for the end).
-    starts: Vec<u32>,
-    pairs: Vec<u64>,
-}
-
-impl Near {
-    fn new(window: &Rect, px: &Pixels, second: &Second) -> Near {
-        let (w, h) = (window.w as usize, window.h as usize);
-        let columns = w.div_ceil(NEAR_CELL);
-        let rows: Vec<(Vec<u32>, Vec<u64>)> = (0..h.div_ceil(NEAR_CELL))
-            .into_par_iter()
-            .map(|cy| {
-                let (mut counts, mut pairs, mut cell) = (Vec::with_capacity(columns), Vec::new(), Vec::new());
-                for cx in 0..columns {
-                    cell.clear();
-                    for y in cy * NEAR_CELL..((cy + 1) * NEAR_CELL).min(h) {
-                        for p in y * w + cx * NEAR_CELL..y * w + ((cx + 1) * NEAR_CELL).min(w) {
-                            let t = second.source[p];
-                            if px.state[p] != State::Observed as u8 || t == NO_SOURCE {
-                                continue;
-                            }
-                            let pair = u64::from(px.source[p]) << 32 | u64::from(t);
-                            if cell.last() != Some(&pair) {
-                                cell.push(pair);
-                            }
-                        }
-                    }
-                    cell.sort_unstable();
-                    cell.dedup();
-                    counts.push(cell.len() as u32);
-                    pairs.extend_from_slice(&cell);
-                }
-                (counts, pairs)
-            })
-            .collect();
-        let mut starts = Vec::with_capacity(columns * rows.len() + 1);
-        starts.push(0u32);
-        let mut pairs = Vec::new();
-        for (counts, row) in rows {
-            for n in counts {
-                starts.push(starts[starts.len() - 1] + n);
-            }
-            pairs.extend(row);
-        }
-        Near { size: (w, h), columns, starts, pairs }
-    }
-
-    /// Whether a cell met by the square of [`PAST_NEAR`] about pixel `(x, y)` has a pixel selected as
-    /// `selected` with `second` as its second source.
-    fn has(&self, selected: u32, second: u32, x: usize, y: usize) -> bool {
-        let (w, h) = self.size;
-        let pair = u64::from(selected) << 32 | u64::from(second);
-        let (x0, x1) = (x.saturating_sub(PAST_NEAR) / NEAR_CELL, (x + PAST_NEAR).min(w - 1) / NEAR_CELL);
-        let (y0, y1) = (y.saturating_sub(PAST_NEAR) / NEAR_CELL, (y + PAST_NEAR).min(h - 1) / NEAR_CELL);
-        (y0..=y1).any(|cy| {
-            (x0..=x1).any(|cx| {
-                let c = cy * self.columns + cx;
-                self.pairs[self.starts[c] as usize..self.starts[c + 1] as usize].binary_search(&pair).is_ok()
-            })
-        })
-    }
-}
-
-/// Whether pixel `(x, y)` of the window, past the validity of image `id` (`near`: the window's
-/// pairs of selected and second images by cell), is past a seam that a side does not cover: of the
-/// observed pixels within [`PAST_NEAR`] of it along each axis, none of those selected as the photo
-/// selected at the pixel holds the image as its second source (the side across does not cover it),
-/// or those selected as the image are some and fewer than half of them hold that photo as theirs
-/// (the image's side does not).
-fn past_a_seam(
-    window: &Rect,
-    px: &Pixels,
-    second: &Second,
-    id: u32,
-    near: &Near,
-    x: usize,
-    y: usize,
-) -> bool {
-    let (w, h) = (window.w as usize, window.h as usize);
-    let across = px.source[y * w + x];
-    if !near.has(across, id, x, y) {
-        return true;
-    }
-    let (mut selected, mut holding, mut held) = (0u32, 0u32, 0u32);
-    for yy in y.saturating_sub(PAST_NEAR)..(y + PAST_NEAR + 1).min(h) {
-        for p in yy * w + x.saturating_sub(PAST_NEAR)..yy * w + (x + PAST_NEAR + 1).min(w) {
-            let s = px.source[p];
-            if (s != id && s != across) || px.state[p] != State::Observed as u8 {
-                continue;
-            }
-            if s == id {
-                selected += 1;
-                holding += u32::from(second.source[p] == across);
-            } else {
-                held += u32::from(second.source[p] == id);
-            }
-        }
-    }
-    held == 0 || (selected > 0 && 2 * holding < selected)
-}
 
 /// The levels from level 0 up to which each image's bands are of its own colours; above them they
 /// are of its difference to the mosaic, with the mosaic's bands added (module document). Ours,
@@ -844,76 +481,6 @@ const SPREAD_LOW: f32 = 0.99;
 /// a share of 1.
 fn spread_part(share: f32) -> f32 {
     ((share - SPREAD_LOW) / (1.0 - SPREAD_LOW)).clamp(0.0, 1.0)
-}
-
-/// An image's seam weights on a mixed level, spread where its own colours hold the kernel: there
-/// they are, by the [`spread_part`] of that share, its seam weights summed by the kernel about the
-/// sample (along the rows, then along the columns, in the order of the taps). The level above is
-/// reduced from the spread weights (in `blend`), so each coarser level's change from one photo's
-/// content to the other's starts from the wider one below it. The plane's window holds every sample
-/// of the level whose kernel meets the window below, so outside it the image's planes are zero: the
-/// sums take those samples as zero, and there its own colours hold nothing and nothing is spread.
-/// The spread weights read two samples farther than the image's own, and the seam weights of the
-/// levels above read the spreads below them too (8 pixels farther from level 2 up, 24 from level 3
-/// up), on each level less than the image's band reads ([`pyramid_reach`]); they are above zero
-/// only where its colour weight is (on the levels above, where the sums of its colours or of its
-/// validity are), so its band is defined wherever they are.
-///
-/// Measured (pxc-3lrl, `gopro-415` regions 1 and 2 as at [`SPREAD_LOW`], main first): with the level
-/// above reduced from the spread weights all seams 0.0252 and 0.0362 to 0.0240 and 0.0356, x|x
-/// 0.0104 and 0.0252 to 0.0086 and 0.0233, x|o 0.0562 and 0.0265 to 0.0555 and 0.0264, o|o -0.0304
-/// and 0.0237 to -0.0313 and 0.0239, near holes 0.0681 and 0.0123 to 0.0672 and 0.0108, tangles
-/// -0.0018 and 0.0290 to -0.0006 and 0.0277, isolated seams -0.0020 and 0.0128 to 0.0003 and
-/// 0.0123; the gradient 2 to 8 pixels from the seams -0.07 % at most. On the second region 43 % of
-/// the x|x pairs (66 % in tangles, 74 % near holes) take less than half of level 3's spread, which
-/// the gate leaves out there. Variants: level 3's spread alone carried, 0.0248 and 0.0364; level 1's
-/// spread carried into level 2 too, 0.0247 and 0.0361 (near holes 0.0694 on the first region);
-/// spread and carried on level 4 too, 0.0253 and 0.0359 (near holes 0.0707); twice on each level,
-/// 0.0231 and 0.0356 with the gradient -0.16 to -0.26 % (level 2 twice, seams no side covers worse
-/// on both regions, -0.0294 and 0.0245; level 3 twice, 0.0238 and 0.0370); level 2's spread carried
-/// but not used there, 0.0287 and 0.0385; from 0.95, 0.0242 and 0.0357; with no gate, as a
-/// normalised convolution over the image's own colours (its seam weights over its colours' sums),
-/// 0.0265 and 0.0364, x|o 0.0597 and 0.0332, the gradient -0.4 %.
-fn spread_seam(lv: &ImageLevel, observed: &Plane) -> Plane {
-    let seam = &lv.seam;
-    let Some((_, own)) = &lv.colour else { return seam.clone() };
-    let (w, h) = (seam.w as usize, seam.h as usize);
-    let (dx, dy, mw) =
-        ((seam.x0 - observed.x0) as usize, (seam.y0 - observed.y0) as usize, observed.w as usize);
-    let tap = |n: usize, at: usize, i: usize| (at + i).checked_sub(2).filter(|&v| v < n);
-    let mut rows = seam.same_window();
-    rows.v.par_chunks_mut(w).enumerate().for_each(|(r, row)| {
-        for (c, o) in row.iter_mut().enumerate() {
-            let mut sum = 0.0f32;
-            for (i, k) in KERNEL.iter().enumerate() {
-                if let Some(cc) = tap(w, c, i) {
-                    sum += k * seam.v[r * w + cc];
-                }
-            }
-            *o = sum;
-        }
-    });
-    let mut out = seam.clone();
-    out.v.par_chunks_mut(w).enumerate().for_each(|(r, row)| {
-        let seen = &observed.v[(dy + r) * mw + dx..(dy + r) * mw + dx + w];
-        for (c, o) in row.iter_mut().enumerate() {
-            if seen[c] <= 0.0 {
-                continue;
-            }
-            let part = spread_part((own.v[r * w + c] / seen[c]).min(1.0));
-            if part <= 0.0 {
-                continue;
-            }
-            let mut sum = 0.0f32;
-            for (i, k) in KERNEL.iter().enumerate() {
-                if let Some(rr) = tap(h, r, i) {
-                    sum += k * rows.v[rr * w + c];
-                }
-            }
-            *o += part * (sum - *o);
-        }
-    });
-    out
 }
 
 /// The least factor of the fade: an image's band stays defined wherever its seam weight is.
@@ -1025,92 +592,6 @@ fn fade(share: f32) -> f32 {
     FADE_FLOOR + (1.0 - FADE_FLOOR) * ramp
 }
 
-/// Adds the mixed bands and the mixing weights of an image's `levels` to `mix`: the bands of its
-/// colour up to the [`FINE_LEVELS`], of its difference to the mosaic above them, and on each mixed
-/// level for which `mosaic` (from the [`MIXED_LEVEL`] up) gives the mosaic's band, the colour's band
-/// as far as its [`colour_part`] (the rest the difference's; the mosaic's band at each level above
-/// the fine ones is added later, for all images at once). The mixing weight of a sample is the
-/// image's seam weight there, faded by the share of the kernel's observed pixels that the image's
-/// validity holds ([`fade`]).
-fn add_image(levels: &[ImageLevel], mix: &mut [Mixed], mosaic: &[Option<[Plane; 3]>]) {
-    let top = levels.len() - 1;
-    for (l, lv) in levels.iter().enumerate() {
-        let (x0, y0, w, h) = (lv.valid.x0, lv.valid.y0, lv.valid.w, lv.valid.h);
-        let fine = l as u32 <= FINE_LEVELS;
-        let (values, weight) = lv.values(fine);
-        let e = |p: &Plane| expand_sum(p, x0, y0, w, h);
-        // The expansion of the level above (its weighted values and their weight) onto this one.
-        let below = (l < top).then(|| {
-            let (up, up_weight) = levels[l + 1].values(fine);
-            (up.each_ref().map(e), e(up_weight))
-        });
-        // On a mixed level (below the top) the colour's band too: the weighted colour and its
-        // weight, and their expansion from the level above, whose weight is the image's colours
-        // under the kernel there.
-        let on_mixed = (l as u32).checked_sub(MIXED_LEVEL).and_then(|i| mosaic.get(i as usize)?.as_ref());
-        let colour = on_mixed.filter(|_| l < top).map(|mosaic| {
-            let (c, own) = lv.values(true);
-            let (up, up_own) = levels[l + 1].values(true);
-            (mosaic, c, own, up.each_ref().map(e), e(up_own))
-        });
-        // On a mixed level the seam weights are spread already ([`spread_seam`], in `blend`).
-        let seam = &lv.seam;
-        let m = &mut mix[l];
-        let (dx, dy, mw) = ((x0 - m.seam.x0) as usize, (y0 - m.seam.y0) as usize, m.seam.w as usize);
-        let (observed, expanded) = (&m.observed, m.expanded.as_ref());
-        let [b0, b1, b2] = &mut m.band;
-        let rows =
-            b0.v.par_chunks_mut(mw)
-                .zip(b1.v.par_chunks_mut(mw))
-                .zip(b2.v.par_chunks_mut(mw))
-                .zip(m.seam.v.par_chunks_mut(mw))
-                .skip(dy)
-                .take(h as usize);
-        rows.enumerate().for_each(|(r, (((o0, o1), o2), ot))| {
-            let out = [o0, o1, o2];
-            let row = (dy + r) * mw + dx;
-            let seen = &observed.v[row..row + w as usize];
-            for c in 0..w as usize {
-                let q = r * w as usize + c;
-                let t = seam.v[q];
-                if t <= 0.0 {
-                    continue;
-                }
-                // The share of the observed pixels under the kernel that the image's validity
-                // holds (its validity is within the observed pixels, by the same sums).
-                let t = t * fade((lv.valid.v[q] / seen[c]).min(1.0));
-                // t > 0 implies a weight above zero (the seam weight is at most the colour weight,
-                // 1 where the image is a source, and so at most the validity, by the same sums),
-                // and so an expanded weight above zero.
-                let v = weight.v[q];
-                // The colour's part on a mixed level, of the share of the observed pixels under
-                // the kernel of the level above that the image's colours hold (every level but the
-                // top has an expansion of the observed pixels; where the image's seam weight is above
-                // zero they are above zero).
-                let part = colour.as_ref().and_then(|(_, _, _, _, up_own)| {
-                    let up_seen = expanded?.v[row + c];
-                    let part = colour_part((up_own.v[q] / up_seen).min(1.0));
-                    (part > 0.0).then_some(part)
-                });
-                for k in 0..3 {
-                    let g = values[k].v[q] / v;
-                    let mut band = match &below {
-                        Some((ec, ev)) => g - ec[k].v[q] / ev.v[q],
-                        None => g,
-                    };
-                    if let (Some(part), Some((mosaic, cl, own, uc, up_own))) = (part, &colour) {
-                        // The colour's band in place of the difference's and the mosaic's.
-                        let colour_band = cl[k].v[q] / own.v[q] - uc[k].v[q] / up_own.v[q];
-                        band += part * (colour_band - band - mosaic[k].v[row + c]);
-                    }
-                    out[k][dx + c] += t * band;
-                }
-                ot[dx + c] += t;
-            }
-        });
-    }
-}
-
 /// The mosaic's band on level `l` of `mix`: at each sample with observed pixels its value less the
 /// expansion of its value on the level above (its value on the top level).
 fn mosaic_band(mix: &[Mixed], l: usize) -> [Plane; 3] {
@@ -1166,9 +647,10 @@ pub fn blend(
         Some((p, s)) => (&inner, p, s),
         None => (window, px, second),
     };
-    let selection = selection_weights(window, px, second);
-    let boxes = image_boxes(window, px, second, &selection);
-    if boxes.is_empty() {
+    let arch = pulp::Arch::new();
+    let selection = selection_weights(arch, window, px, second);
+    let holders = Holders::new(window, px, second, &selection);
+    if holders.weighted().next().is_none() {
         return out;
     }
     // The mixed levels over the window's samples.
@@ -1210,9 +692,6 @@ pub fn blend(
         let (x0, y0, w, h) = (mix[l].seam.x0, mix[l].seam.y0, mix[l].seam.w, mix[l].seam.h);
         mix[l].expanded = Some(expand_sum(&mix[l + 1].observed, x0, y0, w, h));
     }
-    // The pairs of selected and second images by cell, for the weight of the colours past validity
-    // (none where the ghosting filter cut samples: those weigh [`PAST_COLOUR_WEIGHT`] everywhere).
-    let near = (!cut).then(|| Near::new(window, px, second));
     // The mosaic's band on each mixed level below the top, for the images' bands there (none where
     // the ghosting filter cut samples: there the colour form stays on the fine levels).
     let mut mixed: Vec<Option<[Plane; 3]>> = if cut {
@@ -1222,22 +701,31 @@ pub fn blend(
             .map(|l| Some(mosaic_band(&mix, l as usize)))
             .collect()
     };
+    // One image's pyramid at a time, on the cells it holds (the colour only up to the level above
+    // the [`MIXED_TOP`]), the memory used again for the next.
+    let mut pyramid: Vec<Level> = (0u32..)
+        .zip(&mix)
+        .map(|(l, m)| Level::over(&m.seam, if l <= MIXED_TOP + 1 { WITH_COLOUR } else { WITHOUT_COLOUR }))
+        .collect();
+    let mut spread = Vec::new();
+    let of_window =
+        Window { window, px, second, selection: &selection, pairs: &pairs, holders: &holders, cut, arch };
     // The images in ascending id: each pixel's sums run in the same order in every window.
-    for (id, bounds) in boxes {
-        let mut pyramid = Vec::with_capacity(levels as usize + 1);
-        pyramid.push(image_level(window, px, second, &selection, &pairs, id, bounds, near.as_ref()));
+    for (id, own) in holders.weighted() {
+        pyramid.iter_mut().for_each(Level::clear);
+        of_window.image_level(id, own, &mut pyramid[0]);
         for l in 1..=levels {
             // On a mixed level (below the top: `l - 1 < levels`; with the ghosting filter's cut too)
             // the seam weights spread where the image's own colours hold the kernel, and the level
             // above is reduced from the spread weights ([`spread_seam`]).
-            let below = &mut pyramid[l as usize - 1];
+            let (below, above) = pyramid.split_at_mut(l as usize);
+            let (Some(below), Some(above)) = (below.last_mut(), above.first_mut()) else { break };
             if (MIXED_LEVEL..=MIXED_TOP).contains(&(l - 1)) {
-                below.seam = spread_seam(below, &mix[l as usize - 1].observed);
+                spread_seam(arch, below, &mix[l as usize - 1].observed, &mut spread);
             }
-            let next = below.reduce(dims(size, l), l);
-            pyramid.push(next);
+            reduce(below, above, dims(size, l));
         }
-        add_image(&pyramid, &mut mix, &mixed);
+        add_image(arch, &pyramid, &mut mix, &mixed);
     }
     // Above the fine levels the images' bands are of their differences to the mosaic (on the mixed
     // levels as far as their colours' part leaves them): each such level adds the mosaic's band,

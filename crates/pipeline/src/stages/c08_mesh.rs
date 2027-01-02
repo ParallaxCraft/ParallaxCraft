@@ -1563,6 +1563,10 @@ fn put(env: &dyn TaskEnv, bytes: &[u8]) -> Result<ContentHash, TaskFailure> {
 pub const STAT_ENCODE_US: &str = "c08.encode.us";
 pub const STAT_PUT_US: &str = "c08.put.us";
 pub const STAT_MAPS_US: &str = "c08.maps.us";
+/// The samples in the boxes of the cubes blocks, and the cubes held for them (one a cube and map):
+/// what the memory of a cubes task follows.
+pub const STAT_CUBES_SAMPLES: &str = "c08.cubes.samples";
+pub const STAT_CUBES_HELD: &str = "c08.cubes.held";
 pub const STAT_STAGE_US: &str = "c08.stage.us";
 pub const STAT_INTEGRATE_US: &str = "c08.integrate.us";
 pub const STAT_EXTRACT_US: &str = "c08.extract.us";

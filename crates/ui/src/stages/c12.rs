@@ -128,8 +128,8 @@ fn cameras_notes(values: &Values, products: &[ProductRow]) -> Vec<String> {
          must be inside it); label names it by the image label (each label once). Camera JSON \
          paths are relative to the export folder: choose one on the same drive as the photos."
             .to_string(),
-        "Tie points: on writes them with the cameras (points3D.txt and the observations); off \
-         writes the COLMAP model with no point."
+        "Tie points: on writes them with the cameras (points3D.txt, in their photo colours, \
+         and the observations); off writes the COLMAP model with no point."
             .to_string(),
     ];
     let ids = components(products);

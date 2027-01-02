@@ -9,13 +9,16 @@
 //! surface once it has its display tree, are drawn by levels of detail instead ([`crate::lod`]).
 //!
 //! - `orientation` (C3): the cameras as frusta (lines), then the tie points, of the component
-//!   the engine names, in its internal frame (each component is in its own frame).
+//!   the engine names, in its internal frame (each component is in its own frame). The tie points
+//!   take their colours in the photos; the first view of an orientation draws them in one colour
+//!   until the engine has made those ([`colours_query`]).
 //! - `dense_cloud` (C6): the points in their colour, or by support count without colour.
 //! - `surface` (C8) and `decimated_surface` (C9): the faces, each vertex in its colour or in
 //!   [`NOT_OBSERVED`].
 
 use std::path::Path;
 
+use parallaxcraft_commands::review::{PhotoColours, PointColouring};
 use parallaxcraft_commands::view::ShownProduct;
 use parallaxcraft_commands::{
     CloudSpread, OrientedCamera, ProductRow, Query, QueryResult, Status, ThresholdChoice,
@@ -38,7 +41,7 @@ pub const DECIMATED_SURFACE: &str = "decimated_surface";
 /// surface colour in this view is taken for.
 pub const NOT_OBSERVED: [u8; 4] = [255, 0, 255, 255];
 
-/// The colour of the camera frusta and of the tie points.
+/// The colour of the camera frusta, and of a tie point with no colour of its own (yet).
 const CAMERA: [u8; 4] = [80, 140, 235, 255];
 const TIE_POINT: [u8; 4] = [225, 225, 225, 255];
 
@@ -201,7 +204,7 @@ struct PagedLayer {
     /// The numbered items taken so far (the tie points come in track order, page after page:
     /// a page numbers its own from 0).
     numbered: u64,
-    /// How its points are coloured (a dense cloud's).
+    /// How its points are coloured.
     colouring: Colouring,
 }
 
@@ -271,6 +274,61 @@ impl Layer for PagedLayer {
     fn legend(&self) -> Option<Legend> {
         self.colouring.legend()
     }
+
+    fn colours_wanted(&self) -> Option<(u64, u64)> {
+        if !matches!(self.colouring.points, Points::Tie { refused: None }) {
+            return None;
+        }
+        self.geometry.iter().find_map(uncoloured)
+    }
+
+    fn take_colours(&mut self, first: u64, result: &QueryResult) {
+        let batch = self.geometry.iter_mut().find(|g| uncoloured(g).is_some_and(|(f, _)| f == first));
+        let Some(batch) = batch else { return };
+        let refused = match &result.photo_colours {
+            _ if result.status != Status::Ok => result.reasons.join("; "),
+            Some(PhotoColours::Making) => return,
+            Some(PhotoColours::NotAvailable(why)) => why.clone(),
+            Some(PhotoColours::Ready) if result.tie_point_colours.len() == batch.vertices.len() => {
+                batch.values = Some(PointValues {
+                    colours: Some(result.tie_point_colours.clone()),
+                    support: Vec::new(),
+                });
+                self.colouring.paint(batch);
+                self.colouring.epoch += 1;
+                return;
+            }
+            _ => "the engine gave no colours for these points".into(),
+        };
+        self.colouring.points = Points::Tie { refused: Some(refused) };
+    }
+}
+
+/// The tie points of a batch that waits for their colours in the photos: the first and the count.
+fn uncoloured(g: &Geometry) -> Option<(u64, u64)> {
+    let Items::Numbered { kind: ItemKind::TiePoint, first } = g.items else { return None };
+    let waits = g.values.as_ref().is_some_and(|v| v.colours.is_none());
+    waits.then_some((first, g.vertices.len() as u64))
+}
+
+/// The query of the colours that `layer` still wants ([`Layer::colours_wanted`]), with the index
+/// of their first tie point, which [`Layer::take_colours`] takes with the answer.
+pub fn colours_query(layer: &dyn Layer, project: &Path) -> Option<(u64, Query)> {
+    let (first, count) = layer.colours_wanted()?;
+    Some((first, orientation_query(project, &layer.product().header, Some(first.to_string()), count)))
+}
+
+/// Reads through `ask` the colours in the photos of the tie points of `layer` (a client with no
+/// window: the CLI, MCP), waiting while the engine makes them.
+fn read_colours(layer: &mut dyn Layer, project: &Path, ask: &mut dyn FnMut(Query) -> QueryResult) {
+    while let Some((first, query)) = colours_query(layer, project) {
+        let result = ask(query);
+        if result.photo_colours == Some(PhotoColours::Making) {
+            std::thread::sleep(crate::lod::TREE_WAIT);
+            continue;
+        }
+        layer.take_colours(first, &result);
+    }
 }
 
 /// An empty layer of a product, to fill from its pages (a kind with no pages stays empty). A
@@ -297,7 +355,7 @@ pub fn layer(p: &ProductRow) -> Box<dyn Layer> {
         part,
         less: None,
         numbered: 0,
-        colouring: Colouring::default(),
+        colouring: if p.kind == ORIENTATION { Colouring::tie_points() } else { Colouring::default() },
     })
 }
 
@@ -367,6 +425,7 @@ pub fn read_layer(
                 None => break,
             }
         }
+        read_colours(layer.as_mut(), project, ask);
         return Some(layer);
     };
     let all_ranks = levels.last().is_some_and(|l| l.end_rank == l.stride);
@@ -402,7 +461,8 @@ pub fn read_layer(
     Some(layer)
 }
 
-/// A page of the component the engine names: the cameras first, then the tie points.
+/// A page of the component the engine names: the cameras first, then the tie points, with their
+/// colours in the photos when the engine has them.
 fn orientation_query(project: &Path, orientation: &str, from: Option<String>, limit: u64) -> Query {
     Query::OrientationPoints {
         project: project.to_path_buf(),
@@ -410,7 +470,7 @@ fn orientation_query(project: &Path, orientation: &str, from: Option<String>, li
         component: None,
         from,
         limit: limit.clamp(1, ORIENTATION_PAGE),
-        colouring: None,
+        colouring: Some(PointColouring::photo()),
     }
 }
 
@@ -433,7 +493,19 @@ fn orientation_geometry(result: &QueryResult) -> Geometry {
         return Geometry::of_items(Topology::Points, vertices, items);
     }
     let vertices = result.tie_points.iter().map(|x| Vertex { position: *x, colour: TIE_POINT }).collect();
-    Geometry::of_items(Topology::Points, vertices, Items::Numbered { kind: ItemKind::TiePoint, first: 0 })
+    let mut geometry = Geometry::of_items(
+        Topology::Points,
+        vertices,
+        Items::Numbered { kind: ItemKind::TiePoint, first: 0 },
+    );
+    // Coloured by the photos: the layer paints the colours, or asks for them again.
+    if let Some(state) = &result.photo_colours {
+        let ready =
+            *state == PhotoColours::Ready && result.tie_point_colours.len() == geometry.vertices.len();
+        let colours = ready.then(|| result.tie_point_colours.clone());
+        geometry.values = Some(PointValues { colours, support: Vec::new() });
+    }
+    geometry
 }
 
 /// The stops of the colour scale of a tie-point value, low to high: blue, cyan, green, yellow,
@@ -607,11 +679,22 @@ fn height_range(mut heights: Vec<f64>) -> Option<[f64; 2]> {
     Some([low, high])
 }
 
-/// How a cloud layer colours its points, read page by page or by levels of detail: the mode it was
+/// The points a [`Colouring`] colours.
+#[derive(Clone, Debug, PartialEq)]
+enum Points {
+    /// A dense cloud's: by every mode.
+    Cloud,
+    /// Tie points: by their colours in the photos whatever the mode of the clouds beside them, or
+    /// in [`TIE_POINT`] while those are made and when they were refused, with the reason.
+    Tie { refused: Option<String> },
+}
+
+/// How a layer colours its points, read page by page or by levels of detail: the mode it was
 /// asked for, the up direction of the heights, and the height scale taken from an even sample of
 /// the whole cloud.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Colouring {
+    points: Points,
     by: PointColour,
     up: [f64; 3],
     heights: Option<[f64; 2]>,
@@ -623,11 +706,23 @@ pub(crate) struct Colouring {
 
 impl Default for Colouring {
     fn default() -> Self {
-        Self { by: PointColour::Colour, up: [0.0, 0.0, 1.0], heights: None, coloured: None, epoch: 0 }
+        Self {
+            points: Points::Cloud,
+            by: PointColour::Colour,
+            up: [0.0, 0.0, 1.0],
+            heights: None,
+            coloured: None,
+            epoch: 0,
+        }
     }
 }
 
 impl Colouring {
+    /// The colouring of the tie points of an orientation.
+    fn tie_points() -> Self {
+        Self { points: Points::Tie { refused: None }, ..Self::default() }
+    }
+
     /// Takes note of a new batch `g`. Gives whether the points taken before are to be painted
     /// again (the first batch with no colours: the colour mode becomes confidence for all).
     pub(crate) fn note(&mut self, g: &Geometry) -> bool {
@@ -635,7 +730,8 @@ impl Colouring {
         let has = values.colours.is_some();
         let before = self.coloured;
         self.coloured = Some(before.unwrap_or(true) && has);
-        let again = before == Some(true) && !has && self.by == PointColour::Colour;
+        let again =
+            self.points == Points::Cloud && before == Some(true) && !has && self.by == PointColour::Colour;
         self.epoch += u64::from(again);
         again
     }
@@ -654,7 +750,7 @@ impl Colouring {
     /// Takes the mode `by` with the heights along `up`; a height scale is taken anew
     /// ([`Colouring::wants_heights`]). Gives whether every point is to be painted again.
     pub(crate) fn set(&mut self, by: PointColour, up: [f64; 3]) -> bool {
-        if self.by == by && self.up == up {
+        if self.points != Points::Cloud || (self.by == by && self.up == up) {
             return false;
         }
         (self.by, self.up, self.heights) = (by, up, None);
@@ -672,12 +768,22 @@ impl Colouring {
 
     /// Colours the points of `g`.
     pub(crate) fn paint(&self, g: &mut Geometry) {
+        if let (Points::Tie { .. }, Some(values)) = (&self.points, &g.values) {
+            for (i, v) in g.vertices.iter_mut().enumerate() {
+                let colour = values.colours.as_ref().and_then(|c| c.get(i));
+                v.colour = colour.map_or(TIE_POINT, |&[r, g, b]| [r, g, b, 255]);
+            }
+            return;
+        }
         colour_geometry(g, self.effective(), self.up, self.heights);
     }
 
     /// The modes its points can be coloured by ([`Layer::point_modes`]).
     pub(crate) fn modes(&self) -> Vec<(PointColour, Option<String>)> {
         let Some(coloured) = self.coloured else { return Vec::new() };
+        if let Points::Tie { refused } = &self.points {
+            return vec![(PointColour::Colour, refused.clone())];
+        }
         let no_colours =
             (!coloured).then(|| "the dense cloud was made without colours (point colours off)".to_string());
         PointColour::ALL
@@ -689,6 +795,9 @@ impl Colouring {
     /// The legend of its scale ([`Layer::legend`]).
     pub(crate) fn legend(&self) -> Option<Legend> {
         self.coloured?;
+        if self.points != Points::Cloud {
+            return None;
+        }
         match self.effective() {
             PointColour::Colour => None,
             PointColour::Confidence => Some(Legend {
@@ -851,6 +960,73 @@ mod tests {
         }
         let second = &l.geometry()[1];
         assert_eq!(second.items.kind().map(|k| k.key(second.items.id(2).unwrap_or(0))), Some("tie:5".into()));
+    }
+
+    /// The tie points take their colours in the photos: read while the engine still makes them, they
+    /// are drawn plain and each page asks for its own until it has them, whatever the budget left
+    /// of it; a dense cloud's mode leaves them as they are. Colours that cannot be had disable
+    /// the mode with the reason, and nothing is asked again.
+    #[test]
+    fn tie_points_take_their_photo_colours_when_the_engine_has_them() {
+        let colour = |i: u64| [i as u8, 7, 9];
+        let page = |query: &Query, state: PhotoColours| {
+            let Query::OrientationPoints { from: Some(from), limit, colouring: Some(c), .. } = query else {
+                panic!("not a page of coloured tie points: {query:?}");
+            };
+            assert_eq!(*c, PointColouring::photo());
+            let first: u64 = from.parse().unwrap();
+            let ids = first..(first + limit.min(&3)).min(5);
+            let mut r = QueryResult::new("orientation.points", Status::Ok);
+            r.tie_points = ids.clone().map(|i| [i as f64, 0.0, 0.0]).collect();
+            if state == PhotoColours::Ready {
+                r.tie_point_colours = ids.clone().map(colour).collect();
+            }
+            r.next = (ids.end < 5).then(|| ids.end.to_string());
+            r.photo_colours = Some(state);
+            r
+        };
+        let p = Path::new("/p");
+        let filled = || {
+            let mut l = layer(&row(ORIENTATION));
+            let (mut from, mut shown) = (Some("0".to_string()), 0);
+            while let Some(f) = from.take() {
+                let query = orientation_query(p, "ab", Some(f), 100);
+                if let Some((next, now)) =
+                    take_page(l.as_mut(), shown, 100, page(&query, PhotoColours::Making))
+                {
+                    (from, shown) = (Some(next), now);
+                }
+            }
+            l
+        };
+        let drawn = |l: &dyn Layer| -> Vec<[u8; 4]> {
+            l.geometry().iter().flat_map(|g| &g.vertices).map(|v| v.colour).collect()
+        };
+        let mut l = filled();
+        assert_eq!(drawn(l.as_ref()), [TIE_POINT; 5]);
+        let key = l.colour_key();
+        let (first, query) = colours_query(l.as_ref(), p).unwrap();
+        l.take_colours(first, &page(&query, PhotoColours::Making));
+        assert_eq!(colours_query(l.as_ref(), p).map(|(f, _)| f), Some(first), "asked again");
+        for _ in 0..2 {
+            let (first, query) = colours_query(l.as_ref(), p).unwrap();
+            l.take_colours(first, &page(&query, PhotoColours::Ready));
+        }
+        assert!(colours_query(l.as_ref(), p).is_none());
+        assert_ne!(l.colour_key(), key, "uploaded again");
+        l.colour_points(PointColour::Height, [0.0, 0.0, 1.0]);
+        let expected: Vec<[u8; 4]> = (0..5).map(|i| [i, 7, 9, 255]).collect();
+        assert_eq!(drawn(l.as_ref()), expected);
+        let layers = [l];
+        assert_eq!(crate::layer::point_mode_refusal(&layers, PointColour::Colour), None);
+        assert!(crate::layer::point_mode_refusal(&layers, PointColour::Height).is_some());
+
+        let mut l = filled();
+        let (first, query) = colours_query(l.as_ref(), p).unwrap();
+        l.take_colours(first, &page(&query, PhotoColours::NotAvailable("no features".into())));
+        assert!(colours_query(l.as_ref(), p).is_none());
+        let refusal = crate::layer::point_mode_refusal(&[l], PointColour::Colour);
+        assert_eq!(refusal.as_deref(), Some("no features"));
     }
 
     /// A cloud page draws every point in its colour, a cloud without colours by confidence (weak

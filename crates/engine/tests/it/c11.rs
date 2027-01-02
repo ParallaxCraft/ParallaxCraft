@@ -15,7 +15,8 @@ use nalgebra::{UnitQuaternion, Vector3};
 use parallaxcraft_artifact::container::ReadBudget;
 use parallaxcraft_artifact::product::ProductContent;
 use parallaxcraft_engine::harness::{
-    StageHarness, publish_cloud_snapshot_from, publish_cloud_snapshot_in_frame, publish_cloud_snapshot_spaced,
+    StageHarness, publish_cloud_snapshot_from, publish_cloud_snapshot_in_frame,
+    publish_cloud_snapshot_spaced, publish_product_snapshot,
 };
 use parallaxcraft_jobs::{JobState, StageOutcome};
 use parallaxcraft_pipeline::stages::c04_model_frame::read_state;
@@ -727,4 +728,142 @@ fn c11_float_positions_when_the_stated_spacing_allows() {
             }
         }
     }
+}
+
+/// A tie point has one colour in the whole app: the mean, rounded, of the colours of its
+/// observations' key points, the same in the exported file and in the answer that the 3D view
+/// draws (`orientation.points` coloured by `photo`). The first ask says that the colours are being
+/// made and gives the points without; a range on a colour is refused.
+#[test]
+fn a_tie_point_has_the_same_photo_colour_in_the_export_and_in_the_view() {
+    use parallaxcraft_artifact::NameRule;
+    use parallaxcraft_artifact::matches::{DESCRIPTOR_LEN, FeatureHeader, FeatureSet, KeyPoint};
+    use parallaxcraft_artifact::orientation::COMPONENT_KIND;
+    use parallaxcraft_artifact::product::{ItemTally, RoleHash};
+    use parallaxcraft_client::EngineClient;
+    use parallaxcraft_commands::review::{PhotoColours, PointColouring};
+    use parallaxcraft_commands::{Query, Status};
+    use parallaxcraft_engine::{Execution, InProcessClient};
+    use parallaxcraft_pipeline::stage::{Names, put_json};
+    use parallaxcraft_pipeline::stages::c03_orient::read_component;
+    use parallaxcraft_pipeline::stages::c04_model_frame::put_component;
+    use parallaxcraft_types::SolutionStatus;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = StageHarness::new(tmp.path()).unwrap();
+    // The key point colours of the two cameras that see every point, by location.
+    let colours: [Vec<[u8; 3]>; 2] =
+        [0u8, 1].map(|cam| (0..7).map(|l| [10 + 30 * l + cam, 255 - 9 * l, 40 * cam + l * l]).collect());
+    let features = |colours: &[[u8; 3]]| {
+        let hash = ContentHash::from_bytes([9; 32]);
+        let set = FeatureSet {
+            header: FeatureHeader {
+                source: hash,
+                region: hash,
+                width: 100,
+                height: 100,
+                method: "test".into(),
+                limit: 0,
+                detected: colours.len() as u64,
+                locations: colours.len() as u32,
+            },
+            keypoints: colours
+                .iter()
+                .enumerate()
+                .map(|(l, colour)| KeyPoint {
+                    x: 10.0 + l as f32,
+                    y: 10.0,
+                    sigma: 2.0,
+                    response: 0.1,
+                    orientation: 0.0,
+                    location: l as u32,
+                    colour: *colour,
+                })
+                .collect(),
+            descriptors: vec![[0; DESCRIPTOR_LEN]; colours.len()],
+        };
+        h.put(&set.encode().unwrap().1, NameRule::Container).unwrap()
+    };
+    let sets = [features(&colours[0]), features(&colours[1])];
+    let product = |product: &str, payloads, inputs| {
+        let mut content = ProductContent {
+            product: product.into(),
+            product_version: 1,
+            payloads,
+            inputs,
+            frame: None,
+            defines: vec![],
+            solution_status: SolutionStatus::Complete,
+            usable: Default::default(),
+            items: ItemTally { planned: 0, with_result: 0, missing: Default::default() },
+            limits: vec![],
+        };
+        content.normalise();
+        h.put(&content.encode().unwrap().1, NameRule::Container).unwrap()
+    };
+    let store = h.engine().project().store();
+    let scope = parallaxcraft_store::TempScope::new("test", "colours").unwrap();
+    let turn = UnitQuaternion::from_scaled_axis(Vector3::new(0.4, -1.1, 0.7));
+    let planted = put_component(store, &scope, &component(&turn, 96)).unwrap();
+    let mut c = read_component(store, &planted).unwrap();
+    for (camera, set) in c.cameras.iter_mut().zip(sets) {
+        camera.features = Some(set);
+    }
+    let mut expected: Vec<[f64; 3]> = Vec::new();
+    for (k, p) in c.points.iter_mut().enumerate() {
+        let at = [k % 7, (3 * k + 1) % 7];
+        p.locations = at.map(|l| l as u32).to_vec();
+        let (a, b) = (colours[0][at[0]], colours[1][at[1]]);
+        expected.push([0, 1, 2].map(|i| ((f64::from(a[i]) + f64::from(b[i])) / 2.0).round()));
+    }
+    let payload = put_json(store, &scope, COMPONENT_KIND, &c, &Names::needs(sets)).unwrap();
+    let matches = product("matches", vec![], vec![]);
+    let component = RoleHash { role: format!("component:{}", c.id.0), hash: payload };
+    let orientation =
+        product("orientation", vec![component], vec![RoleHash { role: "c02".into(), hash: matches }]);
+    publish_product_snapshot(h.engine_mut(), "orientation", orientation, "test-orientation").unwrap();
+    let run = h.run("c04", &[("c03", orientation)]).unwrap();
+    let Some(StageOutcome::Ok { published: Some(frame) }) = run.stage("c04").unwrap().end else {
+        fail(format!("no model frame: {:?}", run.stage("c04")))
+    };
+
+    let dest = tmp.path().join("ties");
+    let output = Some(Output { path: dest.clone(), replace: false });
+    let pins = [("c03", orientation), ("c04", frame)];
+    let job = h.start_with_params("c11", &pins, output, &[("source", "tie_points")]).unwrap();
+    let state = h.finish(job).unwrap();
+    assert!(matches!(state.stage("c11").unwrap().end, Some(StageOutcome::Ok { .. })), "{state:?}");
+    let ply = read_ply(&files(&dest)["points.ply"]);
+    let file: Vec<[f64; 3]> = ply.rows.iter().map(|r| [r[3], r[4], r[5]]).collect();
+    assert_eq!(&ply.names()[3..], ["uchar red", "uchar green", "uchar blue"]);
+    assert_eq!(file, expected);
+
+    let mut client = InProcessClient { node: "test".into(), execution: Execution::Threads { slots: 1 } };
+    let project = h.engine().project().path().to_path_buf();
+    let mut ask = |colouring| {
+        client.query(Query::OrientationPoints {
+            project: project.clone(),
+            orientation: orientation.to_hex(),
+            component: None,
+            from: Some("5".into()),
+            limit: 80,
+            colouring: Some(colouring),
+        })
+    };
+    let first = ask(PointColouring::photo());
+    assert_eq!((first.photo_colours, first.tie_points.len()), (Some(PhotoColours::Making), 80));
+    assert!(first.tie_point_colours.is_empty());
+    let started = std::time::Instant::now();
+    let view = loop {
+        let r = ask(PointColouring::photo());
+        if r.photo_colours != Some(PhotoColours::Making) || started.elapsed().as_secs() > 60 {
+            break r;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(view.photo_colours, Some(PhotoColours::Ready));
+    let shown: Vec<[f64; 3]> = view.tie_point_colours.iter().map(|c| c.map(f64::from)).collect();
+    assert_eq!(shown, expected[5..85]);
+    let ranged = ask(PointColouring { min: Some("1".into()), ..PointColouring::photo() });
+    assert_eq!(ranged.status, Status::Refused);
 }

@@ -192,7 +192,7 @@ impl ConfinedClient {
             return Ok(()); // no project there: the command itself refuses
         };
         let Ok(id) = engine.job_of(job) else { return Ok(()) };
-        let state = engine.coord.job(id).ok_or(EngineError::Refused(format!("no job {id}")))?;
+        let state = engine.coord.head(id).ok_or(EngineError::Refused(format!("no job {id}")))?;
         let revision = engine.project().read_revision(&state.revision)?;
         let (request, _) = parse_request(&String::from_utf8_lossy(&engine.coord.request(id)?))
             .map_err(|e| EngineError::Refused(format!("the request of job {id}: {e}")))?;

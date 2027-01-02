@@ -19,6 +19,7 @@ testkit = []
 [dependencies]
 nalgebra.workspace = true
 rayon.workspace = true
+pulp.workspace = true
 parallaxcraft-artifact.workspace = true
 parallaxcraft-camera.workspace = true
 parallaxcraft-types.workspace = true

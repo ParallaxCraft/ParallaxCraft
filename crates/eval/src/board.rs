@@ -763,6 +763,7 @@ pub fn orientation_check(run: &RunOutput, truth: &BoardTruth) -> Measured {
             let rules = crate::camera_model::Rules {
                 grid_px: 32.0,
                 regions: &[],
+                other_family_radius_px: None,
                 f_observable: true,
                 principal_point_observable: true,
             };

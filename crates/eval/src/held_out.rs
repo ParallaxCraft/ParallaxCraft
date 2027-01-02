@@ -10,7 +10,8 @@
 //! error, the coverage of the maps, the surface and the raster, and the maps and the surface
 //! against the run's own tie points ([`map_values`]), which come from the features and the
 //! cameras alone: a map or a surface that errs, errs against them. They cannot show an error of
-//! the cameras. The raster's seams are measured by [`seam_values`].
+//! the cameras. The raster's seams are measured by [`seam_values`], its sharpness against the
+//! sharpest photo of each place by [`raster_sharpness`].
 //!
 //! One set's project is kept in the work folder and opened again by the next label, so a change
 //! of a late stage runs that stage only. A stage is known by its settings and its version: a
@@ -116,6 +117,9 @@ const ROWS: &[(&str, &str, Option<bool>)] = &[
     ("raster_observed", "C10 observed share of the raster", Some(true)),
     ("seam_net", "C10 seam step over its controls, grey", Some(false)),
     ("seam_pairs", "C10 seam pixels", None),
+    ("sharp_ratio", "C10 sharpness over the best photo's, median", Some(true)),
+    ("sharp_low", "C10 share of it under 0.7", Some(false)),
+    ("sharp_nodes", "C10 textured nodes of the sharpness", None),
     ("seconds", "seconds of this run (kept stages are not run again)", None),
 ];
 
@@ -260,7 +264,13 @@ fn measure(fixture: &Fixture, run: &RunOutput, partial: bool, result: &mut SetRe
             "surface_tie_off",
         ]),
     );
-    take("seams", raster_seams(run), &same(&["seam_net", "seam_pairs"]));
+    let raster = raster_of(run);
+    take("seams", raster_seams(&raster), &same(&["seam_net", "seam_pairs"]));
+    take(
+        "sharpness",
+        raster_sharpness(&raster, run, &fixture.pipeline_input()),
+        &same(&["sharp_ratio", "sharp_low", "sharp_nodes"]),
+    );
     if fixture.manifest().geometry.is_some() {
         take(
             "depth truth",
@@ -413,16 +423,22 @@ fn map_values(run: &RunOutput) -> Measured {
     Measured::Values(values)
 }
 
-/// [`seam_values`] of the run's orthomosaic.
-fn raster_seams(run: &RunOutput) -> Measured {
+/// The level 0 of a run's orthomosaic: its grey (0.299 R + 0.587 G + 0.114 B of the 8-bit sRGB
+/// colours, as C10 measures a photo's patch) and the photo of each observed pixel.
+struct Raster {
+    header: parallaxcraft_types::ContentHash,
+    width: usize,
+    height: usize,
+    grey: Vec<f32>,
+    source: Vec<Option<u32>>,
+}
+
+fn raster_of(run: &RunOutput) -> Result<Raster, Measured> {
     use parallaxcraft_pipeline::stages::c10_orthomosaic::open;
     use parallaxcraft_project::{OpenMode, Project};
 
-    let header = match crate::cases::published(run, "c10") {
-        Ok(h) => h,
-        Err(m) => return m,
-    };
-    let read = || -> Result<BTreeMap<String, f64>, String> {
+    let header = crate::cases::published(run, "c10")?;
+    let read = || -> Result<Raster, String> {
         let project = Project::open(&run.project, OpenMode::ReadOnly, "eval").map_err(|e| e.to_string())?;
         let reader = open(project.store(), &header).map_err(|e| e.to_string())?;
         let (width, height) = (reader.manifest.grid.width, reader.manifest.grid.height);
@@ -439,12 +455,209 @@ fn raster_seams(run: &RunOutput) -> Measured {
             // An observed pixel has state 2; the others have no photo.
             source.extend(rows.source.iter().zip(&rows.state).map(|(s, state)| (*state == 2).then_some(*s)));
         }
-        Ok(seam_values(width as usize, height as usize, &grey, &source))
+        Ok(Raster { header, width: width as usize, height: height as usize, grey, source })
     };
-    match read() {
-        Ok(v) => Measured::Values(v),
-        Err(e) => Measured::Failed(format!("the orthomosaic product: {e}")),
+    read().map_err(|e| Measured::Failed(format!("the orthomosaic product: {e}")))
+}
+
+/// [`seam_values`] of the run's orthomosaic.
+fn raster_seams(raster: &Result<Raster, Measured>) -> Measured {
+    match raster {
+        Ok(r) => Measured::Values(seam_values(r.width, r.height, &r.grey, &r.source)),
+        Err(m) => m.clone(),
     }
+}
+
+/// The raster's sharpness against the best photo of each place (`sharp_ratio`, `sharp_low`,
+/// `sharp_nodes`). On C10's lattice of nodes ([`parallaxcraft_raster::sharp`]) every photo that
+/// sees a node's patch reads it as C10's colour step would (each pixel the box mean of its
+/// footprint, [`parallaxcraft_raster::sharp::patch_energy`]); the raster's own patch, all of it
+/// observed, is measured the same way. A node counts where its photos' median energy is textured
+/// ([`parallaxcraft_raster::sharp::TEXTURE`]): flat ground tells nothing of sharpness. Its value
+/// is `sqrt(E_raster / E_best)`, the ratio of the gradients: 1 where the raster is as sharp as the
+/// sharpest photo there, 0.7 for half its energy. `sharp_ratio` is the median over the nodes,
+/// `sharp_low` the share under [`SHARP_LOW`]. The photos are the fixture's own files with no
+/// colour fringes taken out, and the surface is the one C10 read; the light that C10 evens
+/// between the photos scales a patch's energy a little (its gains are near 1). A seam inside a
+/// patch adds its step, which [`seam_values`] measures apart.
+fn raster_sharpness(
+    raster: &Result<Raster, Measured>,
+    run: &RunOutput,
+    photos: &crate::fixture::PipelineInput,
+) -> Measured {
+    let raster = match raster {
+        Ok(r) => r,
+        Err(m) => return m.clone(),
+    };
+    match best_energies(raster, run, photos) {
+        Ok(nodes) => Measured::Values(sharpness_values(raster, &nodes)),
+        Err(e) => Measured::Failed(format!("the photos' patches: {e}")),
+    }
+}
+
+/// Under this share of the best photo's gradient a node of the raster is soft (the share the
+/// judge of `phone-42-checker` counts its tiles under, against the reference's raster).
+const SHARP_LOW: f64 = 0.7;
+
+/// The energies of every photo's patch at each node of the raster that two photos or more see
+/// whole ([`parallaxcraft_raster::sharp::node_patches`]).
+fn best_energies(
+    raster: &Raster,
+    run: &RunOutput,
+    photos: &crate::fixture::PipelineInput,
+) -> Result<BTreeMap<[u32; 2], Vec<f64>>, String> {
+    use nalgebra::Matrix3;
+    use parallaxcraft_artifact::container::ReadBudget;
+    use parallaxcraft_artifact::surface::SurfaceMesh;
+    use parallaxcraft_pipeline::stages::c01_ingest::read_inventory;
+    use parallaxcraft_pipeline::stages::c04_model_frame::{component_payloads, read_component, read_state};
+    use parallaxcraft_pipeline::stages::c10_orthomosaic::{open, read_cameras, read_surface};
+    use parallaxcraft_project::{OpenMode, Project};
+    use parallaxcraft_raster::colour::Image;
+    use parallaxcraft_raster::grid::{PlanFrame, Rect, Volume};
+    use parallaxcraft_raster::sharp::{node_patches, nodes_in, patch_energy};
+    use parallaxcraft_raster::surface::Scene;
+    use parallaxcraft_store::ArtifactStore;
+    use parallaxcraft_types::ExcludedImages;
+    use parallaxcraft_visibility::SurfaceIndex;
+
+    let project = Project::open(&run.project, OpenMode::ReadOnly, "eval").map_err(|e| e.to_string())?;
+    let store = project.store();
+    let reader = open(store, &raster.header).map_err(|e| e.to_string())?;
+    // The inputs C10 read, by their roles in the product.
+    let input = |roles: &[&str]| {
+        reader
+            .content
+            .inputs
+            .iter()
+            .find(|r| roles.contains(&r.role.as_str()))
+            .map(|r| r.hash)
+            .ok_or_else(|| format!("the orthomosaic names no input {}", roles.join(" or ")))
+    };
+    let inventory = read_inventory(store, &input(&["c01"])?).map_err(|e| format!("the image list: {e:?}"))?;
+    let state = read_state(store, &input(&["c04"])?).map_err(|e| format!("the model frame: {e:?}"))?;
+    let component = component_payloads(store, &state.orientation)
+        .map_err(|e| format!("{e:?}"))?
+        .into_iter()
+        .find(|(id, _)| *id == state.component)
+        .ok_or("the model frame's component is not in its orientation")?
+        .1;
+    let component = read_component(store, &component).map_err(|e| format!("the component: {e:?}"))?;
+    let none = ExcludedImages::new(Vec::new())?;
+    let (cameras, _) = read_cameras(&inventory, &none, &component)?;
+    let (_, mesh) = read_surface(store, &input(&["c09", "c08"])?).map_err(|e| format!("{e:?}"))?;
+    let budget = ReadBudget::unlimited();
+    let mut read = store.open_container(&mesh, &budget).map_err(|e| e.to_string())?;
+    let head = read.head().clone();
+    let mesh = SurfaceMesh::read(&head, |id| read.chunk(id, &budget).map_err(|e| MeshRead(e.to_string())))
+        .map_err(|e| e.0)?;
+    let index = SurfaceIndex::of(mesh.positions.into_iter().map(Vector3::from).collect(), mesh.faces)
+        .map_err(|e| e.to_string())?;
+    let m = &reader.manifest;
+    let frame = PlanFrame::new(Matrix3::from_fn(|r, c| m.plan_frame[c][r])).map_err(|e| e.to_string())?;
+    let v = &state.volume;
+    let volume = Volume::new(v.centre, v.axes, v.half_extents).map_err(|e| e.to_string())?;
+    let scene = Scene::new(&index, frame, volume, &cameras);
+    let grid = m.grid;
+    let all = Rect { x0: 0, y0: 0, w: grid.width, h: grid.height };
+    let nodes: Vec<(u32, u32)> = nodes_in(&all).collect();
+    let patches: Vec<_> = nodes.par_iter().map(|&n| node_patches(&scene, &grid, n).0).collect();
+    // By camera: its patches, so that each photo is decoded once.
+    let mut by_camera: BTreeMap<usize, Vec<parallaxcraft_raster::sharp::Patch>> = BTreeMap::new();
+    for (c, p) in patches.into_iter().flatten() {
+        by_camera.entry(c).or_default().push(p);
+    }
+    type NodeEnergies = Vec<([u32; 2], f64)>;
+    let measured: Result<Vec<NodeEnergies>, String> = by_camera
+        .par_iter()
+        .map(|(&c, patches)| {
+            let id = parallaxcraft_types::ImageId(cameras[c].image);
+            let record = inventory.image(id).ok_or_else(|| format!("image {id} is not in the image list"))?;
+            let path = photo_file(photos, &record.source.path, &record.label)?;
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let d = parallaxcraft_image::decode(&bytes, &parallaxcraft_image::DecodeLimits::default())
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let size = (d.width, d.height);
+            if size != (record.content.width, record.content.height) {
+                return Err(format!("{} is not the size of its image", path.display()));
+            }
+            let data = match d.samples {
+                parallaxcraft_image::Samples::U8(v) => v,
+                parallaxcraft_image::Samples::U16(v) => v.into_iter().map(|s| (s >> 8) as u8).collect(),
+            };
+            let image = Image { width: d.width, height: d.height, bands: d.bands, data: &data };
+            Ok(patches.iter().map(|p| (p.node, patch_energy(p, size, &image, (0, 0)))).collect())
+        })
+        .collect();
+    let mut out: BTreeMap<[u32; 2], Vec<f64>> = BTreeMap::new();
+    for (node, energy) in measured?.into_iter().flatten() {
+        out.entry(node).or_default().push(energy);
+    }
+    Ok(out)
+}
+
+/// The file of an image in the fixture's photos: its source path, else the one photo whose path
+/// less its extension is the image's label.
+fn photo_file(photos: &crate::fixture::PipelineInput, source: &str, label: &str) -> Result<PathBuf, String> {
+    if !source.is_empty() {
+        return Ok(photos.photos.join(source));
+    }
+    let stem = |p: &String| Path::new(p).with_extension("").to_string_lossy().replace('\\', "/");
+    let mut named = photos.eligible.iter().filter(|p| stem(p) == label);
+    match (named.next(), named.next()) {
+        (Some(p), None) => Ok(photos.photos.join(p)),
+        _ => Err(format!("no one photo of the fixture has the label {label}")),
+    }
+}
+
+/// Why the surface of [`best_energies`] could not be read.
+struct MeshRead(String);
+
+impl From<parallaxcraft_artifact::surface::SurfaceError> for MeshRead {
+    fn from(e: parallaxcraft_artifact::surface::SurfaceError) -> Self {
+        Self(e.to_string())
+    }
+}
+
+/// [`raster_sharpness`]'s values from the photos' energies at the nodes.
+fn sharpness_values(raster: &Raster, nodes: &BTreeMap<[u32; 2], Vec<f64>>) -> BTreeMap<String, f64> {
+    use parallaxcraft_raster::sharp::{NODE_STEP, PATCH, TEXTURE, grey_energy};
+
+    let mut ratios: Vec<f64> = nodes
+        .iter()
+        .filter_map(|(&[a, b], energies)| {
+            let mut sorted = energies.clone();
+            sorted.sort_by(f64::total_cmp);
+            let best = *sorted.last()?;
+            if sorted[sorted.len() / 2] < TEXTURE {
+                return None;
+            }
+            // The patch of node (a, b): PATCH pixels about its centre.
+            let x0 = (a * NODE_STEP + NODE_STEP / 2 - PATCH / 2) as usize;
+            let y0 = (b * NODE_STEP + NODE_STEP / 2 - PATCH / 2) as usize;
+            let m = PATCH as usize;
+            if x0 + m > raster.width || y0 + m > raster.height {
+                return None;
+            }
+            let mut grey = Vec::with_capacity(m * m);
+            for y in y0..y0 + m {
+                let row = y * raster.width + x0..y * raster.width + x0 + m;
+                if raster.source[row.clone()].iter().any(Option::is_none) {
+                    return None;
+                }
+                grey.extend(raster.grey[row].iter().map(|g| f64::from(*g)));
+            }
+            Some((grey_energy(&grey) / best).sqrt())
+        })
+        .collect();
+    let mut values = BTreeMap::from([("sharp_nodes".to_string(), ratios.len() as f64)]);
+    if !ratios.is_empty() {
+        ratios.sort_by(f64::total_cmp);
+        let low = ratios.partition_point(|r| *r < SHARP_LOW);
+        values.insert("sharp_ratio".into(), ratios[ratios.len() / 2]);
+        values.insert("sharp_low".into(), low as f64 / ratios.len() as f64);
+    }
+    values
 }
 
 /// The grey step across the seams of a raster beyond that of its content (`seam_net`): the median
@@ -627,6 +840,44 @@ mod tests {
         assert!(seam_values(w, h, &raster(0.0), &two)["seam_net"].abs() < 1e-3);
         let one = seam_values(w, h, &raster(10.0), &vec![Some(0); w * h]);
         assert_eq!((one["seam_pairs"], one.get("seam_net")), (0.0, None));
+    }
+
+    /// The raster as sharp as the sharpest photo of a node is 1, with a quarter of its energy 0.5
+    /// and soft; a flat node, or one with a pixel that no photo coloured, does not count. Guards
+    /// the held-out sharpness rows.
+    #[test]
+    fn the_sharpness_is_the_raster_gradient_over_the_sharpest_photo() {
+        use parallaxcraft_raster::sharp::{NODE_STEP, PATCH, TEXTURE, grey_energy};
+
+        let n = (2 * NODE_STEP) as usize;
+        // Stripes of 0 and 60 grey levels, 4 pixels wide: textured everywhere.
+        let grey: Vec<f32> = (0..n * n).map(|k| if (k % n / 4) % 2 == 0 { 0.0 } else { 60.0 }).collect();
+        let mut source = vec![Some(1); n * n];
+        let patch = |a: usize, b: usize| -> Vec<f64> {
+            let (x0, y0) = (a * 64 + 16, b * 64 + 16);
+            let m = PATCH as usize;
+            (0..m * m).map(|k| f64::from(grey[(y0 + k / m) * n + x0 + k % m])).collect()
+        };
+        let e = grey_energy(&patch(0, 0));
+        assert!(e > 4.0 * TEXTURE);
+        // Node (1, 1) has a pixel that no photo coloured.
+        source[(64 + 20) * n + 64 + 20] = None;
+        let raster = Raster {
+            header: parallaxcraft_types::ContentHash::from_bytes([0; 32]),
+            width: n,
+            height: n,
+            grey,
+            source,
+        };
+        let nodes = BTreeMap::from([
+            ([0, 0], vec![e, 0.5 * e]),
+            ([1, 0], vec![4.0 * e, 3.0 * e, 0.5 * e]),
+            ([0, 1], vec![e, 0.1 * TEXTURE, 0.1 * TEXTURE]),
+            ([1, 1], vec![e, e]),
+        ]);
+        let v = sharpness_values(&raster, &nodes);
+        assert_eq!(v["sharp_nodes"], 2.0, "{v:?}");
+        assert!((v["sharp_ratio"] - 1.0).abs() < 1e-9 && (v["sharp_low"] - 0.5).abs() < 1e-9, "{v:?}");
     }
 
     /// Two labels side by side: a loss is marked as one whichever way the row counts, and a set

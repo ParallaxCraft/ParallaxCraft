@@ -35,7 +35,8 @@
 //! One `PINHOLE` camera per written view (`fx = f + b1`, `fy = f`, principal point
 //! `(W/2 + cx, H/2 + cy)`), one image per written view, named by its file, in the order of the
 //! photos (by id) and their views; ids 1, 2, ...; observations: the view pixel + 0.5. A point's
-//! error is its mean reprojection error by the written model.
+//! colour is the one the request gives it, also when some of its observations are not written,
+//! and its error is its mean reprojection error by the written model.
 //!
 //! # The side file (`views.json`, format `parallaxcraft.views`, version 1)
 //!
@@ -404,6 +405,8 @@ fn cameras(e: &UndistortedExport) -> Result<BTreeMap<SensorId, Camera>, ExportEr
 pub struct AssignedPoint {
     pub track: u32,
     pub x: [f64; 3],
+    /// [`ExportPoint::colour`].
+    pub colour: [u8; 3],
     pub observations: Vec<(usize, [f64; 2])>,
 }
 
@@ -509,7 +512,7 @@ pub fn assign(
         }
         bump("observations_written", kept.len() as u64);
         bump("points_written", 1);
-        out.push(AssignedPoint { track: p.track, x: p.x, observations: kept });
+        out.push(AssignedPoint { track: p.track, x: p.x, colour: p.colour, observations: kept });
     }
     Ok(Assignment { points: out, counts })
 }
@@ -581,7 +584,7 @@ pub fn colmap_model(e: &UndistortedExport, a: &Assignment) -> Result<Reconstruct
             sum += (projected[0] - xy[0]).hypot(projected[1] - xy[1]);
         }
         let error = sum / track.len().max(1) as f64;
-        model.points3d.push(craft_colmap::Point3D { id, xyz, rgb: [0, 0, 0], error, track });
+        model.points3d.push(craft_colmap::Point3D { id, xyz, rgb: p.colour, error, track });
     }
     Ok(model)
 }
@@ -735,7 +738,13 @@ pub fn check_model(
     }
     let built = views.iter().map(|(_, v)| v.view()).collect::<Result<Vec<_>, _>>()?;
     let mut cursor: BTreeMap<usize, usize> = BTreeMap::new();
-    for p in &a.points {
+    for (p, written) in a.points.iter().zip(&model.points3d) {
+        if written.rgb != p.colour {
+            return fail(format!(
+                "COLMAP point {} has the colour {:?}, track {} {:?}",
+                written.id, written.rgb, p.track, p.colour
+            ));
+        }
         let xf = e.transform.position(p.x);
         for (g, q) in &p.observations {
             let (k, v) = views[*g];

@@ -1928,6 +1928,21 @@
   "verified": true
  },
  {
+  "id": "weiss2001-intrinsic-images",
+  "cite": "Weiss. \"Deriving intrinsic images from image sequences.\" ICCV 2001.",
+  "year": 2001,
+  "doi": "10.1109/ICCV.2001.937606",
+  "url": "https://doi.org/10.1109/ICCV.2001.937606",
+  "pdf": null,
+  "areas": [
+   "ortho",
+   "texture"
+  ],
+  "list": "newer",
+  "paper_only": true,
+  "verified": false
+ },
+ {
   "id": "wilson2014-1dsfm",
   "cite": "Wilson, Snavely. \"Robust global translations with 1DSfM.\" ECCV 2014.",
   "year": 2014,

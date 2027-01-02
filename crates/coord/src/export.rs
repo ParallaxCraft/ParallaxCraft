@@ -74,6 +74,7 @@ use parallaxcraft_proto::confine::{open_in_roots, resolved};
 use parallaxcraft_types::ContentHash;
 use serde::{Deserialize, Serialize};
 
+use crate::kept::Kept;
 use crate::{CoordError, Coordinator};
 
 /// The identity of a file or folder (volume and file id): stable across a move on one volume.
@@ -822,9 +823,7 @@ impl Coordinator {
     /// Ends the open operations of `job` that have no staged set and can have none any more: those
     /// of a step that ended, and all of them when `all` (the job ends or was cancelled).
     pub(crate) fn discard_unstaged(&mut self, job: JobId, all: bool) -> Result<(), CoordError> {
-        let ended = |c: &Self, stage: &str| {
-            c.jobs.get(&job).and_then(|j| j.stage(stage)).is_none_or(|s| s.end.is_some())
-        };
+        let ended = |c: &Self, stage: &str| c.stage_ended(job, stage).unwrap_or(true);
         let open: Vec<(String, String)> = self
             .exports
             .open_of(job)
@@ -832,7 +831,7 @@ impl Coordinator {
             .map(|o| (o.intent.op.clone(), o.intent.stage.clone()))
             .collect();
         for (op, stage) in open {
-            let cancelled = self.jobs.get(&job).is_some_and(|j| j.cancelled);
+            let cancelled = self.is_cancelled(job);
             if all || cancelled || ended(self, &stage) {
                 let reason = if cancelled {
                     "the job was cancelled before publication"
@@ -907,18 +906,17 @@ impl Coordinator {
         let Some(staged) = o.staged.clone() else {
             // No staging record: nothing was published. While the job and its step go on, the
             // tasks write on; else the files at the staging name are removed.
-            let job = self.jobs.get(&intent.job);
-            let step_ended = job.and_then(|j| j.stage(&intent.stage)).is_none_or(|s| s.end.is_some());
-            if job.is_some_and(|j| j.cancelled) {
+            if self.is_cancelled(intent.job) {
                 return self.discard_export(op, "the job was cancelled before publication");
             }
-            if job.is_none_or(|j| j.ended) || step_ended {
+            let step_ended = self.stage_ended(intent.job, &intent.stage).unwrap_or(true);
+            if self.jobs.get(&intent.job).is_none_or(Kept::ended) || step_ended {
                 return self.discard_export(op, "the step ended with no publication");
             }
             return Ok(Exported::Open);
         };
         let staged_id = staged.id;
-        let cancelled = self.jobs.get(&intent.job).is_some_and(|j| j.cancelled);
+        let cancelled = self.is_cancelled(intent.job);
         let Some(destination) = intent.destination_path() else {
             return pause("the destination path cannot be read".into());
         };
@@ -1043,7 +1041,7 @@ impl Coordinator {
                 return pause(format!("the destination is not ready for publication ({})", states(&d, &b)));
             }
             // The last checks, the publication, and the outcome: one step of the coordinator.
-            if self.jobs.get(&intent.job).is_some_and(|j| j.cancelled) {
+            if self.is_cancelled(intent.job) {
                 return pause("a cancel came during the publication".into());
             }
             // With an old output its checks and its move came after the check of the staged object,

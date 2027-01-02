@@ -998,8 +998,8 @@ impl Layer for Tiled {
     }
 }
 
-/// How long a client with no window waits between two asks for a tree the engine is making.
-const TREE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+/// How long a client with no window waits between two asks for what the engine is making.
+pub(crate) const TREE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Reads the tree of `layer` through `ask` (a client with no window: the CLI, MCP), waiting while
 /// the engine makes it; a tree that cannot be had is said by the layer, a surface keeping its even

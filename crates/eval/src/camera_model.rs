@@ -4,8 +4,10 @@
 //! calibration chooses.
 //!
 //! - **Fixed rays.** Source pixels on a grid of the fixture's spacing over the whole image,
-//!   edges and corners included, kept where the image's usable source region holds them; each
-//!   is taken back through the true model ([`Lens::checked_ray`]). Every ray weighs the same.
+//!   edges and corners included, kept where the image's usable source region holds them (every
+//!   pixel around the point); each is taken back through the true model ([`Lens::checked_ray`]).
+//!   Every ray weighs the same. An estimate of the other model family is judged inside the valid
+//!   region that the fixture fixes for it from the true lens, where it states one.
 //! - **Total projection error.** The distance in full-image pixels between the source pixel and
 //!   the estimated projection of its ray with every estimated term active; its RMS and 95th
 //!   percentile over the usable region and over each required region of the fixture. It holds
@@ -55,12 +57,17 @@ pub struct Mask {
 }
 
 impl Mask {
+    /// Whether a point between pixel centres is in the region: every pixel around it is usable
+    /// (the nearest pixel alone takes in points up to half a pixel past the region's edge, where
+    /// the true lens of a fisheye has no ray).
     fn usable(&self, p: [f64; 2]) -> bool {
-        let (x, y) = (p[0].round(), p[1].round());
-        if x < 0.0 || y < 0.0 || x >= f64::from(self.width) || y >= f64::from(self.height) {
-            return false;
-        }
-        self.values.get(y as usize * self.width as usize + x as usize).is_some_and(|&v| v > 128)
+        let at = |x: f64, y: f64| {
+            (0.0..f64::from(self.width)).contains(&x)
+                && (0.0..f64::from(self.height)).contains(&y)
+                && self.values.get(y as usize * self.width as usize + x as usize).is_some_and(|&v| v > 128)
+        };
+        let ([x0, y0], [x1, y1]) = (p.map(f64::floor), p.map(f64::ceil));
+        at(x0, y0) && at(x1, y0) && at(x0, y1) && at(x1, y1)
     }
 }
 
@@ -78,6 +85,9 @@ pub struct Rules<'a> {
     /// The spacing of the fixed source pixels, in pixels.
     pub grid_px: f64,
     pub regions: &'a [PixelRegion],
+    /// The valid region of an estimate of the other model family
+    /// ([`crate::manifest::CameraModelSpec::other_family_radius_px`]).
+    pub other_family_radius_px: Option<f64>,
     pub f_observable: bool,
     pub principal_point_observable: bool,
 }
@@ -121,8 +131,12 @@ pub fn measure(sensors: &[SensorPair], rules: &Rules<'_>) -> Result<BTreeMap<Str
         let (t, e) = (&s.truth, &s.estimated);
         let family = same_family(&t.model, &e.model);
         field_applicable &= family;
+        let radius = rules.other_family_radius_px.filter(|_| !family).unwrap_or(f64::INFINITY);
+        let centre = [t.width, t.height].map(|n| f64::from(n) / 2.0 - 0.5);
         for px in source_pixels(t.width, t.height, rules.grid_px) {
-            if s.usable.as_ref().is_some_and(|m| !m.usable(px)) {
+            if s.usable.as_ref().is_some_and(|m| !m.usable(px))
+                || (px[0] - centre[0]).hypot(px[1] - centre[1]) > radius
+            {
                 continue;
             }
             rays += 1;
@@ -260,13 +274,53 @@ mod tests {
         Lens { model: Model::Frame, terms, width: 400, height: 300 }
     }
 
+    fn rules(other_family_radius_px: Option<f64>) -> Rules<'static> {
+        Rules {
+            grid_px: 50.0,
+            regions: &[],
+            other_family_radius_px,
+            f_observable: true,
+            principal_point_observable: true,
+        }
+    }
+
+    /// The fixed rays end where the fixture says, for a right and for a wrong estimate alike. A
+    /// fisheye whose usable pixels reach its stated field has no ray for a grid point up to half a
+    /// pixel past them, which made the measure "not run" (pxc-0ky2); a frame estimate of a wide
+    /// fisheye is judged inside the region its fixture fixes, an estimate of the same family over
+    /// the whole image.
+    #[test]
+    fn fixed_rays_stay_in_the_region_of_the_fixture() {
+        let mut truth = frame(150.0, 0.0);
+        truth.model = Model::Fisheye { max_theta: 0.9 };
+        let values = (0..120_000u32)
+            .map(|i| {
+                let p = [f64::from(i % 400), f64::from(i / 400)];
+                if truth.checked_ray(p).is_ok() { 255 } else { 0 }
+            })
+            .collect();
+        let usable = Some(Mask { width: 400, height: 300, values });
+        // Every grid spacing puts other points between the pixels beside the field's edge.
+        for grid_px in [3.0, 7.0, 11.0] {
+            let pair = SensorPair { truth, estimated: truth, usable: usable.clone() };
+            let v = measure(&[pair], &Rules { grid_px, ..rules(None) }).unwrap();
+            assert!(v["rays"] > 50.0 && v["failed_rays"] == 0.0, "{v:?}");
+        }
+        truth.model = Model::Fisheye { max_theta: 2.0 };
+        let rays = |estimated: Lens, radius| {
+            measure(&[SensorPair { truth, estimated, usable: None }], &rules(radius)).unwrap()["rays"]
+        };
+        let whole = rays(truth, None);
+        assert_eq!(rays(truth, Some(120.0)), whole);
+        assert!(rays(frame(150.0, 0.0), Some(120.0)) < 0.5 * whole);
+    }
+
     /// Catches a distortion field compared across model families (a frame k1 and a fisheye k1
     /// act on different quantities) and a projection error that drops the rays the estimated
     /// model cannot project.
     #[test]
     fn distortion_field_is_not_applicable_across_families() {
-        let rules =
-            Rules { grid_px: 50.0, regions: &[], f_observable: true, principal_point_observable: true };
+        let rules = rules(None);
         let same = measure(
             &[SensorPair { truth: frame(300.0, -0.05), estimated: frame(300.0, -0.05), usable: None }],
             &rules,
@@ -298,8 +352,7 @@ mod tests {
     /// the strongly correlated direction is about one σ, the same offset across it many.
     #[test]
     fn errors_in_sigmas_use_the_principal_point_correlation() {
-        let rules =
-            Rules { grid_px: 50.0, regions: &[], f_observable: true, principal_point_observable: true };
+        let rules = rules(None);
         let moved = |dx: f64, dy: f64| {
             let mut e = frame(303.0, 0.0);
             (e.terms[1], e.terms[2]) = (dx, dy);

@@ -43,9 +43,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    PARAM_GPU_MEMORY, PARAM_MEMORY, STAT_GPU_SOLVE_US, STAT_GPU_VOTES_US, STAT_MAPS_US, STAT_OCTREE_US,
-    SurfacePlan, candidate_values, count_us, item_owners, kind_info, load_plan, map_head, octree_params,
-    octree_params_of, plan_is_octree, put, with_ring, wrong_input,
+    PARAM_GPU_MEMORY, PARAM_MEMORY, STAT_CUBES_HELD, STAT_CUBES_SAMPLES, STAT_GPU_SOLVE_US,
+    STAT_GPU_VOTES_US, STAT_MAPS_US, STAT_OCTREE_US, SurfacePlan, candidate_values, count_us, item_owners,
+    kind_info, load_plan, map_head, octree_params, octree_params_of, plan_is_octree, put, with_ring,
+    wrong_input,
 };
 use crate::stage::{PlannedTask, StageError, StageInputs};
 use crate::task::{KindInfo, TaskEnv, TaskFailure, TaskInput, TaskKind};
@@ -126,21 +127,25 @@ pub(super) fn reservation(params: &BTreeMap<String, String>) -> Vec<Resources> {
 pub(super) const BASE: u64 = 512 << 20;
 /// The own base of a cubes or solve task: the plan, the store's buffers, its threads.
 const TASK_BASE: u64 = 128 << 20;
-/// A map being read by a cubes block: its stored tiles, the decoded region and its sample map,
-/// for each pixel of the window with its ring (8 whole maps at once: 0.7-1.4 GiB on phone-28).
-const READ_BYTES_PER_PIXEL: u64 = 50;
+/// A map being read by a cubes block: its stored tiles, the decoded region, its depth and radius
+/// and its keys while they grow, for each pixel of the largest window (pxc-q3eb: at most 13 bytes
+/// on 29 blocks of gopro-415 and 385 of phone-28, in two layouts each, [`READS`] at once).
+const READ_BYTES_PER_PIXEL: u64 = 25;
 /// The maps read at once.
 const READS: u64 = 8;
-/// A sample of a cubes block: its `(key, image)` pair while the maps are read, and with the
-/// pairs gathered and sorted at the end (the larger: pxc-hxps, gopro-415 at a 10 GiB node in
-/// fresh CPU runners, the ten densest of 256 blocks peaked 34-39 bytes a pair).
-const CUBES_HELD_PER_SAMPLE: u64 = 16;
-const CUBES_BYTES_PER_SAMPLE: u64 = 38;
+/// A sample of a cubes block: the key of its cube, held once a map however many of its samples
+/// lie in it, so at most this (pxc-q3eb: 0.33 to 0.6 keys a sample on those blocks, which peak at
+/// most 0.37 of their declaration; the pairs of all the samples, gathered and sorted, took 38).
+const CUBES_BYTES_PER_SAMPLE: u64 = 8;
 /// The samples of a cubes block per sample of its estimate: the footprint bins spread their
 /// samples over their volume, so a block on the surface holds more than its share (pxc-hxps,
 /// gopro-415's 256 blocks of level 3: the whole within 0.3 % of its estimate, the ten densest
 /// 1.4 to 2.0 times theirs; the empty ones less).
 const CUBES_SAMPLES_PER_ESTIMATE: u64 = 2;
+/// The samples that take a cubes task as long as the read of one more map (pxc-q3eb: 0.64 s of CPU
+/// a million samples and 0.12 s a map, the same on gopro-415 and phone-28): what it does, for its
+/// share of the slots.
+const CUBES_SAMPLES_PER_MAP: u64 = 200_000;
 /// A map held by a solve block per pixel of its window: on the GPU variant packed for the device
 /// (depth and radius of level 0 and of the pyramid above it, 11 bytes), on the CPU one its depth
 /// and radius with the weight-averaged pyramid made beside them (8 to 9). With the two terms below
@@ -501,15 +506,15 @@ fn read_window(
     Ok(Some(d))
 }
 
-/// The maps of `items` over the windows that see box `b`, each as `made` makes it of the map, in
-/// item order (the order of the votes), [`READS`] at a time.
+/// The maps of `items` over the windows that see box `b`, each as `made` makes it of the item and
+/// its map, in item order (the order of the votes), [`READS`] at a time.
 fn read_windows<T: Send>(
     env: &dyn TaskEnv,
     plan: &SurfacePlan,
     items: &[u32],
     lattice: &Lattice,
     b: UnitBox,
-    made: impl Fn(DepthImage) -> Result<T, TaskFailure> + Sync,
+    made: impl Fn(u32, DepthImage) -> Result<T, TaskFailure> + Sync,
 ) -> Result<Vec<T>, TaskFailure> {
     let dp = DepthParams::from_canonical(&plan.depth_params).map_err(wrong_input)?;
     let owners = item_owners(plan)?;
@@ -526,7 +531,7 @@ fn read_windows<T: Send>(
                 let Some(i) = items.get(k) else { return Ok(got) };
                 env.check_cancel()?;
                 if let Some(m) = read_window(env.store(), plan, &owners, &dp, *i, lattice, b)? {
-                    got.push((k, made(m)?));
+                    got.push((k, made(*i, m)?));
                 }
             }
         })
@@ -588,24 +593,16 @@ impl TaskKind for CubesTask {
         let node = node_param(&input.params, "node")?;
         let frame = CubeFrame::new(&plan.volume, &op, node).map_err(TaskFailure::from)?;
         let items = items_param(&input.params)?;
-        let dp = DepthParams::from_canonical(&plan.depth_params).map_err(wrong_input)?;
-        let owners = item_owners(&plan)?;
         let start = Instant::now();
         let owned = block::node_box(node, frame_depth(&op));
-        let mut made = Vec::with_capacity(items.len());
-        for chunk in items.chunks(READS as usize) {
-            env.check_cancel()?;
-            let part: Vec<(Vec<(u64, u32)>, u32)> = chunk
-                .par_iter()
-                .map(|i| {
-                    let m = read_window(env.store(), &plan, &owners, &dp, *i, &frame.lattice, owned)?;
-                    Ok(m.map(|m| frame.map_cubes(&m, *i, &op)).unwrap_or_default())
-                })
-                .collect::<Result<_, TaskFailure>>()?;
-            made.extend(part);
-        }
+        let made =
+            read_windows(env, &plan, &items, &frame.lattice, owned, |i, m| Ok(frame.map_cubes(&m, i, &op)))?;
         count_us(env, STAT_MAPS_US, start.elapsed());
+        env.count(STAT_CUBES_HELD, made.iter().map(|m| m.keys.len() as u64).sum());
+        let start = Instant::now();
         let c = frame.finish(made, &op);
+        count_us(env, STAT_OCTREE_US, start.elapsed());
+        env.count(STAT_CUBES_SAMPLES, c.samples);
         let header = CubesHeader {
             node,
             deepest: c.deepest,
@@ -785,7 +782,7 @@ impl TaskKind for SolveTask {
                 prepared.lap("pack");
                 let read = Instant::now();
                 let p = &prepared;
-                let packed = read_windows(env, &plan, &items, &lattice, padded, |m| {
+                let packed = read_windows(env, &plan, &items, &lattice, padded, |_, m| {
                     gpu_octree::PackedMap::new(p, &m).map_err(TaskFailure::from)
                 })?;
                 read_time = read.elapsed();
@@ -801,7 +798,7 @@ impl TaskKind for SolveTask {
                 solved
             } else {
                 let read = Instant::now();
-                maps = read_windows(env, &plan, &items, &lattice, padded, Ok)?;
+                maps = read_windows(env, &plan, &items, &lattice, padded, |_, m| Ok(m))?;
                 read_time = read.elapsed();
                 count_us(env, STAT_MAPS_US, read_time);
                 prepared.maps = &maps;
@@ -1111,11 +1108,9 @@ pub(super) fn cubes_layout(plan: &SurfacePlan, budget: Budget) -> Result<Vec<Pla
             if items.is_empty() {
                 continue;
             }
-            // The maps being read beside the pairs so far, or the pairs sorted at the end.
+            // The last maps being read beside the cubes of the others.
             let most = CUBES_SAMPLES_PER_ESTIMATE * samples.ceil() as u64;
-            let memory = TASK_BASE
-                + (CUBES_HELD_PER_SAMPLE * most + READS * READ_BYTES_PER_PIXEL * largest)
-                    .max(CUBES_BYTES_PER_SAMPLE * most);
+            let memory = TASK_BASE + CUBES_BYTES_PER_SAMPLE * most + READS * READ_BYTES_PER_PIXEL * largest;
             fits &= budget.holds(memory, 0);
             blocks.push(Planned {
                 node,
@@ -1169,7 +1164,8 @@ fn in_box<'c>(
 
 /// The solve blocks: from the cubes blocks down, each node split into its children until its
 /// solve fits `budget` (or it is as fine as a block may be); nodes with no kept cube in their
-/// padded box are left out (no surface comes near them).
+/// padded box are left out (no surface comes near them), and nodes outside the lattice (their trees
+/// have no leaf of their own).
 pub(super) fn solve_layout(
     plan: &SurfacePlan,
     cubes: &[BlockCubes],
@@ -1184,7 +1180,11 @@ pub(super) fn solve_layout(
     let shift = unit - depth;
     let to_unit = |b: UnitBox| (b.0.map(|v| v << shift), b.1.map(|v| v << shift));
     let estimate = |node: u64| -> Option<Planned> {
-        let padded = block::widened(block::node_box(node, depth), pad);
+        let own = block::node_box(node, depth);
+        if (0..3).any(|a| own.0[a] >= lattice.cubes[a]) {
+            return None;
+        }
+        let padded = block::widened(own, pad);
         let region = to_unit(padded);
         if in_box(cubes, unit, &region, |c| &c.cells) <= 0.0 {
             return None;
@@ -1233,7 +1233,9 @@ pub(super) fn solve_layout(
 }
 
 /// Round 2 of method D past the budget: the cubes tasks, each with its share of the slots of
-/// `node` (the node's full budget, [`slots`]).
+/// `node` (the node's full budget): of its memory ([`slots`]), or of the round's work where that is
+/// more, so that blocks of one round that run side by side end together (pxc-q3eb: the largest of
+/// gopro-415's four holds half the round's work in a sixth of the node's memory).
 pub(super) fn plan_cubes(
     plan: &SurfacePlan,
     plan_out: ContentHash,
@@ -1242,6 +1244,10 @@ pub(super) fn plan_cubes(
 ) -> Result<Vec<PlannedTask>, String> {
     let blocks = cubes_layout(plan, budget)?;
     let n = blocks.len();
+    let work = |b: &Planned| b.samples + CUBES_SAMPLES_PER_MAP * b.items.len() as u64;
+    let all = blocks.iter().map(work).sum::<u64>().max(1);
+    // Rounded up: a grant gives what is free, and at most this.
+    let share = |b: &Planned| (u64::from(node.cpu) * work(b)).div_ceil(all) as u32;
     Ok(blocks
         .into_iter()
         .map(|b| PlannedTask {
@@ -1257,7 +1263,7 @@ pub(super) fn plan_cubes(
                 ("items".to_string(), items_text(&b.items)),
                 (PARAM_MEMORY.to_string(), b.memory.to_string()),
                 (PARAM_ESTIMATE.to_string(), b.samples.to_string()),
-                (PARAM_SLOTS.to_string(), slots(node, n, b.memory, None).to_string()),
+                (PARAM_SLOTS.to_string(), slots(node, n, b.memory, None).max(share(&b)).to_string()),
             ]
             .into(),
         })

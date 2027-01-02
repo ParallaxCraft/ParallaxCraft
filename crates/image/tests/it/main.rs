@@ -26,10 +26,12 @@ fn header_and_decode_agree_on_the_stored_grid() {
 #[test]
 fn hostile_bytes_give_typed_errors() {
     assert_eq!(read_header(b"GIF89a"), Err(DecodeError::UnknownFormat));
-    // A PNG is a format of the plan with no decoder yet: no supported format, as against a
-    // supported format that fails (below).
+    // A WebP is a format of the plan that is not read (R1): no supported format, as against a
+    // supported format that fails (below; a PNG with no header is one of those).
+    let webp = read_header(b"RIFF\0\0\0\0WEBPrest").unwrap_err();
+    assert!(webp.is_unsupported_format() && webp.code() == "image_format_not_read", "{webp:?}");
     let png = read_header(b"\x89PNG\r\n\x1a\nrest").unwrap_err();
-    assert!(png.is_unsupported_format() && png.code() == "image_format_not_read", "{png:?}");
+    assert!(!png.is_unsupported_format() && png.code() == "image_malformed", "{png:?}");
     assert!(!DecodeError::Malformed(String::new()).is_unsupported_format());
     assert_eq!(
         read_header(&[0xFF, 0xD8, 0xFF]),
@@ -431,4 +433,220 @@ fn a_decoded_part_is_that_part_of_the_whole_decode() {
     }
     let outside = Part { x0: 0, y0: 0, x1: w + 1, y1: 2 };
     assert!(matches!(decode_part(&bytes, &DecodeLimits::default(), outside), Err(DecodeError::Malformed(_))));
+}
+
+// PNG and TIFF input (M1-01, decode part).
+mod raster {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    use parallaxcraft_image::{
+        DecodeError, DecodeLimits, DecodeSettings, ImageFormat, Part, Samples, decode, decode_level,
+        decode_level_with, decode_part, decode_profile, decode_with, read_header,
+    };
+
+    const W: u32 = 37;
+    const H: u32 = 21;
+
+    fn values(bands: usize, max: u32) -> Vec<u32> {
+        (0..W as usize * H as usize * bands)
+            .map(|i| (i as u32).wrapping_mul(2654435761).rotate_left(7) % (max + 1))
+            .collect()
+    }
+
+    fn encode(format: Format, layout: ChannelLayout, v: &[u32], sixteen: bool) -> Vec<u8> {
+        let image = if sixteen {
+            let wide: Vec<u16> = v.iter().map(|&x| x as u16).collect();
+            Image::from_u16(W, H, layout, &wide).unwrap()
+        } else {
+            Image::from_u8(W, H, layout, v.iter().map(|&x| x as u8).collect()).unwrap()
+        };
+        craft_image_codecs::encode(&image, format, &EncodeOptions::default()).unwrap()
+    }
+
+    fn same(image: &parallaxcraft_image::DecodedImage, v: &[u32]) -> bool {
+        match &image.samples {
+            Samples::U8(s) => s.iter().map(|&x| u32::from(x)).eq(v.iter().copied()),
+            Samples::U16(s) => s.iter().map(|&x| u32::from(x)).eq(v.iter().copied()),
+        }
+    }
+
+    #[test]
+    fn png_and_tiff_decode_to_the_samples_they_hold() {
+        for format in [Format::Png, Format::Tiff] {
+            for (layout, bands) in [(ChannelLayout::Gray, 1usize), (ChannelLayout::Rgb, 3)] {
+                for sixteen in [false, true] {
+                    let v = values(bands, if sixteen { 65535 } else { 255 });
+                    let bytes = encode(format, layout, &v, sixteen);
+                    let h = read_header(&bytes).unwrap();
+                    let want = if format == Format::Png { ImageFormat::Png } else { ImageFormat::Tiff };
+                    assert_eq!(
+                        (h.format, h.width, h.height, usize::from(h.bands), h.bit_depth),
+                        (want, W, H, bands, if sixteen { 16 } else { 8 }),
+                        "{format:?} {layout:?} {sixteen}"
+                    );
+                    let image = decode(&bytes, &DecodeLimits::default()).unwrap();
+                    assert!(same(&image, &v), "{format:?} {layout:?} {sixteen}");
+                    let profile = decode_profile(&bytes).unwrap().unwrap();
+                    assert!(profile.raster && !profile.banded);
+                    assert!(profile.peak(0) >= profile.output(0) * 2);
+                    // A part is the same samples as that part of the whole.
+                    let part = Part { x0: 3, y0: 2, x1: 20, y1: 9 };
+                    let (cut, size) = decode_part(&bytes, &DecodeLimits::default(), part).unwrap();
+                    assert_eq!((cut.width, cut.height, size), (17, 7, (W, H)));
+                    // Level 1 is the mean of the 2 × 2 pixels that a level pixel covers.
+                    let half = decode_level(&bytes, &DecodeLimits::default(), 1).unwrap();
+                    assert_eq!((half.width, half.height), (W.div_ceil(2), H.div_ceil(2)));
+                    if let (Samples::U8(s), Samples::U8(full)) = (&half.samples, &image.samples) {
+                        let b = bands;
+                        let at = |x: usize, y: usize, c: usize| u32::from(full[(y * W as usize + x) * b + c]);
+                        let want = (at(0, 0, 0) + at(1, 0, 0) + at(0, 1, 0) + at(1, 1, 0) + 2) / 4;
+                        assert_eq!(u32::from(s[0]), want);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_is_dropped_and_the_colour_kept() {
+        for format in [Format::Png, Format::Tiff] {
+            let v = values(4, 255);
+            let bytes = encode(format, ChannelLayout::Rgba, &v, false);
+            let image = decode(&bytes, &DecodeLimits::default()).unwrap();
+            let rgb: Vec<u32> = v.chunks(4).flat_map(|p| p[..3].to_vec()).collect();
+            assert_eq!(image.bands, 3);
+            assert!(same(&image, &rgb), "{format:?}");
+            assert_eq!(read_header(&bytes).unwrap().bands, 3);
+        }
+    }
+
+    #[test]
+    fn a_stated_depth_widens_the_samples_and_enters_the_key() {
+        let v = values(1, 4095);
+        let bytes = encode(Format::Tiff, ChannelLayout::Gray, &v, true);
+        let limits = DecodeLimits::default();
+        let twelve = DecodeSettings { bit_depth: Some(12) };
+        let plain = decode(&bytes, &limits).unwrap();
+        let wide = decode_with(&bytes, &limits, &twelve).unwrap();
+        assert!(same(&plain, &v));
+        let Samples::U16(w) = &wide.samples else { panic!("16-bit samples") };
+        assert_eq!(w[0..3].iter().map(|&x| u32::from(x)).collect::<Vec<_>>(), {
+            v[0..3].iter().map(|&x| (x * 65535 + 2047) / 4095).collect::<Vec<_>>()
+        });
+        assert_eq!(
+            w.iter().copied().max(),
+            v.iter().map(|&x| (x * 65535 + 2047) / 4095).max().map(|m| m as u16)
+        );
+        // The reduced decode widens the same way.
+        assert!(decode_level_with(&bytes, &limits, 1, &twelve).is_ok());
+        // The key: nothing for the default (so no key of a JPEG or of a file's own values
+        // changes), the value otherwise.
+        assert_eq!(DecodeSettings::default().key(), "");
+        assert_eq!(twelve.key(), "bit_depth=12");
+
+        // Disagreeing values are refused: a depth over the sample width, zero, a sample above
+        // the stated depth, and a JPEG or an 8-bit file with another depth.
+        for bits in [0u8, 17] {
+            let r = decode_with(&bytes, &limits, &DecodeSettings { bit_depth: Some(bits) });
+            assert!(matches!(r, Err(DecodeError::Disagree(_))), "{bits}: {r:?}");
+        }
+        let big = encode(Format::Tiff, ChannelLayout::Gray, &values(1, 65535), true);
+        assert!(matches!(decode_with(&big, &limits, &twelve), Err(DecodeError::Disagree(_))));
+        let eight = encode(Format::Png, ChannelLayout::Gray, &values(1, 255), false);
+        assert!(matches!(decode_with(&eight, &limits, &twelve), Err(DecodeError::Disagree(_))));
+        assert!(decode_with(&eight, &limits, &DecodeSettings { bit_depth: Some(8) }).is_ok());
+        let jpeg = super::photo();
+        assert!(matches!(decode_with(&jpeg, &limits, &twelve), Err(DecodeError::Disagree(_))));
+        assert_eq!(DecodeError::Disagree(String::new()).code(), "image_decode_values_disagree");
+    }
+
+    #[test]
+    fn a_png_that_states_its_significant_bits_is_not_widened_again() {
+        // sBIT 12 in a 16-bit grey PNG: the samples are scaled to 16 bits already (PNG 1.2,
+        // §11.3.5.2), so the file's own statement and a user value of 12 leave them as they are, and a
+        // user value of 10 contradicts the file.
+        let v = values(1, 65535);
+        let mut bytes = encode(Format::Png, ChannelLayout::Gray, &v, true);
+        let mut chunk = vec![0, 0, 0, 1];
+        chunk.extend_from_slice(b"sBIT");
+        chunk.push(12);
+        let mut crc_input = b"sBIT".to_vec();
+        crc_input.push(12);
+        chunk.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        bytes.splice(33..33, chunk);
+        let limits = DecodeLimits::default();
+        assert!(same(&decode(&bytes, &limits).unwrap(), &v));
+        let same_as_file = decode_with(&bytes, &limits, &DecodeSettings { bit_depth: Some(12) }).unwrap();
+        assert!(same(&same_as_file, &v));
+        let r = decode_with(&bytes, &limits, &DecodeSettings { bit_depth: Some(10) });
+        assert!(matches!(r, Err(DecodeError::Disagree(_))), "{r:?}");
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn hostile_png_and_tiff_give_typed_errors() {
+        let limits = DecodeLimits::default();
+        for format in [Format::Png, Format::Tiff] {
+            let bytes = encode(format, ChannelLayout::Rgb, &values(3, 255), false);
+            // Cuts: never a complete image, never a panic.
+            for cut in [0, 5, 8, 12, 20, 30, bytes.len() / 2, bytes.len() * 3 / 4] {
+                let r = decode(&bytes[..cut], &limits);
+                assert!(
+                    r.is_err(),
+                    "{format:?} cut at {cut} of {} decoded as complete: {:?}",
+                    bytes.len(),
+                    r.map(|i| (i.width, i.height))
+                );
+            }
+            // Flipped bytes: an error or an image, never a panic (each is typed by its code).
+            for at in (0..bytes.len()).step_by(7) {
+                let mut b = bytes.clone();
+                b[at] ^= 0xA5;
+                if let Err(e) = decode(&b, &limits) {
+                    assert!(e.code().starts_with("image_"));
+                }
+            }
+            // A limit is refused before the pixels are allocated.
+            let tight = DecodeLimits { max_pixels: u64::from(W * H - 1), max_bytes: 1 << 40 };
+            assert!(matches!(decode(&bytes, &tight), Err(DecodeError::TooLarge(_))), "{format:?}");
+            let small = DecodeLimits { max_pixels: 1 << 30, max_bytes: 100 };
+            assert!(matches!(decode(&bytes, &small), Err(DecodeError::TooLarge(_))), "{format:?}");
+        }
+        // Huge dimensions in a PNG header (with its CRC made right) and in a TIFF directory.
+        let mut png = encode(Format::Png, ChannelLayout::Rgb, &values(3, 255), false);
+        png[16..20].copy_from_slice(&0x7FFF_0000u32.to_be_bytes());
+        png[20..24].copy_from_slice(&0x7FFF_0000u32.to_be_bytes());
+        let crc = crc32(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        let r = decode(&png, &limits);
+        assert!(matches!(r, Err(DecodeError::TooLarge(_) | DecodeError::Malformed(_))), "{r:?}");
+        assert!(read_header(&png).is_err() || decode(&png, &limits).is_err());
+        let mut tiff = encode(Format::Tiff, ChannelLayout::Rgb, &values(3, 255), false);
+        let little = tiff.starts_with(b"II");
+        // ImageWidth (256) and ImageLength (257) entries of the first directory: value field.
+        let dir = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
+        let (mut patched, mut at) = (0, dir + 2);
+        let n = u16::from_le_bytes(tiff[dir..dir + 2].try_into().unwrap()) as usize;
+        for _ in 0..n {
+            let tag = u16::from_le_bytes(tiff[at..at + 2].try_into().unwrap());
+            if tag == 256 || tag == 257 {
+                tiff[at + 2..at + 4].copy_from_slice(&4u16.to_le_bytes());
+                tiff[at + 8..at + 12].copy_from_slice(&0x7FFF_0000u32.to_le_bytes());
+                patched += 1;
+            }
+            at += 12;
+        }
+        assert!(little && patched == 2);
+        let r = decode(&tiff, &limits);
+        assert!(matches!(r, Err(DecodeError::TooLarge(_) | DecodeError::Malformed(_))), "{r:?}");
+    }
 }

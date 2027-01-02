@@ -30,12 +30,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use parallaxcraft_jobs::{JobId, JobState};
+use parallaxcraft_jobs::JobId;
 use parallaxcraft_project::{HeadRecord, ProjectError, Stream};
 use parallaxcraft_store::{ArtifactStore, LocalFolder, READ_BUDGET, StoreError};
 use parallaxcraft_types::ContentHash;
 use serde::{Deserialize, Serialize};
 
+use crate::kept::Kept;
 use crate::repair::Quarantine;
 use crate::{CoordError, Coordinator};
 
@@ -233,7 +234,7 @@ impl Coordinator {
             .filter(|e| e.stream == Stream::Heads)
             .filter_map(|e| toml::Value::Table(e.item.clone()).try_into::<HeadRecord>().ok()?.revision)
             .collect();
-        revisions.extend(self.jobs.values().map(|j| j.revision));
+        revisions.extend(self.jobs.values().map(Kept::revision));
         revisions.sort();
         revisions.dedup();
         Ok(revisions)
@@ -268,15 +269,15 @@ impl Coordinator {
             self.cleanup.revision_roots.insert(hash, roots);
         }
         let mut loose: Vec<ContentHash> = self.cleanup.pins.iter().copied().collect();
-        for job in self.jobs.values().filter(|j| !j.ended) {
-            loose.extend(job.live_artifacts());
+        for (id, job) in self.jobs.iter().filter(|(_, j)| !j.ended()) {
+            loose.extend(job.live_artifacts().iter());
             if let Some(read) = &self.cleanup.request_roots {
-                match self.request(job.job).map_err(|e| e.to_string()).and_then(|bytes| read(&bytes)) {
+                match self.request(*id).map_err(|e| e.to_string()).and_then(|bytes| read(&bytes)) {
                     Ok(pinned) => loose.extend(pinned),
                     Err(e) => {
                         return blocked(
                             BTreeSet::new(),
-                            format!("the request of job {} cannot be read: {e}", job.job),
+                            format!("the request of job {id} cannot be read: {e}"),
                         );
                     }
                 }
@@ -346,7 +347,7 @@ impl Coordinator {
         let layers: BTreeSet<ContentHash> = if self.cleanup.keep_layers {
             BTreeSet::new()
         } else {
-            self.jobs.values().flat_map(JobState::released_layers).collect()
+            self.jobs.values().flat_map(|j| j.released_layers().into_owned()).collect()
         };
         let listed_set: BTreeSet<ContentHash> = listed.iter().copied().collect();
         clock.first_seen.retain(|name, _| listed_set.contains(name));
@@ -402,7 +403,7 @@ impl Coordinator {
         if self.project.read_only().is_some() || self.cleanup.keep_layers {
             return Ok(());
         }
-        let Some(state) = self.jobs.get(&job) else { return Ok(()) };
+        let Some(state) = self.jobs.get(&job).and_then(Kept::whole) else { return Ok(()) };
         let fresh: Vec<ContentHash> = state
             .released_layers()
             .into_iter()
@@ -445,7 +446,7 @@ impl Coordinator {
         if released.is_empty() {
             return Ok(false);
         }
-        let Some(state) = self.jobs.get(&job) else { return Ok(false) };
+        let Some(state) = self.jobs.get(&job).and_then(Kept::whole) else { return Ok(false) };
         let mut needed = BTreeSet::new();
         for t in state.tasks.values().filter(|t| !t.superseded && !t.closed()) {
             needed.extend(state.bound_inputs(&t.spec).into_iter().filter(|h| released.contains(h)));

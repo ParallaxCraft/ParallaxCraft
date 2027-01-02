@@ -3,14 +3,14 @@
 //!
 //! | Step | Where |
 //! | --- | --- |
-//! | With a mask (sparse §5.2 row "Masks"): the taint of the start image, then of every level and the next octave's base, by the rules of [`crate::taint`] (a word per octave pixel, a bit per level) | GPU |
+//! | With a mask (sparse §5.2 row "Masks"), by the rules of [`crate::taint`]: the excluded samples of the start image, filled from their nearest valid samples; then the excluded samples of every octave and the margin of each scale around them (a word per octave pixel) | GPU |
 //! | Grey, and the reduction to the detection size (grey and the first 2 × 2 mean in one pass: the full-size grey image is never stored); double size | GPU |
 //! | The Gaussian scale space: separable blur, borders replicated, the CPU's taps and order of sums; the next octave by point sampling | GPU |
 //! | The 26-neighbour extremum test at every pixel and scale | GPU |
 //! | The candidates as a list in the order scale, row, column (row counts and their prefix sum; no atomics) | GPU |
 //! | The refinement steps and the edge test, in f32 (the CPU kernel works in f64) | GPU |
 //! | Dropping a second extremum that settled at the same sample point, and the border margin ([`crate::sift::place`]) | CPU, on the refined list |
-//! | With a mask: the pixel under the centre (on the CPU, after `place`); the samples of the extremum test and of each refinement step (in those kernels) | CPU, GPU |
+//! | With a mask: the margin at the extremum test and at each refinement step (in those kernels) | GPU |
 //! | The orientation histogram, its smoothings and peaks, for every placed extremum | GPU |
 //! | With a mask: the invalid share of each descriptor support (GPU), and the drop of a key point past [`crate::sift::MAX_INVALID_SUPPORT`] before the limit (CPU) | GPU, CPU |
 //! | The feature limit with its grid quota ([`crate::limit`]): it reads positions and responses only | CPU |
@@ -57,11 +57,12 @@ use parallaxcraft_gpu::{
 use parallaxcraft_image::mask::ValidMask;
 use parallaxcraft_image::{DecodedImage, Samples};
 
-use crate::grey::{REC601, pixel_index};
+use crate::grey::REC601;
 use crate::sift::{
     Candidate, DESCRIPTOR_BINS, DESCRIPTOR_CELLS, KERNEL_ID, KERNEL_VERSION, MAX_INVALID_SUPPORT, Refined,
     Settings, descriptor_radius, gaussian_kernel, keypoint, place,
 };
+use crate::taint::{flood_steps, margin_radius};
 
 /// The WGSL of the GPU variant.
 pub const WGSL: &str = include_str!("sift.wgsl");
@@ -160,6 +161,9 @@ struct Kernels {
     orient: wgpu::ComputePipeline,
     describe: wgpu::ComputePipeline,
     taint_start: wgpu::ComputePipeline,
+    flood_start: wgpu::ComputePipeline,
+    flood_step: wgpu::ComputePipeline,
+    fill: wgpu::ComputePipeline,
     taint_v: wgpu::ComputePipeline,
     taint_h: wgpu::ComputePipeline,
     taint_down: wgpu::ComputePipeline,
@@ -184,6 +188,9 @@ impl Kernels {
             orient: p("orient")?,
             describe: p("describe")?,
             taint_start: p("taint_start")?,
+            flood_start: p("flood_start")?,
+            flood_step: p("flood_step")?,
+            fill: p("fill")?,
             taint_v: p("taint_v")?,
             taint_h: p("taint_h")?,
             taint_down: p("taint_down")?,
@@ -397,32 +404,85 @@ impl<'r> Device<'r> {
 }
 
 impl Device<'_> {
-    /// The steps of the dilation (taint.rs `dilate`) of bit `from` of `src` by radius `radius`
-    /// into bit `to` of the octave's taint words `dst`, through `tmp` (one word per pixel).
+    /// The steps of the dilation (taint.rs `dilate`) of bit 0 of the octave's taint words `words`
+    /// by radius `radius` into their bit `to`, through `tmp` (one word per pixel).
     fn dilate<'a>(
         &self,
-        src: &'a Buffer,
+        words: &'a Buffer,
         tmp: &'a Buffer,
-        dst: &'a Buffer,
-        (from, to, radius): (u32, u32, u32),
+        (to, radius): (u32, u32),
         (w, h): (usize, usize),
     ) -> Result<[Step<'a>; 2], GpuError> {
         let groups = Self::image_groups(w, h)?;
-        let p = |bit: u32| Params { b: bit, count: radius, ..Params::dims(w, h, w, h) };
+        let p = Params { b: to, count: radius, ..Params::dims(w, h, w, h) };
         Ok([
             Step {
                 pipeline: self.k.taint_v.clone(),
-                params: self.uniform(&p(from))?,
-                bind: vec![(25, src), (26, tmp)],
+                params: self.uniform(&p)?,
+                bind: vec![(25, words), (26, tmp)],
                 groups,
             },
             Step {
                 pipeline: self.k.taint_h.clone(),
-                params: self.uniform(&p(to))?,
-                bind: vec![(25, tmp), (26, dst)],
+                params: self.uniform(&p)?,
+                bind: vec![(25, tmp), (26, words)],
                 groups,
             },
         ])
+    }
+
+    /// The excluded samples of the start image (w × h, bit 0 of the first octave's taint words)
+    /// from the mask of the full image (w0 × h0), and the nearest valid sample of every sample
+    /// (taint.rs `nearest`).
+    fn start_taint(
+        &mut self,
+        mask: &ValidMask,
+        reduction: i32,
+        (w0, h0): (usize, usize),
+        (w, h): (usize, usize),
+    ) -> Result<(Buffer, Buffer), GpuError> {
+        let mut bytes = mask.bits().to_vec();
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+        let bits = self.upload("sift.mask", &bytes)?;
+        drop(bytes);
+        let size = (w * h * 4) as u64;
+        let words = self.storage("sift.taint", size)?;
+        let (mut known, mut next) =
+            (self.storage("sift.nearest", size)?, self.storage("sift.nearest", size)?);
+        let groups = Self::image_groups(w, h)?;
+        let start =
+            Params { a: reduction as u32, count: w0.div_ceil(8) as u32, ..Params::dims(w0, h0, w, h) };
+        let dims = Params::dims(w, h, w, h);
+        let flood: Vec<usize> = flood_steps(w, h).collect();
+        let mut steps = vec![
+            Step {
+                pipeline: self.k.taint_start.clone(),
+                params: self.uniform(&start)?,
+                bind: vec![(1, &bits), (26, &words)],
+                groups,
+            },
+            Step {
+                pipeline: self.k.flood_start.clone(),
+                params: self.uniform(&dims)?,
+                bind: vec![(25, &words), (26, &known)],
+                groups,
+            },
+        ];
+        for (i, step) in flood.iter().enumerate() {
+            let (from, to) = if i % 2 == 0 { (&known, &next) } else { (&next, &known) };
+            steps.push(Step {
+                pipeline: self.k.flood_step.clone(),
+                params: self.uniform(&Params { count: *step as u32, ..dims })?,
+                bind: vec![(25, from), (26, to)],
+                groups,
+            });
+        }
+        self.submit(&steps)?;
+        drop(steps);
+        if flood.len() % 2 == 1 {
+            std::mem::swap(&mut known, &mut next);
+        }
+        Ok((words, known))
     }
 }
 
@@ -580,6 +640,10 @@ impl<'r> Detection<'r> {
         }
         let taps = dev.upload("sift.taps", &taps)?;
 
+        // With a mask: the excluded samples of the start image, and the nearest valid sample that
+        // each is filled from before the first blur.
+        let taint = excluded.map(|m| dev.start_taint(m, s.reduction, (w0, h0), (w, h))).transpose()?;
+
         // The source samples on the device, in row bands within the storage binding
         // ([`source_bands`]): copied from their staging ([`stage`], written before the hold) with
         // the first submission, else written through the queue.
@@ -679,6 +743,14 @@ impl<'r> Detection<'r> {
                 });
             }
             let start = chain.last().map(|c| &c.0).unwrap_or(grey);
+            if let Some((_, nearest)) = &taint {
+                steps.push(Step {
+                    pipeline: dev.k.fill.clone(),
+                    params: dev.uniform(&Params::dims(w, h, w, h))?,
+                    bind: vec![(3, start), (25, nearest)],
+                    groups: Device::image_groups(w, h)?,
+                });
+            }
             steps.extend(dev.blur(start, &tmp, &base, &taps, tap_at[0], (w, h))?);
             let copies: Vec<(&Buffer, &Buffer, u64)> = copy
                 .iter()
@@ -692,36 +764,7 @@ impl<'r> Detection<'r> {
             dev.run_with(&copies, &steps, &[])?;
         }
         drop((chain, source, tmp, copy));
-        // With a mask: the taint of the start image, dilated by the first blur into bit 0 of the
-        // first octave's taint words.
-        let mut taint = match excluded {
-            None => None,
-            Some(m) => {
-                let mut bytes = m.bits().to_vec();
-                bytes.resize(bytes.len().next_multiple_of(4), 0);
-                let bits = dev.upload("sift.mask", &bytes)?;
-                drop(bytes);
-                let first = dev.storage("sift.taint", px(w, h))?;
-                let p = Params {
-                    a: s.reduction as u32,
-                    count: w0.div_ceil(8) as u32,
-                    ..Params::dims(w0, h0, w, h)
-                };
-                let step = Step {
-                    pipeline: dev.k.taint_start.clone(),
-                    params: dev.uniform(&p)?,
-                    bind: vec![(1, &bits), (26, &first)],
-                    groups: Device::image_groups(w, h)?,
-                };
-                dev.submit(&[step])?;
-                drop(bits);
-                let tmp = dev.storage("sift.taint_tmp", px(w, h))?;
-                let words = dev.storage("sift.taint", px(w, h))?;
-                let steps = dev.dilate(&first, &tmp, &words, (0, 0, tap_at[0].1), (w, h))?;
-                dev.submit(&steps)?;
-                Some(words)
-            }
-        };
+        let mut taint = taint.map(|(words, _)| words);
 
         // Full-image pixels per detection pixel, and where detection pixel 0 is.
         let reduction = 2f32.powi(s.reduction);
@@ -761,9 +804,11 @@ impl<'r> Detection<'r> {
                 let mut steps = Vec::new();
                 for i in 1..count {
                     steps.extend(dev.blur(&levels[i - 1], &tmp, &levels[i], &taps, tap_at[i], (w, h))?);
-                    if let Some(t) = &taint {
-                        let at = (i as u32 - 1, i as u32, tap_at[i].1);
-                        steps.extend(dev.dilate(t, &tmp, t, at, (w, h))?);
+                }
+                if let Some(t) = &taint {
+                    for (i, sigma) in sigmas.iter().enumerate().take(s.scales_per_octave + 1).skip(1) {
+                        let to = (i as u32, margin_radius(s.mask_margin_sigmas, *sigma) as u32);
+                        steps.extend(dev.dilate(t, &tmp, to, (w, h))?);
                     }
                 }
                 let mut extrema_bind = lv.clone();
@@ -797,10 +842,9 @@ impl<'r> Detection<'r> {
                         groups,
                     });
                     if let (Some(t), Some(words)) = (&taint, &next_taint) {
-                        let p = Params { b: s.scales_per_octave as u32, ..Params::dims(w, h, nw, nh) };
                         steps.push(Step {
                             pipeline: dev.k.taint_down.clone(),
-                            params: dev.uniform(&p)?,
+                            params: dev.uniform(&Params::dims(w, h, nw, nh))?,
                             bind: vec![(25, t), (26, words)],
                             groups,
                         });
@@ -842,14 +886,6 @@ impl<'r> Detection<'r> {
                         at: (wd[4] as usize, wd[5] as usize, wd[6] as usize),
                     };
                     let Some((sigma_o, level)) = place(s, w, h, &r, &mut seen) else { continue };
-                    // The full-image pixel under the centre (sift.rs run_with).
-                    if let Some(m) = excluded {
-                        let point = keypoint(&r, sigma_o, 0.0, 0, factor, offset);
-                        let (px, py) = (pixel_index(point.x, w0), pixel_index(point.y, h0));
-                        if !m.get(px as u32, py as u32) {
-                            continue;
-                        }
-                    }
                     placed.push((r, sigma_o, level));
                 }
             }

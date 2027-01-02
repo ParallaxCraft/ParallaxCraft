@@ -40,6 +40,19 @@ struct Guess<'a> {
     hits: BTreeMap<TaskId, bool>,
 }
 
+/// What the guesses of a lookup round found, for the next layer of the round: the layers of a stage
+/// have the same readers (each window of C10 reads every colour task), so a guess of its own for
+/// each layer costs the square of their links. It holds while the job has no new record. A
+/// retirement does not end it: a retired binding gives the same name ([`Guess::name_of`]), and a
+/// reader is looked up only after the round of its layers.
+#[derive(Debug)]
+pub(crate) struct Guessed {
+    /// The job, and the batches written when they were made.
+    at: (JobId, u64),
+    names: BTreeMap<TaskId, Option<Named>>,
+    hits: BTreeMap<TaskId, bool>,
+}
+
 impl Guess<'_> {
     /// The inputs that `spec` would bind, each open task it reads named by [`Self::named`].
     fn inputs(&mut self, spec: &TaskSpec, depth: usize) -> Option<Vec<ContentHash>> {
@@ -171,25 +184,26 @@ impl Coordinator {
     /// by name instead of computing: its kind releases its output when its readers end, and every
     /// reader in the plan would be a hit with that result bound.
     pub(crate) fn readers_would_hit(
-        &self,
+        &mut self,
         job: JobId,
         task: &TaskId,
         named: Named,
     ) -> Result<bool, CoordError> {
+        let at = (job, self.written);
+        let (mut names, hits) =
+            self.guessed.take().filter(|g| g.at == at).map(|g| (g.names, g.hits)).unwrap_or_default();
         let state = self.state(job)?;
         let Some(t) = state.tasks.get(task) else { return Ok(false) };
         if t.spec.keep != KeepRule::UntilConsumersEnd || !t.attempts.is_empty() {
             return Ok(false);
         }
         let _guess = tracing::info_span!("coord.released_guess", task = %task).entered();
-        let mut guess = Guess {
-            state,
-            bindings: &self.bindings,
-            store: self.project.store(),
-            names: BTreeMap::from([(task.clone(), Some(named))]),
-            hits: BTreeMap::new(),
-        };
-        Ok(guess.readers_hit(t, 0))
+        names.insert(task.clone(), Some(named));
+        let mut guess = Guess { state, bindings: &self.bindings, store: self.project.store(), names, hits };
+        let hit = guess.readers_hit(t, 0);
+        let Guess { names, hits, .. } = guess;
+        self.guessed = Some(Guessed { at, names, hits });
+        Ok(hit)
     }
 
     /// A task that will run binds the name of a released layer: each such layer is made again

@@ -402,7 +402,7 @@ fn review_snapshot(h: &mut StageHarness) -> ContentHash {
 /// the shown points, with their indices and values.
 #[test]
 fn orientation_review_queries_read_the_stored_records() {
-    use parallaxcraft_commands::review::{CameraSort, PointColouring, PointValue};
+    use parallaxcraft_commands::review::{CameraSort, PointColouring, PointValue, TiePointColour};
     let tmp = tempfile::tempdir().unwrap();
     let mut h = StageHarness::new(tmp.path()).unwrap();
     let header = review_snapshot(&mut h);
@@ -493,7 +493,11 @@ fn orientation_review_queries_read_the_stored_records() {
         component: None,
         from: Some("0".into()),
         limit: 6,
-        colouring: Some(PointColouring { value: PointValue::MaxErrorPx, min: Some("4".into()), max: None }),
+        colouring: Some(PointColouring {
+            value: TiePointColour::Value(PointValue::MaxErrorPx),
+            min: Some("4".into()),
+            max: None,
+        }),
     });
     assert_eq!(page.status, Status::Ok, "{:?}", page.reasons);
     assert_eq!(page.tie_point_ids, [3, 4, 5]);

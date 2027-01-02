@@ -16,6 +16,7 @@ use parallaxcraft_client::{
     CloudPoint, Command, CommandResult, FileRow, ImageRow, JobControl, OrientedCamera, ProductRow, Query,
     QueryResult, SensorRow, Status, SupportCounts, SurfaceFace, ThresholdChoice, WorkflowSource,
 };
+use parallaxcraft_commands::review::PhotoColours;
 use parallaxcraft_commands::{COMMANDS, CloudLevelNode, CloudLevels, ImageQuality, ImageSort};
 use parallaxcraft_view3d::layer::{Topology, compose};
 use parallaxcraft_view3d::memory::ViewMemory;
@@ -1250,12 +1251,14 @@ fn a_shown_cloud_with_an_octree_is_drawn_by_its_levels() {
 /// Answers `orientation.points` and `surface.mesh` like the engine, in pages of at most `limit`
 /// items: two cameras, then `tie_points` tie points; `faces` faces, face `i` at x = `i` × `spread`,
 /// its first vertex coloured and the others with no colour sample. A surface whose header starts
-/// with `ee` is refused.
+/// with `ee` is refused. The photo colours of the tie points are made for the first
+/// `colour_asks` pages that ask for them.
 #[derive(Clone, Default)]
 struct ViewEngine {
     tie_points: u64,
     faces: u64,
     spread: f64,
+    colour_asks: u64,
     answers: Arc<Mutex<Vec<(u64, Answer)>>>,
 }
 
@@ -1281,10 +1284,18 @@ impl Backend for ViewEngine {
                 r.next = Some("0".into());
                 r
             }
-            Query::OrientationPoints { from, limit, .. } => {
+            Query::OrientationPoints { from, limit, colouring, .. } => {
                 let (start, end) = page(from, *limit, self.tie_points);
                 let mut r = QueryResult::new("orientation.points", Status::Ok);
                 r.tie_points = (start..end).map(|i| [i as f64, 1.0, 0.0]).collect();
+                if *colouring == Some(parallaxcraft_commands::review::PointColouring::photo()) {
+                    let making = self.colour_asks > 0;
+                    self.colour_asks = self.colour_asks.saturating_sub(1);
+                    if !making {
+                        r.tie_point_colours = (start..end).map(|i| [i as u8, 7, 9]).collect();
+                    }
+                    r.photo_colours = Some(if making { PhotoColours::Making } else { PhotoColours::Ready });
+                }
                 r.next = (end < self.tie_points).then(|| end.to_string());
                 r
             }
@@ -1386,6 +1397,36 @@ fn a_shown_orientation_and_surface_hold_their_cameras_tie_points_and_triangles()
     let rows = crate::view::layer_rows(&shell);
     let row = rows.iter().find(|(h, _)| h == &refused).map(|(_, text)| text.as_str()).unwrap_or("");
     assert!(row.contains("not a published surface of this project"), "{row}");
+}
+
+/// A shown orientation draws its tie points at once and takes their photo colours when the engine
+/// has made them, in place: the view asks again after a while, not at every frame, and no page is
+/// read twice for them.
+#[test]
+fn shown_tie_points_take_their_photo_colours_once_the_engine_has_made_them() {
+    let engine = ViewEngine { tie_points: 3, colour_asks: 2, ..Default::default() };
+    let mut shell = Shell::new(Box::new(engine), crate::stages::entries());
+    shell.project = Some(PathBuf::from("/data/p"));
+    shell.show_product(&shown_row(crate::stages::c03::KIND, &"ab".repeat(32)));
+    for _ in 0..3 {
+        shell.poll();
+    }
+    let drawn = |shell: &Shell| -> Vec<[u8; 4]> {
+        let points = shell.layers[0].geometry().iter().filter(|g| g.topology == Topology::Points);
+        points.flat_map(|g| &g.vertices).map(|v| v.colour).collect()
+    };
+    let plain = drawn(&shell);
+    assert_eq!(plain.len(), 3, "the points do not wait for their colours");
+    // The first ask was the page; the second, at the first frame, still finds them being made.
+    assert!(shell.read_tiles(0.0, [100.0, 100.0]), "the view draws again to ask");
+    shell.poll();
+    shell.read_tiles(0.1, [100.0, 100.0]);
+    shell.poll();
+    assert_eq!(drawn(&shell), plain, "not asked again at the next frame");
+    shell.read_tiles(1.0, [100.0, 100.0]);
+    shell.poll();
+    assert_eq!(drawn(&shell), [[0, 7, 9, 255], [1, 7, 9, 255], [2, 7, 9, 255]]);
+    assert!(!shell.read_tiles(2.0, [100.0, 100.0]), "nothing is waited for");
 }
 
 /// The view frames its products again as later pages and products come, until the user moves

@@ -1885,6 +1885,7 @@ fn camera_model_measure(input: &CaseInput<'_>) -> Measured {
     let rules = crate::camera_model::Rules {
         grid_px: spec.grid_px,
         regions: &spec.regions,
+        other_family_radius_px: spec.other_family_radius_px,
         f_observable: spec.observable.iter().any(|x| x == "f"),
         principal_point_observable: ["cx", "cy"].iter().all(|x| spec.observable.iter().any(|o| o == x)),
     };

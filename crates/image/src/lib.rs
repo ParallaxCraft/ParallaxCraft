@@ -7,7 +7,7 @@
     clippy::unreachable
 )]
 //! Image decode from bytes (plans/fv/sparse.md §5.1, rows "Decode" and "Pixel grid";
-//! plans/fv/formats.md §7.5). First part (MVP-00): JPEG.
+//! plans/fv/formats.md §7.5). JPEG, PNG and TIFF.
 //!
 //! - The format is found from the file content, never from the extension.
 //! - The size is read from the frame header before any pixel allocation; width and height are
@@ -15,6 +15,8 @@
 //! - Pixels stay in the stored grid: the Exif orientation is metadata (`parallaxcraft-meta`)
 //!   and is never applied here.
 //! - The file's own sample type is kept (8 bit, or 12 bit widened to 16 bit by `craft-jpeg`).
+//! - PNG and TIFF (unsigned 8 and 16 bit, grey and RGB) are read by [`raster`] through
+//!   `craft-image-codecs`; the decode values that a file does not state are [`DecodeSettings`].
 //!
 //! JPEG follows ITU-T T.81; the frame header is B.2.2 of that standard. Pixel decode is
 //! `craft-jpeg` (clean-room T.81 decoder of `craft-libs`).
@@ -31,12 +33,32 @@ pub mod circle;
 pub mod fringe;
 pub mod mask;
 mod profile;
+mod raster;
 pub mod reduce;
 pub mod review;
 pub mod view_warp;
 pub mod warp;
 
 pub use profile::{DecodeProfile, decode_profile};
+
+/// The decode values that a user states for a photo and its file does not (plans/fv/formats.md
+/// §7.5): they are part of the decode key ([`DecodeSettings::key`]). The default states nothing:
+/// the values come from the file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeSettings {
+    /// Samples of PNG and TIFF that hold `0..2^n − 1` in wider samples (12-bit data in 16-bit
+    /// samples): widened to the full 16-bit range at decode. A value that disagrees with the
+    /// file or its sample width is refused ([`DecodeError::Disagree`]).
+    pub bit_depth: Option<u8>,
+}
+
+impl DecodeSettings {
+    /// The part of a decode key that these values make: empty for the default, so the keys of
+    /// decodes that state nothing (every JPEG included) do not change.
+    pub fn key(&self) -> String {
+        self.bit_depth.map(|n| format!("bit_depth={n}")).unwrap_or_default()
+    }
+}
 
 /// The version of this decoder, recorded with every stable decode error. It names the decoded
 /// result, not the build: craft-jpeg at bd920eca (pxc-8c2s), at 157b024a and at 6ed339bc (pxc-4udg), whose reduced
@@ -49,6 +71,10 @@ pub const DECODER_VERSION: &str = "parallaxcraft-image/1 craft-jpeg@9d804233";
 pub enum ImageFormat {
     /// JPEG (ITU-T T.81), found by its SOI marker.
     Jpeg,
+    /// PNG, found by its signature.
+    Png,
+    /// TIFF or BigTIFF, found by its byte-order mark and version.
+    Tiff,
 }
 
 /// What the frame header of an image says, read with no pixel allocation.
@@ -110,6 +136,10 @@ pub enum DecodeError {
     /// The content is an image format of the plan that has no decoder in this version.
     #[error("{0}")]
     FormatNotRead(String),
+    /// A value that a user stated for the decode contradicts what the file states or the width of
+    /// its samples.
+    #[error("the decode values disagree: {0}")]
+    Disagree(String),
     /// The bytes break the format.
     #[error("the image data is not valid: {0}")]
     Malformed(String),
@@ -131,6 +161,7 @@ impl DecodeError {
         match self {
             DecodeError::UnknownFormat => "image_unknown_format",
             DecodeError::FormatNotRead(_) => "image_format_not_read",
+            DecodeError::Disagree(_) => "image_decode_values_disagree",
             DecodeError::Malformed(_) => "image_malformed",
             DecodeError::Unsupported(_) => "image_unsupported",
             DecodeError::TooLarge(_) => "image_too_large",
@@ -147,18 +178,23 @@ impl DecodeError {
 
 /// The format of `bytes`, from their content.
 pub fn detect_format(bytes: &[u8]) -> Option<ImageFormat> {
-    (bytes.get(..3) == Some(&[0xFF, 0xD8, 0xFF])).then_some(ImageFormat::Jpeg)
+    let at = |magic: &[u8]| bytes.get(..magic.len()) == Some(magic);
+    if at(&[0xFF, 0xD8, 0xFF]) {
+        Some(ImageFormat::Jpeg)
+    } else if at(b"\x89PNG\r\n\x1a\n") {
+        Some(ImageFormat::Png)
+    } else if at(b"II*\0") || at(b"MM\0*") || at(b"II+\0") || at(b"MM\0+") {
+        Some(ImageFormat::Tiff)
+    } else {
+        None
+    }
 }
 
-/// The name of an image format that this version knows by its content but cannot decode yet
-/// (each comes with its decoder: M1-01 and later).
+/// The name of an image format that this version knows by its content but cannot decode (raw,
+/// DNG, HEIF, OpenEXR and WebP are R1: plans/scope.md).
 fn format_without_decoder(bytes: &[u8]) -> Option<&'static str> {
     let at = |i: usize, magic: &[u8]| bytes.get(i..i + magic.len()) == Some(magic);
-    if at(0, b"\x89PNG\r\n\x1a\n") {
-        Some("PNG")
-    } else if at(0, b"II*\0") || at(0, b"MM\0*") || at(0, b"II+\0") || at(0, b"MM\0+") {
-        Some("TIFF")
-    } else if at(4, b"ftyp") && [&b"heic"[..], b"heix", b"mif1", b"msf1", b"avif"].iter().any(|b| at(8, b)) {
+    if at(4, b"ftyp") && [&b"heic"[..], b"heix", b"mif1", b"msf1", b"avif"].iter().any(|b| at(8, b)) {
         Some("HEIF")
     } else if at(0, b"RIFF") && at(8, b"WEBP") {
         Some("WebP")
@@ -171,6 +207,7 @@ fn format_without_decoder(bytes: &[u8]) -> Option<&'static str> {
 pub fn read_header(bytes: &[u8]) -> Result<ImageHeader, DecodeError> {
     match detect_format(bytes) {
         Some(ImageFormat::Jpeg) => jpeg_header(bytes),
+        Some(format) => raster::layout(bytes, format, &DecodeLimits::default()).map(|l| l.header),
         None => Err(match format_without_decoder(bytes) {
             Some(name) => DecodeError::FormatNotRead(format!("{name} files are not read in this version")),
             None => DecodeError::UnknownFormat,
@@ -192,6 +229,28 @@ pub const MAX_LEVEL: u8 = craft_jpeg::MAX_SHRINK;
 /// to `(i + 1) × 2^level − 1`. The whole file is read at every level, so the errors (damaged data
 /// too) and the limits are those of [`decode`].
 pub fn decode_level(bytes: &[u8], limits: &DecodeLimits, level: u8) -> Result<DecodedImage, DecodeError> {
+    decode_level_with(bytes, limits, level, &DecodeSettings::default())
+}
+
+/// [`decode_level`] with the decode values that the user states ([`DecodeSettings`]).
+pub fn decode_level_with(
+    bytes: &[u8],
+    limits: &DecodeLimits,
+    level: u8,
+    settings: &DecodeSettings,
+) -> Result<DecodedImage, DecodeError> {
+    if let Some(format @ (ImageFormat::Png | ImageFormat::Tiff)) = detect_format(bytes) {
+        return raster::decode(bytes, format, limits, level, settings);
+    }
+    if let Some(n) = settings.bit_depth {
+        let header = read_header(bytes)?;
+        if n != header.bit_depth {
+            return Err(DecodeError::Disagree(format!(
+                "the file states {} bits and the setting {n}",
+                header.bit_depth
+            )));
+        }
+    }
     let header = read_header(bytes)?;
     let pixels = u64::from(header.width) * u64::from(header.height);
     if pixels > limits.max_pixels {
@@ -229,6 +288,15 @@ pub struct Part {
     pub y1: u32,
 }
 
+/// [`decode`] with the decode values that the user states ([`DecodeSettings`]).
+pub fn decode_with(
+    bytes: &[u8],
+    limits: &DecodeLimits,
+    settings: &DecodeSettings,
+) -> Result<DecodedImage, DecodeError> {
+    decode_level_with(bytes, limits, 0, settings)
+}
+
 /// The pixels of `part` of the stored grid, the same samples as that part of [`decode`], and the
 /// size of the whole grid. A sequential 8-bit JPEG is decoded a band of rows at a time up to the
 /// part's last row (`craft_jpeg::Bands`, whose samples equal the whole decode's), holding only
@@ -254,6 +322,9 @@ pub fn decode_part(
     let mut jpeg_limits = Limits::default();
     jpeg_limits.max_pixels = limits.max_pixels;
     jpeg_limits.max_alloc = limits.max_bytes;
+    if header.format != ImageFormat::Jpeg {
+        return Ok((cut(&decode(bytes, limits)?, part), size));
+    }
     let transform = adobe_transform(bytes);
     let Ok(bands) = craft_jpeg::Bands::new(bytes, &jpeg_limits, transform) else {
         // Not a file the band decoder reads (or one it refuses): the whole decode says why.

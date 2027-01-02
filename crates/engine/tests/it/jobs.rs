@@ -129,6 +129,46 @@ fn coordinator_replay_restores_graph_with_chains() {
     assert_eq!(state.bound_inputs(&task("t.chain/reduce").spec), [end], "the reduce read the new end state");
 }
 
+/// pxc-79nw: an interrupted job is not ended, and a project can have many. A load holds the
+/// newest one whole and an outline of each other one, whose interrupted attempts it still
+/// recovers; such a job is read again, the same, when it is asked for or runs.
+#[test]
+fn interrupted_jobs_rest_until_they_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = StageHarness::new(tmp.path()).unwrap();
+    let params = [("segments", "3"), ("max", "5")];
+    let jobs: Vec<JobId> =
+        (0..3).map(|_| h.start_with_params("t.chain", &[], None, &params).unwrap()).collect();
+    h.set_stops(Some(stop_once("records segment_added")));
+    assert!(h.finish(jobs[0]).is_err(), "the run of the oldest job stopped");
+    assert_eq!(records_named(&h, "segment_added"), 0);
+
+    let h = h.reopen().unwrap();
+    let coord = h.engine().coordinator();
+    assert_eq!(coord.whole_jobs(), 1, "the newest job");
+    assert_eq!(records_named(&h, "segment_added"), 1, "the recovery of a job that rests after it");
+    let recovered = coord.visit(jobs[0], JobState::clone).unwrap();
+    assert_eq!(segments(&recovered, "chain-1").len(), 2);
+    assert_eq!(coord.whole_jobs(), 1, "a visited job is not kept");
+    let head = coord.head(jobs[0]).unwrap();
+    assert_eq!((head.status, head.request_id.as_str()), (recovered.status(), recovered.request_id.as_str()));
+    assert!(!head.ended);
+
+    let mut h = h.reopen().unwrap();
+    let coord = h.engine().coordinator();
+    assert_eq!(coord.job(jobs[0]).unwrap(), &recovered, "a restart changes nothing of it");
+    assert_eq!(coord.whole_jobs(), 2, "a job that was asked for stays until the next run");
+    let state = h.finish(jobs[1]).unwrap();
+    assert_eq!(state.status(), JobStatus::Ok);
+    assert_eq!(h.engine().coordinator().whole_jobs(), 1, "the job that ran");
+    let state = h.finish(jobs[0]).unwrap();
+    assert_eq!(state.status(), JobStatus::Ok);
+    assert_eq!(segments(&state, "chain-1").len(), 3);
+
+    let h = h.reopen().unwrap();
+    assert_eq!(h.engine().coordinator().job(jobs[0]).unwrap(), &state, "its records give the same state");
+}
+
 /// The durable steps of an export that replaces an old output, in order.
 const EXPORT_STEPS: [&str; 9] = [
     "export intent",
@@ -823,6 +863,39 @@ pub(super) fn heads_of(h: &StageHarness, commit: &str) -> usize {
             e.item.get("decision").and_then(|d| d.get("commit")).and_then(toml::Value::as_str) == Some(commit)
         })
         .count()
+}
+
+/// A stage is planned as soon as the stage that it reads has ended, also while a long task of
+/// another stage runs (pxc-q3eb: gopro-415's C10 was planned 215 s after C8 had ended, when two
+/// C6 tiles had ended). The long task is stopped once the plan is there.
+#[test]
+fn a_stage_is_planned_while_another_stages_task_runs() {
+    use super::reuse::{params, start, step};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut h = StageHarness::new(tmp.path()).unwrap();
+    h.set_admission(budget(GIB, None));
+    let steps = vec![
+        step("heavy", "t.heavy", &[], params(&[("millis", "20000")])),
+        step("chain", "t.chain", &[], params(&[("segments", "1")])),
+        step("read", "t.read", &[("t.chain", "chain")], BTreeMap::new()),
+    ];
+    let job = start(&mut h, "beside", steps);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (c, ended) = (cancel.clone(), AtomicBool::new(false));
+    h.set_stops(Some(Arc::new(move |l: &str| {
+        if l.contains("stage_end") {
+            ended.store(true, Ordering::SeqCst);
+        } else if l.contains("stage_plan") && ended.load(Ordering::SeqCst) {
+            c.store(true, Ordering::SeqCst);
+        }
+        false
+    })));
+    h.engine_mut().run_job(job, &cancel).unwrap();
+    let state = h.engine().coordinator().job(job).unwrap();
+    let committed =
+        |step: &str| state.tasks.values().filter(|t| t.stage == step && t.commit.is_some()).count();
+    assert!(committed("chain") > 0 && state.stage("read").unwrap().generation > 0);
+    assert_eq!(committed("heavy"), 0, "the plan came before the end of the long task");
 }
 
 /// Starts a `t.chain` job with two segments and a reduce (several grants, ends, an addition,

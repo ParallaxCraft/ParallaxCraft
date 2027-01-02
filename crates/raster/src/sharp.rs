@@ -20,7 +20,8 @@
 //!
 //! **Energy.** A window of photos samples each patch (grey of the 8-bit sRGB colours, 0.299 R +
 //! 0.587 G + 0.114 B) and takes its mean Sobel energy 2 pixels in from the sides
-//! ([`patch_energy`]).
+//! ([`patch_energy`]). The mean linear colour of the patch is its light in that photo, which
+//! [`crate::light`] evens between the photos.
 //!
 //! **Field.** At a node the photos are compared by `l = ln((E_max + F) / (E + F))`, `E_max` the
 //! most energy of its cameras and `F` = [`ENERGY_FLOOR`]: noise in flat ground does not count. A
@@ -60,6 +61,18 @@
 //! spread of 3.7; against the median of the photos the mean error of the photo the score takes
 //! stayed at 4.2 to 5.7 output pixels, against the rays' meeting point it fell from 4.8 to 3.0
 //! (per photo region, at a weight of 1).
+//!
+//! What the term does not see there (pxc-m04ke, the card's region on two C1 to C9 projects of
+//! `gopro-415` whose cameras agree to 0.04 mm rms at their centres): at the bar's first corners the
+//! best three photos score within 0.02 to 0.2 of about 5.5, so the choice is a near tie that the
+//! measured terms decide, and they move with every input: swapping the cameras or the surface moved
+//! it, and so did moving the region by 1.4 cm on the same inputs (the photos of a cell count only
+//! the region's nodes). One of the three, G0020026 (with G0020024 and G0020025 of the same pass),
+//! is 7 to 9 output pixels off at the first corner by the photo alone, where this term measures 1.9
+//! to 2.7 (its patches within 250 photo pixels of the corner, median: 1.8 to 2.1, the right
+//! direction); inferred: the three photos of the pass share the error and pull the rays' meeting
+//! point toward them. Where it takes the first corner the bar is 1.2 to 1.5 % long, against −0.15 %
+//! where G0020181 does.
 //!
 //! **Score.** The source score is `hypot(e · t, max(r, 1), w · s, v · d)` with `s` the term of the
 //! photo at the sample's photo position, `w` = [`crate::SHARP_WEIGHT`]
@@ -241,12 +254,19 @@ pub fn node_patches(scene: &Scene<'_>, grid: &Grid, (a, b): (u32, u32)) -> (Vec<
 
 /// The grey pixels of a patch (row by row, [`PATCH`] × [`PATCH`]): each pixel the box mean (in
 /// linear light, as 8-bit sRGB) of its footprint in a photo of `size`, whose pixels `image` holds
-/// from column `origin.0` and row `origin.1` on; grey 0.299 R + 0.587 G + 0.114 B.
-pub fn patch_grey(patch: &Patch, size: (u32, u32), image: &Image<'_>, origin: (u32, u32)) -> Vec<f64> {
+/// from column `origin.0` and row `origin.1` on; grey 0.299 R + 0.587 G + 0.114 B. With them the
+/// patch's light ([`Measured::light`]).
+pub fn patch_grey(
+    patch: &Patch,
+    size: (u32, u32),
+    image: &Image<'_>,
+    origin: (u32, u32),
+) -> (Vec<f64>, [f32; 3]) {
     let m = PATCH as usize;
     let k = patch.subsamples();
     let h = f64::from(PATCH) / 2.0;
     let mut grey = Vec::with_capacity(m * m);
+    let mut light = [0.0; 3];
     for y in 0..m {
         for x in 0..m {
             let mut sum = [0.0; 3];
@@ -261,16 +281,19 @@ pub fn patch_grey(patch: &Patch, size: (u32, u32), image: &Image<'_>, origin: (u
                 }
             }
             let n = f64::from(k * k);
+            for (l, v) in light.iter_mut().zip(sum) {
+                *l += v / n;
+            }
             let [r, g, b] = sum.map(|v| f64::from(linear_to_srgb(v / n)));
             grey.push(0.299 * r + 0.587 * g + 0.114 * b);
         }
     }
-    grey
+    (grey, light.map(|l| (l / (m * m) as f64).max(crate::light::DARKEST).ln() as f32))
 }
 
 /// The mean Sobel energy of a patch's grey pixels ([`patch_grey`]), 2 pixels in from its sides.
 pub fn patch_energy(patch: &Patch, size: (u32, u32), image: &Image<'_>, origin: (u32, u32)) -> f64 {
-    grey_energy(&patch_grey(patch, size, image, origin))
+    grey_energy(&patch_grey(patch, size, image, origin).0)
 }
 
 /// The mean Sobel energy of a patch's grey pixels, 2 pixels in from its sides.
@@ -513,6 +536,9 @@ pub struct Measured {
     /// columns and the rows ([`node_shifts`]; none for
     /// a flat patch or a node of fewer than three patches that are not flat).
     pub shift: Option<[f32; 2]>,
+    /// The log of the patch's mean linear red, green and blue, at least
+    /// [`crate::light::DARKEST`] ([`crate::light`]).
+    pub light: [f32; 3],
 }
 
 /// The fields of the photos: per image id, its terms on a grid of `cells` × `cells` of the photo
@@ -753,7 +779,8 @@ mod tests {
                 let flat = (a + b) % 10 == 0;
                 let (e1, e2, e3) = if flat { (10.0, 200.0, 250.0) } else { (2000.0, 2000.0 * soft, 1900.0) };
                 for (image, energy) in [(1, e1), (2, e2), (3, e3)] {
-                    measured.push(Measured { node: [a, b], image, size, at, energy, shift: None });
+                    let light = [0.0; 3];
+                    measured.push(Measured { node: [a, b], image, size, at, energy, shift: None, light });
                 }
             }
         }
@@ -825,6 +852,7 @@ mod tests {
                     at: p.centre,
                     energy,
                     shift: None,
+                    light: [0.0; 3],
                 });
             }
         }

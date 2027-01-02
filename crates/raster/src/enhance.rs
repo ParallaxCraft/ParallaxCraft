@@ -13,10 +13,15 @@
 //! (each the lower edge of its bin) give a gain `a` and an offset `o`, the same for the three
 //! channels, that move the two percentiles towards [`LOW_TARGET`] and [`HIGH_TARGET`] by the
 //! share `enhancement_contrast`; the gain is limited to [`GAIN_LIMITS`] (the upper target kept).
-//! Then the luminance, as a share of the upper target's, is raised to the exponent that brings
-//! the median to the lightness of `enhancement_brightness` (`auto`: [`AUTO_LIGHTNESS`]; `keep`: no
-//! exponent), limited to [`EXPONENT_LIMITS`], and the colour is scaled by the ratio of the new
-//! luminance to the old one (its hue kept). A raster with no observed pixel or less than
+//! Where the median has to get lighter, a gain does it as far as the upper percentile stays at or
+//! under [`HIGH_TARGET`] (and the whole gain under its limit): an exponent alone would press an
+//! underexposed raster against its own top and flatten it.
+//! Then the luminance, as a share of the upper percentile's, is raised to the exponent that brings
+//! the median to the lightness of `enhancement_brightness` (`auto`: the share [`AUTO_SHARE`] of the
+//! way from where the gain left it to [`AUTO_LIGHTNESS`], so a dark raster gets lighter and a
+//! bright one darker, but neither loses its character; `keep`: no exponent), limited to
+//! [`EXPONENT_LIMITS`], and the colour is scaled by the ratio of the new luminance to the old one
+//! (its hue kept). A raster with no observed pixel or less than
 //! [`MIN_RANGE`] between its percentiles is left unchanged, with the reason.
 //!
 //! # Shadows: the local Laplacian filter on the common pyramid
@@ -36,7 +41,8 @@
 //! applied at level `max(0, l − 3)` of the input pyramid, and it is evaluated at the local values
 //! `j · SPACING` only, a coefficient being the linear interpolation, by its local value, between
 //! those of the two nearest (the sampled form of Aubry et al. 2014; the spacing [`SPACING`] is
-//! ours). The coarsest level is the input's. The filter's change is kept only where it lifts:
+//! ours); only the cells of samples are made where that changes something ([`sampled`]).
+//! The coarsest level is the input's. The filter's change is kept only where it lifts:
 //! the lightness becomes the input plus the positive part of the change, made smooth over
 //! [`LIFT_SMOOTH`] ([`smooth_lift`]), and the lift of a pixel is limited to a luminance gain of
 //! [`LIFT_GAIN`].
@@ -59,8 +65,6 @@
 //! the raster whole: `S` is the smallest level at least 3 whose level `S − 3` holds at most
 //! [`COARSE_SAMPLES`] samples.
 
-use std::collections::BTreeMap;
-
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -68,9 +72,13 @@ use crate::grid::{Pixels, State, linear_to_srgb, srgb_to_linear};
 pub use crate::pyramid::Plane;
 use crate::pyramid::{expand_sum, reduce_sum};
 
+mod sampled;
+
+use sampled::coefficients;
+
 /// The version of the method (in the keys of its tasks): a change of a constant or a rule raises
 /// it.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// The bins of the lightness histogram.
 pub const BINS: usize = 4096;
 /// The lower percentile, a share in thousandths (0.5 %, Paris et al. 2011).
@@ -85,8 +93,12 @@ pub const HIGH_TARGET: f64 = 0.95;
 pub const MIN_RANGE: f64 = 1.0 / 64.0;
 /// The limits of the gain of the levels (Proposal).
 pub const GAIN_LIMITS: [f64; 2] = [0.25, 4.0];
-/// The lightness of the median with `enhancement_brightness` `auto` (Proposal).
-pub const AUTO_LIGHTNESS: f64 = 0.5;
+/// The lightness that `enhancement_brightness` `auto` moves the median towards (pxc-f3sr: the
+/// median that the reference run's enhancement leaves where it is, over five exposures).
+pub const AUTO_LIGHTNESS: f64 = 0.53;
+/// The share of the way to [`AUTO_LIGHTNESS`] that `auto` moves the median (pxc-f3sr: as the
+/// reference run does, for dark and for bright photos).
+pub const AUTO_SHARE: f64 = 0.5;
 /// The limits of the exponent of the brightness (Proposal).
 pub const EXPONENT_LIMITS: [f64; 2] = [0.5, 2.0];
 /// The difference of lightness from the local value that is detail, `r` (Proposal).
@@ -108,7 +120,7 @@ pub const LUMA: [f64; 3] = [0.2126, 0.7152, 0.0722];
 /// The brightness setting.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Brightness {
-    /// The median to [`AUTO_LIGHTNESS`].
+    /// The median [`AUTO_SHARE`] of the way to [`AUTO_LIGHTNESS`].
     Auto,
     /// No exponent.
     Keep,
@@ -140,9 +152,10 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// The start values of the design (Proposal).
+    /// The defaults, judged against the reference run's enhanced orthomosaics (pxc-f3sr): it never
+    /// stretches the range, so `enhancement_contrast` is a choice for a veiled scene.
     pub const DEFAULT: Settings =
-        Settings { contrast: 1.0, brightness: Brightness::Auto, shadows: 0.5, saturation: 0.25 };
+        Settings { contrast: 0.0, brightness: Brightness::Auto, shadows: 0.5, saturation: 0.4 };
 }
 
 /// The luminance of a linear colour.
@@ -264,7 +277,7 @@ pub struct Levels {
     pub offset: f64,
     /// The exponent of the luminance as a share of [`Levels::top`].
     pub exponent: f64,
-    /// The luminance of the upper target.
+    /// The luminance that the upper percentile has after the gain.
     pub top: f64,
     /// Why the raster is left unchanged, if it is.
     pub unchanged: Option<String>,
@@ -295,14 +308,27 @@ impl Levels {
         let raw = (yth - ytl) / (yh - yl);
         let gain = raw.clamp(GAIN_LIMITS[0], GAIN_LIMITS[1]);
         // With the gain limited the upper target is kept.
+        let (mut gain, mut yth) = (gain, yth);
         let offset = if gain == raw { yl - ytl / gain } else { yh - yth / gain };
+        // The luminance of the median after the gain.
+        let mut ym = gain * (luminance(median) - offset);
         let target = match s.brightness {
             Brightness::Keep => None,
-            Brightness::Auto => Some(AUTO_LIGHTNESS),
+            Brightness::Auto => {
+                let m = lightness(ym);
+                Some(m + AUTO_SHARE * (AUTO_LIGHTNESS - m))
+            }
             Brightness::Lightness(v) => Some(v),
         };
+        if let Some(b) = target
+            && ym > 0.0
+        {
+            let room = (luminance(HIGH_TARGET) / yth).min(GAIN_LIMITS[1] / gain);
+            let lift = (luminance(b) / ym).min(room).max(1.0);
+            (gain, yth, ym) = (gain * lift, yth * lift, ym * lift);
+        }
         let exponent = target.map_or(1.0, |b| {
-            let um = gain * (luminance(median) - offset) / yth;
+            let um = ym / yth;
             let ub = luminance(b) / yth;
             if um > 0.0 && um < 1.0 && ub > 0.0 {
                 (ub.ln() / um.ln()).clamp(EXPONENT_LIMITS[0], EXPONENT_LIMITS[1])
@@ -498,12 +524,6 @@ pub fn reduce_pair(v: &Plane, w: &Plane) -> (Plane, Plane) {
     (ratio(&num, &den), den)
 }
 
-/// The masked reduction of values `v` with weights `w` whose reduced weights `next` are known
-/// (the same values as [`reduce_pair`]).
-fn reduce_with(v: &Plane, w: &Plane, next: &Plane) -> Plane {
-    ratio(&reduce_sum(&v.zip(w, |a, b| a * b)), next)
-}
-
 /// The masked expansion of the coarse values `v` with weights `w` onto the window of `onto`.
 fn expand(v: &Plane, w: &Plane, onto: &Plane) -> Plane {
     let num = expand_sum(&v.zip(w, |a, b| a * b), onto.x0, onto.y0, onto.w, onto.h);
@@ -532,17 +552,12 @@ impl Remap {
     }
 }
 
-/// The remap of `v` about the local value `g` (where the weight is above zero; 0 elsewhere).
-fn remap(v: &Plane, w: &Plane, g: f32, m: Remap) -> Plane {
-    let r = m.detail;
-    v.zip(w, |x, wt| {
-        if wt <= 0.0 {
-            return 0.0;
-        }
-        let d = x - g;
-        let a = d.abs();
-        if a <= r { x } else { g + d.signum() * (r + m.keep * (a - r)) }
-    })
+/// The remap of the value `x` about the local value `g`.
+#[inline(always)]
+fn remap(x: f32, g: f32, m: Remap) -> f32 {
+    let (d, r) = (x - g, m.detail);
+    let a = d.abs();
+    if a <= r { x } else { g + d.signum() * (r + m.keep * (a - r)) }
 }
 
 /// The Laplacian coefficients of level `l` from the values of levels `l` and `l + 1` (0 where the
@@ -572,66 +587,6 @@ pub fn pyramid(v: Plane, w: Plane, levels: u32) -> (Vec<Plane>, Vec<Plane>) {
 /// The level at which the coefficients of level `l` remap their input.
 fn remap_level(l: u32) -> u32 {
     l.saturating_sub(REMAP_BELOW)
-}
-
-/// The output coefficients of the levels `lo..hi` from the input pyramid `g`, `w` whose first
-/// plane is level `base` and that reaches level `hi` at least. Each level's remap level is at
-/// least `base`. `keep` is `1 − s`.
-fn coefficients(g: &[Plane], w: &[Plane], base: u32, lo: u32, hi: u32, m: Remap) -> Vec<Plane> {
-    let spacing = m.spacing();
-    let mut out: Vec<Plane> = (lo..hi).map(|l| g[(l - base) as usize].same_window()).collect();
-    // The levels that share a remap level share one remapped pyramid per local value.
-    let mut groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for l in lo..hi {
-        groups.entry(remap_level(l).max(base)).or_default().push(l);
-    }
-    for (p, ls) in groups {
-        let top = ls.iter().copied().max().unwrap_or(p);
-        let (mut gmin, mut gmax) = (f32::INFINITY, f32::NEG_INFINITY);
-        for &l in &ls {
-            let k = (l - base) as usize;
-            for (x, wt) in g[k].v.iter().zip(&w[k].v) {
-                if *wt > 0.0 {
-                    gmin = gmin.min(*x);
-                    gmax = gmax.max(*x);
-                }
-            }
-        }
-        if gmin > gmax {
-            continue;
-        }
-        let (jlo, jhi) = ((gmin / spacing).floor() as i64, (gmax / spacing).floor() as i64 + 1);
-        for j in jlo..=jhi {
-            let gamma = j as f32 * spacing;
-            let pb = (p - base) as usize;
-            let mut rs = vec![remap(&g[pb], &w[pb], gamma, m)];
-            for k in p..=top {
-                let kb = (k - base) as usize;
-                let next = reduce_with(&rs[(k - p) as usize], &w[kb], &w[kb + 1]);
-                rs.push(next);
-            }
-            for &l in &ls {
-                let (lb, lp) = ((l - base) as usize, (l - p) as usize);
-                let a = laplacian(&rs[lp], &rs[lp + 1], &w[lb], &w[lb + 1]);
-                let (gl, wl) = (&g[lb], &w[lb]);
-                out[(l - lo) as usize].v.par_iter_mut().enumerate().for_each(|(i, o)| {
-                    if wl.v[i] <= 0.0 {
-                        return;
-                    }
-                    let f = gl.v[i] / spacing;
-                    let jj = f.floor();
-                    let t = f - jj;
-                    let jj = jj as i64;
-                    if jj == j {
-                        *o += (1.0 - t) * a.v[i];
-                    } else if jj + 1 == j {
-                        *o += t * a.v[i];
-                    }
-                });
-            }
-        }
-    }
-    out
 }
 
 /// The collapse of the output coefficients `out` (levels `lo..lo + out.len()`) onto the values
@@ -848,8 +803,8 @@ pub fn enhance_in_blocks_with(
 }
 
 /// The peak memory of [`filtered`] per pixel of its window: the input pyramid and its weights,
-/// one remapped pyramid, the coefficients, the reductions' and expansions' temporaries (ours,
-/// from the planes it holds), and the window's pixels.
+/// the working pyramid of the remapped values, the input's own and the output coefficients, the
+/// expansions' temporaries (ours, from the planes it holds), and the window's pixels.
 pub const FILTER_BYTES_PER_PIXEL: u64 = 96;
 
 #[cfg(test)]

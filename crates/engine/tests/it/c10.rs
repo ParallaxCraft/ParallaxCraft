@@ -49,6 +49,18 @@ fn published(state: &JobState) -> Option<ContentHash> {
     }
 }
 
+/// The outputs of the c10 tasks whose name starts with `prefix`.
+fn outputs(state: &JobState, prefix: &str) -> Vec<ContentHash> {
+    state
+        .tasks
+        .values()
+        .filter(|t| {
+            t.stage == "c10" && t.spec.id.as_str().rsplit('/').next().is_some_and(|n| n.starts_with(prefix))
+        })
+        .filter_map(|t| t.commit.map(|c| c.output))
+        .collect()
+}
+
 fn reason(state: &JobState) -> String {
     match outcome(state) {
         Some(StageOutcome::NoValidSolution { reason }) => reason.clone(),
@@ -365,6 +377,23 @@ fn c10_orthomosaic_of_a_known_floor() {
     // square of it), and each value reaches the method and the key.
     let unblended =
         h.run_with_params("c10", &pins(("c08", holed)), &[("pixel_size", "0.1"), ("blend", "off")]).unwrap();
+    // The grey pixels of the sharpness windows are read by the shift tasks only and are most of what
+    // the step writes: they go during the stage (pxc-lm83), the shifts stay for the next run.
+    let (greys, shifts) = (outputs(&unblended, "sharp-window-"), outputs(&unblended, "sharp-shift-"));
+    let stored = |name: &ContentHash| h.engine().project().store().size(name).unwrap().is_some();
+    check(!greys.is_empty() && !greys.iter().any(stored), "the patches of a sharpness window stayed".into());
+    check(!shifts.is_empty() && shifts.iter().all(stored), "the output of a shift task went".into());
+    // So do the unblended tiles with the requests and the windows' colours (pxc-868kv); the merges
+    // stay, which a later run with another enhancement or fill reads.
+    for prefix in ["colour-", "window-"] {
+        let layer = outputs(&unblended, prefix);
+        check(
+            !layer.is_empty() && !layer.iter().any(stored),
+            format!("the output of a {prefix} task stayed"),
+        );
+    }
+    let merges = outputs(&unblended, "merge-");
+    check(!merges.is_empty() && merges.iter().all(stored), "the output of a merge task went".into());
     match (published(&unblended), manifests.first()) {
         (Some(b), Some((on_h, _))) => {
             let store = h.engine().project().store();
@@ -405,6 +434,8 @@ fn c10_orthomosaic_of_a_known_floor() {
         let mut params = vec![("pixel_size", "0.1")];
         params.extend_from_slice(extra);
         let run = h.run_with_params("c10", &pins(("c08", holed)), &params).unwrap();
+        // Their score has no plan error term: no task measures it (pxc-lm83).
+        check(outputs(&run, "sharp-shift-").is_empty(), format!("{params:?}: shift tasks ran"));
         match published(&run) {
             Some(hd) => seam_runs.push(hd),
             None => check(false, format!("{params:?}: no product: {:?}", outcome(&run))),
@@ -592,6 +623,31 @@ fn c10_orthomosaic_of_a_known_floor() {
             );
         }
         (on, other, _) => check(false, format!("ghosting: {on:?} {other:?}")),
+    }
+    // A run with another setting after the merges makes none of the released outputs again, also with
+    // the filter, whose report the index makes anew (pxc-868kv).
+    let again = h
+        .run_with_params(
+            "c10",
+            &pins(("c08", holed)),
+            &[("pixel_size", "0.1"), ("ghosting_filter", "on"), ("colour_enhancement", "on")],
+        )
+        .unwrap();
+    let released = |prefix: &str| {
+        (again.tasks.values())
+            .filter(|t| t.spec.id.as_str().rsplit('/').next().is_some_and(|n| n.starts_with(prefix)))
+            .all(|t| t.commit.is_some_and(|c| c.released && c.attempt.is_none()))
+    };
+    check(
+        !outputs(&again, "colour-").is_empty() && released("colour-") && released("window-"),
+        "a run with another enhancement made a released output again".into(),
+    );
+    match published(&again).map(|hd| open(h.engine().project().store(), &hd).unwrap().manifest) {
+        Some(m) => check(
+            m.ghosting.as_ref().is_some_and(|g| g.pixels.observed == m.counts.observed),
+            format!("the filter's report with the enhancement: {:?}", m.ghosting),
+        ),
+        None => check(false, format!("filter and enhancement: no product: {:?}", outcome(&again))),
     }
 
     // Typed ends, nothing published: a side beyond the pixel indices of a raster, and a surface

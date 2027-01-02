@@ -636,8 +636,8 @@ pub static STAGES: &[StageKinds] = &[
             },
             cpu("c10.sharp", |s, _| s.get(Fact::RasterPixels), 4.0e-6),
             // The ghosting filter, only with `ghosting_filter` on (off by default), at the default
-            // cells of 1/4: on the checker set (pxc-qu0x, 55.2 M pixels, CPU) its task time was
-            // 0.37 (cells) and 0.30 (judges) of the colour tasks' and 1.47 of the windows'.
+            // cells of 1/4: on the checker set (pxc-cses, 55.2 M pixels, CPU) its task time was
+            // 0.36 (cells) and 0.16 (judges) of the colour tasks' and 1.6 of the windows'.
             KindInfo {
                 usual: never,
                 tasks: |s| (s.get(Fact::RasterPixels) / 0.4e6).ceil(),
@@ -651,7 +651,7 @@ pub static STAGES: &[StageKinds] = &[
             KindInfo {
                 usual: never,
                 tasks: |s| (s.get(Fact::RasterPixels) / 0.4e6).ceil(),
-                ..cpu("c10.ghost", |s, _| s.get(Fact::RasterPixels), 1.9e-3)
+                ..cpu("c10.ghost", |s, _| s.get(Fact::RasterPixels), 1.0e-3)
             },
             // The colour tasks without the photos (pxc-rlzv: 1,737 of 4,770 task-s on gopro-415
             // were the photo step), each photo decoded once by a window (0.3 s a 27 MP photo, and
@@ -701,7 +701,9 @@ pub static STAGES: &[StageKinds] = &[
             // The colour enhancement, only with `colour_enhancement` on (off by default): about
             // 73 CPU-s for the 53.7 M pixels of the checker set (pxc-wfbq), split by the work of
             // each kind (one histogram pass; the pyramid of the reduce; the coarse task on its
-            // level-3 samples; the remapped pyramids of the apply).
+            // level-3 samples; the remapped pyramids of the apply). The apply's rate is 0.55 of that
+            // since its filter runs on the cells that need it (pxc-h4h3: 0.60 to 0.33 s a task on
+            // 21 tasks of gopro-415).
             KindInfo {
                 usual: never,
                 tasks: |s| (s.get(Fact::RasterPixels) / 0.4e6).ceil(),
@@ -721,7 +723,7 @@ pub static STAGES: &[StageKinds] = &[
             KindInfo {
                 usual: never,
                 tasks: |s| (s.get(Fact::RasterPixels) / 4.0e6).ceil(),
-                ..cpu("c10.enhance_apply", |s, _| s.get(Fact::RasterPixels), 9.0e-4)
+                ..cpu("c10.enhance_apply", |s, _| s.get(Fact::RasterPixels), 5.0e-4)
             },
             KindInfo { need: Need::All, ..cpu("c10.fill", |s, _| s.get(Fact::RasterPixels), 2.0e-5) },
             KindInfo { need: Need::All, ..cpu("c10.index", |s, _| s.get(Fact::RasterPixels), 3.5e-5) },

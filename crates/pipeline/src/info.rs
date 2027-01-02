@@ -34,8 +34,8 @@ pub enum StepKind {
 }
 
 /// The extensions of the image formats of the plan (case ignored): files with these are read,
-/// and their format comes from their content. The MVP decodes JPEG; the others are skipped with
-/// a warning (`image_format_not_read`) until their decoder lands. Here, not in the ingest stage,
+/// and their format comes from their content. JPEG, PNG and TIFF are decoded; the others are skipped
+/// with a warning (`image_format_not_read`). Here, not in the ingest stage,
 /// so the GUI (no stage code) filters its photo picker by it.
 pub const IMAGE_EXTENSIONS: &[&str] =
     &["jpg", "jpeg", "jpe", "png", "tif", "tiff", "dng", "heic", "heif", "avif", "webp"];
@@ -693,7 +693,7 @@ const C10_PARAMS: &[ParamSpec] = &[
         default: "off",
         written: false,
     },
-    ParamSpec { key: ENHANCEMENT_CONTRAST, kind: SHARE, default: "1", written: false },
+    ParamSpec { key: ENHANCEMENT_CONTRAST, kind: SHARE, default: "0", written: false },
     ParamSpec {
         key: ENHANCEMENT_BRIGHTNESS,
         kind: ParamKind::Number { min_milli: 200, max_milli: 800, words: &["auto", "keep"] },
@@ -701,7 +701,7 @@ const C10_PARAMS: &[ParamSpec] = &[
         written: false,
     },
     ParamSpec { key: ENHANCEMENT_SHADOWS, kind: SHARE, default: "0.5", written: false },
-    ParamSpec { key: ENHANCEMENT_SATURATION, kind: SHARE, default: "0.25", written: false },
+    ParamSpec { key: ENHANCEMENT_SATURATION, kind: SHARE, default: "0.4", written: false },
     ParamSpec {
         key: GHOSTING_FILTER,
         kind: ParamKind::Choice(&["off", "on"]),
@@ -1511,8 +1511,8 @@ pub const DESTINATION: &str = "destination";
 /// default (required). `names` says how COLMAP names an image: `file` (default), the photo path
 /// relative to `image_root`, which the step must then set (no default); or `label`, the image
 /// label, where `image_root` has no effect and is refused. `tie_points` (`on` by default) writes
-/// the tie points with the cameras (COLMAP `points3D.txt` with its tracks and the observations
-/// of `images.txt`); `off` writes those files empty. The shift (in file units, subtracted after
+/// the tie points with the cameras (COLMAP `points3D.txt` with their photo colours and tracks,
+/// the observations of `images.txt`); `off` writes those files empty. The shift (in file units, subtracted after
 /// the frame transform, as C11's) is zero by default. A step also names its `component` when the
 /// orientation has several. `format` is the file beside the camera JSON: `colmap` (the default)
 /// or `xml`, the camera XML that the reference app imports (pxc-ecju; a choice because that app's

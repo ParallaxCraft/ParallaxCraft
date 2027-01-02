@@ -33,6 +33,7 @@ mod time_left;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use craft_image_codecs::Format;
 use craft_tiff::{IfdBuilder, TiffWriter, Value};
 use parallaxcraft_artifact::NameRule;
 use parallaxcraft_client::{Command, EngineClient, Status, WorkflowSource};
@@ -71,7 +72,21 @@ fn jpeg(seed: u8, tags: &Tags) -> Vec<u8> {
 /// A tiny RGB JPEG of `w × h` whose pixels depend on `seed`, with `tags` in an Exif block and
 /// an XMP packet, if given.
 fn jpeg_with(seed: u8, tags: &Tags, (w, h): (usize, usize), xmp: Option<&str>) -> Vec<u8> {
-    let pixels: Vec<u8> = (0..w * h * 3)
+    let pixels = test_pixels(seed, (w, h));
+    let mut app1 = b"Exif\0\0".to_vec();
+    app1.extend(exif_block(tags));
+    let mut segments = vec![(0xE1, app1)];
+    if let Some(packet) = xmp {
+        let mut body = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+        body.extend_from_slice(packet.as_bytes());
+        segments.push((0xE1, body));
+    }
+    craft_jpeg::encode_baseline(&pixels, w, h, 3, 90, craft_jpeg::ChromaSubsampling::S444, &segments).unwrap()
+}
+
+/// The 8-bit RGB pixels of a test photo.
+fn test_pixels(seed: u8, (w, h): (usize, usize)) -> Vec<u8> {
+    (0..w * h * 3)
         .map(|i| {
             let (x, y) = ((i / 3) % w, (i / 3) / w);
             if (x / 8 + y / 8 + usize::from(seed)) % 3 == 0 {
@@ -80,7 +95,26 @@ fn jpeg_with(seed: u8, tags: &Tags, (w, h): (usize, usize), xmp: Option<&str>) -
                 20u8.wrapping_add(seed.wrapping_mul(7))
             }
         })
-        .collect();
+        .collect()
+}
+
+/// A PNG or TIFF of the same pixels and the same Exif tags as `jpeg(seed, tags)`, 8 or 16 bit
+/// (16-bit samples are the 8-bit ones times 257). The Exif block is the codec's own metadata.
+fn raster(format: craft_image_codecs::Format, sixteen: bool, seed: u8, tags: &Tags) -> Vec<u8> {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Image, Metadata};
+    let pixels = test_pixels(seed, (48, 32));
+    let image = if sixteen {
+        let wide: Vec<u16> = pixels.iter().map(|&v| u16::from(v) * 257).collect();
+        Image::from_u16(48, 32, ChannelLayout::Rgb, &wide).unwrap()
+    } else {
+        Image::from_u8(48, 32, ChannelLayout::Rgb, pixels).unwrap()
+    };
+    let image = image.with_meta(Metadata { exif: Some(exif_block(tags)), ..Metadata::default() });
+    craft_image_codecs::encode(&image, format, &EncodeOptions::default()).unwrap()
+}
+
+/// The Exif block (a TIFF structure) of the tags of a test photo.
+fn exif_block(tags: &Tags) -> Vec<u8> {
     let mut ifd0 = IfdBuilder::new();
     let mut exif = IfdBuilder::new();
     if let Some((make, model)) = tags.camera {
@@ -100,15 +134,7 @@ fn jpeg_with(seed: u8, tags: &Tags, (w, h): (usize, usize), xmp: Option<&str>) -
         exif.set(0xA404, Value::Rational(vec![z]));
     }
     ifd0.set_child(craft_tiff::tags::EXIF_IFD, exif);
-    let mut app1 = b"Exif\0\0".to_vec();
-    app1.extend(TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[ifd0]).unwrap());
-    let mut segments = vec![(0xE1, app1)];
-    if let Some(packet) = xmp {
-        let mut body = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
-        body.extend_from_slice(packet.as_bytes());
-        segments.push((0xE1, body));
-    }
-    craft_jpeg::encode_baseline(&pixels, w, h, 3, 90, craft_jpeg::ChromaSubsampling::S444, &segments).unwrap()
+    TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[ifd0]).unwrap()
 }
 
 const BODY: Tags =
@@ -206,7 +232,11 @@ fn ingest_lists_every_file_once() {
         ("notes.txt", b"not a photo".to_vec()),
         ("broken.jpg", broken.clone()),
         ("cut.jpg", cut.clone()),
-        ("pic.png", b"\x89PNG\r\n\x1a\nrest".to_vec()),
+        // A PNG whose data is not one, and a PNG and a TIFF that are photos (the same Exif as a.jpg).
+        ("bad.png", b"\x89PNG\r\n\x1a\nrest".to_vec()),
+        ("pic.png", raster(Format::Png, false, 13, &BODY)),
+        ("scan.tif", raster(Format::Tiff, false, 15, &BODY)),
+        ("pic.webp", b"RIFF\0\0\0\0WEBPrest".to_vec()),
     ] {
         fs::write(tree.join(path), bytes).unwrap();
     }
@@ -232,6 +262,7 @@ fn ingest_lists_every_file_once() {
         (".hidden.jpg", "hidden"),
         ("Thumbs.db", "system_file"),
         ("a.jpg", "image 1"),
+        ("bad.png", "error image_malformed"),
         ("broken.jpg", "warning image_unknown_format"),
         ("cut.jpg", "error image_malformed"),
         ("inner.files", "project_storage"),
@@ -241,11 +272,13 @@ fn ingest_lists_every_file_once() {
         ("notes.txt", "not_an_image_name"),
         ("outside.jpg", "link_not_followed"),
         ("phone.jpg", "image 3"),
-        ("pic.png", "warning image_format_not_read"),
-        ("sub/a.jpg", "image 4"),
+        ("pic.png", "image 4"),
+        ("pic.webp", "warning image_format_not_read"),
+        ("scan.tif", "image 5"),
+        ("sub/a.jpg", "image 6"),
         ("sub/copy-of-a.jpeg", "duplicate of 1"),
-        ("sub/deeper/b.JPEG", "image 5"),
-        ("zoom.jpg", "image 6"),
+        ("sub/deeper/b.JPEG", "image 7"),
+        ("zoom.jpg", "image 8"),
     ]
     .into_iter()
     .map(|(p, o)| (p.to_string(), o.to_string()))
@@ -258,9 +291,11 @@ fn ingest_lists_every_file_once() {
             (1, "a", "a.jpg"),
             (2, "nofocal", "nofocal.jpg"),
             (3, "phone", "phone.jpg"),
-            (4, "sub/a", "sub/a.jpg"),
-            (5, "b", "sub/deeper/b.JPEG"),
-            (6, "zoom", "zoom.jpg")
+            (4, "pic", "pic.png"),
+            (5, "scan", "scan.tif"),
+            (6, "sub/a", "sub/a.jpg"),
+            (7, "b", "sub/deeper/b.JPEG"),
+            (8, "zoom", "zoom.jpg")
         ]
     );
     // An item error names the hash of the whole file (read before the decode) and the decoder;
@@ -308,11 +343,12 @@ fn ingest_lists_every_file_once() {
             (4, StartSource::FocalPlaneResolution, zoom_split)
         ]
     );
-    for (image, sensor) in [(1, 1), (4, 1), (5, 1), (2, 2), (3, 3), (6, 4)] {
+    // The PNG and the TIFF (images 4 and 5) carry the Exif of a.jpg: the same sensor and start.
+    for (image, sensor) in [(1, 1), (4, 1), (5, 1), (6, 1), (7, 1), (2, 2), (3, 3), (8, 4)] {
         assert_eq!(sensor_of(image).sensor.id.0, sensor, "image {image}");
     }
     let f = |id: u64| sensor_of(id).sensor.terms.f;
-    assert!((f(1) - 2000.0).abs() < 1e-9 && (f(6) - 4000.0).abs() < 1e-9 && f(2) == 0.0);
+    assert!((f(1) - 2000.0).abs() < 1e-9 && (f(8) - 4000.0).abs() < 1e-9 && f(2) == 0.0);
     assert!((f(3) - 26.0 * 48f64.hypot(32.0) / 36f64.hypot(24.0)).abs() < 1e-9);
     assert!(sensor_of(2).no_focal.is_some());
 
@@ -329,12 +365,12 @@ fn ingest_lists_every_file_once() {
     fs::write(tree.join("new.jpg"), jpeg(11, &BODY)).unwrap();
     let (_, third) = ingest(&mut h);
     assert_eq!(&labels(&third)[..2], [(1, "a", "a.jpg"), (2, "nofocal", "moved/nofocal.jpg")]);
-    assert_eq!(labels(&third)[6], (7, "new", "new.jpg"));
+    assert_eq!(labels(&third)[8], (9, "new", "new.jpg"));
     let outcome = |id: u64| {
         (third.image(ImageId(id)).unwrap().outcome.clone(), third.image(ImageId(id)).unwrap().eligible)
     };
     assert!(matches!(outcome(3), (ImageOutcome::SourceChanged { .. }, false)));
-    assert_eq!(outcome(6), (ImageOutcome::NotListed, false));
+    assert_eq!(outcome(8), (ImageOutcome::NotListed, false));
     assert!(report(&third).contains(&("phone.jpg".into(), "changed 3".into())));
     assert_eq!(third.sensors.len(), 4);
 
@@ -409,7 +445,7 @@ fn ingest_lists_every_file_once() {
 fn files_of_no_supported_format_keep_the_inventory_complete() {
     let tmp = tempfile::tempdir().unwrap();
     let tree = two_photos(tmp.path());
-    fs::write(tree.join("pic.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
+    fs::write(tree.join("pic.webp"), b"RIFF\0\0\0\0WEBPrest").unwrap();
     fs::write(tree.join("text.jpg"), b"not a photo").unwrap();
     let mut h = StageHarness::new(&tmp.path().join("p")).unwrap();
     h.add_source(&tree).unwrap();
@@ -422,7 +458,7 @@ fn files_of_no_supported_format_keep_the_inventory_complete() {
     assert_eq!(
         report(&inv).into_iter().skip(2).collect::<Vec<_>>(),
         [
-            ("pic.png".to_string(), "warning image_format_not_read".to_string()),
+            ("pic.webp".to_string(), "warning image_format_not_read".to_string()),
             ("text.jpg".to_string(), "warning image_unknown_format".to_string())
         ]
     );
@@ -465,7 +501,7 @@ fn coordinator_replay_restores_graph() {
 
     // A restart: the new epoch has the same job graph, pause, grants, ends, and budgets.
     let mut h = h.reopen().unwrap();
-    assert_eq!(h.engine().coordinator().job(job), Some(&before));
+    assert_eq!(h.engine().coordinator().job(job).unwrap(), &before);
     // A retry of the request finds its job and makes no other.
     let jobs = h.engine().coordinator().jobs().count();
     let request = request_of(&h, job);

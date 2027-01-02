@@ -11,9 +11,12 @@
 //! sees the front of the top face at the cell's centre, the cell's footprint on the plane of that
 //! face lies in its valid region and on no masked pixel, and it sees the top point (one
 //! visibility ray per window and cell: the footprint's sub-samples filter the colour only).
-//! Every candidate camera is tried, so every window of a cell is judged. Its colour there, `F`,
-//! is the mean in linear light of `k × k` bilinear samples over the footprint (`k` the photo
-//! pixels across it, at most [`MAX_CELL_SUBSAMPLES`]): the box mean of the photo over the cell.
+//! The candidate cameras are tried in the order of the seam score until the cell has
+//! [`Settings::windows`] windows: those are judged. A photo past them is not rejected, and it can
+//! still be a source; it seldom is, as the seams take the best photo that is not rejected. The
+//! colour of a window, `F`, is the mean in linear light of `k × k` bilinear samples over its
+//! footprint (`k` the photo pixels across it, at most [`MAX_CELL_SUBSAMPLES`]): the box mean of
+//! the photo over the cell.
 //! The footprint is kept affine ([`Footprint`]: the centre and the two edge vectors in the
 //! photo), so a window of a cell costs 25 bytes however fine its sampling.
 //!
@@ -27,7 +30,7 @@
 //! masked binomial reduction of the common pyramid ([`crate::pyramid`]) of its colours and
 //! weights, sample `I` of level `b` at cell `2^b I`, interpolated bilinearly to the cell, the
 //! sum of the colours over the sum of the weights. `R` is the same reduction, over the same
-//! cells and weights, of the reference: at each cell the median of all its windows' colours.
+//! cells and weights, of the reference: at each cell the median of its windows' colours.
 //! The window's gain at the cell is `(C + e) / (R + e)`, and its signal, per channel,
 //! `ln(F / gain + e)` with `e` = [`EPSILON`], where the interpolated weight is at least
 //! [`MIN_COARSE_WEIGHT`]; elsewhere the window is not judged at the cell. The gain removes every
@@ -92,12 +95,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::colour::{Image, Request};
 use crate::grid::{Grid, Rect, srgb_to_linear};
-use crate::pyramid::{Plane, reduce_sum};
+use crate::pyramid::{Plane, reduce_sum_onto};
 use crate::surface::{Scene, Slopes, Top};
 
 /// The version of the filter's rules and constants (the cache key of its task kinds; the colour
 /// step's kinds keep their keys with the filter off).
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// The levels above the cells of the coarse colour `C` (Proposal of dense §5.14a: b = 6).
 pub const BAND_LEVELS: u32 = 6;
 /// The share of the voters' spread (their median distance to the consensus) added to the
@@ -127,6 +130,11 @@ pub const MIN_VIEWS: u32 = 3;
 pub const DEFAULT_TOLERANCE: f64 = 0.15;
 /// The default voters (Proposal, as the reference's filter, DP-095).
 pub const DEFAULT_VIEWS: u32 = 5;
+/// The judged windows of a cell per voter ([`Settings::windows`]). Measured (pxc-cses) on the
+/// globe of `phone-42-checker`, against every window judged, where the filter itself changes 4.4 %
+/// of the pixels by more than 8 levels: 15 windows change 0.07 % of them and halve the time of the
+/// cells and their colours; 10 change 0.28 % and 6 change 0.83 %, and save little more.
+pub const WINDOWS_PER_VIEW: u32 = 3;
 /// The default level of the cells: `1/4` (Proposal, DP-081).
 pub const DEFAULT_LEVEL: u32 = 2;
 
@@ -160,6 +168,11 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The windows of a cell that are judged, the best by the seam score ([`WINDOWS_PER_VIEW`]).
+    pub fn windows(&self) -> u32 {
+        self.views.saturating_mul(WINDOWS_PER_VIEW)
+    }
+
     /// The cells about a target rectangle that its judgement reads (module document, "The window
     /// and the split"): the margin of the marks, one coarse step of the interpolation, and the
     /// reach of the reduction, `2 (2^b − 1)` cells.
@@ -324,9 +337,10 @@ fn cell_footprint(
     Some(fp)
 }
 
-/// The windows of the cells of `rect` (cells of level `level`; module document, "Windows on the
-/// detection lattice"), with the CPU visibility operation, on the threads of the current pool.
-pub fn cell_geometry(scene: &Scene<'_>, grid: &Grid, level: u32, rect: Rect) -> CellGeometry {
+/// The first `windows` windows of the cells of `rect` in score order (cells of level `level`;
+/// module document, "Windows on the detection lattice"), with the CPU visibility operation, on
+/// the threads of the current pool.
+pub fn cell_geometry(scene: &Scene<'_>, grid: &Grid, level: u32, windows: usize, rect: Rect) -> CellGeometry {
     let side = f64::from(1u32 << level);
     let n = rect.w as usize * rect.h as usize;
     let corner = |k: usize| -> (f64, f64) {
@@ -353,7 +367,9 @@ pub fn cell_geometry(scene: &Scene<'_>, grid: &Grid, level: u32, rect: Rect) -> 
             let normal = scene.slope_normal(normals.gradient_at(x + side / 2.0, y + side / 2.0));
             let mut ranked = scene.ranked(top, &tangents, &normal, &cams, grid.pixel);
             let (mut out, mut queries) = (Vec::new(), 0);
-            while let Some(c) = ranked.next(scene) {
+            while out.len() < windows
+                && let Some(c) = ranked.next(scene)
+            {
                 let Some(fp) = cell_footprint(scene, grid, c, top, (x, y), side) else { continue };
                 queries += 1;
                 if scene.sees(&scene.cameras[c], &top.point, top.face) == Seen::Visible {
@@ -405,15 +421,24 @@ impl Cells {
 
     /// Copies the cells of `src` into this one where they meet.
     pub fn blit(&mut self, src: &Cells) {
-        let (a, b) = (&self.rect, &src.rect);
-        let (x0, y0) = (a.x0.max(b.x0), a.y0.max(b.y0));
-        let (x1, y1) = ((a.x0 + a.w).min(b.x0 + b.w), (a.y0 + a.h).min(b.y0 + b.h));
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let d = ((y - a.y0) * a.w + (x - a.x0)) as usize;
-                let s = ((y - b.y0) * b.w + (x - b.x0)) as usize;
-                self.windows[d].clone_from(&src.windows[s]);
-            }
+        let (a, b) = (self.rect, src.rect);
+        meeting(&a, &b, |d, s| self.windows[d].clone_from(&src.windows[s]));
+    }
+
+    /// Moves the cells of `src` into this one where they meet.
+    pub fn take(&mut self, mut src: Cells) {
+        let (a, b) = (self.rect, src.rect);
+        meeting(&a, &b, |d, s| self.windows[d] = std::mem::take(&mut src.windows[s]));
+    }
+}
+
+/// Calls `f` with the place in `a` and in `b` of each cell that both hold.
+fn meeting(a: &Rect, b: &Rect, mut f: impl FnMut(usize, usize)) {
+    let (x0, y0) = (a.x0.max(b.x0), a.y0.max(b.y0));
+    let (x1, y1) = ((a.x0 + a.w).min(b.x0 + b.w), (a.y0 + a.h).min(b.y0 + b.h));
+    for y in y0..y1 {
+        for x in x0..x1 {
+            f(((y - a.y0) * a.w + (x - a.x0)) as usize, ((y - b.y0) * b.w + (x - b.x0)) as usize);
         }
     }
 }
@@ -499,47 +524,50 @@ fn sample(p: &Plane, x: i64, y: i64) -> f64 {
     f64::from(p.v[(dy * i64::from(p.w) + dx) as usize])
 }
 
-/// The signals of one image at the cells of `signal` where it is judged: (cell index in
-/// `signal`, signal per channel).
+/// The signals of one image at the cells of `signal` where it is judged.
 fn image_signals(
     cells: &Cells,
     reference: &[[f32; 3]],
-    samples: &[(u32, u32, [u8; 3])],
+    samples: &[Sample],
     signal: &Rect,
     band_levels: u32,
-) -> Vec<(usize, [f32; 3])> {
+) -> Vec<Signal> {
     let step = 1i64 << band_levels;
-    let pad = 2 * (step - 1) + step;
-    let (mut bx0, mut by0, mut bx1, mut by1) = (u32::MAX, u32::MAX, 0, 0);
-    for &(x, y, _) in samples {
-        (bx0, by0, bx1, by1) = (bx0.min(x), by0.min(y), bx1.max(x + 1), by1.max(y + 1));
+    let (mut px0, mut py0, mut px1, mut py1) = (u32::MAX, u32::MAX, 0, 0);
+    for &Sample { x, y, .. } in samples {
+        (px0, py0, px1, py1) = (px0.min(x), py0.min(y), px1.max(x + 1), py1.max(y + 1));
     }
     let w = &cells.rect;
-    let clip = |lo: i64, hi: i64, a: u32, n: u32| -> (u32, u32) {
-        (lo.max(i64::from(a)) as u32, hi.min(i64::from(a) + i64::from(n)) as u32)
-    };
-    let (px0, px1) = clip(i64::from(bx0) - pad, i64::from(bx1) + pad, w.x0, w.w);
-    let (py0, py1) = clip(i64::from(by0) - pad, i64::from(by1) + pad, w.y0, w.h);
     let zeros = || Plane::zeros(px0, py0, px1 - px0, py1 - py0);
     // The window's colours, its weights, and the reference at its cells.
-    let mut planes = [zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros()];
+    let mut coarse = [zeros(), zeros(), zeros(), zeros(), zeros(), zeros(), zeros()];
     let pw = (px1 - px0) as usize;
-    for &(x, y, rgb) in samples {
+    for &Sample { x, y, rgb, .. } in samples {
         let k = (y - py0) as usize * pw + (x - px0) as usize;
         let r = reference[((y - w.y0) * w.w + (x - w.x0)) as usize];
         for c in 0..3 {
-            planes[c].v[k] = srgb_to_linear(rgb[c]) as f32;
-            planes[4 + c].v[k] = r[c];
+            coarse[c].v[k] = srgb_to_linear(rgb[c]) as f32;
+            coarse[4 + c].v[k] = r[c];
         }
-        planes[3].v[k] = 1.0;
+        coarse[3].v[k] = 1.0;
     }
-    let mut coarse = planes.clone();
-    for _ in 0..band_levels {
-        coarse = coarse.map(|p| reduce_sum(&p));
+    // Each level holds the samples of the cells' window that the kernel reaches from the level
+    // below (a sample beyond them is zero).
+    for level in 1..=band_levels {
+        let onto = |a: u32, n: u32, c0: u32, c1: u32| -> (u32, u32) {
+            let start = a.saturating_sub(2).div_ceil(2).max(c0.div_ceil(1 << level));
+            let end = ((a + n).div_ceil(2) + 1).min(c1.div_ceil(1 << level));
+            (start, end.saturating_sub(start))
+        };
+        coarse = coarse.map(|p| {
+            let (x0, pw) = onto(p.x0, p.w, w.x0, w.x0 + w.w);
+            let (y0, ph) = onto(p.y0, p.h, w.y0, w.y0 + w.h);
+            reduce_sum_onto(&p, x0, y0, pw, ph)
+        });
     }
     let shift = band_levels;
     let mut out = Vec::new();
-    for &(x, y, rgb) in samples {
+    for &Sample { x, y, slot, rgb } in samples {
         let Some(k) = index(signal, i64::from(x), i64::from(y)) else { continue };
         let (xi, yi) = (i64::from(x), i64::from(y));
         let (ix, iy) = (xi >> shift, yi >> shift);
@@ -562,7 +590,7 @@ fn image_signals(
             let gain = (own + EPSILON) / (common + EPSILON);
             (f / gain + EPSILON).ln() as f32
         });
-        out.push((k, s));
+        out.push((k, slot, s));
     }
     out
 }
@@ -574,8 +602,18 @@ fn median(v: &mut [f32]) -> f32 {
     if n % 2 == 1 { v[n / 2] } else { 0.5 * (v[n / 2 - 1] + v[n / 2]) }
 }
 
-/// An image's samples: per cell where it is a window, the cell and its colour.
-type ImageSamples = (u32, Vec<(u32, u32, [u8; 3])>);
+/// An image's sample at a cell where it is a window: the cell, the image's place in the cell's list
+/// and its colour.
+struct Sample {
+    x: u32,
+    y: u32,
+    slot: u32,
+    rgb: [u8; 3],
+}
+
+/// An image's signal per channel at a cell where it is judged: the cell's index in the signal
+/// rectangle and the image's place in the cell's list.
+type Signal = (usize, u32, [f32; 3]);
 
 /// The judgement of the target cells (module document): `cells` holds the windows of the target
 /// and of [`Settings::halo`] cells about it (or to the border of the lattice of `lattice`
@@ -583,33 +621,44 @@ type ImageSamples = (u32, Vec<(u32, u32, [u8; 3])>);
 pub fn judge(cells: &Cells, lattice: (u32, u32), s: &Settings, target: Rect) -> Judged {
     let signal = grown(&target, MARGIN, lattice);
     let ns = signal.w as usize * signal.h as usize;
-    // The samples of each image in the window.
-    let mut per_image: BTreeMap<u32, Vec<(u32, u32, [u8; 3])>> = BTreeMap::new();
+    // The samples of each image in the window, each with its place in its cell's list.
+    let mut per_image: BTreeMap<u32, Vec<Sample>> = BTreeMap::new();
     for (k, list) in cells.windows.iter().enumerate() {
         let (x, y) = (cells.rect.x0 + k as u32 % cells.rect.w, cells.rect.y0 + k as u32 / cells.rect.w);
-        for &(image, rgb) in list {
-            per_image.entry(image).or_default().push((x, y, rgb));
+        for (slot, &(image, rgb)) in list.iter().enumerate() {
+            per_image.entry(image).or_default().push(Sample { x, y, slot: slot as u32, rgb });
         }
     }
-    let images: Vec<ImageSamples> = per_image.into_iter().collect();
-    // The reference of each cell: the median of its windows' colours.
+    let images: Vec<(u32, Vec<Sample>)> = per_image.into_iter().collect();
+    // The reference of each cell: the median of its windows' colours (linear light grows with the
+    // 8-bit value, so the bytes are sorted).
     let reference: Vec<[f32; 3]> = cells
         .windows
         .par_iter()
-        .map(|list| {
+        .map_init(Vec::new, |bytes: &mut Vec<u8>, list| {
             if list.is_empty() {
                 return [0.0; 3];
             }
-            [0, 1, 2]
-                .map(|c| median(&mut list.iter().map(|w| srgb_to_linear(w.1[c]) as f32).collect::<Vec<_>>()))
+            [0, 1, 2].map(|c| {
+                bytes.clear();
+                bytes.extend(list.iter().map(|w| w.1[c]));
+                bytes.sort_unstable();
+                let (n, linear) = (bytes.len(), |v: u8| srgb_to_linear(v) as f32);
+                if n % 2 == 1 {
+                    linear(bytes[n / 2])
+                } else {
+                    0.5 * (linear(bytes[n / 2 - 1]) + linear(bytes[n / 2]))
+                }
+            })
         })
         .collect();
-    let found: Vec<Vec<(usize, [f32; 3])>> = images
+    let found: Vec<Vec<Signal>> = images
         .par_iter()
         .map(|(_, samples)| image_signals(cells, &reference, samples, &signal, s.band_levels))
         .collect();
     // Per cell of the signal rectangle: the signal of each of its windows, in its order.
     let mut per_cell: Vec<Vec<(u32, Option<[f32; 3]>)>> = (0..ns)
+        .into_par_iter()
         .map(|k| {
             let (x, y) = (signal.x0 + k as u32 % signal.w, signal.y0 + k as u32 / signal.w);
             index(&cells.rect, i64::from(x), i64::from(y))
@@ -617,24 +666,25 @@ pub fn judge(cells: &Cells, lattice: (u32, u32), s: &Settings, target: Rect) -> 
                 .unwrap_or_default()
         })
         .collect();
-    for ((image, _), list) in images.iter().zip(found) {
-        for (k, v) in list {
-            if let Some(slot) = per_cell[k].iter_mut().find(|(i, _)| i == image) {
-                slot.1 = Some(v);
-            }
-        }
+    for &(k, slot, v) in found.iter().flatten() {
+        per_cell[k][slot as usize].1 = Some(v);
     }
     let views = s.views.max(1) as usize;
     // The consensus (median of the voters) and the voters of each cell.
     let consensus: Vec<(Option<[f32; 3]>, usize)> = per_cell
         .par_iter()
-        .map(|list| {
-            let voters: Vec<[f32; 3]> = list.iter().filter_map(|(_, v)| *v).take(views).collect();
-            if voters.is_empty() {
+        .map_init(Vec::new, |values: &mut Vec<f32>, list| {
+            let voters = || list.iter().filter_map(|(_, v)| *v).take(views);
+            let n = voters().count();
+            if n == 0 {
                 return (None, 0);
             }
-            let m = [0, 1, 2].map(|c| median(&mut voters.iter().map(|v| v[c]).collect::<Vec<_>>()));
-            (Some(m), voters.len())
+            let m = [0, 1, 2].map(|c| {
+                values.clear();
+                values.extend(voters().map(|v| v[c]));
+                median(values)
+            });
+            (Some(m), n)
         })
         .collect();
     // The class and the marked images of each cell of the marks' rectangle.
@@ -721,12 +771,15 @@ pub fn judge(cells: &Cells, lattice: (u32, u32), s: &Settings, target: Rect) -> 
             marks.entry(image).or_default().push((x, y));
         }
     }
-    let judged_at = |image: u32, x: i64, y: i64| -> bool {
-        index(&signal, x, y).is_some_and(|k| per_cell[k].iter().any(|(i, v)| *i == image && v.is_some()))
-    };
     let final_marks: Vec<(u32, Vec<usize>)> = marks
         .into_par_iter()
-        .map(|(image, cells)| (image, closed_and_grown(&cells, &target, |x, y| judged_at(image, x, y))))
+        .map(|(image, cells)| {
+            let mut judged = vec![false; ns];
+            if let Ok(i) = images.binary_search_by_key(&image, |(i, _)| *i) {
+                found[i].iter().for_each(|&(k, ..)| judged[k] = true);
+            }
+            (image, closed_and_grown(&cells, &target, |x, y| index(&signal, x, y).is_some_and(|k| judged[k])))
+        })
         .collect();
     let nt = target.w as usize * target.h as usize;
     let mut out = Judged {
@@ -952,11 +1005,12 @@ impl Report {
 pub fn colour_cells<'i>(
     scene: &Scene<'_>,
     grid: &Grid,
-    level: u32,
+    s: &Settings,
     rect: Rect,
     mut photo: impl FnMut(usize) -> Option<Image<'i>>,
 ) -> Option<Cells> {
-    let (lists, footprints) = cell_geometry(scene, grid, level, rect).into_parts(scene);
+    let (lists, footprints) =
+        cell_geometry(scene, grid, s.level, s.windows() as usize, rect).into_parts(scene);
     let mut streams: BTreeMap<u32, std::vec::IntoIter<[u8; 3]>> = BTreeMap::new();
     for (c, fps) in footprints {
         let size = parallaxcraft_camera::CameraModel::size(&scene.cameras[c].model);

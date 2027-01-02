@@ -8,11 +8,12 @@
 // The binding numbers are unique in the module, so each pipeline's layout holds only what its
 // entry point uses.
 //
-// A masked detection (sparse §5.2 row "Masks"; taint.rs) carries the taint of every Gaussian level
-// through the same reductions, blurs and downsampling as the levels: one u32 per octave pixel,
-// bit l set when level l's sample can depend on an excluded pixel (rule 2: the mask is its own
-// channel, never a NaN or a filled value). `p.mask` = 1 turns the taint rules on; with 0 no taint
-// is read and the arithmetic is that of the plain detector.
+// A masked detection (sparse §5.2 row "Masks"; taint.rs) gives every excluded sample of the start
+// image the value of its nearest valid one, and carries the mask beside the levels: one u32 per
+// octave pixel, bit 0 set for an excluded sample, bit i (1..3) for one within the margin of
+// scale i of an excluded sample (rule 2: the mask is its own channel, never a NaN). `p.mask` = 1
+// turns the taint rules on; with 0 no taint is read and the arithmetic is that of the plain
+// detector.
 
 struct Params {
     w: u32,
@@ -322,7 +323,8 @@ fn excluded_at(x: u32, y: u32) -> bool {
 }
 
 // The taint of the start image (sift.rs run_with: Taint::double or Taint::halve k times), 0 or 1
-// per pixel into `tout`: for the reduction k = `p.a` (as i32) ≥ 1 a pixel is tainted when any
+// per pixel into `tout` (bit 0 of the first octave's words): for the reduction k = `p.a` (as
+// i32) ≥ 1 a pixel is excluded when any
 // pixel of its 2^k × 2^k block is excluded (k halvings, each tainted when any of four is, an odd
 // last row or column dropped); for k = 0 the pixel itself; for double size (k = −1) sample
 // (x, y) interpolates pixels ⌊x/2⌋..⌈x/2⌉ × ⌊y/2⌋..⌈y/2⌉. w, h: the full image; ow, oh: the start
@@ -353,8 +355,80 @@ fn taint_start(@builtin(global_invocation_id) id: vec3<u32>) {
     tout[y * p.ow + x] = select(0u, 1u, t);
 }
 
+// The nearest valid sample of every sample of the start image (taint.rs nearest), by jump
+// flooding: an index per pixel, NONE while no valid sample is known. A valid sample knows itself.
+const NONE: u32 = 0xffffffffu;
+
+@compute @workgroup_size(16, 16, 1)
+fn flood_start(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.w || id.y >= p.h) {
+        return;
+    }
+    let at = id.y * p.w + id.x;
+    tout[at] = select(at, NONE, (tin[at] & 1u) != 0u);
+}
+
+// One step of `p.count` samples: an excluded sample takes the nearest of the samples that the
+// 3 × 3 samples a step away know, the first in row order on a tie (integers: the CPU's indices).
+@compute @workgroup_size(16, 16, 1)
+fn flood_step(@builtin(global_invocation_id) id: vec3<u32>) {
+    let x = id.x;
+    let y = id.y;
+    if (x >= p.w || y >= p.h) {
+        return;
+    }
+    let at = y * p.w + x;
+    if (tin[at] == at) {
+        tout[at] = at;
+        return;
+    }
+    let step = p.count;
+    var best = NONE;
+    var least = NONE;
+    for (var j = 0u; j < 3u; j = j + 1u) {
+        // Row y − step, y, y + step (a wrapped index is past the grid).
+        let sy = y + j * step - step;
+        for (var i = 0u; i < 3u; i = i + 1u) {
+            let sx = x + i * step - step;
+            if (sx >= p.w || sy >= p.h) {
+                continue;
+            }
+            let known = tin[sy * p.w + sx];
+            if (known == NONE) {
+                continue;
+            }
+            let fx = known % p.w;
+            let fy = known / p.w;
+            let dx = max(fx, x) - min(fx, x);
+            let dy = max(fy, y) - min(fy, y);
+            let d = dx * dx + dy * dy;
+            if (d < least) {
+                best = known;
+                least = d;
+            }
+        }
+    }
+    tout[at] = best;
+}
+
+// The fill of the start image in place (taint.rs fill): `tin` the nearest valid samples. Only
+// excluded samples are written and only valid ones read.
+@compute @workgroup_size(16, 16, 1)
+fn fill(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.w || id.y >= p.h) {
+        return;
+    }
+    let at = id.y * p.w + id.x;
+    let known = tin[at];
+    if (known == NONE) {
+        img_out[at] = 0.0;
+    } else if (known != at) {
+        img_out[at] = img_out[known];
+    }
+}
+
 // The vertical pass of a dilation (taint.rs dilate: the square of radius r, clamped to the
-// grid): bit `p.b` of `tin` over rows y − r ..= y + r (r = `p.count`), 0 or 1 into `tout`.
+// grid): bit 0 of `tin` over rows y − r ..= y + r (r = `p.count`), 0 or 1 into `tout`.
 @compute @workgroup_size(16, 16, 1)
 fn taint_v(@builtin(global_invocation_id) id: vec3<u32>) {
     let x = id.x;
@@ -366,13 +440,13 @@ fn taint_v(@builtin(global_invocation_id) id: vec3<u32>) {
     let hi = min(y + r, p.h - 1u);
     var t = 0u;
     for (var sy = max(y, r) - r; sy <= hi; sy = sy + 1u) {
-        t = t | ((tin[sy * p.w + x] >> p.b) & 1u);
+        t = t | (tin[sy * p.w + x] & 1u);
     }
     tout[y * p.w + x] = t;
 }
 
-// The horizontal pass: `tin` (0 or 1) over columns x − r ..= x + r into bit `p.b` of the octave's
-// taint word `tout` (bit 0 writes the whole word, so the word of a new octave starts clean).
+// The horizontal pass: `tin` (0 or 1) over columns x − r ..= x + r into bit `p.b` (1..3) of the
+// octave's taint word `tout`, whose bits start clean.
 @compute @workgroup_size(16, 16, 1)
 fn taint_h(@builtin(global_invocation_id) id: vec3<u32>) {
     let x = id.x;
@@ -388,15 +462,11 @@ fn taint_h(@builtin(global_invocation_id) id: vec3<u32>) {
         t = t | tin[row + sx];
     }
     let at = row + x;
-    if (p.b == 0u) {
-        tout[at] = t;
-    } else {
-        tout[at] = (tout[at] & ~(1u << p.b)) | (t << p.b);
-    }
+    tout[at] = tout[at] | (t << p.b);
 }
 
-// The next octave's base taint (taint.rs downsample): bit `p.b` of every second sample, as bit 0
-// of the new word. w, h: the octave; ow, oh: the next.
+// The next octave's excluded samples (taint.rs downsample): bit 0 of any sample of each 2 × 2
+// block, clamped to the grid. w, h: the octave; ow, oh: the next.
 @compute @workgroup_size(16, 16, 1)
 fn taint_down(@builtin(global_invocation_id) id: vec3<u32>) {
     let x = id.x;
@@ -404,26 +474,17 @@ fn taint_down(@builtin(global_invocation_id) id: vec3<u32>) {
     if (x >= p.ow || y >= p.oh) {
         return;
     }
-    tout[y * p.ow + x] = (tin[2u * y * p.w + 2u * x] >> p.b) & 1u;
+    let a = 2u * y * p.w;
+    let b = min(2u * y + 1u, p.h - 1u) * p.w;
+    let x0 = 2u * x;
+    let x1 = min(x0 + 1u, p.w - 1u);
+    tout[y * p.ow + x] = (tin[a + x0] | tin[a + x1] | tin[b + x0] | tin[b + x1]) & 1u;
 }
 
-// The taint words of the 3 × 3 neighbourhood of a pixel index (`or9`) and of its centre and four
-// edge neighbours (`or5`), OR-ed.
-fn taint9(at: u32) -> u32 {
-    let up = at - p.w;
-    let down = at + p.w;
-    return taint[up - 1u] | taint[up] | taint[up + 1u] | taint[at - 1u] | taint[at] | taint[at + 1u]
-        | taint[down - 1u] | taint[down] | taint[down + 1u];
-}
-
-fn taint5(at: u32) -> u32 {
-    return taint[at - p.w] | taint[at - 1u] | taint[at] | taint[at + 1u] | taint[at + p.w];
-}
-
-// Whether the gradient of level `l` at a pixel index is invalid (taint.rs gradient: a sample of
-// its stencil, the four ±1 neighbours, is tainted).
-fn gradient_tainted(l: u32, at: u32) -> bool {
-    return (((taint[at - 1u] | taint[at + 1u] | taint[at - p.w] | taint[at + p.w]) >> l) & 1u) != 0u;
+// Whether the gradient at a pixel index is invalid, on every level (taint.rs gradient: a sample
+// of its stencil, the four ±1 neighbours, is excluded).
+fn gradient_tainted(at: u32) -> bool {
+    return ((taint[at - 1u] | taint[at + 1u] | taint[at - p.w] | taint[at + p.w]) & 1u) != 0u;
 }
 
 // ---- Extrema ------------------------------------------------------------------------------
@@ -505,14 +566,9 @@ fn extrema(@builtin(global_invocation_id) id: vec3<u32>) {
             bits = bits | (1u << (i - 1u));
         }
     }
-    // taint.rs cube: a sample of the 3 × 3 × 3 test, D_{i−1} .. D_{i+1}, so levels i − 1 .. i + 2.
+    // taint.rs near: within the margin of scale i of an excluded sample.
     if (p.mask == 1u && bits != 0u) {
-        let t = taint9(centre);
-        for (var i = 1u; i <= 3u; i = i + 1u) {
-            if (((t >> (i - 1u)) & 0xfu) != 0u) {
-                bits = bits & ~(1u << (i - 1u));
-            }
-        }
+        bits = bits & ~(taint[centre] >> 1u);
     }
     flags[centre] = bits;
 }
@@ -639,10 +695,9 @@ fn solve3(a: mat3x3<f32>, b: vec3<f32>) -> Solved {
 // offsets above 0.5 move the sample point; a point that does not settle (it leaves scales
 // 1..`p.b` or the interior, a singular step, or no settling in `p.a` steps) keeps its first
 // step's estimate when every offset of that step is at most 1 and it passes the edge test; the
-// edge test with r = `p.fa`. Each step of a masked detection first checks the samples it reads
-// (taint.rs step: the 3 × 3 of D_i, the centre and edge neighbours of D_{i±1}); a tainted step
-// ends the refinement as a point that does not settle (sift.rs: the first step's estimate
-// stands, a tainted first step drops the point). The candidate comes in its own record (`emit`)
+// edge test with r = `p.fa`. A step of a masked detection at a sample point within the margin
+// of an excluded sample (taint.rs near) ends the refinement as a point that does not settle
+// (sift.rs: the first step's estimate stands). The candidate comes in its own record (`emit`)
 // and the result replaces it. Items `p.first` .. of `p.count`.
 @compute @workgroup_size(64, 1, 1)
 fn refine(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -663,9 +718,7 @@ fn refine(@builtin(global_invocation_id) id: vec3<u32>) {
     let r = p.fa;
     for (var step = 0u; step < p.a; step = step + 1u) {
         if (p.mask == 1u) {
-            let at = u32(y) * p.w + u32(x);
-            let ui = u32(i);
-            if (((taint9(at) >> ui) & 3u) != 0u || ((taint5(at) >> (ui - 1u)) & 0xfu) != 0u) {
+            if (((taint[u32(y) * p.w + u32(x)] >> u32(i)) & 1u) != 0u) {
                 break;
             }
         }
@@ -775,7 +828,7 @@ fn orient(@builtin(global_invocation_id) id: vec3<u32>) {
                 continue;
             }
             let at = u32(py) * p.w + u32(px);
-            if (p.mask == 1u && gradient_tainted(s.level, at)) {
+            if (p.mask == 1u && gradient_tainted(at)) {
                 continue;
             }
             let gx = gauss(s.level, at + 1u) - gauss(s.level, at - 1u);
@@ -864,7 +917,7 @@ fn describe(@builtin(global_invocation_id) id: vec3<u32>) {
                 continue;
             }
             let at = u32(py) * p.w + u32(px);
-            if (p.mask == 1u && gradient_tainted(s.level, at)) {
+            if (p.mask == 1u && gradient_tainted(at)) {
                 continue;
             }
             let gx = gauss(s.level, at + 1u) - gauss(s.level, at - 1u);
@@ -979,7 +1032,7 @@ fn support(@builtin(global_invocation_id) id: vec3<u32>) {
                 continue;
             }
             samples = samples + 1u;
-            if (gradient_tainted(s.level, u32(py) * p.w + u32(px))) {
+            if (gradient_tainted(u32(py) * p.w + u32(px))) {
                 invalid = invalid + 1u;
             }
         }

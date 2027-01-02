@@ -488,6 +488,12 @@ pub struct CameraModelSpec {
     pub observable: Vec<String>,
     #[serde(default)]
     pub regions: Vec<crate::camera_model::PixelRegion>,
+    /// The valid region of an estimate of the other model family (a frame model of a wide
+    /// fisheye lens), as a radius around the image centre in pixels: where that family can
+    /// represent the true lens. Set from the true lens, never from an estimate; `None`: the whole
+    /// usable source region.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_family_radius_px: Option<f64>,
 }
 
 /// A processing profile: the step parameters that differ from the shipped defaults.
@@ -658,9 +664,13 @@ impl Manifest {
             }
         }
         if let Some(c) = &self.camera_model
-            && !(c.grid_px.is_finite() && c.grid_px >= 1.0)
+            && !(c.grid_px.is_finite()
+                && c.grid_px >= 1.0
+                && c.other_family_radius_px.is_none_or(|r| r.is_finite() && r > c.grid_px))
         {
-            return Err(self.invalid("camera_model needs a grid spacing of at least one pixel"));
+            return Err(self.invalid(
+                "camera_model needs a grid spacing of at least one pixel, and a valid radius above it",
+            ));
         }
         if let Some(o) = &self.orthomosaic {
             let positive = |v: f64| v.is_finite() && v > 0.0;

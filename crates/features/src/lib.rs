@@ -137,13 +137,13 @@ impl From<GpuError> for FeatureError {
 }
 
 /// The kernel id and version of [`extract`] with the detection size, as recorded in the header
-/// (`c2.features.sift/4 size=1/2`): feature sets of another size are other results.
+/// (`c2.features.sift/5 size=1/2`): feature sets of another size are other results.
 pub fn method(size: DetectionSize) -> String {
     method_with(size, false, false)
 }
 
 /// [`method`] of a detection with its options: ` mask` when a mask acted (it excluded a pixel),
-/// ` contrast=local` with the local contrast option (`c2.features.sift/4 size=1/2 mask
+/// ` contrast=local` with the local contrast option (`c2.features.sift/5 size=1/2 mask
 /// contrast=local`), so these results are never taken for plain ones. The plain text is
 /// [`method`]'s.
 pub fn method_with(size: DetectionSize, masked: bool, local_contrast: bool) -> String {

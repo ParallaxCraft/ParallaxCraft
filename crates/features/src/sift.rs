@@ -22,7 +22,7 @@
 //! | Orientation | 36 bins, Gaussian weight σ_w = 1.5 σ, radius 3 σ_w, six circular [1, 1, 1] ÷ 3 smoothings; a key point for each local peak ≥ 0.8 × the highest, refined by a parabola |
 //! | Descriptor | 4 × 4 cells of 8 orientations, cell width 3σ, Gaussian weight σ = 2 cells, trilinear interpolation; L2 normalisation, clip at 0.2, L2 normalisation |
 //! | RootSIFT, 8 bit | L1 normalisation and square root, then round(512 v) capped at 255 |
-//! | Mask (sparse §5.2 row "Masks") | excluded pixels never filled; their taint follows every reduction, interpolation, blur and downsampling (the module `taint`); a key point is dropped when a sample of its extremum test or refinement is tainted, its centre pixel is excluded, or more than [`MAX_INVALID_SUPPORT`] of its descriptor support has invalid gradients (weight zero in the orientation histogram and the descriptor) |
+//! | Mask (sparse §5.2 row "Masks") | a mask edge is treated as the image's border (the module `taint`): the filters read the nearest valid sample in place of an excluded one, and a key point keeps the margin [`Settings::mask_margin_sigmas`] from every excluded sample; it is dropped when more than [`MAX_INVALID_SUPPORT`] of its descriptor support has invalid gradients (weight zero in the orientation histogram and the descriptor). Until version 4 every sample that the whole radius of any filter carried an excluded pixel into was lost: 12 px at the finest scale, 9° of a fisheye's field (pxc-0ky2) |
 //!
 //! A key point's position is the refined extremum in full-image pixels: with the reduction k
 //! and the octave o, x = x_o · 2^(o+k) + (2^k − 1) ÷ 2 for k ≥ 1 (the centre of the 2^k × 2^k
@@ -36,13 +36,13 @@ use std::f32::consts::{PI, SQRT_2};
 
 use parallaxcraft_artifact::matches::{DESCRIPTOR_LEN, KeyPoint};
 
-use crate::grey::{GreyImage, pixel_index};
-use crate::taint::{OctaveTaint, Taint};
+use crate::grey::GreyImage;
+use crate::taint::{OctaveTaint, Taint, margin_radius};
 
 /// The kernel id of the CPU detector (plans/fv/platform.md §3.6).
 pub const KERNEL_ID: &str = "c2.features.sift";
 /// Its version: the method, its stated values, and the meaning of the output.
-pub const KERNEL_VERSION: u32 = 4;
+pub const KERNEL_VERSION: u32 = 5;
 
 /// The stated values of the detector.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +59,13 @@ pub struct Settings {
     pub min_octave_size: usize,
     /// The border margin of a key point in octave pixels: this × its σ, and one pixel more.
     pub margin_sigmas: f32,
+    /// The margin of a key point from an excluded pixel in octave pixels: this × the σ of its
+    /// scale, rounded up, and one pixel more on each axis, which puts most key points beside an
+    /// edge a true 3 σ away. Measured (pxc-0ky2) on 16 seeds of a fisheye scene whose two camera groups
+    /// share only the rim of the field: 1, 1.5 and 2 join all 16 (centre error 0.0017, 0.0019,
+    /// 0.0020), 3 joins 14 (0.0038), 4 joins 9. Key points a true 3 to 4 σ from the edge are
+    /// 0.05 σ off those of the unmasked image, at 2.5 to 3 σ 0.14 σ.
+    pub mask_margin_sigmas: f32,
     pub kernel_radius_sigmas: f32,
     pub refine_steps: u32,
     pub orientation_bins: usize,
@@ -82,6 +89,7 @@ impl Default for Settings {
             edge_ratio: 10.0,
             min_octave_size: 32,
             margin_sigmas: 3.0,
+            mask_margin_sigmas: 1.5,
             kernel_radius_sigmas: 4.0,
             refine_steps: 5,
             orientation_bins: 36,
@@ -263,16 +271,13 @@ impl Pyramid<'_> {
         Octave { w, h, levels }
     }
 
-    /// The taint of the levels of an octave whose base has the taint `base`: each level's blur
-    /// dilates it by that blur's kernel radius.
-    fn octave_taint(&self, base: Taint) -> OctaveTaint {
+    /// The taint of an octave with these excluded samples: with the margin of each scale.
+    fn octave_taint(&self, excluded: Taint) -> OctaveTaint {
         let s = self.settings;
-        let mut levels = vec![base];
-        for i in 1..self.sigmas.len() {
-            let next = levels[i - 1].dilate(kernel_radius(self.increment(i), s.kernel_radius_sigmas));
-            levels.push(next);
-        }
-        OctaveTaint { levels }
+        let margins = (1..=s.scales_per_octave)
+            .map(|i| excluded.dilate(margin_radius(s.mask_margin_sigmas, self.sigmas[i])))
+            .collect();
+        OctaveTaint { excluded, margins }
     }
 }
 
@@ -297,9 +302,8 @@ fn is_extremum(o: &Octave, i: usize, x: usize, y: usize, v: f32) -> bool {
 /// The quadratic refinement of an extremum. A point that settles is kept when it passes the edge
 /// test; one that does not settle inside the octave keeps its first step's estimate when every
 /// offset of that step is at most 1 and it passes the edge test; else `None`. With a `taint`, a
-/// step that would read a tainted sample ends the refinement as one that does not settle (each
-/// step checks the samples it reads before it reads them, and where they lie follows from samples
-/// already checked, so the outcome never depends on an excluded pixel).
+/// step at a sample point within the margin of an excluded sample ends the refinement as one that
+/// does not settle; a first step there drops the point.
 fn refine(
     o: &Octave,
     s: &Settings,
@@ -316,7 +320,7 @@ fn refine(
     };
     let mut first: Option<Refined> = None;
     for step in 0..s.refine_steps {
-        if taint.is_some_and(|t| t.step(i, x, y)) {
+        if taint.is_some_and(|t| t.near(i, x, y)) {
             return first;
         }
         let d = |di: isize, dx: isize, dy: isize| -> f64 {
@@ -437,7 +441,7 @@ fn orientations(
             if px < 1 || py < 1 || px as usize + 1 >= o.w || py as usize + 1 >= o.h {
                 continue;
             }
-            if taint.is_some_and(|t| t.gradient(level, px as usize, py as usize)) {
+            if taint.is_some_and(|t| t.gradient(px as usize, py as usize)) {
                 continue;
             }
             let (gx, gy) = o.gradient(level, px as usize, py as usize);
@@ -524,7 +528,7 @@ fn descriptor(
                 continue;
             }
             support.samples += 1;
-            if taint.is_some_and(|t| t.gradient(c.level, px as usize, py as usize)) {
+            if taint.is_some_and(|t| t.gradient(px as usize, py as usize)) {
                 support.invalid += 1;
                 continue;
             }
@@ -681,14 +685,13 @@ impl Detector {
 
     /// [`Detector::run`] with the excluded pixels of the image's grid (`excluded`, the full
     /// image's taint: plans/fv/sparse.md §5.2 row "Masks"), and with the unrounded descriptors
-    /// kept when `unrounded`. The excluded pixels are never filled; their taint goes through the
-    /// same reduction, interpolation, blurs and downsampling as the image ([`crate::taint`]). A
-    /// key point is dropped when a sample of its 3 × 3 × 3 extremum test or of a refinement step
-    /// (the subpixel and edge tests) is tainted, when the full-image pixel under its centre is
-    /// excluded, or when more than [`MAX_INVALID_SUPPORT`] of its descriptor support samples
-    /// have an invalid gradient; an invalid gradient has weight zero in the orientation
-    /// histogram and the descriptor. With no `excluded`, no taint is made and these rules drop
-    /// nothing: the arithmetic and its order are those of the plain detector.
+    /// kept when `unrounded`. The filters read the nearest valid sample in place of an excluded
+    /// one ([`crate::taint`]). A key point is dropped within the margin of an excluded
+    /// sample (so its centre, and every sample of its extremum and refinement tests, is valid),
+    /// or when more than [`MAX_INVALID_SUPPORT`] of its descriptor support samples have an
+    /// invalid gradient; an invalid gradient has weight zero in the orientation histogram and the
+    /// descriptor. With no `excluded` these rules do nothing: the arithmetic and its order are
+    /// those of the plain detector.
     pub(crate) fn run_with(
         image: &GreyImage,
         settings: &Settings,
@@ -727,8 +730,10 @@ impl Detector {
             return Some(detector);
         }
         let first = (s.base_sigma * s.base_sigma - camera_blur * camera_blur).max(0.01).sqrt();
+        if let Some(t) = &taint {
+            t.fill(reduced.get_or_insert_with(|| image.data.clone()));
+        }
         let mut base = blur(reduced.as_deref().unwrap_or(&image.data), w, h, first, s.kernel_radius_sigmas);
-        let mut base_taint = taint.map(|t| t.dilate(kernel_radius(first, s.kernel_radius_sigmas)));
         drop(reduced);
         // Full-image pixels per detection pixel, and where detection pixel 0 is.
         let reduction = 2f32.powi(s.reduction);
@@ -740,7 +745,7 @@ impl Detector {
                 return None;
             }
             let octave = pyramid.octave(base, w, h);
-            let octave_taint = base_taint.map(|t| pyramid.octave_taint(t));
+            let octave_taint = taint.map(|t| pyramid.octave_taint(t));
             let ot = octave_taint.as_ref();
             let factor = (1u64 << octave_index) as f32 * reduction;
             let mut seen: HashSet<(usize, usize, usize)> = HashSet::new();
@@ -754,18 +759,8 @@ impl Detector {
                         if v.abs() < s.prefilter * s.contrast || !is_extremum(&octave, i, x, y, v) {
                             continue;
                         }
-                        if ot.is_some_and(|t| t.cube(i, x, y)) {
-                            continue;
-                        }
                         let Some(r) = refine(&octave, s, ot, i, x, y) else { continue };
                         let Some((sigma_o, level)) = place(s, w, h, &r, &mut seen) else { continue };
-                        if let Some(full) = excluded {
-                            let point = keypoint(&r, sigma_o, 0.0, 0, factor, offset);
-                            let (px, py) = (pixel_index(point.x, full.w), pixel_index(point.y, full.h));
-                            if full.at(px, py) {
-                                continue;
-                            }
-                        }
                         let (xo, yo) = (r.x, r.y);
                         let angles = orientations(&octave, s, ot, level, xo, yo, sigma_o);
                         let mut described = false;
@@ -792,7 +787,7 @@ impl Detector {
                 }
             }
             let (next, nw, nh) = downsample(&octave.levels[s.scales_per_octave], w, h);
-            base_taint = octave_taint.map(|t| t.levels[s.scales_per_octave].downsample());
+            taint = octave_taint.map(|t| t.excluded.downsample());
             drop(octave);
             if nw.min(nh) < s.min_octave_size {
                 break;

@@ -46,6 +46,9 @@ fn noise(x: u32, y: u32) -> f64 {
 const SHADOWS_ONLY: Settings =
     Settings { contrast: 0.0, brightness: Brightness::Keep, shadows: 0.5, saturation: 0.0 };
 
+/// Every part of the step at work: the defaults with the range stretched too.
+const ALL_PARTS: Settings = Settings { contrast: 1.0, ..Settings::DEFAULT };
+
 /// A pattern with no symmetry, colour, an empty region (a surface gap) and a hole.
 fn pattern(w: u32, h: u32) -> Pixels {
     raster(w, h, |x, y| {
@@ -70,7 +73,7 @@ fn enhancement_gives_the_same_bytes_for_any_block_split() {
         let mut outs = Vec::new();
         for b in blocks {
             let mut px = src.clone();
-            let (levels, tally) = enhance_in_blocks(&mut px, &Settings::DEFAULT, &lat, b);
+            let (levels, tally) = enhance_in_blocks(&mut px, &ALL_PARTS, &lat, b);
             assert!(levels.unchanged.is_none());
             assert_eq!(
                 tally.pixels,
@@ -149,6 +152,30 @@ fn shadows_lift_the_dark_half_keep_its_detail_and_leave_the_bright_half() {
 }
 
 #[test]
+fn auto_moves_the_median_half_way_exposes_dark_rasters_up_and_stretches_no_veil() {
+    // The defaults once took every median to 0.5 and the percentiles to 0.02 and 0.95: a well
+    // exposed or hazy scene came out much darker (pxc-f3sr).
+    for (from, to) in [(0.05, 0.6), (0.4, 0.95), (0.5, 0.85)] {
+        let src = raster(64, 64, |x, _| Some(grey(from + (to - from) * f64::from(x) / 63.0)));
+        let mut h = Histogram::default();
+        h.add(&src);
+        let levels = Levels::of(&h, &Settings::DEFAULT);
+        let at = |l: f64| lightness(luma(levels.level([luminance(l); 3])));
+        let (before, after) = (levels.median, at(levels.median));
+        let half = before + AUTO_SHARE * (AUTO_LIGHTNESS - before);
+        assert!((after - half).abs() < 0.01, "median {before} -> {after}, half way is {half}");
+        let (low, high) = (at(levels.low), at(levels.high));
+        assert!(low > levels.low - 0.15, "the veil was taken out: {low}");
+        if before < AUTO_LIGHTNESS {
+            // A dark raster is exposed up, not pressed against its own top.
+            assert!(high <= HIGH_TARGET + 1e-9 && high - low > levels.high - levels.low, "{low} to {high}");
+        } else {
+            assert!((high - levels.high).abs() < 0.01, "the top moved to {high}");
+        }
+    }
+}
+
+#[test]
 fn a_grey_ramp_stays_grey_and_ordered() {
     let src = raster(200, 16, |x, _| {
         let v = (10 + x * 235 / 199) as u8;
@@ -204,8 +231,8 @@ fn hues_stay_where_the_gamut_rule_did_not_act() {
 #[test]
 fn a_raster_that_fills_the_range_with_no_dark_part_hardly_changes() {
     // A slow ramp of lightness from 0.02 to 0.95: its percentiles at the targets and its median
-    // near the automatic brightness, so the levels move no value by more than 6 / 255. With the
-    // shadows its bright half keeps that bound; its dark end is a dark part at the scale of the
+    // near the automatic brightness (0.485: half way to 0.53 is 6 / 255), so the levels move no
+    // value by more than 7 / 255. With the shadows its bright half keeps that bound; its dark end is a dark part at the scale of the
     // ramp, which the filter lifts by at most 16 / 255 (measured 15).
     let src = raster(256, 32, |x, _| Some(grey(0.02 + 0.93 * f64::from(x) / 255.0)));
     let change = |s: &Settings, x0: u32| {
@@ -219,12 +246,12 @@ fn a_raster_that_fills_the_range_with_no_dark_part_hardly_changes() {
         }
         worst
     };
-    let levels = change(&Settings { shadows: 0.0, ..Settings::DEFAULT }, 0);
-    let (bright, all) = (change(&Settings::DEFAULT, 128), change(&Settings::DEFAULT, 0));
+    let levels = change(&Settings { shadows: 0.0, ..ALL_PARTS }, 0);
+    let (bright, all) = (change(&ALL_PARTS, 128), change(&ALL_PARTS, 0));
     eprintln!(
         "ramp change: levels {levels}/255, with the shadows {bright}/255 on the bright half, {all}/255 in all"
     );
-    assert!(levels <= 6 && bright <= 6 && all <= 16, "levels {levels}, bright half {bright}, all {all}");
+    assert!(levels <= 7 && bright <= 7 && all <= 16, "levels {levels}, bright half {bright}, all {all}");
 }
 
 #[test]
@@ -262,6 +289,68 @@ fn all_strengths_zero_with_keep_give_the_bytes_of_off() {
     assert!(levels.unchanged.as_deref().is_some_and(|r| r.starts_with("narrow_range")));
 }
 
+/// The remap of a whole plane about the local value `g` (0 where the weight is zero).
+fn remapped(v: &Plane, w: &Plane, g: f32, m: Remap) -> Plane {
+    v.zip(w, |x, wt| if wt > 0.0 { remap(x, g, m) } else { 0.0 })
+}
+
+/// The masked reduction of values `v` with weights `w` whose reduced weights `next` are known.
+fn reduce_with(v: &Plane, w: &Plane, next: &Plane) -> Plane {
+    ratio(&reduce_sum(&v.zip(w, |a, b| a * b)), next)
+}
+
+/// The sampled form as the module doc defines it: for every sampled local value the remapped
+/// pyramid of the whole window.
+fn dense(g: &[Plane], w: &[Plane], base: u32, lo: u32, hi: u32, m: Remap) -> Vec<Plane> {
+    (lo..hi)
+        .map(|l| {
+            let (lb, pb) = ((l - base) as usize, (remap_level(l).max(base) - base) as usize);
+            let mut out = g[lb].same_window();
+            for j in -1..30 {
+                let mut rs = vec![remapped(&g[pb], &w[pb], j as f32 * m.spacing(), m)];
+                for k in pb..=lb {
+                    rs.push(reduce_with(&rs[k - pb], &w[k], &w[k + 1]));
+                }
+                let a = laplacian(&rs[lb - pb], &rs[lb - pb + 1], &w[lb], &w[lb + 1]);
+                for (i, o) in out.v.iter_mut().enumerate().filter(|(i, _)| w[lb].v[*i] > 0.0) {
+                    let f = g[lb].v[i] / m.spacing();
+                    let t = f - f.floor();
+                    if f.floor() as i32 == j {
+                        *o += (1.0 - t) * a.v[i];
+                    } else if f.floor() as i32 + 1 == j {
+                        *o += t * a.v[i];
+                    }
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// The coefficients made on the cells that need them are those of the whole windows bit for bit: a
+/// window inside the raster with holes, flat parts and borders above the detail threshold, and the
+/// coarse task's levels.
+#[test]
+fn coefficients_on_cells_equal_the_dense_ones() {
+    let px = pattern(150, 131);
+    let mut h = Histogram::default();
+    h.add(&px);
+    let levels = Levels::of(&h, &ALL_PARTS);
+    let (v, w) = lightness_planes(&px, 32, 64, &levels);
+    let (gs, ws) = pyramid(v, w, 5);
+    for (base, lo, hi) in [(0u32, 0u32, 5u32), (1, 4, 5), (2, 2, 4)] {
+        for m in [Remap::of(0.5), Remap { detail: 0.08, keep: 0.0 }] {
+            let (g, w) = (&gs[base as usize..], &ws[base as usize..]);
+            let (cells, whole) = (coefficients(g, w, base, lo, hi, m), dense(g, w, base, lo, hi, m));
+            for (l, (a, b)) in cells.iter().zip(&whole).enumerate() {
+                assert!(b.v.iter().any(|&v| v != 0.0), "level {l} holds nothing");
+                let other = a.v.iter().zip(&b.v).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                assert_eq!(other, 0, "level {} from base {base}, {m:?}", lo as usize + l);
+            }
+        }
+    }
+}
+
 /// The direct form: each coefficient from the input remapped about its own local value.
 fn direct(g: &[Plane], w: &[Plane], top: u32, keep: Remap) -> Vec<Plane> {
     (0..top)
@@ -273,7 +362,7 @@ fn direct(g: &[Plane], w: &[Plane], top: u32, keep: Remap) -> Vec<Plane> {
                 if w[lb].v[i] <= 0.0 {
                     continue;
                 }
-                let mut rs = vec![remap(&g[pb], &w[pb], g[lb].v[i], keep)];
+                let mut rs = vec![remapped(&g[pb], &w[pb], g[lb].v[i], keep)];
                 for k in p..=l {
                     let next = reduce_with(&rs[(k - p) as usize], &w[k as usize], &w[k as usize + 1]);
                     rs.push(next);

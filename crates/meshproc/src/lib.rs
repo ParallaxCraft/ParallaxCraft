@@ -102,7 +102,7 @@
 //! 4.8–6.1 s against 5.5–6.4 s on the terrain), with three quarters of its time in parallel
 //! sections; its quadric error is within 2 % (plans/speed.md S4, "C9 decimation").
 //!
-//! # The method `tiled` (pxc-f5tv, pxc-4owg)
+//! # The method `tiled` (pxc-f5tv, pxc-4owg, pxc-24vl)
 //!
 //! [`decimate_tiled`] keeps every rule above and the plan's order of work for a face budget
 //! (plans/fv/dense.md §5.12 "Decimation to a face budget"): tile passes, each tile with a share
@@ -113,14 +113,17 @@
 //! tenth of the faces over it when those are fewer ([`TILE_SLACK`]). Quota rounds take that
 //! reserve: the surface cut again each round, each tile given a share of the faces still over in
 //! proportion to the globally cheapest edges it holds, collapsing in its own cost order to its
-//! share; the last rounds run the tiles in turn, to the budget. Only when no tile of three cuts
+//! share, and what they leave open shared out again on the same cut. Only when no tile of three cuts
 //! can collapse anything do the ordered scans of the whole surface run, the proof of "none left".
 //! The same bytes for any number of threads. [`tiled`] has the passes and how the limits and the
 //! shares are chosen. Measured (pxc-4owg, against the last pass over the whole surface, the same
 //! input in one job on a loaded host): `gopro-415`'s 12.4 M faces to 10.0 M, the method's own
 //! peak 1.83 GiB against 5.88, CPU time 131 s against 103, the same distances of the source to
 //! the result (p99 0.042 mean edges, the largest 0.27); to a tenth 0.76 GiB against 1.57, CPU
-//! 244 s against 221, p99 0.51 against 0.49.
+//! 244 s against 221, p99 0.51 against 0.49. Since a quota round shares out what its tiles leave
+//! open on its own cut, and the tile passes end sooner (pxc-24vl; both versions at the same time on
+//! a loaded host): CPU 98 s against 178 to 10.0 M, 241 against 263 to a tenth, with the same peak
+//! and p99 0.0423 against 0.0420, 0.501 against 0.508.
 //!
 //! # The detail reduction of a full surface (pxc-j5h6)
 //!

@@ -22,6 +22,7 @@ pub mod export_set;
 pub(crate) mod stub;
 #[cfg(feature = "test-stages")]
 pub mod test_stages;
+pub mod tie_colours;
 
 use std::collections::BTreeMap;
 

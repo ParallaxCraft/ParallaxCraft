@@ -417,6 +417,7 @@ fn c12_fisheye_full_field_views() {
         .map(|(t, s)| ExportPoint {
             track: t as u32,
             x: [s.point.x, s.point.y, s.point.z],
+            colour: [0; 3],
             observations: s
                 .seen
                 .iter()

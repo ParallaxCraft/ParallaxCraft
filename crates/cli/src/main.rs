@@ -897,21 +897,22 @@ enum OrthomosaicCommand {
         /// the view's right, up and backward (towards the viewer) directions in the model frame.
         #[arg(long, allow_hyphen_values = true)]
         view: Option<String>,
-        /// The colour enhancement: `off` (the default) or `on` (dark parts lifted, the range used,
-        /// colours a little stronger; the product is then no source of colour measurements).
+        /// The colour enhancement: `off` (the default) or `on` (dark parts lifted, the
+        /// brightness evened, colours a little stronger; the product is then no source of colour measurements).
         #[arg(long)]
         colour_enhancement: Option<String>,
-        /// With the enhancement on: how far the levels move to the full range, 0 to 1 (default 1).
+        /// With the enhancement on: how far the levels stretch to the full range, 0 to 1 (default
+        /// 0; for a veiled scene).
         #[arg(long)]
         enhancement_contrast: Option<String>,
-        /// With the enhancement on: the lightness of the median, `auto` (the default, 0.5), `keep`,
-        /// or a number from 0.2 to 0.8.
+        /// With the enhancement on: the lightness of the median, `auto` (the default: half way to
+        /// 0.53), `keep`, or a number from 0.2 to 0.8.
         #[arg(long)]
         enhancement_brightness: Option<String>,
         /// With the enhancement on: how strongly dark parts are lifted, 0 to 1 (default 0.5).
         #[arg(long)]
         enhancement_shadows: Option<String>,
-        /// With the enhancement on: how much stronger the colours get, 0 to 1 (default 0.25).
+        /// With the enhancement on: how much stronger the colours get, 0 to 1 (default 0.4).
         #[arg(long)]
         enhancement_saturation: Option<String>,
         /// The ghosting filter: `off` (the default) or `on` (samples that disagree with most of
@@ -1127,8 +1128,9 @@ enum OrientationCommand {
         /// Give each tie point of the page this value (`max_error_px`, `max_error_normalised`,
         /// `images`, `angle_deg`, `mean_scale_px`, `uncertainty_ratio`), and only the points
         /// whose value is in `--min`..`--max`, with their indices.
-        #[arg(long, value_parser = snake::<parallaxcraft_commands::review::PointValue>)]
-        colour_by: Option<parallaxcraft_commands::review::PointValue>,
+        /// `photo` gives each its colour in the photos, as the point export writes it.
+        #[arg(long, value_parser = tie_point_colour)]
+        colour_by: Option<parallaxcraft_commands::review::TiePointColour>,
         /// The smallest value shown (with --colour-by).
         #[arg(long, requires = "colour_by")]
         min: Option<String>,
@@ -1416,6 +1418,11 @@ fn region_ask(text: &str) -> Result<parallaxcraft_client::RegionAsk, String> {
 /// A choice given by its snake-case name (the name of the JSON schema).
 fn snake<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
     serde_json::from_value(serde_json::Value::String(text.to_string())).map_err(|e| e.to_string())
+}
+
+/// What `orientation points --colour-by` colours by.
+fn tie_point_colour(text: &str) -> Result<parallaxcraft_commands::review::TiePointColour, String> {
+    snake(text).map_err(|_| format!("{text:?} is not `photo` or the name of a value"))
 }
 
 /// The order of `images list --sort`.
@@ -2319,7 +2326,12 @@ fn main() -> ExitCode {
             view::finish(&view::run(command, &mut client, software))
         }
         Request::Query(query) => {
-            let result = client.query(query);
+            let mut result = client.query(query.clone());
+            // The colours are made in this process: it waits for them.
+            while result.photo_colours == Some(parallaxcraft_commands::review::PhotoColours::Making) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                result = client.query(query.clone());
+            }
             print_json(&result);
             exit_code(result.status)
         }
@@ -2388,6 +2400,11 @@ mod tests {
                 "orientation points /p ab --from 0 --limit 9 --colour-by images --max 3",
                 serde_json::json!({"query": "orientation_points", "project": p, "orientation": "ab",
                     "from": "0", "limit": 9, "colouring": {"value": "images", "max": "3"}}),
+            ),
+            (
+                "orientation points /p ab --limit 9 --colour-by photo",
+                serde_json::json!({"query": "orientation_points", "project": p, "orientation": "ab",
+                    "limit": 9, "colouring": {"value": "photo"}}),
             ),
             (
                 "orientation review /p ab",

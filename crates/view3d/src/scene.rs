@@ -16,7 +16,7 @@ use parallaxcraft_commands::view::{
 };
 use parallaxcraft_commands::{ProductRow, Query, QueryResult, Status};
 
-use crate::layer::{Layer, compose};
+use crate::layer::{Layer, compose, point_mode_refusal};
 use crate::products;
 
 /// The layers of the products one view shows, by product header, in the order shown.
@@ -162,15 +162,6 @@ impl Scene {
         }
     }
 
-    /// Why a shown layer cannot take the display mode `by`.
-    fn refusal(&self, by: parallaxcraft_commands::view::PointColour) -> Option<String> {
-        let modes: Vec<_> = self.layers.iter().flat_map(|l| l.point_modes()).collect();
-        if modes.is_empty() {
-            return Some("the view shows no dense cloud to colour".into());
-        }
-        modes.into_iter().find(|(m, why)| *m == by && why.is_some()).and_then(|(_, why)| why)
-    }
-
     /// The surfaces and dense clouds drawn by levels of detail: their trees (waiting while the
     /// engine makes one) and the nodes the camera of `state` needs in a viewport of `viewport`
     /// pixels, within what the memory holds less what the other layers hold, shared by them.
@@ -232,7 +223,10 @@ impl Scene {
                     note: missing.or(held).or_else(|| layer.and_then(|l| l.shows_less())),
                     colours: layer.filter(|l| !l.point_modes().is_empty()).map(|l| match l.legend() {
                         Some(g) => format!("{}: {} to {} {}", g.title, g.low, g.high, g.unit),
-                        None => "Colour of each point".into(),
+                        None => match l.point_modes().into_iter().find_map(|(_, why)| why) {
+                            Some(why) => format!("One colour: {why}"),
+                            None => "Colour of each point".into(),
+                        },
                     }),
                 }
             })
@@ -332,7 +326,7 @@ pub fn run(
                 return refuse(state, Status::Failed, e);
             }
             let why = match (points, surface) {
-                (Some(p), _) if let Some(why) = scene.refusal(*p) => {
+                (Some(p), _) if let Some(why) = point_mode_refusal(&scene.layers, *p) => {
                     Some(format!("{} is not shown: {why}", p.word()))
                 }
                 (_, Some(s)) if !scene.layers.iter().any(|l| products::is_surface(&l.product().kind)) => {

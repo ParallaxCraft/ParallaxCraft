@@ -21,5 +21,7 @@ tracing.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]
+# The encoder of the 12-bit-in-16-bit test photo (PNG and TIFF input).
+craft-image-codecs.workspace = true
 # The noop device of the tier-0 tests (no GPU).
 parallaxcraft-gpu = { workspace = true, features = ["device", "noop"] }

@@ -40,11 +40,11 @@ pub(crate) fn attach(mut engine: Engine, control: &Arc<JobControl>) -> Engine {
 
 /// A resume needs a paused job: a running, cancelled, or ended job is refused with the reason.
 pub(crate) fn refuse_unpaused(engine: &Engine, job: JobId) -> Result<(), EngineError> {
-    let state = engine.coord.job(job).ok_or_else(|| EngineError::Refused(format!("no job {job}")))?;
+    let state = engine.coord.head(job).ok_or_else(|| EngineError::Refused(format!("no job {job}")))?;
     if state.cancelled {
         return Err(EngineError::Refused(format!("job {job} was cancelled: a cancelled job is not resumed")));
     }
-    if state.pause.is_none() {
+    if state.status != parallaxcraft_jobs::JobStatus::Paused {
         return Err(EngineError::Refused(format!("job {job} is not paused")));
     }
     Ok(())

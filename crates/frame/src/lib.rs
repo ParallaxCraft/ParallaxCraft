@@ -39,8 +39,11 @@
 //!    [`BoxPoints::Most`]: along X and Y the range of the points without the
 //!    [`TAIL_SHARE`] at each end, widened by [`RIM_SHARE`] of itself on each side and never
 //!    past the last point; along Z every point inside that rectangle. A few far points then no
-//!    longer stretch the box, while a block that the photos cover evenly keeps its whole extent
-//!    (the widening is more than the share that was left out), and nothing that stands on the
+//!    longer stretch the box, while the block itself keeps its whole extent: the widening is more
+//!    than the share left out where the photos cover it evenly (that needs 6 % of the range), where
+//!    its points thin out evenly to the edge (23 %), and about what is left out where they thin out
+//!    with the square of the distance to the edge, as the overlap of the photos falls off along
+//!    both plan directions (43 %). Nothing that stands on the
 //!    ground is cut at its top: a tall object has few points beside the ground around it, so a
 //!    share of the points along Z is never left out. Each extent is at least
 //!    [`FLAT_EXTENT_SHARE`] of the largest one (points on one plane or one line). With fewer
@@ -114,7 +117,7 @@ use parallaxcraft_types::{Pose, Similarity};
 use serde::{Deserialize, Serialize};
 
 /// The version of the method and its checks (cache key of the task kinds).
-pub const KERNEL_VERSION: u32 = 7;
+pub const KERNEL_VERSION: u32 = 8;
 
 /// Two scatter eigenvalues are nearly equal when they differ by less than this share of the
 /// largest (Proposal: 10 %).
@@ -126,9 +129,11 @@ pub const MARGIN_SHARE: f64 = 0.02;
 /// [`BoxPoints::Most`]: the share of the points left out at each end of X and of Y before the
 /// range is widened (measured, pxc-dl14).
 pub const TAIL_SHARE: f64 = 0.05;
-/// [`BoxPoints::Most`]: the widening of that range on each side as a share of it (measured,
-/// pxc-dl14).
-pub const RIM_SHARE: f64 = 0.25;
+/// [`BoxPoints::Most`]: the widening of that range on each side as a share of it (measured on
+/// seven sets, pxc-clf2k: 0.25 cut 9 % of the surface of gopro-415, a wall with few points at the
+/// edge of the block among it; 0.33 cuts 2 %, 0.40 cuts 0.4 %, 0.50 nothing, for 1.3 times the
+/// volume of 0.40).
+pub const RIM_SHARE: f64 = 0.40;
 /// A sign test with a dot product of unit vectors below this value in absolute value uses the
 /// next reference axis (Proposal: 0.05, about 3° from perpendicular).
 pub const SIGN_TOLERANCE: f64 = 0.05;

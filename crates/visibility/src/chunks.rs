@@ -100,28 +100,67 @@ impl SurfaceIndex {
         let vertices = ids.iter().map(|&v| self.vertices[v as usize]).collect();
         Piece { faces, ids, triangles, vertices }
     }
+}
 
-    /// The index over the faces of `pieces` (each chunk once), in the order of the whole surface
-    /// and with its shared vertices; the faces are numbered from 0 in that order.
-    pub fn of_pieces(pieces: Vec<Piece>) -> Result<Self, IndexError> {
-        let mut ids: Vec<u32> = pieces.iter().flat_map(|p| &p.ids).copied().collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let mut vertices = vec![Vector3::zeros(); ids.len()];
-        let mut faces = Vec::with_capacity(pieces.iter().map(|p| p.faces.len()).sum());
-        for p in pieces {
-            let place: Vec<u32> = p.ids.iter().map(|&v| ids.partition_point(|&i| i < v) as u32).collect();
-            for (&k, v) in place.iter().zip(&p.vertices) {
-                vertices[k as usize] = *v;
+/// Joins pieces (each chunk once) to the index over their faces, one piece after the other: a
+/// reader lets go of each before it reads the next, and the join holds no more than the index at
+/// its build does ([`SurfaceIndex::memory`]; pxc-5xwcp).
+#[derive(Debug)]
+pub struct Join {
+    /// The faces: the number in the whole surface, and the places of the corners in `points`.
+    faces: Vec<(u32, [u32; 3])>,
+    points: Vec<Point>,
+}
+
+/// A vertex of a piece: its number in the whole surface, its place among those of all pieces, and
+/// its position.
+type Point = (u32, u32, Vector3<f64>);
+
+impl Join {
+    /// A join of pieces of so many faces and vertices together (a vertex counts in each piece).
+    pub fn with_capacity(faces: usize, vertices: usize) -> Self {
+        Self { faces: Vec::with_capacity(faces), points: Vec::with_capacity(vertices) }
+    }
+
+    /// Adds a piece.
+    pub fn add(&mut self, piece: &Piece) {
+        let base = self.points.len();
+        let place = |k: usize| u32::try_from(base + k).unwrap_or(u32::MAX);
+        let points = piece.ids.iter().zip(&piece.vertices).enumerate();
+        self.points.extend(points.map(|(k, (&id, &v))| (id, place(k), v)));
+        // A corner past the piece's vertices stays past those of the whole: the index refuses it.
+        let corner = |v: u32| if (v as usize) < piece.ids.len() { place(v as usize) } else { u32::MAX };
+        self.faces.extend(piece.faces.iter().zip(&piece.triangles).map(|(&f, t)| (f, t.map(corner))));
+    }
+
+    /// The index, in the order of the whole surface and with its shared vertices; the faces are
+    /// numbered from 0 in that order.
+    pub fn index(self) -> Result<SurfaceIndex, IndexError> {
+        let Self { mut faces, mut points } = self;
+        points.par_sort_unstable_by_key(|&(id, place, _)| (id, place));
+        // Per place, the number of its vertex among the shared ones.
+        let mut shared = vec![u32::MAX; points.len()];
+        let (mut last, mut next) = (None, 0);
+        for &(id, place, _) in &points {
+            if last != Some(id) {
+                (last, next) = (Some(id), next + 1);
             }
-            for (&f, t) in p.faces.iter().zip(&p.triangles) {
-                // A corner past the piece's vertices stays past those of the whole: refused below.
-                faces.push((f, t.map(|v| place.get(v as usize).copied().unwrap_or(u32::MAX))));
+            if let Some(s) = shared.get_mut(place as usize) {
+                *s = next - 1;
             }
         }
-        drop(ids);
-        faces.sort_unstable_by_key(|(f, _)| *f);
-        Self::of(vertices, faces.into_iter().map(|(_, t)| t).collect())
+        for (_, t) in &mut faces {
+            *t = t.map(|k| shared.get(k as usize).copied().unwrap_or(u32::MAX));
+        }
+        drop(shared);
+        points.dedup_by_key(|p| p.0);
+        faces.par_sort_unstable_by_key(|(f, _)| *f);
+        // `collect` can keep the memory of the longer records: the rest is given back.
+        let mut vertices: Vec<_> = points.into_iter().map(|(_, _, v)| v).collect();
+        vertices.shrink_to_fit();
+        let mut triangles: Vec<_> = faces.into_iter().map(|(_, t)| t).collect();
+        triangles.shrink_to_fit();
+        SurfaceIndex::of(vertices, triangles)
     }
 }
 

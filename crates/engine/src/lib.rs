@@ -42,6 +42,7 @@ mod sensors;
 mod surface_tiles;
 mod surface_view;
 mod switched_off;
+mod tie_colours;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -224,7 +225,10 @@ fn request_table(request_id: &str, command: &str, hash: &str) -> toml::Table {
 
 impl Engine {
     fn with(project: Project, node: &str, execution: Execution) -> Result<Self, EngineError> {
-        let mut coord = Coordinator::load(Arc::new(project))?;
+        // What a later job's time left takes of an earlier one stays known while that one rests.
+        let mut coord = Coordinator::load(Arc::new(project), |state| {
+            estimate::forecast::RunMeter::sizes_of(state).to_vec()
+        })?;
         coord.set_request_roots(Box::new(clean::request_pins));
         let keep = KEEP_INTERMEDIATE.load(std::sync::atomic::Ordering::Relaxed);
         coord.set_keep_layers(keep || std::env::var(KEEP_LAYERS_VARIABLE).is_ok_and(|v| v.trim() == "1"));
@@ -840,7 +844,7 @@ impl Engine {
         self.writable()?;
         let (request, kept) = rights::parse_request(&String::from_utf8_lossy(&self.coord.request(job)?))
             .map_err(|e| EngineError::Refused(format!("the request of job {job}: {e}")))?;
-        let state = self.coord.job(job).ok_or(CoordError::NoJob(job))?;
+        let state = self.coord.job(job)?;
         let revision = self.project().read_revision(&state.revision)?;
         let project = self.project().clone();
         let store_path = project.path().display().to_string();
@@ -909,7 +913,7 @@ impl Engine {
                 .unwrap_or(parallaxcraft_types::Resources::cpu(threads, 0, 0))
         };
         let meter_setup = |coord: &Coordinator, sources: &[parallaxcraft_pipeline::stage::SourceRoot]| {
-            let state = coord.job(job);
+            let state = coord.job(job).ok();
             estimate::forecast::Setup {
                 history: history.clone(),
                 device: device.clone(),
@@ -919,7 +923,7 @@ impl Engine {
                 earlier: coord
                     .jobs()
                     .filter(|j| j.job != job)
-                    .map(|j| (j.job, estimate::forecast::RunMeter::sizes_of(j)))
+                    .filter_map(|j| Some((j.job, coord.sizes(j.job)?.try_into().ok()?)))
                     .collect(),
                 before: state.map_or([None; estimate::sizes::FACTS], |s| estimate::sizes_before(s, sources)),
                 now: estimate::history::unix_now(),
@@ -941,20 +945,20 @@ impl Engine {
                 Execution::Processes { slots, runners, .. } => (*slots, runners.runner_ids().len()),
                 Execution::Threads { slots } => (*slots, 0),
             };
-            let state = self.coord.job(job).ok_or(CoordError::NoJob(job))?;
+            let state = self.coord.job(job)?;
+            let full = with_gpu(admission).budget;
             let context = estimate::Context {
                 state,
                 steps: &request.steps,
-                earlier: self.again.and_then(|j| self.coord.job(j)),
-                jobs: self
-                    .coord
-                    .jobs()
-                    .filter(|j| j.job != job)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect(),
-                full: with_gpu(admission).budget,
+                earlier: self.again.and_then(|j| self.coord.head(j)).map(std::borrow::Cow::into_owned),
+                earlier_steps: estimate::earlier_steps(
+                    &self.coord,
+                    state,
+                    &history,
+                    device.as_deref(),
+                    &full,
+                )?,
+                full,
                 slots,
                 kept_runners,
                 history: history.clone(),
@@ -1057,15 +1061,14 @@ impl Engine {
         self.coord.set_checkpoint(None);
         // What the run had, for its report (pxc-kq0w): every stage's resolved settings and the
         // node's budgets, so that two measured runs show any difference but the one under test.
-        let stages = self.coord.job(job).map_or_else(BTreeMap::new, |state| {
-            state
-                .stages
+        let stages = self.coord.head(job).map_or_else(BTreeMap::new, |head| {
+            head.stages
                 .iter()
                 .filter_map(|s| Some((s.spec.id.clone(), planner.resolved_settings(&s.spec)?)))
                 .collect()
         });
         self.resolved = Some(Resolved { job, stages, run: run_settings });
-        if let Some(state) = self.coord.job(job) {
+        if let Ok(state) = self.coord.job(job) {
             write_at_end(state, &self.coord.class_uses(job));
         }
         let clock = self.meter.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
@@ -1896,8 +1899,9 @@ impl Engine {
 
     /// The result object of a job, with the usable-content counts of its products.
     pub fn report(&self, job: JobId) -> CommandResult {
-        let Some(state) = self.coord.job(job) else {
-            return CommandResult::refused("job.status", Status::Failed, format!("no job {job}"));
+        let state = match self.coord.job(job) {
+            Ok(state) => state,
+            Err(e) => return CommandResult::refused("job.status", Status::Failed, e.to_string()),
         };
         let mut result = report_of(state);
         for stage in &mut result.stages {
@@ -2145,17 +2149,21 @@ impl Engine {
     }
 }
 
-/// The result object of a job state.
-pub fn report_of(state: &JobState) -> CommandResult {
-    let status = match state.status() {
+/// The status of a job result as the commands give it.
+fn status_of(status: JobStatus) -> Status {
+    match status {
         JobStatus::Ok => Status::Ok,
         JobStatus::Partial => Status::Partial,
         JobStatus::Running => Status::Running,
         JobStatus::Failed => Status::Failed,
         JobStatus::Paused => Status::Paused,
         JobStatus::Cancelled => Status::Cancelled,
-    };
-    let mut result = CommandResult::new("job.status", status);
+    }
+}
+
+/// The result object of a job state.
+pub fn report_of(state: &JobState) -> CommandResult {
+    let mut result = CommandResult::new("job.status", status_of(state.status()));
     result.job = Some(state.job.to_string());
     result.request_id = Some(state.request_id.clone());
     if let Some(p) = &state.pause {
@@ -3635,7 +3643,7 @@ impl InProcessClient {
                     .map_err(|e| EngineError::Refused(format!("the request of job {earlier}: {e}")))?;
             request.request_id = format!("{}#again", request.request_id);
             engine.again = Some(earlier);
-            let policy = engine.coord.job(earlier).map(|j| j.policy).unwrap_or(FailurePolicy::Stop);
+            let policy = engine.coord.head(earlier).map(|j| j.policy).unwrap_or(FailurePolicy::Stop);
             let new = engine.start_job(&request, policy)?;
             engine.run_job(new, &AtomicBool::new(false))?;
             let mut r = engine.report(new);

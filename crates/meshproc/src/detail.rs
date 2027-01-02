@@ -2,6 +2,7 @@
 //! and ordered passes"): the quadric collapse of [`crate::decimate()`] to a tolerance relative to
 //! the local sample size, with no face target. The rules are in the crate document.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 
 use rayon::prelude::*;
@@ -367,6 +368,10 @@ fn source_vertex(mesh: &Mesh, size: &[f64], v: u32, faces: &[u32]) -> (Quadric, 
     (quadric, weight, groups > 1)
 }
 
+/// A live face with its centre beside it, as [`Cut::new`] orders them: its selections then read
+/// the centres in the order in which they hold the faces, not all over the surface.
+type Centred = ([f32; 3], u32);
+
 /// The tiles of a pass: space cut by planes across the axes, each at a share of the faces.
 enum Cut {
     Tile,
@@ -382,13 +387,12 @@ enum Cut {
 
 impl Cut {
     /// Cuts `faces` (reordered) by their centres until a tile has at most `most`.
-    fn new(faces: &mut [u32], centre: &[[f32; 3]], share: f64, most: usize) -> Self {
+    fn new(faces: &mut [Centred], share: f64, most: usize) -> Self {
         if faces.len() <= most.max(1) {
             return Self::Tile;
         }
-        let bounds = |list: &[u32]| {
-            list.iter().fold(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]), |(lo, hi), f| {
-                let c = centre[*f as usize];
+        let bounds = |list: &[Centred]| {
+            list.iter().fold(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]), |(lo, hi), (c, _)| {
                 ([0, 1, 2].map(|k| lo[k].min(c[k])), [0, 1, 2].map(|k| hi[k].max(c[k])))
             })
         };
@@ -408,12 +412,10 @@ impl Cut {
             return Self::Tile;
         }
         let k = ((faces.len() as f64 * share) as usize).clamp(1, faces.len() - 1);
-        let at = |f: u32| centre[f as usize][axis];
-        faces.select_nth_unstable_by(k, |a, b| at(*a).total_cmp(&at(*b)).then(a.cmp(b)));
-        let plane = f64::from(at(faces[k]));
+        faces.select_nth_unstable_by(k, |a, b| a.0[axis].total_cmp(&b.0[axis]).then(a.1.cmp(&b.1)));
+        let plane = f64::from(faces[k].0[axis]);
         let (left, right) = faces.split_at_mut(k);
-        let (below, above) =
-            rayon::join(|| Self::new(left, centre, share, most), || Self::new(right, centre, share, most));
+        let (below, above) = rayon::join(|| Self::new(left, share, most), || Self::new(right, share, most));
         let below_tiles = below.tiles();
         Self::Split { axis, at: plane, below: Box::new(below), above: Box::new(above), below_tiles }
     }
@@ -489,6 +491,13 @@ struct TileResult {
     merged: Vec<(u32, u32)>,
     collapses: u64,
     refused: BTreeMap<Refusal, u64>,
+}
+
+impl TileResult {
+    /// The faces that the tile removed.
+    fn removed(&self) -> u64 {
+        self.faces.iter().filter(|(_, t)| *t == GONE).count() as u64
+    }
 }
 
 /// What the tiles of a pass aim at.
@@ -909,23 +918,35 @@ pub(crate) fn tile_pass(
     Ok(done)
 }
 
+/// The least goal of a tile in a quota round, or all that is left when that is less (ours): a
+/// tile builds its whole state for any goal (about 30 ms), so the few faces that the shares left
+/// open go to a few tiles.
+const LEAST_GOAL: u64 = 64;
+
 /// One quota round of a decimation in tiles (plans/fv/dense.md §5.12 "Decimation to a face
 /// budget", "Parallel and ordered passes"): space cut at `share` as in [`tile_pass`], and the
 /// `need` faces still over the budget shared out to the tiles in proportion to the edges among
 /// the `counted` cheapest of the whole surface that each holds (an edge counted at the
 /// face that goes along it from its lower vertex index to the higher, placed in the tile of that
 /// face's centre; the cost as the ordered pass places it, the hard constraints left out; ties by
-/// the edge's vertex indices; the shares sum to `need`, largest remainders first, ties to the
+/// the edge's vertex indices; the shares sum to the need, largest remainders first, ties to the
 /// earlier tile). Each tile then removes its share in the order of the raw quadric cost, within
 /// the cost at which the counted edges end ([`Goal::Quota`]): the round follows the cost order of
 /// the whole surface with no state of the whole.
 ///
-/// - In parallel (`sequential` false, and more faces needed than tiles with a share), the need is
-///   shared out less one face for each tile with a share, as a tile removes one face more than
-///   its share when its last collapse removes two: the round never goes past the budget.
-/// - In sequence, the tiles run one after another in their fixed order on the surface the tiles
-///   before them left, each with its share and what the tiles before it could not remove (less
-///   what they removed past theirs): the round meets the need unless the last tiles cannot.
+/// What is left after that (shares that refused edges left open) is shared out again on the same
+/// cut, until the need is met or no tile has a cheap edge left that collapses: a cut and the
+/// costs of every edge take more time than the collapses of a few faces (pxc-24vl). The cut
+/// holds, as a tile changes only faces wholly inside its box, and they stay there. Each time:
+///
+/// - The tiles with the most cheap edges get a goal, as many tiles as gives each [`LEAST_GOAL`],
+///   twice as many each time in a row that removed less than half of what was left. A tile that
+///   falls short of its goal has no cheap edge left that collapses; one that meets it has three
+///   fewer for each collapse (the edge, and the two that fold onto others).
+/// - They run in parallel, and their changes are taken in that order, each that fits what is
+///   still left: a tile removes one face more than its goal when its last collapse removes two,
+///   so the last ones may not fit, and wait for the next goals. So a round removes at most one
+///   face more than it needs, with the same result for any number of threads.
 ///
 /// Returns what the round did, and whether it counted every edge (no cost limit).
 #[allow(clippy::too_many_arguments)]
@@ -936,71 +957,57 @@ pub(crate) fn quota_pass(
     margin: f64,
     need: u64,
     counted: u64,
-    sequential: bool,
     volume: Option<&ConvexVolume>,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<(PassDone, bool), DecimateError> {
     if cancelled() {
         return Err(DecimateError::Cancelled);
     }
-    let pass = Pass::new(s, share, tile_faces, margin);
+    let pass = tracing::info_span!("quota.cut").in_scope(|| Pass::new(s, share, tile_faces, margin));
     let mut done = PassDone::new(pass.count());
-    let (count, limit) = pass.cheapest(s, counted);
-    let mut quotas = shares(&count, need);
-    // Room for the face that each tile with a share may remove past it, in parallel: with no
-    // room, the tiles run in turn.
-    let sharing = quotas.iter().filter(|q| **q > 0).count() as u64;
-    if sequential || need <= sharing {
-        // What the tiles before could not remove goes on to the next (less what they removed
-        // past their goal).
-        let mut carry = 0i64;
-        let mut faces: Vec<(u32, u32)> = Vec::new();
-        for tile in pass.tiles() {
-            let t = tile[0].0 as usize;
-            let aim = quotas[t] as i64 + carry;
-            let goal = aim.max(0) as u64;
-            if goal == 0 {
-                carry = aim;
-                continue;
-            }
-            // A face that a tile before removed (one that only touched this tile's box) is gone.
-            faces.clear();
-            faces.extend(tile.iter().filter(|(_, f)| s.faces[*f as usize] != GONE));
-            let before = done.removed;
-            if !faces.is_empty() {
-                let r = run_tile(
-                    s,
-                    &faces,
-                    pass.boxes[t],
-                    margin,
-                    Goal::Quota { faces: goal, limit },
-                    volume,
-                    None,
-                    None,
-                    &|| cancelled(),
-                )?;
-                done.write_back(s, None, r);
-            }
-            carry = aim - (done.removed - before) as i64;
+    let (mut cheap, limit) = tracing::info_span!("quota.cheapest").in_scope(|| pass.cheapest(s, counted));
+    let tiles = pass.tiles();
+    let mut left = need;
+    let mut wide = 1usize;
+    while left > 0 {
+        let mut order: Vec<&[(u32, u32)]> =
+            tiles.iter().copied().filter(|t| cheap[t[0].0 as usize] > 0).collect();
+        if order.is_empty() {
+            break;
         }
-    } else {
-        quotas = shares(&count, need - sharing);
+        // Stable: ties to the earlier tile.
+        order.sort_by_key(|t| Reverse(cheap[t[0].0 as usize]));
+        order.truncate(((left / LEAST_GOAL).max(1) as usize).saturating_mul(wide));
+        let held: Vec<u64> = order.iter().map(|t| cheap[t[0].0 as usize]).collect();
+        let least = LEAST_GOAL.min(left);
+        let goals: Vec<u64> = shares(&held, left).into_iter().map(|g| g.max(least)).collect();
+        let span = tracing::info_span!("quota.tiles", left, tiles = order.len()).entered();
         let surface = &*s;
-        // A tile with no share would only build its state.
-        let results: Vec<TileResult> = pass
-            .tiles()
+        let results: Vec<TileResult> = order
             .par_iter()
-            .filter(|faces| quotas[faces[0].0 as usize] > 0)
-            .map(|faces| {
-                let t = faces[0].0 as usize;
-                let goal = Goal::Quota { faces: quotas[t], limit };
-                run_tile(surface, faces, pass.boxes[t], margin, goal, volume, None, None, &|| cancelled())
+            .zip(&goals)
+            .map(|(tile, goal)| {
+                // The faces that the tiles of this round removed before are gone.
+                let faces: Vec<(u32, u32)> =
+                    tile.iter().copied().filter(|(_, f)| surface.faces[*f as usize] != GONE).collect();
+                let bounds = pass.boxes[tile[0].0 as usize];
+                let goal = Goal::Quota { faces: *goal, limit };
+                run_tile(surface, &faces, bounds, margin, goal, volume, None, None, &|| cancelled())
             })
             .collect::<Result<_, _>>()?;
-        drop(pass);
-        for t in results {
-            done.write_back(s, None, t);
+        drop(span);
+        let before = left;
+        for ((tile, goal), result) in order.iter().zip(&goals).zip(results) {
+            let removed = result.removed();
+            if left == 0 || removed > left + 1 {
+                continue;
+            }
+            let cheap = &mut cheap[tile[0].0 as usize];
+            *cheap = if removed < *goal { 0 } else { cheap.saturating_sub(3 * result.collapses).max(1) };
+            left = left.saturating_sub(removed);
+            done.write_back(s, None, result);
         }
+        wide = if 2 * (before - left) < before { wide.saturating_mul(2) } else { 1 };
     }
     Ok((done, limit == f64::INFINITY))
 }
@@ -1015,16 +1022,19 @@ struct Pass {
 
 impl Pass {
     fn new(s: &Surface, share: f64, tile_faces: usize, margin: f64) -> Self {
-        let mut live: Vec<u32> =
-            (0..s.faces.len() as u32).into_par_iter().filter(|f| s.faces[*f as usize] != GONE).collect();
-        let centre = centres(s);
-        let cut = Cut::new(&mut live, &centre, share, tile_faces);
-        drop(centre);
+        let mut live: Vec<Centred> = s
+            .faces
+            .par_iter()
+            .enumerate()
+            .filter(|(_, t)| **t != GONE)
+            .map(|(f, t)| (centre(s, t), f as u32))
+            .collect();
+        let cut = Cut::new(&mut live, share, tile_faces);
         let mut boxes = Vec::new();
         cut.boxes(([f64::NEG_INFINITY; 3], [f64::INFINITY; 3]), &mut boxes);
         let mut held: Vec<(u32, u32)> = live
             .par_iter()
-            .flat_map_iter(|f| {
+            .flat_map_iter(|(_, f)| {
                 let mut tiles = Vec::with_capacity(1);
                 cut.meeting(&tri_box(&s.corners(*f), margin), 0, &mut |t| tiles.push((t, *f)));
                 tiles
@@ -1054,9 +1064,7 @@ impl Pass {
             .par_iter()
             .filter(|t| **t != GONE)
             .flat_map_iter(|t| {
-                let p = t.map(|v| s.pos[v as usize]);
-                let c = [0, 1, 2].map(|k| ((p[0][k] + p[1][k] + p[2][k]) / 3.0) as f32);
-                let tile = self.cut.tile_of(c);
+                let tile = self.cut.tile_of(centre(s, t));
                 (0..3)
                     .filter(|k| t[*k] < t[(k + 1) % 3])
                     .map(move |k| (edge_cost(s, t[k], t[(k + 1) % 3]), t[k], t[(k + 1) % 3], tile))
@@ -1103,18 +1111,10 @@ fn shares(count: &[u64], need: u64) -> Vec<u64> {
     quotas
 }
 
-/// The centre of each face of the surface (a removed face: the origin).
-fn centres(s: &Surface) -> Vec<[f32; 3]> {
-    s.faces
-        .par_iter()
-        .map(|t| {
-            if *t == GONE {
-                return [0.0; 3];
-            }
-            let p = t.map(|v| s.pos[v as usize]);
-            [0, 1, 2].map(|k| ((p[0][k] + p[1][k] + p[2][k]) / 3.0) as f32)
-        })
-        .collect()
+/// The centre of a live face of the surface.
+fn centre(s: &Surface, t: &[u32; 3]) -> [f32; 3] {
+    let p = t.map(|v| s.pos[v as usize]);
+    [0, 1, 2].map(|k| ((p[0][k] + p[1][k] + p[2][k]) / 3.0) as f32)
 }
 
 /// The cost of a collapse of the edge `a`–`b` of the tiles' surface, placed as the ordered pass

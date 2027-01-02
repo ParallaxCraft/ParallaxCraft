@@ -75,17 +75,66 @@ impl PointValue {
     }
 }
 
+/// What the tie points of a page of `orientation.points` are coloured by: `photo`, their colours in
+/// the photos, or the name of a quality value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TiePointColour {
+    Photo(PhotoColour),
+    Value(PointValue),
+}
+
+impl TiePointColour {
+    /// The colours of the photos.
+    pub const PHOTO: Self = Self::Photo(PhotoColour::Photo);
+}
+
+impl Default for TiePointColour {
+    fn default() -> Self {
+        Self::Value(PointValue::default())
+    }
+}
+
+/// The colour of a tie point in the photos: the mean of the colours of its observations
+/// (plans/fv/sparse.md §5.2), the same as in the point export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotoColour {
+    Photo,
+}
+
+/// Whether an answer of `orientation.points` coloured by `photo` has the colours.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotoColours {
+    /// A page of tie points gives the colour of each (`tie_point_colours`).
+    Ready,
+    /// The engine is making them (the first view of this orientation); the page has none: ask
+    /// again.
+    Making,
+    /// They cannot be had, with the reason.
+    NotAvailable(String),
+}
+
 /// How the tie points of a page of `orientation.points` are coloured, and the shown range: the
 /// points whose value is in `min..=max` (each bound a number, absent: open). A point with no
-/// value is shown only with no range. The range changes only what is drawn, never a total.
+/// value is shown only with no range. The range changes only what is drawn, never a total;
+/// `photo` is no number and takes none.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PointColouring {
-    pub value: PointValue,
+    pub value: TiePointColour,
     #[serde(default)]
     pub min: Option<String>,
     #[serde(default)]
     pub max: Option<String>,
+}
+
+impl PointColouring {
+    /// The colours of the photos, every point shown.
+    pub fn photo() -> Self {
+        Self { value: TiePointColour::PHOTO, min: None, max: None }
+    }
 }
 
 /// The column the camera table is sorted by (`orientation.cameras`).

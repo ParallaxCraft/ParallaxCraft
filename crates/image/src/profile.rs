@@ -30,6 +30,11 @@ pub struct DecodeProfile {
     pub blocks: u64,
     /// The full-size decode runs in bands.
     pub banded: bool,
+    /// A PNG or TIFF: decoded whole by the image codecs, with no stream or region decode. The
+    /// peak is the codec's image (with alpha and the extra samples that the file has) and the
+    /// output made from it. Not in profiles of JPEGs and of earlier versions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raster: bool,
 }
 
 /// The rows of blocks that the decode in bands holds of each component at once, at most (the
@@ -49,6 +54,7 @@ impl DecodeProfile {
             bit_depth,
             blocks: u64::from(bands) * side(width) * side(height),
             banded: false,
+            raster: false,
         }
     }
 
@@ -64,6 +70,13 @@ impl DecodeProfile {
     /// included, the file's bytes not.
     pub fn peak(&self, level: u8) -> u64 {
         let output = self.output(level);
+        if self.raster {
+            // `blocks` holds the channels of the file; the codec's image and the copy that drops
+            // the alpha and widens (a reduced level averages from the output at level 0).
+            let sample = if self.bit_depth > 8 { 2 } else { 1 };
+            let pixels = u64::from(self.width) * u64::from(self.height);
+            return pixels * self.blocks * sample + self.output(0) + output;
+        }
         let level = u32::from(level.min(crate::MAX_LEVEL));
         let (w, h, b) = (u64::from(self.width), u64::from(self.height), u64::from(self.bands));
         // The emit step's rows and column maps (f32 and index entries across the width).
@@ -80,6 +93,22 @@ impl DecodeProfile {
 /// The decode profile of a JPEG from its first bytes: `Ok(None)` when they end before the first
 /// scan header (read more of the file); an error when they are not a JPEG that this decoder reads.
 pub fn decode_profile(bytes: &[u8]) -> Result<Option<DecodeProfile>, DecodeError> {
+    if let Some(format @ (crate::ImageFormat::Png | crate::ImageFormat::Tiff)) = crate::detect_format(bytes) {
+        // A TIFF keeps its directory at any place of the file: it is read whole or not at all.
+        return match crate::raster::layout(bytes, format, &crate::DecodeLimits::default()) {
+            Ok(l) => Ok(Some(DecodeProfile {
+                width: l.header.width,
+                height: l.header.height,
+                bands: l.header.bands,
+                bit_depth: l.header.bit_depth,
+                blocks: u64::from(l.channels),
+                banded: false,
+                raster: true,
+            })),
+            Err(DecodeError::Malformed(_)) if bytes.len() < 64 => Ok(None),
+            Err(e) => Err(e),
+        };
+    }
     let malformed = |m: &str| DecodeError::Malformed(m.to_string());
     if bytes.get(..2).is_some_and(|b| b != [0xFF, 0xD8]) {
         return Err(DecodeError::UnknownFormat);
@@ -133,6 +162,7 @@ pub fn decode_profile(bytes: &[u8]) -> Result<Option<DecodeProfile>, DecodeError
                     bit_depth: depth,
                     blocks,
                     banded: false,
+                    raster: false,
                 };
                 frame = Some((profile, nf, matches!(marker, 0xC0 | 0xC1)));
                 i += 2 + usize::from(length);

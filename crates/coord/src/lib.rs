@@ -39,6 +39,7 @@
 pub mod cache;
 pub mod cleanup;
 mod export;
+mod kept;
 mod named;
 mod repair;
 pub mod speed;
@@ -53,11 +54,12 @@ use export::Exported;
 pub use export::{
     ExportEntry, ExportIntent, ExportOp, ExportOutcome, ExportRecord, Exports, ObjectId, OldOutput,
 };
+use kept::Kept;
+pub use kept::{JobHead, MeasureSizes, Sizes, StageHead};
 use parallaxcraft_jobs::{
     Assignment, AttemptEnd, AttemptId, BlockReason, Executor, FailurePolicy, JobId, JobRecord, JobState,
-    PassTimes, PauseReason, RecordPart, Report, StageOutcome, StageSpec, TaskId, TaskSpec, Waited,
+    JobStatus, PassTimes, PauseReason, RecordPart, Report, StageOutcome, StageSpec, TaskId, TaskSpec, Waited,
 };
-use parallaxcraft_project::replay::on_record_threads;
 use parallaxcraft_project::revision::{ProductEntry, StateEntry};
 use parallaxcraft_project::{HeadRecord, JobPart, Project, ProjectError, RecordGroup, Stream, layout};
 use parallaxcraft_types::{ContentHash, DeclaredStorage, Resources};
@@ -277,7 +279,10 @@ pub struct Decision {
 /// The coordinator.
 pub struct Coordinator {
     project: Arc<Project>,
-    jobs: BTreeMap<JobId, JobState>,
+    /// The job that runs and the newest one whole, every other one resting ([`kept`]).
+    jobs: BTreeMap<JobId, Kept>,
+    /// The sizes that a resting job keeps.
+    measure: MeasureSizes,
     /// The export operations (`exports/`).
     exports: Exports,
     /// The records of `cache/`, in the project order.
@@ -295,6 +300,8 @@ pub struct Coordinator {
     /// one step with the next records (pxc-y4hr: one durable step for each of thousands of hits
     /// made a resumed stage replay its cache at a few hits a second).
     hits: Vec<JobRecord>,
+    /// What the guesses about released layers found in this lookup round.
+    guessed: Option<named::Guessed>,
     /// The times of the stages run in this process (a run report, [`speed`]).
     timings: speed::Timings,
     /// Record batches written by this coordinator (progress of a run pass).
@@ -511,40 +518,19 @@ fn highest_job_in(table: &toml::Table) -> u64 {
         .unwrap_or(0)
 }
 
-/// The records [`Coordinator::load`] types side by side before it applies them in order.
-const LOAD_CHUNK: usize = 4096;
-
-/// A record of the recovery set, typed for [`Coordinator::load`]: what it applies of each stream.
-enum Loaded {
-    Job(JobRecord),
-    /// A publication decision of a head (setup edits have none).
-    Decision(Decision),
-    Export(ExportRecord),
-    Cache(cache::CacheRecord),
-    Cleanup(CleanupRecord),
-    /// A head with no publication decision, or a request.
-    Other,
+/// A record of the document with the highest job id that it names, typed side by side by
+/// [`Coordinator::load`].
+struct Naming<T> {
+    highest_job: u64,
+    record: T,
 }
 
-impl Loaded {
-    fn of(stream: Stream, item: toml::Table) -> Result<Self, CoordError> {
-        let value = toml::Value::Table(item);
-        Ok(match stream {
-            Stream::Job { .. } => Loaded::Job(value.try_into().map_err(record_error)?),
-            Stream::Heads => {
-                let head: HeadRecord = value.try_into().map_err(record_error)?;
-                // Publication decisions name a commit; setup edits have their own table.
-                if head.decision.contains_key("commit") {
-                    Loaded::Decision(toml::Value::Table(head.decision).try_into().map_err(record_error)?)
-                } else {
-                    Loaded::Other
-                }
-            }
-            Stream::Exports => Loaded::Export(value.try_into().map_err(record_error)?),
-            Stream::Cache => Loaded::Cache(value.try_into().map_err(record_error)?),
-            Stream::Cleanup => Loaded::Cleanup(value.try_into().map_err(record_error)?),
-            Stream::Requests => Loaded::Other,
-        })
+impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for Naming<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let table = toml::Table::deserialize(deserializer)?;
+        let highest_job = highest_job_in(&table);
+        let record = toml::Value::Table(table).try_into().map_err(serde::de::Error::custom)?;
+        Ok(Self { highest_job, record })
     }
 }
 
@@ -555,13 +541,11 @@ fn record_error(e: impl std::fmt::Display) -> CoordError {
 impl Coordinator {
     /// Rebuilds the state of every job from the project's recovery set, then records what
     /// recovery requires. A read-only project gives the state and records nothing.
-    pub fn load(project: Arc<Project>) -> Result<Self, CoordError> {
-        use rayon::prelude::*;
-        let replay = match project.take_open_replay() {
-            Some(replay) => replay,
-            None => project.replay()?,
+    pub fn load(project: Arc<Project>, measure: MeasureSizes) -> Result<Self, CoordError> {
+        let log = match project.take_open_log() {
+            Some(log) => log,
+            None => project.log()?,
         };
-        let mut jobs: BTreeMap<JobId, JobState> = BTreeMap::new();
         let mut exports = Exports::default();
         let mut decided: Vec<Decision> = Vec::new();
         let mut cache_records = Vec::new();
@@ -570,57 +554,37 @@ impl Coordinator {
         // Job folders live in run/, which can be deleted while no job runs: a new job id stays
         // above every id that the records of the document still name.
         let mut job_floor = 0;
-        // The records are typed side by side and applied in order, a chunk at a time, so that
-        // the typed records of one chunk alone are held beside the tables (pxc-44s2: the records
-        // of a continued job on fullframe-2047 took most of a minute on one core).
-        let mut entries = replay.entries.into_iter();
-        loop {
-            let chunk: Vec<_> = entries.by_ref().take(LOAD_CHUNK).collect();
-            if chunk.is_empty() {
-                break;
+        // The records of the document first, then those of one job after another: no record of a
+        // job depends on another stream, and the records of all jobs are never in memory
+        // together (pxc-79nw). The files of a stream are typed side by side (pxc-44s2).
+        project.read_log(&log, &[Stream::Heads], &mut |_, head: Naming<HeadRecord>| {
+            job_floor = job_floor.max(head.highest_job);
+            // Publication decisions name a commit; setup edits have their own table.
+            if head.record.decision.contains_key("commit") {
+                decided.push(toml::Value::Table(head.record.decision).try_into().map_err(record_error)?);
             }
-            let parsed: Vec<(Stream, u64, Result<Loaded, CoordError>)> = on_record_threads(|| {
-                chunk
-                    .into_par_iter()
-                    .map(|entry| {
-                        let floor = if entry.stream.in_run() { 0 } else { highest_job_in(&entry.item) };
-                        (entry.stream, floor, Loaded::of(entry.stream, entry.item))
-                    })
-                    .collect()
-            });
-            for (stream, floor, loaded) in parsed {
-                job_floor = job_floor.max(floor);
-                match (stream, loaded?) {
-                    (Stream::Job { job, .. }, Loaded::Job(record)) => {
-                        if record.job() != JobId(job) {
-                            return Err(CoordError::Record(format!(
-                                "a record of job {} in the folder of job {job}",
-                                record.job()
-                            )));
-                        }
-                        match jobs.get_mut(&record.job()) {
-                            Some(state) => state.apply(&record)?,
-                            None => {
-                                jobs.insert(record.job(), JobState::created(&record)?);
-                            }
-                        }
-                    }
-                    (_, Loaded::Decision(decision)) => decided.push(decision),
-                    (_, Loaded::Export(record)) => exports.apply(&record).map_err(CoordError::Record)?,
-                    (_, Loaded::Cache(record)) => cache_records.push(record),
-                    (_, Loaded::Cleanup(record)) => {
-                        if let CleanupRecord::Quarantine(q) = &record {
-                            quarantines.push(q.clone());
-                        }
-                        cleanup.apply(&record);
-                    }
-                    _ => {}
-                }
+            Ok::<(), CoordError>(())
+        })?;
+        project.read_log(&log, &[Stream::Exports], &mut |_, export: Naming<ExportRecord>| {
+            job_floor = job_floor.max(export.highest_job);
+            exports.apply(&export.record).map_err(CoordError::Record)
+        })?;
+        project.read_log(&log, &[Stream::Cache], &mut |_, cached: Naming<cache::CacheRecord>| {
+            job_floor = job_floor.max(cached.highest_job);
+            cache_records.push(cached.record);
+            Ok::<(), CoordError>(())
+        })?;
+        project.read_log(&log, &[Stream::Cleanup], &mut |_, record: CleanupRecord| {
+            if let CleanupRecord::Quarantine(q) = &record {
+                quarantines.push(q.clone());
             }
-        }
+            cleanup.apply(&record);
+            Ok::<(), CoordError>(())
+        })?;
         let mut coord = Self {
             project,
-            jobs,
+            jobs: BTreeMap::new(),
+            measure,
             exports,
             cache: Vec::new(),
             bindings: cache::Bindings::default(),
@@ -628,6 +592,7 @@ impl Coordinator {
             cleanup,
             looked: Default::default(),
             hits: Vec::new(),
+            guessed: None,
             timings: Default::default(),
             written: 0,
             stops: None,
@@ -654,7 +619,52 @@ impl Coordinator {
         for record in cache_records {
             coord.apply_cache(record);
         }
-        if coord.project.read_only().is_some() {
+        // One job after another: its state, what recovery must still record for it, and then
+        // only what a resting job keeps. The newest job stays whole: the likely one to go on.
+        let read_only = coord.project.read_only().is_some();
+        let recorded: std::collections::BTreeSet<(JobId, AttemptId)> = if read_only {
+            Default::default()
+        } else {
+            coord.completions().iter().map(|c| (c.job, c.attempt)).collect()
+        };
+        let ids: std::collections::BTreeSet<JobId> = log
+            .streams()
+            .filter_map(|s| match s {
+                Stream::Job { job, .. } => Some(JobId(job)),
+                _ => None,
+            })
+            .collect();
+        let newest = ids.last().copied();
+        // Commits with no completion record, and jobs with a decision that is not recorded.
+        let mut missing: Vec<Vec<cache::CacheRecord>> = Vec::new();
+        let mut undecided: std::collections::BTreeSet<JobId> = Default::default();
+        for &id in &ids {
+            let Some(state) = kept::read_job(&coord.project, &log, id)? else { continue };
+            if !read_only {
+                missing.push(
+                    coord.completion_records(
+                        state
+                            .tasks
+                            .values()
+                            .filter_map(|t| t.commit?.attempt)
+                            .filter(|a| !recorded.contains(&(id, *a)))
+                            .map(|a| (&state, a)),
+                    ),
+                );
+                if state.attempts.values().any(|a| a.open() && !a.lost)
+                    || !state.pending_decisions().is_empty()
+                {
+                    undecided.insert(id);
+                }
+            }
+            let kept = if Some(id) == newest {
+                Kept::Whole(Box::new(state))
+            } else {
+                Kept::resting(&state, measure)
+            };
+            coord.jobs.insert(id, kept);
+        }
+        if read_only {
             return Ok(coord);
         }
         // A quarantine record whose move a stop left out: moved now, only while the location
@@ -667,10 +677,7 @@ impl Coordinator {
         for op in open {
             let Some(job) = coord.exports.op(&op).map(|o| o.intent.job) else { continue };
             if let Exported::Paused(reason, detail) = coord.resolve_export(&op)?
-                && let Some(state) = coord.jobs.get(&job)
-                && state.pause.is_none()
-                && !state.cancelled
-                && !state.ended
+                && coord.head(job).is_some_and(|j| j.status == JobStatus::Running)
             {
                 coord.write(vec![JobRecord::Pause { job, reason, task: None, detail }])?;
             }
@@ -686,23 +693,14 @@ impl Coordinator {
             coord.remove_backup(&op)?;
             coord.export_stage_end(&op)?;
         }
-        // A stop between a commit and its completion record: the record is written now.
-        let recorded: std::collections::BTreeSet<(JobId, AttemptId)> =
-            coord.completions().iter().map(|c| (c.job, c.attempt)).collect();
-        let missing = coord.completion_records(
-            coord
-                .jobs
-                .values()
-                .flat_map(|j| {
-                    j.tasks.values().filter_map(move |t| t.commit.and_then(|c| c.attempt).map(|a| (j, a)))
-                })
-                .filter(|(j, a)| !recorded.contains(&(j.job, *a))),
-        );
-        coord.write_files(vec![RecordFile::Cache(missing)])?;
+        // A stop between a commit and its completion record: the record is written now. Two jobs
+        // can have a commit of one key: the first record binds it.
+        for mut records in missing {
+            records.retain(|r| coord.bindings.accepts(r));
+            coord.write_files(vec![RecordFile::Cache(records)])?;
+        }
         for d in decided {
-            let ended =
-                coord.jobs.get(&d.job).and_then(|j| j.stage(&d.stage)).is_some_and(|s| s.end.is_some());
-            if !ended && coord.jobs.contains_key(&d.job) {
+            if coord.stage_ended(d.job, &d.stage) == Some(false) {
                 // The stage end takes effect at its head, also with no "stage done" record.
                 let end = JobRecord::StageEnd {
                     job: d.job,
@@ -712,9 +710,15 @@ impl Coordinator {
                 coord.write(vec![end])?;
             }
         }
-        let ids: Vec<JobId> = coord.jobs.keys().copied().collect();
         for id in ids {
-            let Some(state) = coord.jobs.get(&id) else { continue };
+            // A job that a record of this recovery changed is whole too: its decisions follow
+            // from the state with the record.
+            match coord.jobs.get(&id) {
+                Some(kept) if kept.whole().is_some() || undecided.contains(&id) => {}
+                _ => continue,
+            }
+            coord.wake(id)?;
+            let state = coord.job(id)?;
             // The workers of the earlier epoch are gone: their open attempts are lost.
             let lost: Vec<JobRecord> = state
                 .attempts
@@ -723,8 +727,11 @@ impl Coordinator {
                 .flat_map(|(n, _)| state.lost(*n))
                 .collect();
             coord.write(lost)?;
-            let pending = coord.jobs.get(&id).map(JobState::pending_decisions).unwrap_or_default();
+            let pending = coord.job(id)?.pending_decisions();
             coord.write(pending)?;
+            if Some(id) != newest {
+                coord.rest(id);
+            }
         }
         Ok(coord)
     }
@@ -759,10 +766,6 @@ impl Coordinator {
         }
     }
 
-    pub fn job(&self, id: JobId) -> Option<&JobState> {
-        self.jobs.get(&id)
-    }
-
     /// The real output paths of the published export of a stage of a job (app §3.5: the
     /// result names them, fallback outputs included); empty when it published none.
     pub fn exported_paths(&self, job: JobId, stage: &str) -> Vec<std::path::PathBuf> {
@@ -774,10 +777,6 @@ impl Coordinator {
             })
             .flat_map(ExportOp::paths)
             .collect()
-    }
-
-    pub fn jobs(&self) -> impl Iterator<Item = &JobState> {
-        self.jobs.values()
     }
 
     /// The completions of `cache/`, also those of repair records, in the project order.
@@ -886,11 +885,6 @@ impl Coordinator {
         self.timings.classes(job)
     }
 
-    /// The job of a request id, if one was created.
-    pub fn job_of_request(&self, request_id: &str) -> Option<&JobState> {
-        self.jobs.values().find(|j| j.request_id == request_id)
-    }
-
     /// Makes records durable (one batch for each run of the same folder) and applies them, then
     /// confirms them with one durable mark.
     pub fn write(&mut self, records: Vec<JobRecord>) -> Result<(), CoordError> {
@@ -916,6 +910,11 @@ impl Coordinator {
         let stopped = files.iter().enumerate().find_map(|(n, f)| Some((n, self.step(&f.label()).err()?)));
         if let Some((n, _)) = &stopped {
             files.truncate(*n);
+        }
+        for file in &files {
+            if let RecordFile::Job(job, ..) = file {
+                self.wake(*job)?;
+            }
         }
         let mut group = RecordGroup::default();
         for file in &files {
@@ -955,12 +954,15 @@ impl Coordinator {
                 self.written += 1;
                 for r in &records {
                     match self.jobs.get_mut(&job) {
-                        Some(state) => state.apply(r)?,
+                        Some(Kept::Whole(state)) => state.apply(r)?,
+                        Some(Kept::Resting(_)) => {
+                            return Err(CoordError::Record(format!("a record of job {job}, which rests")));
+                        }
                         None => {
-                            self.jobs.insert(job, JobState::created(r)?);
+                            self.jobs.insert(job, Kept::Whole(Box::new(JobState::created(r)?)));
                         }
                     }
-                    self.timings.note(r, self.jobs.get(&job));
+                    self.timings.note(r, self.jobs.get(&job).and_then(Kept::whole));
                 }
                 if !jobs.contains(&job) {
                     jobs.push(job);
@@ -985,7 +987,9 @@ impl Coordinator {
 
     /// Shows the state of `job` to the observer.
     fn observe(&mut self, job: JobId) {
-        if let (Some(observe), Some(state)) = (self.observer.as_mut(), self.jobs.get(&job)) {
+        if let (Some(observe), Some(state)) =
+            (self.observer.as_mut(), self.jobs.get(&job).and_then(Kept::whole))
+        {
             observe(state, self.written + self.notices, self.waiting.get(&job).map(String::as_str));
         }
     }
@@ -1009,7 +1013,7 @@ impl Coordinator {
     /// The check of declared storage before the first grant of a plan round: a pause
     /// record when a stage's layers cannot fit the free space.
     fn storage_check(&mut self, job: JobId, planner: &dyn Planner) -> Result<Option<JobRecord>, CoordError> {
-        let state = self.jobs.get(&job).ok_or(CoordError::NoJob(job))?;
+        let state = self.jobs.get(&job).and_then(Kept::whole).ok_or(CoordError::NoJob(job))?;
         Ok(Self::storage_check_on(self.free_space.as_ref(), &mut self.declared, state, planner))
     }
 
@@ -1096,7 +1100,7 @@ impl Coordinator {
     /// kill) keeps the use of the attempts that committed (pxc-fftv: 15-minute slices of a C6
     /// stage of hours kept only their memory ends).
     fn check_point(&mut self, job: JobId, seen: &mut Option<(usize, bool)>) {
-        let Some(state) = self.jobs.get(&job) else { return };
+        let Some(state) = self.jobs.get(&job).and_then(Kept::whole) else { return };
         let now = (state.stages.iter().filter(|s| s.end.is_some()).count(), state.pause.is_some());
         let changed = seen.is_some_and(|s| s != now);
         *seen = Some(now);
@@ -1166,7 +1170,7 @@ impl Coordinator {
     /// Cancels a job: the cancel and the retirement of its open attempts are durable before
     /// the answer; later publication of the job is refused.
     pub fn cancel(&mut self, job: JobId) -> Result<(), CoordError> {
-        let records = self.jobs.get(&job).ok_or(CoordError::NoJob(job))?.cancel();
+        let records = self.job(job)?.cancel();
         self.write(records)?;
         // An open export of the job: a cancel durable before the publication undoes it; a
         // publication that took place stays.
@@ -1185,8 +1189,7 @@ impl Coordinator {
             return Ok(());
         };
         let (job, stage, outcome) = (o.intent.job, o.intent.stage.clone(), o.stage_outcome());
-        let open = self.jobs.get(&job).and_then(|j| j.stage(&stage)).is_some_and(|s| s.end.is_none());
-        if open {
+        if self.stage_ended(job, &stage) == Some(false) {
             self.write(vec![JobRecord::StageEnd { job, stage, outcome }])?;
         }
         Ok(())
@@ -1194,7 +1197,7 @@ impl Coordinator {
 
     /// Resumes a paused job.
     pub fn resume(&mut self, job: JobId) -> Result<(), CoordError> {
-        let records = self.jobs.get(&job).ok_or(CoordError::NoJob(job))?.resume();
+        let records = self.job(job)?.resume();
         self.write(records)
     }
 
@@ -1207,7 +1210,7 @@ impl Coordinator {
         if !self.planning_only {
             self.discard_unstaged(job, false)?;
         }
-        let Some(state) = self.jobs.get(&job) else { return Ok(()) };
+        let state = self.job(job)?;
         let mut records = state.passed_on_ends();
         // An open export intent with a staged set gives the job no final result.
         if self.exports.open_of(job).all(|o| o.staged.is_none()) {
@@ -1239,6 +1242,7 @@ impl Coordinator {
     /// that has tasks to run stays open, and the stages after it stay unplanned. On a dry
     /// project ([`parallaxcraft_project::Project::open_dry`]) its records stay in memory.
     pub fn plan_only(&mut self, job: JobId, planner: &dyn Planner) -> Result<(), CoordError> {
+        self.wake(job)?;
         self.timings.quiet = true;
         self.planning_only = true;
         let planned = self.plan_only_loop(job, planner);
@@ -1264,6 +1268,7 @@ impl Coordinator {
     }
 
     /// Runs a job until it ends, pauses with no attempt in flight, or `cancel` is set.
+    /// Every other job rests from here on: the memory is the run's.
     pub fn run(
         &mut self,
         job: JobId,
@@ -1272,6 +1277,8 @@ impl Coordinator {
         node: &str,
         cancel: &AtomicBool,
     ) -> Result<(), CoordError> {
+        self.wake(job)?;
+        self.rest_others(job);
         let ran = self.run_loop(job, planner, executor, node, cancel);
         // A job that ends or pauses here waits for nothing any more.
         self.show_waiting(job, None);
@@ -1319,9 +1326,17 @@ impl Coordinator {
             }
             if !state.cancelled && state.pause.is_none() {
                 let granting = Granting { node, executor, in_flight: &mut in_flight };
+                let ended = self.ended_stages(job)?;
                 self.plan_ready_stages(job, planner, Some(granting))?;
                 self.commit_done_stages(job, planner)?;
                 self.finish(job)?;
+                // The stages that read a stage that ended just now are planned at once, not after
+                // the next end of an attempt in flight, which another stage's long task can keep
+                // minutes away (pxc-q3eb: gopro-415's C10 was planned 215 s after C8 ended, one
+                // C6 tile for C9's empty step and one for C10).
+                if self.ended_stages(job)? > ended {
+                    continue;
+                }
                 // A released layer that a replacement plan needs again is made again first.
                 if self.remake_released(job)? {
                     continue;
@@ -1882,7 +1897,7 @@ impl Coordinator {
     }
 
     fn state(&self, job: JobId) -> Result<&JobState, CoordError> {
-        self.jobs.get(&job).ok_or(CoordError::NoJob(job))
+        self.job(job)
     }
 
     /// Waits for the next end of an attempt of the run. Gives `TimedOut` early when a cancel
@@ -2103,7 +2118,7 @@ impl Coordinator {
     /// result once, named by the stage that computed it.
     fn candidates(&self, job: JobId, stage: &str, key: &ContentHash) -> Vec<(JobId, String, Candidate)> {
         let mut out: Vec<(JobId, String, Candidate)> = Vec::new();
-        for state in self.jobs.values().rev() {
+        for state in self.jobs().rev() {
             for s in state.stages.iter().filter(|s| s.key.as_ref() == Some(key)) {
                 if state.job == job && s.spec.id == stage {
                     continue;
@@ -2117,7 +2132,7 @@ impl Coordinator {
                     continue;
                 }
                 let (from_job, from_stage) = match &s.reuse {
-                    Some(r) => (r.job, r.stage.clone()),
+                    Some((job, stage)) => (*job, stage.clone()),
                     None => (state.job, s.spec.id.clone()),
                 };
                 let found = self.candidate(from_job, &from_stage, *result);
@@ -2177,6 +2192,11 @@ impl Coordinator {
             return Ok(Lookup::Reused);
         }
         Ok(Lookup::Miss(Some(key)))
+    }
+
+    /// How many stages of the job have their end.
+    fn ended_stages(&self, job: JobId) -> Result<usize, CoordError> {
+        Ok(self.state(job)?.stages.iter().filter(|s| s.end.is_some()).count())
     }
 
     /// The product commit protocol for each stage whose tasks have their ends.

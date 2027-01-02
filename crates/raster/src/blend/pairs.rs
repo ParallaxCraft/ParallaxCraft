@@ -42,7 +42,7 @@ use std::sync::LazyLock;
 
 use rayon::prelude::*;
 
-use super::Second;
+use super::{Second, cells};
 use crate::grid::{NO_SOURCE, Pixels, Rect, State, srgb_to_linear};
 
 /// The level of the pair lattice: cells of `2^min(levels, PAIR_LEVEL)` pixels, so an estimate
@@ -161,38 +161,28 @@ pub(super) struct Active {
     cx0: i64,
     cy0: i64,
     w: usize,
-    h: usize,
     shift: u32,
     mask: Vec<bool>,
 }
 
+const _: () = assert!(PAIR_LEVEL <= cells::SHIFT, "a cell of the pairs is wider than one of the pyramid");
+
 impl Active {
-    /// The window columns `[x0, x1)` of the active cells of window row `y`, in runs, within the
-    /// window columns `[lo, hi)`.
-    pub(super) fn runs(&self, window: &Rect, y: usize, lo: usize, hi: usize) -> Vec<(usize, usize)> {
-        let s = self.shift;
-        let cy = ((window.y0 as usize + y) >> s) as i64 - self.cy0;
-        let mut out: Vec<(usize, usize)> = Vec::new();
-        let Ok(cy) = usize::try_from(cy) else { return out };
-        if cy >= self.h || lo >= hi {
-            return out;
+    /// The cells of an image's level 0 ([`cells::Level`]; global cell coordinates) that hold an
+    /// active cell, row by row.
+    pub(super) fn cells(&self) -> Vec<(u32, u32)> {
+        let up = cells::SHIFT - self.shift;
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for (i, _) in self.mask.iter().enumerate().filter(|(_, on)| **on) {
+            let (x, y) = (self.cx0 as usize + i % self.w, self.cy0 as usize + i / self.w);
+            let cell = ((x >> up) as u32, (y >> up) as u32);
+            if out.last() != Some(&cell) {
+                out.push(cell);
+            }
         }
-        let gx = |x: usize| window.x0 as usize + x;
-        let first = (gx(lo) >> s) as i64 - self.cx0;
-        let last = (gx(hi - 1) >> s) as i64 - self.cx0;
-        for cx in first.max(0)..=last.min(self.w as i64 - 1) {
-            if !self.mask[cy * self.w + cx as usize] {
-                continue;
-            }
-            // The cell's window columns within [lo, hi).
-            let c0 = ((self.cx0 + cx) << s) as usize;
-            let a = c0.saturating_sub(window.x0 as usize).max(lo);
-            let b = (c0 + (1 << s)).saturating_sub(window.x0 as usize).min(hi);
-            match out.last_mut() {
-                Some(run) if run.1 == a => run.1 = b,
-                _ if a < b => out.push((a, b)),
-                _ => {}
-            }
+        if up > 0 {
+            out.sort_unstable_by_key(|&(x, y)| (y, x));
+            out.dedup();
         }
         out
     }
@@ -302,12 +292,7 @@ impl Pairs {
                 }
             }
         }
-        Active { cx0, cy0, w, h, shift: s, mask }
-    }
-
-    /// The pixels about a pixel that its estimate reads ([`fill_reach`] of the pyramid's levels).
-    pub(super) fn reach(&self) -> usize {
-        (7usize << self.shift).div_ceil(2)
+        Active { cx0, cy0, w, shift: s, mask }
     }
 
     /// The partners of image `id` (none for an image with no pair in the window).
@@ -315,39 +300,22 @@ impl Pairs {
         self.partners.get(&id).map_or(&[], Vec::as_slice)
     }
 
-    /// The estimates along the window row `y`: its cell rows and their weights.
-    pub(super) fn row(&self, window: &Rect, y: usize) -> Row {
-        let (j0, wy) = axis(window.y0 + y as u32, 1 << self.shift);
-        Row { y, j0, wy, cache: [(usize::MAX, 0, [[0; 3]; 2]); 2], next: 0 }
-    }
-
     /// The gain (linear light) of one image of the pair `g` over the other (`lower`: of the lower
-    /// id over the higher) at the global column `x` of `row`: the ratio of their interpolated
+    /// id over the higher) at the global pixel (x, y): the ratio of their interpolated
     /// luminance sums, each with [`EPS_FX`] per pixel; none where the pair's pixels hold too little
     /// of the footprint.
-    fn gain(&self, g: usize, lower: bool, x: u32, row: &mut Row) -> Option<f64> {
+    fn gain(&self, g: usize, lower: bool, (x, y): (u32, u32), corners: &mut Corners) -> Option<f64> {
         let c = 1i64 << self.shift;
-        let (i0, wx) = axis(x, c);
-        let e = match row.cache.iter().position(|e| e.0 == g && e.1 == i0) {
-            Some(e) => e,
-            None => {
-                let (pc, e) = (&self.cells[g], row.next);
-                let mut cols = [[0; 3]; 2];
-                for (di, col) in cols.iter_mut().enumerate() {
-                    for (dj, &ky) in row.wy.iter().enumerate() {
-                        if let Some(v) = pc.at(i0 + di as i64, row.j0 + dj as i64).filter(|_| ky > 0) {
-                            add(col, v, ky);
-                        }
-                    }
-                }
-                row.cache[e] = (g, i0, cols);
-                row.next = 1 - e;
-                e
-            }
-        };
+        let ((i0, wx), (j0, wy)) = (axis(x, self.shift), axis(y, self.shift));
+        let slot = &mut corners.0[((i0 & 1) | (j0 & 1) << 1) as usize | (g & 7) << 2];
+        if slot.0 != (g, i0, j0) {
+            let pc = &self.cells[g];
+            let at = |di: i64, dj: i64| pc.at(i0 + di, j0 + dj).copied().unwrap_or([0; 3]);
+            *slot = ((g, i0, j0), [at(0, 0), at(1, 0), at(0, 1), at(1, 1)]);
+        }
         let mut s: Sums = [0; 3];
-        for (col, &kx) in row.cache[e].2.iter().zip(&wx) {
-            add(&mut s, col, kx);
+        for (v, k) in slot.1.iter().zip([wx[0] * wy[0], wx[1] * wy[0], wx[0] * wy[1], wx[1] * wy[1]]) {
+            add(&mut s, v, k);
         }
         // The whole footprint: every pixel of the cells under the smoothing and the bilinear
         // weights.
@@ -361,25 +329,24 @@ impl Pairs {
         Some((s[num] + eps) as f64 / (s[den] + eps) as f64)
     }
 
-    /// The colour (linear light) of the image with `partners` at the window pixel `x` of `row`,
-    /// observed, with two sources, of which it is neither: the selected colour at the image's gain
-    /// over the selected image, else the second source's at its gain over that; none where neither
-    /// pair has an estimate.
+    /// The colour (linear light) of the image with `partners` (those among the sources about the
+    /// pixel are enough) at the window pixel (x, y), observed, with two sources, of which it is
+    /// neither: the selected colour at the image's gain over the selected image, else the second
+    /// source's at its gain over that; none where neither pair has an estimate.
     pub(super) fn fill(
         &self,
         partners: &[(u32, usize, bool)],
         window: &Rect,
         px: &Pixels,
         second: &Second,
-        x: usize,
-        row: &mut Row,
+        (x, y): (usize, usize),
+        corners: &mut Corners,
     ) -> Option<[f64; 3]> {
-        let p = row.y * window.w as usize + x;
-        let x = window.x0 + x as u32;
+        let p = y * window.w as usize + x;
+        let at = (window.x0 + x as u32, window.y0 + y as u32);
         for (src, rgb) in [(px.source[p], &px.rgb), (second.source[p], &second.rgb)] {
-            let Ok(i) = partners.binary_search_by_key(&src, |e| e.0) else { continue };
-            let (_, g, lower) = partners[i];
-            if let Some(gain) = self.gain(g, lower, x, row) {
+            let Some(&(_, g, lower)) = partners.iter().find(|e| e.0 == src) else { continue };
+            if let Some(gain) = self.gain(g, lower, at, corners) {
                 return Some(std::array::from_fn(|k| srgb_to_linear(rgb[3 * p + k]) * gain));
             }
         }
@@ -387,24 +354,24 @@ impl Pairs {
     }
 }
 
-/// The cell centres about a pixel centre `v` along an axis, with cells of `c` pixels: the first,
-/// and the weights of both (sum `2c`).
-fn axis(v: u32, c: i64) -> (i64, [i64; 2]) {
+/// The cell centres about a pixel centre `v` along an axis, with cells of `c = 2^shift` pixels: the
+/// first, and the weights of both (sum `2c`).
+fn axis(v: u32, shift: u32) -> (i64, [i64; 2]) {
+    let c = 1i64 << shift;
     let t = 2 * i64::from(v) + 1 - c;
-    let i0 = t.div_euclid(2 * c);
+    let i0 = t >> (shift + 1); // rounded down
     let f = t - 2 * c * i0;
     (i0, [2 * c - f, f])
 }
 
-/// The estimates along a window row: its cell rows about it and their weights, and the last two
-/// cell columns read (pair, first column, the sums of both columns weighted down the cell rows), which
-/// the pixels between the same cell centres share.
-pub(super) struct Row {
-    y: usize,
-    j0: i64,
-    wy: [i64; 2],
-    cache: [(usize, i64, [Sums; 2]); 2],
-    next: usize,
+/// The smoothed sums of the four cells about the last places read (the pair and the first of the
+/// cells), which the pixels between the same cell centres share.
+pub(super) struct Corners([((usize, i64, i64), [Sums; 4]); 32]);
+
+impl Corners {
+    pub(super) fn new() -> Corners {
+        Corners([((usize::MAX, 0, 0), [[0; 3]; 4]); 32])
+    }
 }
 
 /// Adds `k` times `v` to `s`.

@@ -26,7 +26,7 @@ use parallaxcraft_raster::surface::Scene;
 use parallaxcraft_store::{ArtifactStore, READ_BUDGET};
 use parallaxcraft_types::ContentHash;
 use parallaxcraft_visibility::SurfaceIndex;
-use parallaxcraft_visibility::chunks::Piece;
+use parallaxcraft_visibility::chunks::{Join, Piece};
 use parallaxcraft_visibility::gpu::DeviceIndex;
 use rayon::prelude::*;
 
@@ -249,14 +249,15 @@ pub(super) fn load_part(
         return Err(wrong_input(format!("{name} has no part of tile {tx},{ty}")));
     }
     let mut stored = store.open_container(name, &READ_BUDGET)?;
-    let mut pieces = Vec::new();
+    let size = parts.size(tiles);
+    let mut join = Join::with_capacity(size.faces as usize, size.vertices as usize);
     for k in parts.of(tiles).iter() {
         let damaged = || wrong_input(format!("{name}: a damaged part {k}"));
         let id = piece_id(ny, k).ok_or_else(damaged)?;
         let bytes = stored.chunk(id, &READ_BUDGET)?;
         let count = *parts.counts.get(k).ok_or_else(damaged)?;
-        pieces.push(decode_piece(&bytes, count).ok_or_else(damaged)?);
+        join.add(&decode_piece(&bytes, count).ok_or_else(damaged)?);
     }
     drop(stored);
-    SurfaceIndex::of_pieces(pieces).map_err(|e| wrong_input(e.to_string()))
+    join.index().map_err(|e| wrong_input(e.to_string()))
 }

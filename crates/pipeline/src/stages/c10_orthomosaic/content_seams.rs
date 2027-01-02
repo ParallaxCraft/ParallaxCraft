@@ -126,6 +126,9 @@ pub(super) struct Stacked {
     pub layered: u64,
     /// The observed pixels of its tiles.
     pub observed: u64,
+    /// With the ghosting filter, the counts of its observed pixels ([`Tiles::ghost`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ghost: Option<parallaxcraft_raster::ghost::PixelCounts>,
 }
 
 /// The output of a pass task.
@@ -362,7 +365,7 @@ impl TaskKind for StackTask {
                 }
             }
         }
-        let mut out = Stacked { layered: g.layered, ..Stacked::default() };
+        let mut out = Stacked { layered: g.layered, ghost: g.ghost, ..Stacked::default() };
         let mut packed: Vec<Payload> = Vec::new();
         for e in g.tiles {
             let TileOutcome::Payload { hash } = e.outcome else {
@@ -572,7 +575,7 @@ impl TaskKind for ApplyTask {
                 Ok((entry, payload, changed))
             })
             .collect();
-        let mut out = Tiles { layered: stacked.layered, ..Tiles::default() };
+        let mut out = Tiles { layered: stacked.layered, ghost: stacked.ghost, ..Tiles::default() };
         let mut packed = Vec::new();
         let mut changed = 0;
         for r in results {

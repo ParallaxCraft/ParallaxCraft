@@ -29,9 +29,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BLOCK_SIDE, Bytes, FORMAT_VERSION, Image, MEMORY_BASE, PARAM_MEMORY, PARAM_WINDOW, PARAM_WINDOW_PHOTOS,
-    Parts, Payload, Photo, RasterPlan, WINDOW_KIND, WINDOW_PHOTOS, Window, declared_memory, encode_colours,
-    get_json, index_param, load_part, parse_tile, payload_chunk, payload_container, plan_of, put_packed,
-    read_colours, read_photo, tile_name, window_photos, wrong_input,
+    Parts, Payload, Photo, RasterPlan, TILES_KIND, Tiles, WINDOW_KIND, WINDOW_PHOTOS, Window,
+    declared_memory, encode_colours, get_json, index_param, load_part, parse_tile, payload_chunk,
+    payload_container, plan_of, put_packed, read_colours, read_photo, tile_name, window_photos, wrong_input,
 };
 use crate::info::{C10 as INFO, GHOSTING_FILTER, GHOSTING_SIZE, GHOSTING_TOLERANCE, GHOSTING_VIEWS};
 use crate::stage::{Names, PlannedTask};
@@ -47,6 +47,9 @@ const MASKS_KIND: &str = "c10.ghost_masks";
 /// the windows), and the count of its window inputs.
 const PARAM_CELLS: &str = "cells";
 const PARAM_WINDOWS: &str = "windows";
+/// The parameter of a cells task: the windows of a cell that are judged
+/// ([`Settings::windows`]).
+const PARAM_JUDGED: &str = "judged";
 /// The parameters of the index with the filter on: the count of judge inputs after the fill (the
 /// colour tasks' outputs follow, as many), and the settings for the report.
 pub(super) const PARAM_GHOST: &str = "ghost";
@@ -57,9 +60,9 @@ const CELLS_PER_WINDOW: u64 = 64;
 /// The memory of a judge task per window of a cell of its window: the window's colour and id,
 /// its signal, and its share of the per-image planes and their reductions (ours).
 const JUDGE_PER_WINDOW: u64 = 64;
-/// The windows of a cell the declarations count with, at most the photos of the component (ours:
-/// a declaration, never a limit; every window of a cell is judged).
-const WINDOWS_PER_CELL: u64 = 48;
+/// The memory of a judge task of several blocks per window of a cell that waits for its block: the
+/// window's colour and id, and its share of the cell's list (ours).
+const KEPT_PER_WINDOW: u64 = 16;
 /// The memory of a window task per footprint of its photos (the footprint and its colour).
 const WINDOW_PER_FOOTPRINT: u64 = 32;
 
@@ -130,7 +133,7 @@ fn task_level(params: &BTreeMap<String, String>) -> Result<u32, TaskFailure> {
 }
 
 /// The filter's report for the index ([`index_params`]): none when the filter was off; else from
-/// its inputs after the fill, the judges and then as many colour tasks.
+/// its inputs after the fill, the judges and then as many merges.
 pub(super) fn report(
     store: &dyn ArtifactStore,
     params: &BTreeMap<String, String>,
@@ -145,10 +148,10 @@ pub(super) fn report(
     };
     let judges: usize = judges.parse().map_err(|_| wrong_input("the judge count of the index"))?;
     if inputs.len() != 2 * judges {
-        return Err(wrong_input("the index's inputs are not the judges and the colour tasks"));
+        return Err(wrong_input("the index's inputs are not the judges and the merges"));
     }
     let s = parse(params).map_err(wrong_input)?;
-    let (judged, colours) = inputs.split_at(judges);
+    let (judged, merges) = inputs.split_at(judges);
     let mut images: BTreeMap<u32, ImageCounts> = BTreeMap::new();
     for name in judged {
         for (image, c) in image_counts(store, name)? {
@@ -158,8 +161,8 @@ pub(super) fn report(
         }
     }
     let mut pixels = ghost::PixelCounts::default();
-    for name in colours {
-        if let Some(c) = super::geometry_ghost(store, name)? {
+    for name in merges {
+        if let Some(c) = get_json::<Tiles>(store, name, TILES_KIND)?.ghost {
             pixels.join(&c);
         }
     }
@@ -226,13 +229,15 @@ pub(super) fn plan_tasks(
     let s = &s.fitted(lattice((plan.grid.width, plan.grid.height), s.level));
     let per_task = (BLOCK_SIDE * BLOCK_SIDE) as usize;
     let size = (GHOSTING_SIZE.to_string(), texts.get(GHOSTING_SIZE).cloned().unwrap_or_default());
-    let windows_per_cell = WINDOWS_PER_CELL.min(photos as u64).max(1);
+    // A cell has at most the judged windows, and at most the photos of the component.
+    let windows_per_cell = u64::from(s.windows()).min(photos as u64).max(1);
     let cells_of_tile = u64::from(plan.tile_size >> s.level).pow(2);
     let mut tasks = Vec::new();
     let groups: Vec<&[(u32, u32)]> = order.chunks(per_task).collect();
     for (k, group) in groups.iter().enumerate() {
         let mut params = shared.clone();
         params.insert(size.0.clone(), size.1.clone());
+        params.insert(PARAM_JUDGED.to_string(), s.windows().to_string());
         params.insert(PARAM_WINDOW_PHOTOS.to_string(), WINDOW_PHOTOS.to_string());
         let lists = group.len() as u64 * cells_of_tile * windows_per_cell * CELLS_PER_WINDOW;
         let memory = MEMORY_BASE + parts.size(group).with(lists);
@@ -286,18 +291,23 @@ pub(super) fn plan_tasks(
         }
         let mut read = BTreeSet::new();
         let mut window_cells = 0u64;
+        let mut kept = BTreeSet::new();
         for tiles in blocks.values() {
             let w = window_of(plan, s, tiles);
             window_cells = window_cells.max(u64::from(w.w) * u64::from(w.h));
             read.extend(tiles_meeting(plan, s.level, &w).filter_map(|t| task_of.get(&t).copied()));
+            kept.extend(tiles_meeting(plan, s.level, &w));
         }
+        // The cells of one block are moved into its window; those of several are held beside it.
+        let kept_cells = if blocks.len() > 1 { kept.len() as u64 * cells_of_tile } else { 0 };
         let mut after = windows.clone();
         after.extend(read.iter().map(|j| format!("ghost-cells-{j}")));
         let mut params = texts.clone();
         params
             .insert(PARAM_CELLS.to_string(), read.iter().map(usize::to_string).collect::<Vec<_>>().join(","));
         params.insert(PARAM_WINDOWS.to_string(), windows.len().to_string());
-        let memory = MEMORY_BASE + window_cells * windows_per_cell * JUDGE_PER_WINDOW;
+        let held = window_cells * JUDGE_PER_WINDOW + kept_cells * KEPT_PER_WINDOW;
+        let memory = MEMORY_BASE + held * windows_per_cell;
         params.insert(PARAM_MEMORY.to_string(), memory.to_string());
         let name = format!("ghost-{k}");
         tasks.push(PlannedTask {
@@ -592,6 +602,7 @@ impl TaskKind for CellsTask {
         let plan_name = input.inputs.get(4).ok_or_else(|| wrong_input("no plan input"))?;
         let plan = plan_of(env.store(), plan_name)?;
         let level = task_level(&input.params)?;
+        let judged = index_param(&input.params, PARAM_JUDGED)? as usize;
         let photos = window_photos(&input.params)?;
         let tiles = input.items.iter().map(|i| parse_tile(i)).collect::<Result<Vec<_>, _>>()?;
         let l = tracing::info_span!("load").in_scope(|| load_part(env, input, &plan, &tiles))?;
@@ -605,7 +616,8 @@ impl TaskKind for CellsTask {
         for (tx, ty) in tiles {
             env.check_cancel()?;
             let rect = tile_cells(&plan, level, tx, ty);
-            let g = tracing::info_span!("cells").in_scope(|| cell_geometry(&scene, &plan.grid, level, rect));
+            let g = tracing::info_span!("cells")
+                .in_scope(|| cell_geometry(&scene, &plan.grid, level, judged, rect));
             queries += g.queries;
             let (tile_lists, footprints) = g.into_parts(&scene);
             for (c, fps) in footprints {
@@ -735,12 +747,11 @@ impl TaskKind for GhostTask {
             blocks.entry(block_of(tile)).or_default().push(tile);
         }
         let block_windows: Vec<Rect> = blocks.values().map(|tiles| window_of(&plan, &s, tiles)).collect();
-        let meets = |r: &Rect| {
-            block_windows
-                .iter()
-                .any(|w| r.x0 < w.x0 + w.w && w.x0 < r.x0 + r.w && r.y0 < w.y0 + w.h && w.y0 < r.y0 + r.h)
+        let meets = |w: &Rect, r: &Rect| {
+            r.x0 < w.x0 + w.w && w.x0 < r.x0 + r.w && r.y0 < w.y0 + w.h && w.y0 < r.y0 + r.h
         };
-        // The cells of every tile that meets a block's window, with their windows' colours.
+        // The cells of every block's window, by the tile that holds them, with their windows'
+        // colours. The colours of the other cells of those tasks are read past.
         let mut tiles: Vec<Cells> = Vec::new();
         for (&task, name) in tasks.iter().zip(cells_tasks) {
             env.check_cancel()?;
@@ -757,16 +768,24 @@ impl TaskKind for GhostTask {
             }
             for (_, rect, lists) in read_lists(store, &g.lists)? {
                 let mut cells = Cells::empty(rect);
-                for (slot, list) in cells.windows.iter_mut().zip(lists) {
+                for (k, (slot, list)) in cells.windows.iter_mut().zip(lists).enumerate() {
+                    let cell =
+                        Rect { x0: rect.x0 + k as u32 % rect.w, y0: rect.y0 + k as u32 / rect.w, w: 1, h: 1 };
+                    let held = block_windows.iter().any(|w| meets(w, &cell));
+                    if held {
+                        slot.reserve_exact(list.len());
+                    }
                     for image in list {
                         let rgb = streams
                             .get_mut(&image)
                             .and_then(Iterator::next)
                             .ok_or_else(|| wrong_input(format!("no colour of image {image} for a cell")))?;
-                        slot.push((image, rgb));
+                        if held {
+                            slot.push((image, rgb));
+                        }
                     }
                 }
-                if meets(&rect) {
+                if block_windows.iter().any(|w| meets(w, &rect)) {
                     tiles.push(cells);
                 }
             }
@@ -777,12 +796,15 @@ impl TaskKind for GhostTask {
         let n = lattice((plan.grid.width, plan.grid.height), s.level);
         let mut out = GhostMasks { level: s.level, ..GhostMasks::default() };
         let mut packed = Vec::new();
-        for (tiles_of_block, window) in blocks.values().zip(&block_windows) {
+        for (b, (tiles_of_block, window)) in blocks.values().zip(&block_windows).enumerate() {
             env.check_cancel()?;
             let mut cells = Cells::empty(*window);
-            for t in &tiles {
-                cells.blit(t);
-            }
+            // A tile that no later block reads gives its cells away.
+            let (later, done): (Vec<Cells>, Vec<Cells>) =
+                tiles.into_iter().partition(|t| block_windows[b + 1..].iter().any(|w| meets(w, &t.rect)));
+            tiles = later;
+            tiles.iter().for_each(|t| cells.blit(t));
+            done.into_iter().for_each(|t| cells.take(t));
             let target = bounds(&plan, s.level, tiles_of_block);
             let judged = tracing::info_span!("judge").in_scope(|| judge(&cells, n, &s, target));
             drop(cells);

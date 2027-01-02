@@ -25,6 +25,8 @@ parallaxcraft-formats = { path = "../formats" }
 # The work-volume rule, for the box of the C4 case in the truth frame.
 parallaxcraft-frame = { path = "../frame" }
 parallaxcraft-gpu.workspace = true
+# The photos of the held-out raster's sharpness, decoded as C10 reads them (pxc-ctj07).
+parallaxcraft-image.workspace = true
 parallaxcraft-jobs.workspace = true
 # Our verification and orientation method, for C3 on the reference's tie points (pxc-2dhy).
 parallaxcraft-match = { path = "../match" }
@@ -33,9 +35,13 @@ parallaxcraft-mvs = { path = "../mvs" }
 parallaxcraft-pipeline = { workspace = true, features = ["adapters"] }
 parallaxcraft-pointcloud = { path = "../pointcloud" }
 parallaxcraft-project.workspace = true
+# The patches of the held-out raster's sharpness: each photo's patch read as C10's colour reads it
+# (pxc-ctj07).
+parallaxcraft-raster = { path = "../raster" }
 parallaxcraft-sfm = { path = "../sfm" }
 parallaxcraft-store.workspace = true
 parallaxcraft-types.workspace = true
+parallaxcraft-visibility = { path = "../visibility" }
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

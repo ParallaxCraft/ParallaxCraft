@@ -595,7 +595,7 @@ pub fn read_features(
 
 /// Reads the header and the key points of a feature set by its chunks: a ranged read that leaves
 /// the descriptors (five sixths of the set) on disk.
-fn read_points(store: &dyn ArtifactStore, name: &ContentHash) -> Result<FeatureSet, TaskFailure> {
+pub(crate) fn read_points(store: &dyn ArtifactStore, name: &ContentHash) -> Result<FeatureSet, TaskFailure> {
     let head = store.head(name, &BUDGET)?;
     let mut chunks = store.chunks(name, &head, &[1, 2], &BUDGET)?.into_iter();
     let (Some(header), Some(points)) = (chunks.next(), chunks.next()) else {

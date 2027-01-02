@@ -14,12 +14,14 @@ use parallaxcraft_client::{
     RegionAsk, SensorRow, Status, ThresholdChoice,
 };
 use parallaxcraft_commands::enabled::{EnabledContext, enabled};
+use parallaxcraft_commands::review::{PhotoColours, TiePointColour};
 use parallaxcraft_commands::view::{ShownProduct, ViewAction, ViewCamera, ViewState};
 use parallaxcraft_pipeline::info::IMAGE_EXTENSIONS;
 use parallaxcraft_types::APP_NAME;
 use parallaxcraft_types::project_path::{HEAD_FILE_EXTENSION, ProjectPaths};
 use parallaxcraft_view3d::layer::{Geometry, Layer, Topology};
 use parallaxcraft_view3d::lod::TreeAnswer;
+use parallaxcraft_view3d::products::colours_query;
 
 use crate::backend::{Answer, Backend, Request};
 use crate::dialog::{Dialog, Preflight};
@@ -83,6 +85,13 @@ enum Pending {
     TileTree {
         show: u64,
         product: String,
+    },
+    /// The colours in the photos of the tie points from `first` of an orientation shown in the
+    /// 3D view, for the show of it numbered `show`.
+    TieColours {
+        show: u64,
+        product: String,
+        first: u64,
     },
     /// The items of node `node` of the tree of the generation `generation` of a shown surface or
     /// cloud (a tree's generation names its layer: an answer for another is dropped).
@@ -326,7 +335,8 @@ pub enum PathPick {
     Waiting(PickId),
 }
 
-/// The tree of levels of detail of a shown surface or dense cloud, until the view has it.
+/// The tree of levels of detail of a shown surface or dense cloud, or the colours in the photos
+/// of shown tie points, until the view has them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TreeAsk {
     /// The show of the product it belongs to.
@@ -337,7 +347,8 @@ pub(crate) struct TreeAsk {
     again_at: f64,
 }
 
-/// How long the view waits before it asks again for a display tree the engine is making.
+/// How long the view waits before it asks again for a display tree, or for the colours of tie
+/// points, that the engine is making.
 const TREE_AGAIN_S: f64 = 0.5;
 
 /// The page reads of a product shown in the 3D view.
@@ -465,6 +476,8 @@ pub struct Shell {
     layer_shows: u64,
     /// The display trees of the shown surfaces the view waits for, by product header.
     tile_trees: BTreeMap<String, TreeAsk>,
+    /// The shown orientations whose tie points wait for their colours, by product header.
+    tie_colours: BTreeMap<String, TreeAsk>,
     /// A double click waiting for stored tiles of a surface (`crate::view`).
     pub(crate) pending_pick: Option<crate::view::PendingPick>,
     /// The 3D view has framed its products once (a new set of layers frames again).
@@ -597,6 +610,7 @@ impl Shell {
             layer_reads: BTreeMap::new(),
             layer_shows: 0,
             tile_trees: BTreeMap::new(),
+            tie_colours: BTreeMap::new(),
             pending_pick: None,
             view_fitted: false,
             auto_camera: None,
@@ -792,6 +806,7 @@ impl Shell {
         self.layers_generation += 1;
         self.layer_reads.clear();
         self.tile_trees.clear();
+        self.tie_colours.clear();
         self.pending_pick = None;
         self.view = ViewState::default();
         self.view_fitted = false;
@@ -926,11 +941,12 @@ impl Shell {
     }
 
     /// Colours the tie points of the shown orientation by the pane's value and shows only its
-    /// range (`on`), or draws them in one colour again. A view choice: it changes no product.
+    /// range (`on`), or draws them in their colours in the photos again. A view choice: it
+    /// changes no product.
     pub fn colour_tie_points(&mut self, on: bool) {
         let Some(orientation) = self.review.orientation.clone() else { return };
         self.review.colouring = on.then(|| parallaxcraft_commands::review::PointColouring {
-            value: self.review.value,
+            value: TiePointColour::Value(self.review.value),
             min: crate::review::bound(&self.review.min),
             max: crate::review::bound(&self.review.max),
         });
@@ -1595,14 +1611,10 @@ impl Shell {
     }
 
     /// Turns the 3D view to an axis view (the keys `1`, `3`, `7`).
-    /// Why the display mode `by` cannot colour the shown points: no dense cloud is shown, or a
-    /// shown cloud lacks its data.
+    /// Why the display mode `by` cannot colour the shown points: no product with such points is
+    /// shown, or none of them has its data.
     pub fn point_mode_refusal(&self, by: parallaxcraft_commands::view::PointColour) -> Option<String> {
-        let modes: Vec<_> = self.layers.iter().flat_map(|l| l.point_modes()).collect();
-        if modes.is_empty() {
-            return Some("No dense cloud is shown in the 3D view.".into());
-        }
-        modes.into_iter().find(|(m, why)| *m == by && why.is_some()).and_then(|(_, why)| why)
+        parallaxcraft_view3d::layer::point_mode_refusal(&self.layers, by)
     }
 
     /// The up direction of the heights of the view: Z of the model frame, else of the frame.
@@ -1610,7 +1622,7 @@ impl Shell {
         self.model_axes().map_or([0.0, 0.0, 1.0], |a| a[2])
     }
 
-    /// Colours the points of the shown clouds by `by` (the view action of `view.mode`).
+    /// Colours the shown points by `by` (the view action of `view.mode`).
     pub fn set_point_colour(&mut self, by: parallaxcraft_commands::view::PointColour) {
         self.view.apply(ViewAction::PointColour { by });
         self.colour_layers();
@@ -1931,10 +1943,10 @@ impl Shell {
     /// yet (asked again while the engine makes them), then for each product with its tree, the
     /// nodes the view needs that it does not hold ([`parallaxcraft_view3d::lod`]). They share
     /// what the memory holds less what the other layers hold. Gives whether the view waits for
-    /// a tree (it draws again soon to ask).
+    /// a tree, or for the colours of tie points (it draws again soon to ask).
     pub(crate) fn read_tiles(&mut self, now: f64, viewport: [f32; 2]) -> bool {
         let Some(project) = self.project.clone() else { return false };
-        let mut waiting = false;
+        let mut waiting = self.ask_tie_colours(&project, now);
         let due: Vec<String> = self
             .tile_trees
             .iter()
@@ -2005,6 +2017,51 @@ impl Shell {
             self.submit(Request::Query(query), pending);
         }
         waiting
+    }
+
+    /// Asks for the colours in the photos that the shown tie points wait for, once their pages are
+    /// read: one page at a time, and again soon while the engine makes them. Gives whether some
+    /// wait.
+    fn ask_tie_colours(&mut self, project: &Path, now: f64) -> bool {
+        let mut asks = Vec::new();
+        let mut waiting = false;
+        for layer in &self.layers {
+            let product = &layer.product().header;
+            let Some(read) = self.layer_reads.get(product).filter(|r| !r.reading) else { continue };
+            let Some((first, query)) = colours_query(layer.as_ref(), project) else { continue };
+            waiting = true;
+            let fresh = TreeAsk { show: read.show, waiting: false, again_at: f64::NEG_INFINITY };
+            let ask = self.tie_colours.entry(product.clone()).or_insert(fresh);
+            if ask.show != read.show {
+                *ask = fresh;
+            }
+            if !ask.waiting && now >= ask.again_at {
+                ask.waiting = true;
+                asks.push((query, Pending::TieColours { show: ask.show, product: product.clone(), first }));
+            }
+        }
+        for (query, pending) in asks {
+            self.submit(Request::Query(query), pending);
+        }
+        waiting
+    }
+
+    /// Takes the colours of the tie points from `first` of a shown orientation; those the engine
+    /// is still making are asked for again soon.
+    fn take_tie_colours(
+        &mut self,
+        product: &str,
+        show: u64,
+        first: u64,
+        result: &parallaxcraft_client::QueryResult,
+    ) {
+        let Some(ask) = self.tie_colours.get_mut(product).filter(|t| t.show == show) else { return };
+        ask.waiting = false;
+        if result.photo_colours == Some(PhotoColours::Making) {
+            ask.again_at = self.view_time + TREE_AGAIN_S;
+        } else if let Some(layer) = self.layers.iter_mut().find(|l| l.product().header == product) {
+            layer.take_colours(first, result);
+        }
     }
 
     /// Takes the tree of a shown surface or dense cloud: the layer draws by its nodes from now on
@@ -2381,6 +2438,9 @@ impl Shell {
             }
             (Pending::TileTree { show, product }, Answer::Query(result)) => {
                 self.take_tile_tree(product, show, result);
+            }
+            (Pending::TieColours { show, product, first }, Answer::Query(result)) => {
+                self.take_tie_colours(&product, show, first, &result);
             }
             (Pending::Tile { product, generation, node }, Answer::Query(result)) => {
                 self.take_tile(product, generation, node, result);

@@ -81,6 +81,11 @@ pub const GENERATOR_VERSION: &str = "parallaxcraft-synth/1";
 /// The checksum list of a scene folder.
 pub const CHECKSUM_FILE: &str = "B3SUMS";
 
+/// How far the best frame model may be from a fisheye lens, in pixels, inside the region where a
+/// frame estimate of that lens is judged: the distortion-field bar of plans/fv/evaluation.md §8.4
+/// "Calibration". Further out no frame model could meet that bar.
+const FRAME_FIT_PX: f64 = 0.3;
+
 /// The JPEG quality of the photos.
 pub const JPEG_QUALITY: u8 = 92;
 
@@ -123,6 +128,43 @@ impl Lens {
                 self.max_field_angle_deg.unwrap_or(120.0).to_radians(),
             )?),
         })
+    }
+
+    /// The valid region of a frame model of this lens, a fisheye, as a radius in pixels around
+    /// the centre of a `width` × `height` image: the largest one over which the best frame model
+    /// (f, k1, k2, k3 by least squares over the area) is within [`FRAME_FIT_PX`] of the lens
+    /// everywhere. `None` for a frame lens, and when the whole image is within it.
+    pub fn frame_radius(&self, width: u32, height: u32) -> Option<f64> {
+        if self.model == CameraModelKind::Frame {
+            return None;
+        }
+        let corner = 0.5 * f64::from(width - 1).hypot(f64::from(height - 1));
+        let FrameTerms { f, k1, k2, k3, k4, .. } = self.terms;
+        let radial = |r2: f64| 1.0 + r2 * (k1 + r2 * (k2 + r2 * (k3 + r2 * k4)));
+        // The image radius and the tangent of the field angle, every half degree short of 90°.
+        let samples: Vec<(f64, f64)> = (1..180)
+            .map(|i| (f64::from(i) * 0.5).to_radians())
+            .map(|a| (f * a * radial(a * a), a.tan()))
+            .take_while(|s| s.0 <= corner)
+            .collect();
+        let fits = |n: usize| {
+            // The terms f, f k1, f k2, f k3 of the tangent over its largest value.
+            let largest = samples[n - 1].1;
+            let row = |t: f64| {
+                let t = t / largest;
+                nalgebra::Vector4::new(t, t.powi(3), t.powi(5), t.powi(7))
+            };
+            let (mut a, mut b) = (nalgebra::Matrix4::zeros(), nalgebra::Vector4::zeros());
+            for (r, t) in &samples[..n] {
+                // Each ring weighs its radius (the area of a ring of equal width).
+                a += row(*t) * row(*t).transpose() * *r;
+                b += row(*t) * (r * r);
+            }
+            let Some(c) = a.cholesky().map(|a| a.solve(&b)) else { return false };
+            samples[..n].iter().all(|(r, t)| (row(*t).dot(&c) - r).abs() <= FRAME_FIT_PX)
+        };
+        let n = (5..=samples.len()).rev().find(|n| fits(*n))?;
+        (n < samples.len()).then(|| samples[n - 1].0)
     }
 
     /// The model of the independent equations.
@@ -512,6 +554,7 @@ impl GeneratorManifest {
             grid_px: 8.0,
             observable: free.into_iter().filter(|t| !unobservable.contains(t)).collect(),
             regions: Vec::new(),
+            other_family_radius_px: self.spec.lens.frame_radius(self.spec.width, self.spec.height),
         }
     }
 }

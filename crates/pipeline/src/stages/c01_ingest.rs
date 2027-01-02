@@ -808,7 +808,12 @@ fn describe(
         hash,
         decoder: DECODER_VERSION.into(),
         kernel: review::KERNEL_VERSION,
-        format: "jpeg".into(),
+        format: match header.format {
+            parallaxcraft_image::ImageFormat::Jpeg => "jpeg",
+            parallaxcraft_image::ImageFormat::Png => "png",
+            parallaxcraft_image::ImageFormat::Tiff => "tiff",
+        }
+        .into(),
         width: header.width,
         height: header.height,
         bands: header.bands,

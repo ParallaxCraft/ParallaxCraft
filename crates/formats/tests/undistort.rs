@@ -173,7 +173,8 @@ fn scene(views: ViewsMode) -> Scene {
                     })
                     .collect();
                 track += 1;
-                points.push(ExportPoint { track, x: p, observations });
+                let colour = [track as u8, 100, 255 - track as u8];
+                points.push(ExportPoint { track, x: p, colour, observations });
             }
         }
     }
@@ -269,7 +270,10 @@ fn undistorted_image_carries_its_camera() {
         let model = read_colmap(&files, encoding).unwrap();
         assert_eq!(model.images.len(), views.len());
         let mut worst: f64 = 0.0;
-        for p in &model.points3d {
+        for (p, assigned) in model.points3d.iter().zip(&a.points) {
+            // Each point keeps the colour of its own track, also after tracks are left out.
+            let given = e.points.iter().find(|q| q.track == assigned.track).unwrap();
+            assert_eq!((p.xyz, p.rgb), (e.transform.position(given.x), given.colour));
             for t in &p.track {
                 let image = model.images.iter().find(|i| i.id == t.image_id).unwrap();
                 let camera = model.cameras.iter().find(|c| c.id == image.camera_id).unwrap();
@@ -359,6 +363,7 @@ fn fisheye_views_cover_the_photo_and_removed_observations_are_counted() {
     lone.points.push(ExportPoint {
         track: 900,
         x: [0.1, 0.1, 0.1],
+        colour: [1, 2, 3],
         observations: vec![obs([0.1, 0.1, 0.1]), obs([0.0, -2.0, 0.1])],
     });
     let mask = |g: usize, x: u32, y: u32| {

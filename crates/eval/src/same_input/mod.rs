@@ -2831,7 +2831,7 @@ pub fn replay(
                     .coordinator()
                     .job(parallaxcraft_jobs::JobId(job))
                     .cloned()
-                    .ok_or_else(|| format!("the project has no job {job}"));
+                    .map_err(|e| format!("the project's job {job}: {e}"));
                 state.and_then(|s| {
                     row.ours.extend(stage_stats(&s, stage));
                     row.notes.push(format!("judged from job {job}; its time is not known here"));

@@ -47,9 +47,9 @@
 //!   they are not filtered by the saved threshold, which is then no input, and get no
 //!   `confidence` property, never a made-up 0; they have no normal. Their colour is the mean of
 //!   the key point colours (C2, sparse §5.2 "Key point record") of their support observations,
-//!   read through the matches product that the orientation names as its input; an orientation
-//!   with no matches input has no colour. The export frame and the shift are those of the dense
-//!   cloud. The tie points are written in the order of the component (by track id).
+//!   read from the feature sets of its cameras ([`super::tie_colours`], the same colours as in
+//!   the 3D view); an orientation with no matches input has no colour. The export frame and the
+//!   shift are those of the dense cloud. The tie points are written in the order of the component (by track id).
 //!
 //! Every parameter given is an input of the task, so a changed value computes again.
 //!
@@ -76,8 +76,7 @@
 use std::collections::BTreeMap;
 
 use parallaxcraft_artifact::dense_cloud::HEADER_ROLE;
-use parallaxcraft_artifact::matches::Tracks;
-use parallaxcraft_artifact::orientation::{COMPONENT_ROLE, TiePoint};
+use parallaxcraft_artifact::orientation::COMPONENT_ROLE;
 use parallaxcraft_artifact::product::ProductContent;
 use parallaxcraft_formats::ExportTransform;
 use parallaxcraft_formats::ply::{
@@ -93,7 +92,6 @@ use parallaxcraft_types::{
 };
 use rayon::prelude::*;
 
-use super::c02_match::{read_features, read_matches};
 use super::c03_orient::read_component;
 use super::c04_model_frame::{put_hand_param, read_state, with_task_frame};
 use super::c06_dense_cloud::{BLOCK_POINTS, USABLE_COLOURED, read_block, read_dense_cloud};
@@ -102,6 +100,7 @@ use super::export_set::{
     declared_memory, export_task, model_frame_transform, product_header, put_outcome, usable, wrong_input,
 };
 use super::stub::{StubKind, StubStage};
+use super::tie_colours::tie_point_colours;
 use crate::info::{C11 as INFO, TIE_POINTS_SOURCE, point_source_read};
 use crate::stage::{Assembled, ExportSummary, Planned, StageError, StageInfo, StageInputs, StagePackage};
 use crate::task::{KindInfo, TaskEnv, TaskFailure, TaskInput, TaskKind};
@@ -128,8 +127,8 @@ const MEMORY_BASE: u64 = 256 << 20;
 /// bytes it is decoded from.
 const BLOCK_BYTES_PER_POINT: u64 = 2 * (24 + 12 + 3 + 1);
 /// The bytes a tie point export holds a tie point (the component's record with its support and
-/// solved lists, the colour) and an observation of the matches (the track records, the location
-/// colours of its image).
+/// solved lists, the colour) and an observation of the matches (its place in the record, its point,
+/// location and colour while the colours are added up).
 const TIE_POINT_BYTES: u64 = 512;
 const OBSERVATION_BYTES: u64 = 64;
 /// The points of a tie point file that are encoded before they are written.
@@ -475,45 +474,6 @@ fn tie_point_plan(
     })))
 }
 
-/// The colour of each tie point: the mean, rounded, of the colours of its support observations
-/// (`colour_of(image index of the tracks, location)`), each found by the location that the
-/// orientation product states for it (`TiePoint::locations`). The product's own observations are
-/// the one source: the matches product's track of the same id lacks those of a joined track, a
-/// loop or link match, an attached image and the track extension, and may hold another
-/// observation in the same image (pxc-lhdp). A tie point whose support has no location each, or a
-/// support image outside the matches, is a wrong input.
-pub fn tie_point_colours(
-    tracks: &Tracks,
-    points: &[TiePoint],
-    mut colour_of: impl FnMut(u32, u32) -> Result<[u8; 3], TaskFailure>,
-) -> Result<Vec<[u8; 3]>, TaskFailure> {
-    let index: BTreeMap<_, u32> =
-        tracks.header.images.iter().enumerate().map(|(i, im)| (im.image, i as u32)).collect();
-    let mut out = Vec::with_capacity(points.len());
-    for p in points {
-        if p.support.is_empty() || p.locations.len() != p.support.len() {
-            return Err(wrong_input(format!(
-                "tie point {} has {} support images and {} locations",
-                p.track,
-                p.support.len(),
-                p.locations.len()
-            )));
-        }
-        let mut sum = [0u32; 3];
-        for (image, &location) in p.support.iter().zip(&p.locations) {
-            let &at = index.get(image).ok_or_else(|| {
-                wrong_input(format!("tie point {}: image {image} is not in the matches", p.track))
-            })?;
-            for (s, v) in sum.iter_mut().zip(colour_of(at, location)?) {
-                *s += u32::from(v);
-            }
-        }
-        let n = p.support.len() as u32;
-        out.push(sum.map(|s| ((s + n / 2) / n) as u8));
-    }
-    Ok(out)
-}
-
 /// Where the bytes of the point file go while they are encoded: the file at the staging place
 /// and the check of the file, side by side, so the file is never held whole (pxc-xbq1). The check
 /// sees exactly the bytes that the writer hashes. After a failed check nothing more is written
@@ -555,38 +515,10 @@ fn encode_tie_points<K: Fn(u8) -> bool + Send>(
 ) -> Result<(), TaskFailure> {
     let payload = plan.component.ok_or_else(|| wrong_input("a tie point plan names no component"))?;
     let component = read_component(env.store(), &payload)?;
-    let colours = match plan.matches.filter(|_| plan.layout.attributes.colour) {
-        Some(matches) => {
-            let m = read_matches(env.store(), &matches)?;
-            let mut by_image: BTreeMap<u32, Vec<[u8; 3]>> = BTreeMap::new();
-            let images = &m.tracks.header.images;
-            Some(tie_point_colours(&m.tracks, &component.points, |image, location| {
-                if let std::collections::btree_map::Entry::Vacant(slot) = by_image.entry(image) {
-                    env.check_cancel()?;
-                    let features = images
-                        .get(image as usize)
-                        .and_then(|i| i.features)
-                        .ok_or_else(|| wrong_input(format!("image index {image} has no features")))?;
-                    let set = read_features(env.store(), &features, true)?;
-                    let mut colours = Vec::new();
-                    for k in &set.keypoints {
-                        if k.location as usize == colours.len() {
-                            colours.push(k.colour);
-                        }
-                    }
-                    slot.insert(colours);
-                }
-                by_image
-                    .get(&image)
-                    .and_then(|c| c.get(location as usize))
-                    .copied()
-                    .ok_or_else(|| wrong_input(format!("image index {image} has no location {location}")))
-            })?)
-        }
-        None if plan.layout.attributes.colour => {
-            return Err(wrong_input("the plan writes colour and names no matches"));
-        }
-        None => None,
+    let colours = match (plan.layout.attributes.colour, plan.matches) {
+        (true, Some(_)) => Some(tie_point_colours(env.store(), &component, || env.check_cancel())?),
+        (true, None) => return Err(wrong_input("the plan writes colour and names no matches")),
+        (false, _) => None,
     };
     if component.points.len() as u64 != plan.points {
         return Err(wrong_input(format!(
@@ -870,98 +802,5 @@ impl StagePackage for PointExportPackage {
             return STUB.assemble(inputs, scope);
         }
         export_set::assemble(inputs, |_| Ok(()))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use parallaxcraft_artifact::matches::{Observation, TrackImage, TracksHeader};
-    use parallaxcraft_types::ImageId;
-
-    use super::*;
-
-    fn tie_point(track: u32, support: &[u64]) -> TiePoint {
-        TiePoint {
-            track,
-            x: [0.0; 3],
-            support: support.iter().map(|&i| ImageId(i)).collect(),
-            solved: vec![],
-            max_error_px: 0.0,
-            max_error_normalised: 0.0,
-            angle_deg: 0.0,
-            mean_scale: 0.0,
-            uncertainty_ratio: None,
-            uncertainty_capped: false,
-            locations: vec![],
-            others: vec![],
-            added: vec![],
-        }
-    }
-
-    /// The colour of a tie point is the rounded mean over its support observations only, each
-    /// found by the location the orientation product states for it, not through the matches
-    /// track of its id (pxc-lhdp): that track lacks the observations a join, a link match or the
-    /// track extension added, and may hold another observation in the same image. A support
-    /// without a location each, or an image outside the matches, is refused.
-    #[test]
-    fn tie_point_colour_is_the_mean_of_its_own_support_observations() {
-        let image = |id: u64| TrackImage {
-            image: ImageId(id),
-            width: 1,
-            height: 1,
-            features: None,
-            absent: None,
-            locations: 2,
-            keypoints: 2,
-            tracks: 1,
-            low_coverage: false,
-        };
-        let obs = |track: u32, image: u32, location: u32| Observation {
-            track,
-            image,
-            location,
-            x: 0.0,
-            y: 0.0,
-            sigma: 1.0,
-        };
-        let tracks = Tracks {
-            header: TracksHeader {
-                method: "test".into(),
-                images: vec![image(10), image(20), image(30)],
-                pairs: vec![],
-                weak_cuts: vec![],
-                joined: 0,
-                rejected: 0,
-                masked: 0,
-                starts: vec![],
-                tie_masks: vec![],
-            },
-            observations: vec![obs(0, 0, 0), obs(0, 1, 1), obs(1, 0, 1), obs(1, 1, 0), obs(1, 2, 1)],
-            spans: vec![(0, 2), (2, 3)],
-            stationary: vec![],
-        };
-        // (image index, location) → colour.
-        let colour = |image: u32, location: u32| -> Result<[u8; 3], TaskFailure> {
-            Ok(match (image, location) {
-                (0, 1) => [10, 0, 255],
-                (1, 0) => [11, 1, 254],
-                (2, 1) => [200, 200, 200],
-                (i, l) => [i as u8, l as u8, 7],
-            })
-        };
-        let with = |track: u32, support: &[u64], locations: &[u32]| TiePoint {
-            locations: locations.to_vec(),
-            ..tie_point(track, support)
-        };
-        // Track 1 of the matches holds (image 10, location 1) and (20, 0); the point, joined with
-        // another track, uses location 0 in image 10 and adds image 30 at location 1.
-        let joined = with(1, &[10, 20, 30], &[0, 0, 1]);
-        let plain = with(0, &[20], &[1]);
-        // A track the orientation made, not in the matches at all.
-        let made = with(5, &[10, 30], &[1, 1]);
-        let got = tie_point_colours(&tracks, &[joined, plain, made], colour).unwrap();
-        assert_eq!(got, [[70, 67, 154], [1, 1, 7], [105, 100, 228]]);
-        assert!(tie_point_colours(&tracks, &[tie_point(0, &[20])], colour).is_err());
-        assert!(tie_point_colours(&tracks, &[with(0, &[40], &[0])], colour).is_err());
     }
 }

@@ -3,8 +3,8 @@
 # `m4-dev-study`, not by hand; to change them, run a development study again on the dev-* scenes,
 # never on the acceptance scenes.
 schema = 1
-frozen = "2026-12-09 (pxc-uwuu), before the acceptance run of this code: the proposal of `cargo xtask accuracy m1-dev-study --gpu off` on the 26 dev-* scenes (main at 53c1252 with this bead), the CPU path at the shipped settings, lens cases at full detection size; C1 to C3 give the same values run after run. The tolerances reflect the C3 of that day: study them again after the M1 orientation work, before the M1 exit run. M4 depth and cloud limits: proposed by the M4 development study, frozen when committed. pxc-fugr (2026-12-16): the M1 thresholds of fisheye-ring, fisheye-rotation, fisheye-full-field and lens-wide-fisheye proposed again by `cargo xtask accuracy m1-dev-study --only fisheye --gpu off` on their dev-* scenes, now run with the fisheye model (the fixtures' sensor setup); lens-wide-fisheye also with the frame model, profile full-frame. pxc-tv9s (2026-12-18): the M1 thresholds of corridor proposed again by `cargo xtask accuracy m1-dev-study --only corridor --gpu off` on dev-corridor (main 38aa952c), at its profile 2x, the held-out median now a study tolerance (pxc-d5kg)."
-notes = ["aerial: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-aerial: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (2), no_verified_pairs (21)); orientation@dev-aerial: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (2), no_verified_pairs (21)))", "fisheye-full-field: unset camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-fisheye-full-field: not run: the fixture's true lens: the true model at pixel [119.75, 47.86666666666667]: PastField)", "hard-critical-link: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-critical-link: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (18)); orientation@dev-hard-critical-link: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (18)))", "hard-distortion: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-distortion: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (4), no_verified_pairs (10)); orientation@dev-hard-distortion: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (4), no_verified_pairs (10)))", "hard-end-split: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-end-split: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (7), no_verified_pairs (10)); orientation@dev-hard-end-split: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (7), no_verified_pairs (10)))", "hard-line: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-line: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (10), no_verified_pairs (2)); orientation@dev-hard-line: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (10), no_verified_pairs (2)))", "hard-plane-nadir: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg (orientation@dev-hard-plane-nadir: rule:orientation.unobservable_estimated = 3 breaks the rule (E §8.4 Hard cases: a case claims no calibration term that its observations cannot fix))", "hard-plane-oblique: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-plane-oblique: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (12)); orientation@dev-hard-plane-oblique: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (12)))", "hard-repeated: M4 limits unset: the development result is not a reconstruction of the scene (depth correct share below 0.5)", "hard-repeated: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-repeated: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (2), no_verified_pairs (10)); orientation@dev-hard-repeated: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (2), no_verified_pairs (10)))", "hard-weak-link: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-weak-link: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (18)); orientation@dev-hard-weak-link: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (18)))", "lens-no-metadata: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-lens-no-metadata: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (14)); orientation@dev-lens-no-metadata: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (14)))", "lens-wide-fisheye@full-frame: unset camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-lens-wide-fisheye: rule:camera_model.failed_rays = 124 breaks the rule (E §8.4 Calibration: a fixed ray that the estimated calibration cannot project fails))", "lens-wide-frame: M4 unset depth.valid_share, depth.correct_share, dense_cloud.f_score, depth.relative_error_median, depth.relative_error_p90, depth.false_share"]
+frozen = "2026-12-09 (pxc-uwuu), before the acceptance run of this code: the proposal of `cargo xtask accuracy m1-dev-study --gpu off` on the 26 dev-* scenes (main at 53c1252 with this bead), the CPU path at the shipped settings, lens cases at full detection size; C1 to C3 give the same values run after run. The tolerances reflect the C3 of that day: study them again after the M1 orientation work, before the M1 exit run. M4 depth and cloud limits: proposed by the M4 development study, frozen when committed. pxc-fugr (2026-12-16): the M1 thresholds of fisheye-ring, fisheye-rotation, fisheye-full-field and lens-wide-fisheye proposed again by `cargo xtask accuracy m1-dev-study --only fisheye --gpu off` on their dev-* scenes, now run with the fisheye model (the fixtures' sensor setup); lens-wide-fisheye also with the frame model, profile full-frame. pxc-tv9s (2026-12-18): the M1 thresholds of corridor proposed again by `cargo xtask accuracy m1-dev-study --only corridor --gpu off` on dev-corridor (main 38aa952c), at its profile 2x, the held-out median now a study tolerance (pxc-d5kg). pxc-0ky2 (2027-01-01): the M1 thresholds of fisheye-ring, fisheye-rotation, fisheye-full-field and lens-wide-fisheye proposed again by `cargo xtask accuracy m1-dev-study --gpu off`, one scene a run, on their dev-* scenes (main 9b46633a with this bead: key points up to a mask edge, and the fixed rays of the frame model inside the region where that model can follow the lens)."
+notes = ["aerial: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-aerial: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (2), no_verified_pairs (21)); orientation@dev-aerial: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (2), no_verified_pairs (21)))", "hard-critical-link: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-critical-link: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (18)); orientation@dev-hard-critical-link: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (18)))", "hard-distortion: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-distortion: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (4), no_verified_pairs (10)); orientation@dev-hard-distortion: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (4), no_verified_pairs (10)))", "hard-end-split: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-end-split: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (7), no_verified_pairs (10)); orientation@dev-hard-end-split: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (7), no_verified_pairs (10)))", "hard-line: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-line: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (10), no_verified_pairs (2)); orientation@dev-hard-line: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (10), no_verified_pairs (2)))", "hard-plane-nadir: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg (orientation@dev-hard-plane-nadir: rule:orientation.unobservable_estimated = 3 breaks the rule (E §8.4 Hard cases: a case claims no calibration term that its observations cannot fix))", "hard-plane-oblique: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-plane-oblique: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (12)); orientation@dev-hard-plane-oblique: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (12)))", "hard-repeated: M4 limits unset: the development result is not a reconstruction of the scene (depth correct share below 0.5)", "hard-repeated: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-repeated: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (2), no_verified_pairs (10)); orientation@dev-hard-repeated: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_valid_start (2), no_verified_pairs (10)))", "hard-weak-link: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-hard-weak-link: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (18)); orientation@dev-hard-weak-link: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (18)))", "lens-no-metadata: unset orientation.centre_median, orientation.centre_p95, orientation.rotation_median_deg, orientation.rotation_p95_deg, camera_model.projection_rms_px, camera_model.projection_p95_px (camera_model@dev-lens-no-metadata: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (14)); orientation@dev-lens-no-metadata: the run failed: Failed: c03 no_valid_solution (no_valid_component: no component converged and passed its checks; not oriented: no_verified_pairs (14)))", "lens-wide-frame: M4 unset depth.valid_share, depth.correct_share, dense_cloud.f_score, depth.relative_error_median, depth.relative_error_p90, depth.false_share"]
 
 [family.aerial."camera_model.coverage_failures"]
 max = 0.0
@@ -74,13 +74,21 @@ source = "M1 development study: twice dev-corridor 2.888e-1, at least 1e-4"
 max = 0.0
 source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
 
+[family.fisheye-full-field."camera_model@2x.projection_p95_px"]
+max = 0.12
+source = "M1 development study: twice dev-fisheye-full-field 5.650e-2, at least 1e-2"
+
+[family.fisheye-full-field."camera_model@2x.projection_rms_px"]
+max = 0.084
+source = "M1 development study: twice dev-fisheye-full-field 4.170e-2, at least 1e-2"
+
 [family.fisheye-full-field."orientation@2x.centre_median"]
-max = 0.00099
-source = "M1 development study: twice dev-fisheye-full-field 4.946e-4, at least 1e-6"
+max = 0.0028
+source = "M1 development study: twice dev-fisheye-full-field 1.381e-3, at least 1e-6"
 
 [family.fisheye-full-field."orientation@2x.centre_p95"]
-max = 0.0019
-source = "M1 development study: twice dev-fisheye-full-field 9.292e-4, at least 1e-6"
+max = 0.0036
+source = "M1 development study: twice dev-fisheye-full-field 1.774e-3, at least 1e-6"
 
 [family.fisheye-full-field."orientation@2x.focal_error"]
 max = 0.002
@@ -99,32 +107,32 @@ min = 0.98
 source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
 
 [family.fisheye-full-field."orientation@2x.rotation_median_deg"]
-max = 0.041
-source = "M1 development study: twice dev-fisheye-full-field 2.046e-2, at least 1e-4"
+max = 0.029
+source = "M1 development study: twice dev-fisheye-full-field 1.427e-2, at least 1e-4"
 
 [family.fisheye-full-field."orientation@2x.rotation_p95_deg"]
-max = 0.056
-source = "M1 development study: twice dev-fisheye-full-field 2.753e-2, at least 1e-4"
+max = 0.086
+source = "M1 development study: twice dev-fisheye-full-field 4.265e-2, at least 1e-4"
 
 [family.fisheye-ring."camera_model@2x.coverage_failures"]
 max = 0.0
 source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
 
 [family.fisheye-ring."camera_model@2x.projection_p95_px"]
-max = 0.29
-source = "M1 development study: twice dev-fisheye-ring 1.449e-1, at least 1e-2"
+max = 0.17
+source = "M1 development study: twice dev-fisheye-ring 8.449e-2, at least 1e-2"
 
 [family.fisheye-ring."camera_model@2x.projection_rms_px"]
-max = 0.14
-source = "M1 development study: twice dev-fisheye-ring 6.956e-2, at least 1e-2"
+max = 0.12
+source = "M1 development study: twice dev-fisheye-ring 5.581e-2, at least 1e-2"
 
 [family.fisheye-ring."orientation@2x.centre_median"]
-max = 0.00094
-source = "M1 development study: twice dev-fisheye-ring 4.652e-4, at least 1e-6"
+max = 0.0012
+source = "M1 development study: twice dev-fisheye-ring 5.820e-4, at least 1e-6"
 
 [family.fisheye-ring."orientation@2x.centre_p95"]
-max = 0.002
-source = "M1 development study: twice dev-fisheye-ring 9.921e-4, at least 1e-6"
+max = 0.0017
+source = "M1 development study: twice dev-fisheye-ring 8.215e-4, at least 1e-6"
 
 [family.fisheye-ring."orientation@2x.focal_error"]
 max = 0.002
@@ -143,12 +151,12 @@ min = 0.98
 source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
 
 [family.fisheye-ring."orientation@2x.rotation_median_deg"]
-max = 0.06
-source = "M1 development study: twice dev-fisheye-ring 2.964e-2, at least 1e-4"
+max = 0.045
+source = "M1 development study: twice dev-fisheye-ring 2.236e-2, at least 1e-4"
 
 [family.fisheye-ring."orientation@2x.rotation_p95_deg"]
-max = 0.12
-source = "M1 development study: twice dev-fisheye-ring 5.693e-2, at least 1e-4"
+max = 0.071
+source = "M1 development study: twice dev-fisheye-ring 3.518e-2, at least 1e-4"
 
 [family.fisheye-rotation."orientation@full.reconstructions_with_translation"]
 max = 0.0
@@ -1006,6 +1014,14 @@ source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks
 max = 1.0
 source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: principal point within 1 px"
 
+[family.lens-wide-fisheye."camera_model@full-frame.projection_p95_px"]
+max = 3.6
+source = "M1 development study: twice dev-lens-wide-fisheye 1.780e0, at least 1e-2"
+
+[family.lens-wide-fisheye."camera_model@full-frame.projection_rms_px"]
+max = 3.2
+source = "M1 development study: twice dev-lens-wide-fisheye 1.583e0, at least 1e-2"
+
 [family.lens-wide-fisheye."camera_model@full.coverage_failures"]
 max = 0.0
 source = "plans/fv/evaluation.md §8.4 Proposed targets, Calibration: the checks of plan §3.8 hold over the whole usable region"
@@ -1055,12 +1071,12 @@ min = 0.83
 source = "M4 development study: dev-lens-wide-fisheye 0.8524, less two points"
 
 [family.lens-wide-fisheye."orientation@full-frame.centre_median"]
-max = 0.0033
-source = "M1 development study: twice dev-lens-wide-fisheye 1.616e-3, at least 1e-6"
+max = 0.0032
+source = "M1 development study: twice dev-lens-wide-fisheye 1.551e-3, at least 1e-6"
 
 [family.lens-wide-fisheye."orientation@full-frame.centre_p95"]
-max = 0.0043
-source = "M1 development study: twice dev-lens-wide-fisheye 2.122e-3, at least 1e-6"
+max = 0.004
+source = "M1 development study: twice dev-lens-wide-fisheye 1.976e-3, at least 1e-6"
 
 [family.lens-wide-fisheye."orientation@full-frame.heldout_coverage"]
 min = 0.95
@@ -1075,12 +1091,12 @@ min = 0.98
 source = "plans/fv/evaluation.md §8.4 Proposed targets, Synthetic sets: at least 98 % oriented in each expected component"
 
 [family.lens-wide-fisheye."orientation@full-frame.rotation_median_deg"]
-max = 0.82
-source = "M1 development study: twice dev-lens-wide-fisheye 4.075e-1, at least 1e-4"
+max = 0.72
+source = "M1 development study: twice dev-lens-wide-fisheye 3.562e-1, at least 1e-4"
 
 [family.lens-wide-fisheye."orientation@full-frame.rotation_p95_deg"]
-max = 1.1
-source = "M1 development study: twice dev-lens-wide-fisheye 5.239e-1, at least 1e-4"
+max = 0.97
+source = "M1 development study: twice dev-lens-wide-fisheye 4.812e-1, at least 1e-4"
 
 [family.lens-wide-fisheye."orientation@full.centre_median"]
 max = 0.003

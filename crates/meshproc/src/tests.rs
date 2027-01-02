@@ -486,15 +486,15 @@ fn conditioning_bounds_agree_with_eigenvalues() {
     assert!(well > 1000 && ill > 1000 && decided > 10_000, "{well} well, {ill} ill of 20000");
 }
 
-/// The quota rounds of the tiled method end at the budget: each tile removes its share and at
-/// most one face more, and the last rounds run the tiles in turn to the need, so the result is
-/// not far under the budget (a share of the need given twice, or shares summing over it, would
-/// be).
+/// The quota rounds of the tiled method end at the budget: each tile removes at most one face
+/// more than its goal, and its changes are taken only when they fit what is still needed, so the
+/// result is at most one face under the budget (changes of tiles taken past the need would leave
+/// it further under).
 #[test]
 fn tiled_quota_rounds_end_at_the_budget() {
     let src = sheet(24, 24, 1.0, 1.0, 0, bump(0.3));
     for budget in [800u64, 301, 97] {
         let d = decimated(decimate_tiled_with(src.clone(), budget, None, &|| false, 64).unwrap());
-        assert!(d.report.faces <= budget && d.report.faces + 2 >= budget, "{:?}", d.report);
+        assert!(d.report.faces <= budget && d.report.faces + 1 >= budget, "{:?}", d.report);
     }
 }

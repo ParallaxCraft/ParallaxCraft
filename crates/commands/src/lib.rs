@@ -426,7 +426,7 @@ pub static COMMANDS: &[CommandInfo] = &[
     CommandInfo {
         id: "view.mode",
         cli: &["view", "mode"],
-        summary: "Colour the points of a view's dense clouds by colour, confidence or height",
+        summary: "Colour the points of a view by colour (dense clouds and tie points), confidence or height (dense clouds)",
         edits: false,
     },
     CommandInfo {
@@ -1413,7 +1413,9 @@ pub enum Query {
     ///
     /// With `colouring`, each page of tie points gives the chosen value of each point
     /// (`point_values`) and only the points of its shown range, with their indices
-    /// (`tie_point_ids`).
+    /// (`tie_point_ids`). Coloured by `photo`, it gives the colour of each point in the photos
+    /// (`tie_point_colours`) and every point; `photo_colours` says whether they are there: the
+    /// first ask starts making them and the page comes without (ask again).
     OrientationPoints {
         project: PathBuf,
         orientation: String,
@@ -2333,6 +2335,12 @@ pub struct QueryResult {
     pub tie_point_ids: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub point_values: Vec<Option<f64>>,
+    /// Coloured by `photo` (`orientation.points`): the sRGB colour of each tie point of the page,
+    /// and whether the colours are there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tie_point_colours: Vec<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub photo_colours: Option<review::PhotoColours>,
     /// The colour scale of a coloured page (`orientation.points`): the value at the first and
     /// the last colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2468,6 +2476,8 @@ impl QueryResult {
             tie_points: Vec::new(),
             tie_point_ids: Vec::new(),
             point_values: Vec::new(),
+            tie_point_colours: Vec::new(),
+            photo_colours: None,
             colour_scale: None,
             review: None,
             camera_rows: Vec::new(),

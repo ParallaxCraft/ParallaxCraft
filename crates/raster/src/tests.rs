@@ -584,8 +584,9 @@ fn part_of_a_tile_is_enough() {
     let tiles: Vec<Rect> = (46..60).map(|tx| grid.tile_rect(32, tx, 3)).collect();
     let mut held = 0;
     for (tile, set) in tiles.iter().zip(crate::parts::tile_chunks(&whole, &grid, &chunks, &tiles)) {
-        let pieces: Vec<_> = set.iter().map(|c| index.piece(&chunks, c)).collect();
-        let part = parallaxcraft_visibility::SurfaceIndex::of_pieces(pieces).unwrap();
+        let mut join = parallaxcraft_visibility::chunks::Join::with_capacity(0, 0);
+        set.iter().for_each(|c| join.add(&index.piece(&chunks, c)));
+        let part = join.index().unwrap();
         held += part.faces();
         let part = Scene::new(&part, whole.frame, volume, &cameras);
         // The slopes and the views of the pixels furthest from the tile that its tasks sample.
@@ -620,11 +621,12 @@ fn part_of_a_tile_is_enough() {
             );
         }
         let cells = Rect { x0: tile.x0 / 4, y0: tile.y0 / 4, w: tile.w / 4, h: tile.h / 4 };
-        assert_eq!(
-            crate::ghost::cell_geometry(&whole, &grid, 2, cells).windows,
-            crate::ghost::cell_geometry(&part, &grid, 2, cells).windows,
-            "the cells of {tile:?}"
-        );
+        let windows = |scene: &Scene<'_>, n| crate::ghost::cell_geometry(scene, &grid, 2, n, cells).windows;
+        let all = windows(&whole, 15);
+        assert_eq!(all, windows(&part, 15), "the cells of {tile:?}");
+        // A limit keeps the best windows of each cell.
+        let best: Vec<_> = all.iter().map(|w| w[..w.len().min(1)].to_vec()).collect();
+        assert_eq!(best, windows(&whole, 1), "the best windows of {tile:?}");
     }
     assert!(held < tiles.len() * index.faces() * 9 / 10, "{held} faces held of {}", index.faces());
 }

@@ -125,8 +125,9 @@ pub const ROLE_REPORT: &str = "report";
 /// the outcome declares its geometry, pxc-tqf8; 4: its surface is stored coded, LZ4 after the
 /// record filter, pxc-0j5a; 5: `tiled` keeps a reserve of the faces over the budget when they
 /// are fewer than the budget, pxc-s5oq; 6: `tiled` takes the reserve in quota rounds of tiles,
-/// not in an ordered pass over the whole surface, pxc-4owg).
-pub const KIND_VERSION: u32 = 6;
+/// not in an ordered pass over the whole surface, pxc-4owg; 7: one quota round shares out what
+/// its tiles leave open on the same cut, and the tile passes end sooner, pxc-24vl).
+pub const KIND_VERSION: u32 = 7;
 /// The laps of a `c09.decimate` attempt, in microseconds, as its statistics (beside the result,
 /// never in it; bead pxc-65si): the read of the full surface, the method's passes with their
 /// output check, and the encoding and store of the geometry. A measure gives the decimation's
@@ -139,7 +140,7 @@ pub const DECIMATE_KERNEL: &str = "meshproc.decimate/1";
 /// The kernel of the method `parallel` with its version.
 pub const PARALLEL_KERNEL: &str = "meshproc.decimate_parallel/1";
 /// The kernel of the method `tiled` with its version.
-pub const TILED_KERNEL: &str = "meshproc.decimate_tiled/3";
+pub const TILED_KERNEL: &str = "meshproc.decimate_tiled/4";
 
 /// The method of the step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

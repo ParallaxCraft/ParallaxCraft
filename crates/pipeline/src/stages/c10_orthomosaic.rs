@@ -48,12 +48,12 @@
 //! | `c10.fringe` | one CPU task per [`WINDOW_PHOTOS`] photos of an even sample of each sensor's, beside the plan: each photo decoded whole, one at a time ([`fringe`]) | required | what its photos say about the shifts of red and blue, per sensor |
 //! | `c10.fringe_fit` | one CPU task after them | required | per sensor the shifts of red and blue against the luma, or none, which the windows take out of its photos |
 //! | `c10.sharp_nodes` | one CPU task per four colour tasks, their tiles, after the plan: the nodes centred in its tiles ([`sharp`]) | required | each camera's patch of each node, per window task |
-//! | `c10.sharp_window` | one CPU task per [`WINDOW_PHOTOS`] photos, after every nodes task: each photo decoded once (the part under its patches) | required | per nodes task, the edge energy and grey pixels of its patches in these photos |
-//! | `c10.sharp_shift` | one CPU task per nodes task, after every sharpness window | required | per patch of its nodes, its energy and its plan error against the point where the nodes' rays meet |
-//! | `c10.sharp` | one CPU task after the shift tasks | required | the photos' fields of measured sharpness and plan error (`parallaxcraft_raster::sharp::SharpField`), which the colour and ghosting cells tasks read after the focus |
-//! | `c10.colour` | one task per square block of [`BLOCK_SIDE`] × [`BLOCK_SIDE`] occupied tiles, blocks in row order, the occupied tiles of partly empty blocks joined in that order up to a block's count; a GPU variant (`raster.colour`: the ray queries on the device, the same tiles) | required | the geometry pass of its tiles ([`Geometry`]): each tile with its states, reasons and sources (with the blend, each pixel's second valid source too: an unblended tile) but no colours, and per window the samples its pixels ask of the window's photos ([`encode_requests`]) |
-//! | `c10.window` | one CPU task per [`WINDOW_PHOTOS`] photos of the component, in camera order, after every colour task: each photo decoded once (the part under all its requests), the colour fringes of its sensor taken out ([`fringe`]), and sampled for every colour task | required | per colour task, the colours of its pixels that chose these photos ([`Window`], [`encode_colours`]) |
-//! | `c10.merge` | one CPU task per colour task, after it and every window: its tiles with their colours | required | the outcome of each owned tile ([`Tiles`]): a payload (with the blend an unblended tile, with both sources' colours), or valid empty |
+//! | `c10.sharp_window` | one CPU task per [`WINDOW_PHOTOS`] photos, after every nodes task: each photo decoded once (the part under its patches) | required | per nodes task, the edge energy, the light and the grey pixels of its patches in these photos (released once the shift tasks have ended); with the seams moved by image content no grey pixels |
+//! | `c10.sharp_shift` | one CPU task per nodes task, after every sharpness window; none with the seams moved by image content, whose score has no plan error term | required | per patch of its nodes, its energy, its light and its plan error against the point where the nodes' rays meet |
+//! | `c10.sharp` | one CPU task after the shift tasks | required | the photos' fields of measured sharpness and plan error (`parallaxcraft_raster::sharp::SharpField`), which the colour and ghosting cells tasks read after the focus, and for the blend with the default seams the gains that take each photo to the common light (`parallaxcraft_raster::light`), which the merges read |
+//! | `c10.colour` | one task per square block of [`BLOCK_SIDE`] × [`BLOCK_SIDE`] occupied tiles, blocks in row order, the occupied tiles of partly empty blocks joined in that order up to a block's count; a GPU variant (`raster.colour`: the ray queries on the device, the same tiles) | required | the geometry pass of its tiles ([`Geometry`]): each tile with its states, reasons and sources (with the blend, each pixel's second valid source too: an unblended tile) but no colours, and per window the samples its pixels ask of the window's photos ([`encode_requests`]); released once the windows and the merges have ended |
+//! | `c10.window` | one CPU task per [`WINDOW_PHOTOS`] photos of the component, in camera order, after every colour task: each photo decoded once (the part under all its requests), the colour fringes of its sensor taken out ([`fringe`]), and sampled for every colour task | required | per colour task, the colours of its pixels that chose these photos ([`Window`], [`encode_colours`]); released once the merges have ended |
+//! | `c10.merge` | one CPU task per colour task, after it, the sharpness and every window: its tiles with their colours, with the blend and the default seams in the common light ([`sharp`]) | required | the outcome of each owned tile ([`Tiles`]): a payload (with the blend an unblended tile, with both sources' colours), or valid empty |
 //! | `c10.blend` | with `blend` = `pyramid` (the default): one CPU task per merge task, after it and the merges whose tiles meet its windows ([`blend`]) | required | the merge's tiles blended, which the enhancement or the fill reads in place of the merges' |
 //! | `c10.enhance_*` | with `colour_enhancement` = `on` only: statistics per merge, the levels, reductions and applications per block of tiles, one coarse task ([`enhance`]) | required | the applications' tiles with their new colours, which the fill reads in place of the merges' or blends' |
 //! | `c10.fill` | one CPU task over the whole raster, read a row of tiles at a time with the gaps joined across the rows (`parallaxcraft_raster::fill::GapFill`), on every CPU slot it gets (the tile reads, the gaps' decisions, the changed tiles) | required | the level-0 tiles after the gap fill, and the fill report |
@@ -68,7 +68,7 @@
 //! the stage): the plan task the surface with its index and the parts it writes, a colour task its
 //! part, the geometry pass of its tiles and its requests (and on the GPU its part's index and a
 //! round of queries, the parameter `gpu_memory`), a window one
-//! photo at a time at its size and the requests of its photos, a blur task one photo at a time with
+//! photo at a time at its size, a piece of its requests and the colours of its photos, a blur task one photo at a time with
 //! its luma, a fringe task one photo at a time with its reduced planes, the focus task the surface, a merge its tiles, a blend the
 //! pyramids of a block's window, the fill the surface and the rows it holds (a row of tiles and the halo of the width
 //! check), the index the rows of the reduced levels (two rows of tiles of each level above). A
@@ -162,8 +162,8 @@ use parallaxcraft_raster::surface::{Camera, Scene, TopSurface};
 use parallaxcraft_raster::{KERNEL_VERSION, MAX_SUBSAMPLES, TILE_SIZE};
 use parallaxcraft_store::{ArtifactStore, READ_BUDGET, TempScope};
 use parallaxcraft_types::{
-    ContentHash, ContentRef, DeclaredStorage, EXCLUDED_IMAGES_KEY, ExcludedImages, ImageId, Resources,
-    SolutionStatus,
+    ContentHash, ContentRef, DeclaredStorage, EXCLUDED_IMAGES_KEY, ExcludedImages, ImageId, KeepRule,
+    Resources, SolutionStatus,
 };
 use parallaxcraft_visibility::SurfaceIndex;
 use parallaxcraft_visibility::gpu::{GpuRays, PASS_QUERIES};
@@ -227,6 +227,11 @@ const GEOMETRY_KIND: &str = "c10.geometry";
 const WINDOW_KIND: &str = "c10.window";
 const REQUESTS_KIND: &str = "c10.requests";
 const COLOURS_KIND: &str = "c10.colours";
+/// The most pixels of a piece of the requests to a window ([`encode_requests`]): a window holds the
+/// samples of one piece at a time, at most 17 MB and as much again as read (ours, pxc-l0edk; with
+/// the requests of all its photos at once, and those of the photo at hand twice, the heaviest
+/// windows of `gopro-415` held 1.6 GiB).
+const PIECE_PIXELS: u32 = 1 << 16;
 /// The task parameters of the windows: the photos of a window ([`WINDOW_PHOTOS`]; colour and
 /// window tasks), the index of a window, the index of the colour task a merge task finishes.
 const PARAM_WINDOW_PHOTOS: &str = "window_photos";
@@ -713,6 +718,10 @@ pub struct Tiles {
     /// (the output of `c10.seam_apply`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seam_changed: Option<u64>,
+    /// With the ghosting filter, the counts of its observed pixels (the output of `c10.merge` and
+    /// `c10.seam_apply`, from their colour task), which the index reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ghost: Option<parallaxcraft_raster::ghost::PixelCounts>,
 }
 
 impl Tiles {
@@ -807,8 +816,10 @@ static KINDS: [&dyn TaskKind; 27] = [
 /// sample each photo once, the merges give the tiles (pxc-rlzv). 5: with the blend the colour
 /// tasks' tiles and the merges' are unblended tiles with the second sources, and blend tasks give
 /// the tiles (pxc-erho). 6: the plan has the parts of the surface that the tasks of its tiles hold
-/// (pxc-i8ie). 7: the windows read the fringes of the sensors after the plan (pxc-nwxq).
-const FORMAT_VERSION: u32 = 7;
+/// (pxc-i8ie). 7: the windows read the fringes of the sensors after the plan (pxc-nwxq). 8: the
+/// requests to the windows are in pieces, which a window reads one at a time (pxc-l0edk). 9: the
+/// merges carry the ghosting filter's counts of their pixels to the index (pxc-868kv).
+const FORMAT_VERSION: u32 = 9;
 
 fn kind_info(id: &'static str) -> KindInfo {
     KindInfo {
@@ -854,12 +865,13 @@ const RING_PER_POINT: u64 = 24 + 64 + 48 + 40;
 /// bits, 8 bytes), and beside them its file and their 8-bit copy, or the planes that take its
 /// colour fringes out (at most 10 bytes, `parallaxcraft_image::fringe::correct`).
 const PHOTO_PER_PIXEL: u64 = 18;
-/// Per photo pixel of a window's photos: their requests and colours (ours: up to an eighth of a
-/// photo's pixels chosen, at two samples each; on `gopro-415` a photo's pixels choose it 1 % of
-/// the photo's size on average, pxc-rlzv). With seams by content every valid source of a pixel
-/// asks its photo, up to [`parallaxcraft_raster::content_seams::SEAM_SOURCES`] samples in place of two
-/// (gopro-415's region: windows of four photos held up to 1.41 GB, pxc-r197).
-const WINDOW_PER_PHOTO_PIXEL: u64 = 5;
+/// Per photo pixel of a window's photos: the colours of the pixels that chose them, as three bytes
+/// and, once every photo is read, in the encoded outputs and their pack (ours). With seams by content
+/// every valid source of a pixel asks its photo, up to
+/// [`parallaxcraft_raster::content_seams::SEAM_SOURCES`] in place of two.
+const WINDOW_PER_PHOTO_PIXEL: u64 = 2;
+/// The piece of requests that a window holds at a time, as read and as samples ([`PIECE_PIXELS`]).
+const WINDOW_PIECE: u64 = 2 * PIECE_PIXELS as u64 * (1 + 16 * (MAX_SUBSAMPLES * MAX_SUBSAMPLES) as u64);
 /// Per pixel of a merge task's tiles: the tile read and its encoded copy, and the colours.
 const MERGE_PER_PIXEL: u64 = 32;
 /// Per pixel of a row of level-0 tiles that a fill or index task reads: the decoded tiles and the
@@ -895,8 +907,10 @@ impl GridMemory {
         let (nx, ny) = g.tiles(t);
         let tiles = u64::from(nx) * u64::from(ny) * PER_TILE;
         Self {
-            // One photo decoded at a time, the requests of all the window's photos.
+            // One photo decoded and one piece of its requests read at a time, the colours of all the
+            // window's photos.
             window: MEMORY_BASE
+                + WINDOW_PIECE
                 + photo_pixels.saturating_mul(PHOTO_PER_PIXEL)
                 + photo_pixels.saturating_mul(
                     u64::from(WINDOW_PHOTOS) * WINDOW_PER_PHOTO_PIXEL * sources.count().max(2) as u64 / 2,
@@ -1247,6 +1261,13 @@ impl TaskKind for ColourTask {
         GPU_PLACES
     }
 
+    /// Only the windows and the merges (or the stack tasks of the seams) read the unblended tiles
+    /// and the requests, most of what the step writes. Each setting of a later run either goes to
+    /// the colour tasks themselves or leaves those readers hits, so none makes them again.
+    fn keep(&self) -> KeepRule {
+        KeepRule::UntilConsumersEnd
+    }
+
     fn memory(&self, _items: &[String], params: &BTreeMap<String, String>) -> Option<u64> {
         declared_memory(params)
     }
@@ -1448,6 +1469,12 @@ impl TaskKind for WindowTask {
         declared_memory(params)
     }
 
+    /// Only the merges (or the stack tasks of the seams) read the colours, and each setting of a
+    /// later run that gives them other parameters gives the colour tasks other ones too.
+    fn keep(&self) -> KeepRule {
+        KeepRule::UntilConsumersEnd
+    }
+
     /// Reads only the fringes and the requests: each names its photo and the photo's size, so a
     /// window reads no image list and no orientation.
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
@@ -1457,7 +1484,8 @@ impl TaskKind for WindowTask {
         };
         let store = env.store();
         let fringes = fringe::Fringes::read(store, fringes)?;
-        // The requests of every colour task for the photos of this window, per photo in task order.
+        // Where the requests of every colour task for the photos of this window are, per photo in
+        // task order: only their index is held ([`read_request`] reads a piece of them).
         let mut photos: BTreeMap<u64, Wanted> = BTreeMap::new();
         {
             let _read = tracing::info_span!("requests").entered();
@@ -1465,41 +1493,46 @@ impl TaskKind for WindowTask {
                 let task = u32::try_from(task).map_err(|_| wrong_input("too many colour tasks"))?;
                 let g: Geometry = get_json(store, name, GEOMETRY_KIND)?;
                 let Some(hash) = g.requests.get(&window) else { continue };
-                for asked in read_requests(store, hash)? {
-                    let entry = photos.entry(asked.image).or_insert_with(|| Wanted {
-                        photo: Photo { hash: asked.photo },
-                        size: asked.size,
-                        requests: Vec::new(),
+                for (k, piece) in (0u32..).zip(read_request_index(store, hash)?) {
+                    let entry = photos.entry(piece.image).or_insert_with(|| Wanted {
+                        photo: Photo { hash: piece.photo },
+                        size: piece.size,
+                        part: piece.part,
+                        requests: BTreeMap::new(),
                     });
-                    if (entry.photo.hash, entry.size) != (asked.photo, asked.size) {
-                        return Err(wrong_input(format!("two photos of image {}", asked.image)));
+                    if (entry.photo.hash, entry.size) != (piece.photo, piece.size) {
+                        return Err(wrong_input(format!("two photos of image {}", piece.image)));
                     }
-                    entry.requests.push((task, asked.request));
+                    let (a, b) = (entry.part, piece.part);
+                    entry.part = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+                    let of_task = entry.requests.entry(task).or_insert((*hash, Vec::new()));
+                    of_task.1.push((k, piece.pixels));
                 }
             }
         }
         // Each photo is decoded once, the part under all its requests, and sampled for all of
-        // them; the colours go back to each task in the order it asked.
+        // them, a piece at a time; the colours go back to each task in the order it asked.
         let mut colours: BTreeMap<u32, Vec<Coloured>> = BTreeMap::new();
-        for (image, Wanted { photo, size, requests }) in photos {
+        for (image, Wanted { photo, size, part, requests }) in photos {
             env.check_cancel()?;
-            let mut all = Request::default();
-            for (_, r) in &requests {
-                all.append(r);
-            }
             let wrong_size =
                 || wrong_input(format!("the photo {} is not {} × {}", photo.hash, size.0, size.1));
-            let part = all.part(size).ok_or_else(wrong_size)?;
             let (w, h, bands, data) = {
                 let _photo = tracing::info_span!("photo").entered();
                 read_photo(env, input, &photo, size, part, fringes.of(image))?
             };
             let _sample = tracing::info_span!("sample").entered();
             let image_part = Image { width: w, height: h, bands, data: &data };
-            let mut sampled =
-                all.colours(size, &image_part, (part[0], part[1])).ok_or_else(wrong_size)?.into_iter();
-            for (task, r) in requests {
-                colours.entry(task).or_default().push((image, sampled.by_ref().take(r.len()).collect()));
+            for (task, (name, pieces)) in requests {
+                let mut read = store.open_container(&name, &READ_BUDGET)?;
+                let mut of_task = Vec::with_capacity(pieces.iter().map(|&(_, n)| n as usize).sum());
+                for (k, pixels) in pieces {
+                    let request = read_request(read.as_mut(), &name, k, pixels)?;
+                    of_task.extend(
+                        request.colours(size, &image_part, (part[0], part[1])).ok_or_else(wrong_size)?,
+                    );
+                }
+                colours.entry(task).or_default().push((image, of_task));
             }
         }
         let _store = tracing::info_span!("store").entered();
@@ -1526,8 +1559,10 @@ impl TaskKind for MergeTask {
 
     fn run(&self, input: &TaskInput, env: &dyn TaskEnv) -> Result<ContentHash, TaskFailure> {
         let task = index_param(&input.params, PARAM_TASK)?;
-        let [plan, geometry, windows @ ..] = input.inputs.as_slice() else {
-            return Err(wrong_input("a merge task reads the plan, its geometry and the windows"));
+        let [plan, geometry, sharpness, windows @ ..] = input.inputs.as_slice() else {
+            return Err(wrong_input(
+                "a merge task reads the plan, its geometry, the sharpness and the windows",
+            ));
         };
         let store = env.store();
         let plan = plan_of(store, plan)?;
@@ -1545,11 +1580,25 @@ impl TaskKind for MergeTask {
         }
         let missing =
             |image: u32| wrong_input(format!("no colour of image {image} for a pixel that chose it"));
+        let sources = sources_of(&input.params);
+        // The gains that take each photo's colours to the common light, before the blend; without
+        // the blend the colours stay those of the photos.
+        let rect_of = |e: &TileEntry| plan.grid.tile_rect(plan.tile_size, e.tx, e.ty);
+        let light = match sources {
+            Sources::Two => {
+                let rects: Vec<_> = g.tiles.iter().filter(|e| payload_of(e).is_some()).map(rect_of).collect();
+                sharp::light_of(store, sharpness, &streams.keys().copied().collect(), &rects)?
+            }
+            Sources::One | Sources::Seams => BTreeMap::new(),
+        };
+        let lit = |image: u32, (x, y): (u32, u32), rgb: [u8; 3]| match light.get(&u64::from(image)) {
+            Some(gains) => gains.apply(x, y, rgb),
+            None => rgb,
+        };
         let mut next = |image: u32| -> Result<[u8; 3], TaskFailure> {
             streams.get_mut(&u64::from(image)).and_then(Iterator::next).ok_or_else(|| missing(image))
         };
-        let sources = sources_of(&input.params);
-        let mut out = Tiles { layered: g.layered, ..Tiles::default() };
+        let mut out = Tiles { layered: g.layered, ghost: g.ghost, ..Tiles::default() };
         let mut packed = Vec::new();
         for e in g.tiles {
             let TileOutcome::Payload { .. } = e.outcome else {
@@ -1568,14 +1617,16 @@ impl TaskKind for MergeTask {
                     (px, Some(second))
                 }
             };
+            let rect = rect_of(&e);
             for p in 0..px.state.len() {
                 if px.state[p] != State::Observed as u8 {
                     continue;
                 }
-                let rgb = next(px.source[p])?;
+                let at = (rect.x0 + p as u32 % px.w, rect.y0 + p as u32 / px.w);
+                let rgb = lit(px.source[p], at, next(px.source[p])?);
                 px.rgb[3 * p..3 * p + 3].copy_from_slice(&rgb);
                 if let Some(s) = second.as_mut().filter(|s| s.source[p] != NO_SOURCE) {
-                    let rgb = next(s.source[p])?;
+                    let rgb = lit(s.source[p], at, next(s.source[p])?);
                     s.rgb[3 * p..3 * p + 3].copy_from_slice(&rgb);
                 }
             }
@@ -1591,14 +1642,6 @@ impl TaskKind for MergeTask {
     }
 }
 
-/// The ghosting filter's counts of a colour task's output ([`Geometry::ghost`]).
-fn geometry_ghost(
-    store: &dyn ArtifactStore,
-    name: &ContentHash,
-) -> Result<Option<parallaxcraft_raster::ghost::PixelCounts>, TaskFailure> {
-    Ok(get_json::<Geometry>(store, name, GEOMETRY_KIND)?.ghost)
-}
-
 /// The payload of a tile outcome, if it has one.
 fn payload_of(e: &TileEntry) -> Option<ContentHash> {
     match e.outcome {
@@ -1607,11 +1650,13 @@ fn payload_of(e: &TileEntry) -> Option<ContentHash> {
     }
 }
 
-/// A photo of a window with the requests of each colour task (its index) that asked it.
+/// A photo of a window, the part of it under all its requests, and per colour task (its index) that
+/// asked it, the task's requests: their container, and the place and the pixels of each piece.
 struct Wanted {
     photo: Photo,
     size: (u32, u32),
-    requests: Vec<(u32, Request)>,
+    part: [u32; 4],
+    requests: BTreeMap<u32, (ContentHash, Vec<(u32, u32)>)>,
 }
 
 /// The colours of the pixels of one colour task that chose a photo, in the order they asked: the
@@ -1627,67 +1672,109 @@ struct Asked {
     request: Request,
 }
 
+/// A piece of the requests of a window from one geometry task, without its samples
+/// ([`encode_requests`]).
+struct Piece {
+    image: u64,
+    photo: ContentHash,
+    size: (u32, u32),
+    pixels: u32,
+    /// The pixels of the photo under the piece's samples ([`Request::part`]).
+    part: [u32; 4],
+}
+
+/// The chunks of the counts and of the samples of piece `k` of a `c10.requests` container.
+fn piece_chunks(k: u32) -> Result<[u32; 2], TaskFailure> {
+    let first = k.checked_mul(2).and_then(|k| k.checked_add(3));
+    first.map(|f| [f - 1, f]).ok_or_else(|| wrong_input("too many pieces of requests"))
+}
+
 /// The requests of a window from one geometry task ([`Geometry::requests`]): a `c10.requests`
-/// container, little-endian, with per photo of the window that the task's pixels chose, in camera
-/// order: in chunk 1 its image id (u64), pinned hash (32 bytes), width and height (u32 each) and
-/// pixel count `n` (u32); in chunk 2 the `n` sample counts (u8 each), photo after photo; in chunk
-/// 3 the samples (x, y as f64 each), as records for the store's record filter.
+/// container, little-endian, of pieces of at most [`PIECE_PIXELS`] pixels that chose one photo, the
+/// photos in camera order and the pieces of a photo in pixel order, so that a window holds one piece
+/// at a time. Chunk 1 is their index: per piece the photo's image id (u64), pinned hash (32 bytes),
+/// width and height (u32 each), the pixel count `n` (u32) and the part of the photo under the
+/// samples (4 × u32). Then per piece two chunks ([`piece_chunks`]): the `n` sample counts (u8 each),
+/// and the samples (x, y as f64 each) as records for the store's record filter.
 fn encode_requests(entries: &[Asked]) -> Result<Payload, TaskFailure> {
     let encode = |e: String| TaskFailure::Error { code: "encode".into(), detail: e };
-    let (mut index, mut counts, mut samples) = (Vec::new(), Vec::new(), Vec::new());
+    let mut writer = ContainerWriter::new(REQUESTS_KIND, 2).map_err(|e| encode(e.to_string()))?;
+    let (mut index, mut pieces) = (Vec::new(), 0u32);
     for a in entries {
-        let n = u32::try_from(a.request.len()).map_err(|_| wrong_input("a request of over 2³² pixels"))?;
-        index.extend_from_slice(&a.image.to_le_bytes());
-        index.extend_from_slice(a.photo.as_bytes());
-        index.extend_from_slice(&a.size.0.to_le_bytes());
-        index.extend_from_slice(&a.size.1.to_le_bytes());
-        index.extend_from_slice(&n.to_le_bytes());
-        counts.extend_from_slice(&a.request.counts);
-        for s in &a.request.samples {
-            samples.extend_from_slice(&s.x.to_le_bytes());
-            samples.extend_from_slice(&s.y.to_le_bytes());
+        let mut left = a.request.samples.as_slice();
+        for counts in a.request.counts.chunks(PIECE_PIXELS as usize) {
+            let n: usize = counts.iter().map(|&c| usize::from(c)).sum();
+            let (samples, rest) =
+                left.split_at_checked(n).ok_or_else(|| encode("a request lacks samples".into()))?;
+            left = rest;
+            let piece = Request { counts: counts.to_vec(), samples: samples.to_vec() };
+            let part = piece.part(a.size).ok_or_else(|| encode("a request of an empty photo".into()))?;
+            index.extend_from_slice(&a.image.to_le_bytes());
+            index.extend_from_slice(a.photo.as_bytes());
+            for v in [a.size.0, a.size.1, counts.len() as u32].into_iter().chain(part) {
+                index.extend_from_slice(&v.to_le_bytes());
+            }
+            let [of_counts, of_samples] = piece_chunks(pieces)?;
+            let bytes: Vec<u8> =
+                piece.samples.iter().flat_map(|s| [s.x.to_le_bytes(), s.y.to_le_bytes()]).flatten().collect();
+            writer
+                .chunk(of_counts, counts.len() as u64, piece.counts)
+                .and_then(|w| w.records(of_samples, n as u64, bytes, 8, 2))
+                .map_err(|e| encode(e.to_string()))?;
+            pieces += 1;
         }
     }
-    let mut writer = ContainerWriter::new(REQUESTS_KIND, 1).map_err(|e| encode(e.to_string()))?;
-    writer.chunk(1, entries.len() as u64, index).map_err(|e| encode(e.to_string()))?;
-    writer.chunk(2, counts.len() as u64, counts).map_err(|e| encode(e.to_string()))?;
-    let n = samples.len() as u64 / 16;
-    writer.records(3, n, samples, 8, 2).map_err(|e| encode(e.to_string()))?;
+    writer.chunk(1, u64::from(pieces), index).map_err(|e| encode(e.to_string()))?;
     writer.finish().map_err(|e| encode(e.to_string()))
 }
 
-fn read_requests(store: &dyn ArtifactStore, name: &ContentHash) -> Result<Vec<Asked>, TaskFailure> {
-    let head = store.head(name, &READ_BUDGET)?;
-    if head.kind() != REQUESTS_KIND {
-        return Err(wrong_input(format!("{name} is a {}, not a {REQUESTS_KIND}", head.kind())));
-    }
-    let chunk = |id| store.chunk(name, &head, id, &READ_BUDGET);
-    let (index, counts, samples) = (chunk(1)?, chunk(2)?, chunk(3)?);
+/// The pieces of a container of requests, in their order.
+fn read_request_index(store: &dyn ArtifactStore, name: &ContentHash) -> Result<Vec<Piece>, TaskFailure> {
+    let index = payload_chunk(store, REQUESTS_KIND, name)?;
     let mut index = Bytes { bytes: &index, at: 0, name };
-    let mut counts = Bytes { bytes: &counts, at: 0, name };
-    let mut samples = Bytes { bytes: &samples, at: 0, name };
     let mut out = Vec::new();
     while !index.done() {
         let image = index.u64()?;
         let photo = ContentHash::from_bytes(index.take(32)?.try_into().map_err(|_| index.short())?);
         let size = (index.u32()?, index.u32()?);
-        let n = index.u32()? as usize;
-        let counts = counts.take(n)?.to_vec();
-        if counts.iter().any(|&c| c == 0 || u32::from(c) > MAX_SUBSAMPLES * MAX_SUBSAMPLES) {
-            return Err(wrong_input(format!("{name}: a pixel's sample count is out of range")));
+        let pixels = index.u32()?;
+        let part = [index.u32()?, index.u32()?, index.u32()?, index.u32()?];
+        if pixels == 0 || pixels > PIECE_PIXELS {
+            return Err(wrong_input(format!("{name}: a piece of {pixels} pixels")));
         }
-        let k: usize = counts.iter().map(|&c| usize::from(c)).sum();
-        let mut request = Request { counts, samples: Vec::with_capacity(k) };
-        for _ in 0..k {
-            let (x, y) = (samples.f64()?, samples.f64()?);
-            request.samples.push(Vector2::new(x, y));
+        if part[0] >= part[2] || part[1] >= part[3] || part[2] > size.0 || part[3] > size.1 {
+            return Err(wrong_input(format!("{name}: a part outside its photo")));
         }
-        out.push(Asked { image, photo, size, request });
-    }
-    if !counts.done() || !samples.done() {
-        return Err(wrong_input(format!("{name}: samples past the photos' pixels")));
+        out.push(Piece { image, photo, size, pixels, part });
     }
     Ok(out)
+}
+
+/// Piece `k` of a container of requests, of `pixels` pixels.
+fn read_request(
+    read: &mut dyn parallaxcraft_store::ContainerRead,
+    name: &ContentHash,
+    k: u32,
+    pixels: u32,
+) -> Result<Request, TaskFailure> {
+    let [of_counts, of_samples] = piece_chunks(k)?;
+    let counts = read.chunk(of_counts, &READ_BUDGET)?;
+    if counts.len() != pixels as usize
+        || counts.iter().any(|&c| c == 0 || u32::from(c) > MAX_SUBSAMPLES * MAX_SUBSAMPLES)
+    {
+        return Err(wrong_input(format!("{name}: a pixel's sample count is out of range")));
+    }
+    let n: usize = counts.iter().map(|&c| usize::from(c)).sum();
+    let bytes = read.chunk(of_samples, &READ_BUDGET)?;
+    let mut bytes = Bytes { bytes: &bytes, at: 0, name };
+    let mut samples = Vec::with_capacity(n);
+    for _ in 0..n {
+        samples.push(Vector2::new(bytes.f64()?, bytes.f64()?));
+    }
+    if !bytes.done() {
+        return Err(wrong_input(format!("{name}: samples past the piece's pixels")));
+    }
+    Ok(Request { counts, samples })
 }
 
 /// The colours of one geometry task's pixels from a window ([`Window::colours`]): a `c10.colours`
@@ -1907,7 +1994,7 @@ impl TaskKind for FillTask {
             }
             put_packed(env, FILL_PACK_KIND, &packed.len(), &Names::NONE, packed)?;
         }
-        let out = Tiles { tiles: entries, layered, fill: Some(report), enhancement, seam_changed: None };
+        let out = Tiles { tiles: entries, layered, fill: Some(report), enhancement, ..Tiles::default() };
         put_tiles(env, &out, Vec::new())
     }
 
@@ -2162,8 +2249,12 @@ impl StagePackage for OrthomosaicPackage {
             .and_then(|t| t.output)
             .ok_or_else(|| invalid("the fringe task has no output"))?;
         let mut tasks = vec![focus::focus_task(scene_inputs(&b), blurs, &shared, surface)];
-        // The measured sharpness of the photos, which every scoring task reads after the focus
-        // ([`sharp`]).
+        // Pyramid is the default.
+        let blend_off = inputs.settings.get(BLEND).is_some_and(|v| v == BLEND_OFF);
+        // The measured sharpness of the photos, which every scoring task reads after the focus (the
+        // plan errors with the default seams only: the score of the others has no such term,
+        // [`Loaded::scene`]), and the gains of their light, which the merges of the default seams
+        // read for the blend ([`sharp`]).
         tasks.extend(sharp::plan_tasks(
             &plan,
             output,
@@ -2172,9 +2263,10 @@ impl StagePackage for OrthomosaicPackage {
             &shared,
             (photos, photo_pixels),
             &parts,
+            seam.is_none(),
+            seam.is_none() && !blend_off,
         ));
-        // The blend off goes to the colour and merge tasks only when set (pyramid is the default).
-        let blend_off = inputs.settings.get(BLEND).is_some_and(|v| v == BLEND_OFF);
+        // The blend off goes to the colour and merge tasks only when set.
         let blend_param = || blend_off.then(|| (BLEND.to_string(), BLEND_OFF.to_string()));
         // The seams moved by image content (FV-01): their settings go to the colour tasks (which
         // walk every valid source), to the seam tasks, which take the place of the merges, and to
@@ -2285,7 +2377,7 @@ impl StagePackage for OrthomosaicPackage {
                 break;
             }
             let name = format!("merge-{k}");
-            let mut after = vec![format!("colour-{k}")];
+            let mut after = vec![format!("colour-{k}"), sharp::SHARP_TASK.to_string()];
             after.extend(windows.iter().cloned());
             tasks.push(PlannedTask {
                 name: name.clone(),
@@ -2299,7 +2391,9 @@ impl StagePackage for OrthomosaicPackage {
                     [
                         (
                             PARAM_MEMORY.to_string(),
-                            GridMemory::merge(group.len(), plan.tile_size).to_string(),
+                            (GridMemory::merge(group.len(), plan.tile_size)
+                                + sharp::light_memory(group.len(), plan.tile_size))
+                            .to_string(),
                         ),
                         (PARAM_TASK.to_string(), k.to_string()),
                     ]
@@ -2352,12 +2446,13 @@ impl StagePackage for OrthomosaicPackage {
             after_items: vec![],
             params: fill_params,
         });
-        // With the filter the index reads the judges and the colour tasks for its report.
+        // With the filter the index reads the judges and the merges for its report (never the colour
+        // tasks: their outputs are gone in a later run that only the index is new in).
         let mut index_after = vec!["fill".to_string()];
         let mut index_params = BTreeMap::new();
         if let Some((_, texts)) = &ghosting {
             index_after.extend(judges.iter().cloned());
-            index_after.extend(colour.iter().cloned());
+            index_after.extend((0..judges.len()).map(|k| format!("merge-{k}")));
             index_params = ghost::index_params(judges.len(), texts);
         }
         index_params.insert(PARAM_MEMORY.to_string(), memory.index.to_string());
@@ -2620,7 +2715,48 @@ impl Reader<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::colour_order;
+    use super::*;
+
+    /// A window reads the requests of a colour task piece by piece: together the pieces are the
+    /// pixels and samples the task asked, in its order and photo by photo (a lost or moved one
+    /// colours other pixels), and each piece's part holds every photo pixel under its samples.
+    #[test]
+    fn requests_in_pieces_are_the_requests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = cap_std::fs::Dir::open_ambient_dir(tmp.path(), cap_std::ambient_authority()).unwrap();
+        let store = parallaxcraft_store::LocalFolder::open(root).unwrap();
+        let scope = TempScope::new("test", "requests").unwrap();
+        let size = (640, 480);
+        // The first photo's pixels fill one piece and start a second; the second's are a few.
+        let asked: Vec<Asked> = [(7, PIECE_PIXELS + 3), (9, 5)]
+            .into_iter()
+            .map(|(image, n)| {
+                let counts: Vec<u8> = (0..n).map(|i| 1 + (i % 3) as u8).collect();
+                let k: u32 = counts.iter().map(|&c| u32::from(c)).sum();
+                let samples = (0..k).map(|i| {
+                    Vector2::new(f64::from(i % 631) + 0.25, f64::from(i * 7 % 467) + image as f64 / 16.0)
+                });
+                let request = Request { counts, samples: samples.collect() };
+                Asked { image, photo: ContentHash::from_bytes([image as u8; 32]), size, request }
+            })
+            .collect();
+        let (name, bytes) = encode_requests(&asked).unwrap();
+        store.put(&scope, &bytes, NameRule::Container).unwrap();
+
+        let pieces = read_request_index(&store, &name).unwrap();
+        let of: Vec<(u64, u32)> = pieces.iter().map(|p| (p.image, p.pixels)).collect();
+        assert_eq!(of, [(7, PIECE_PIXELS), (7, 3), (9, 5)]);
+        let mut read = store.open_container(&name, &READ_BUDGET).unwrap();
+        let mut got = [Request::default(), Request::default()];
+        for (k, p) in (0u32..).zip(&pieces) {
+            let request = read_request(read.as_mut(), &name, k, p.pixels).unwrap();
+            assert_eq!((p.size, Some(p.part)), (size, request.part(size)));
+            got[usize::from(p.image == 9)].append(&request);
+        }
+        for (a, got) in asked.iter().zip(got) {
+            assert!(got.counts == a.request.counts && got.samples == a.request.samples);
+        }
+    }
 
     /// The colour tasks own every occupied tile once (a lost tile is a hole in the raster, a
     /// doubled one two outcomes), block by block, also on a grid that is no multiple of the block.

@@ -27,7 +27,7 @@ use parallaxcraft_types::sensor::{FrameTerm, StartSource, TermState};
 use parallaxcraft_types::{ContentHash, ExcludedImages};
 use parallaxcraft_types::{SensorSetup, UserTermState};
 
-use crate::{Engine, EngineError, Execution, report_of};
+use crate::{Engine, EngineError, Execution, status_of};
 
 /// The most images of one page.
 pub const PAGE_LIMIT: u64 = 10_000;
@@ -100,7 +100,7 @@ fn run(node: &str, execution: &Execution, query: Query) -> Result<QueryResult, E
                 .map(|j| JobRow {
                     job: j.job.to_string(),
                     request_id: j.request_id.clone(),
-                    status: report_of(j).status,
+                    status: status_of(j.status),
                 })
                 .collect();
             r.pinned = engine.pins().iter().map(ContentHash::to_hex).collect();

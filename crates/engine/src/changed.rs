@@ -151,7 +151,7 @@ impl Engine {
             }
             request.request_id = format!("{}#again", request.request_id);
             self.again = Some(earlier);
-            let policy = self.coord.job(earlier).map(|j| j.policy).unwrap_or(FailurePolicy::Stop);
+            let policy = self.coord.head(earlier).map(|j| j.policy).unwrap_or(FailurePolicy::Stop);
             let new = self.start_job(&request, policy)?;
             self.run_job(new, &AtomicBool::new(false))?;
             return Ok(Some(new));
